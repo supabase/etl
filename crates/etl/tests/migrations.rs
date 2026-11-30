@@ -10,11 +10,13 @@ use etl::{
         BatchConfig, IntoConnectOptions, InvalidatedSlotBehavior, MemoryBackpressureConfig,
         PgConnectionConfig, PgConnectionOptions, PipelineConfig, TableSyncCopyConfig,
     },
-    migrations::{postgres_store_migrations_applied, run_migrations},
+    migrations::run_migrations,
     pipeline::Pipeline,
     postgres::{
         client::PgReplicationClient,
-        migrations::{ETL_SCHEMA_LOCK_ID, run_source_migrations},
+        migrations::{
+            ETL_SCHEMA_LOCK_ID, postgres_store_migrations_applied, run_source_migrations,
+        },
     },
     store::{MemoryStore, PostgresStore, StateStore, WorkerType},
     test_utils::{memory_destination::MemoryDestination, pipeline::test_slot_name},
