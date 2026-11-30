@@ -4,6 +4,7 @@ use std::{fmt::Display, time::Duration};
 
 use sqlx::PgPool;
 use thiserror::Error;
+use tokio::time::Instant;
 use tokio_postgres::types::Oid;
 use tracing::{debug, warn};
 
@@ -21,6 +22,14 @@ pub const TABLE_SYNC_WORKER_PREFIX: &str = "supabase_etl_table_sync";
 const TABLE_SYNC_SLOT_SEPARATOR_LENGTH: usize = 2;
 /// Maximum decimal length of a PostgreSQL table OID (`u32::MAX`).
 const MAX_TABLE_OID_LENGTH: usize = 10;
+/// How long pipeline slot cleanup keeps retrying.
+///
+/// `pg_terminate_backend` only signals the walsender, and dropping a slot
+/// fails while its walsender has not exited yet. A walsender stuck writing to
+/// a dead peer can take seconds to exit.
+const SLOT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pause between pipeline slot cleanup attempts.
+const SLOT_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Room for the pipeline ID after the slot prefix, separators, and table OID.
 const MAX_PIPELINE_ID_LENGTH: usize = MAX_SLOT_NAME_LENGTH
@@ -201,8 +210,8 @@ impl TryFrom<EtlReplicationSlot> for String {
 /// slot happens to reuse one of these ETL slot names, it could be deleted too.
 ///
 /// This function forcefully terminates active walsender processes and drops
-/// slots even if they are active. It retries up to 3 times with exponential
-/// backoff to handle transient failures.
+/// slots even if they are active. It repeats both steps until the drop
+/// succeeds or [`SLOT_CLEANUP_TIMEOUT`] passes.
 ///
 /// If the slot name can't be computed, this function logs a warning and skips
 /// deletion.
@@ -221,10 +230,9 @@ pub async fn delete_pipeline_replication_slots(
         return Ok(());
     };
 
-    const MAX_RETRIES: u32 = 3;
-    const INITIAL_BACKOFF_MS: u64 = 100;
+    let deadline = Instant::now() + SLOT_CLEANUP_TIMEOUT;
 
-    for attempt in 0..MAX_RETRIES {
+    loop {
         // Phase 1: terminate active walsender processes for the ETL-managed
         // slots associated with this pipeline id. We use both the exact apply
         // slot name and the table-sync prefix so cleanup can still succeed even
@@ -249,14 +257,8 @@ pub async fn delete_pipeline_replication_slots(
             warn!(%pipeline_id, %err, "could not terminate backend(s) using replication slot(s) that have to be deleted");
         }
 
-        // Brief delay to allow walsender processes to terminate
-        if attempt == 0 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-
-        // Phase 2: drop all matching replication slots, whether still active or
-        // already inactive. Note: pg_drop_replication_slot will signal
-        // walsenders to terminate if still active
+        // Phase 2: drop all matching replication slots. This fails while a
+        // terminated walsender still holds its slot, so the loop retries.
         let drop_query = r#"
             select pg_drop_replication_slot(r.slot_name)
             from pg_replication_slots r
@@ -274,24 +276,18 @@ pub async fn delete_pipeline_replication_slots(
 
         match result {
             Ok(_) => return Ok(()),
+            Err(err) if Instant::now() + SLOT_CLEANUP_RETRY_INTERVAL < deadline => {
+                debug!(%pipeline_id, %err, "retrying replication slot cleanup");
+
+                tokio::time::sleep(SLOT_CLEANUP_RETRY_INTERVAL).await;
+            }
             Err(err) => {
                 warn!(%pipeline_id, %err, "could not drop replication slot(s) for pipeline");
 
-                // If this is the last attempt, return the error
-                if attempt == MAX_RETRIES - 1 {
-                    return Err(err);
-                }
-
-                debug!(%pipeline_id, "waiting for backoff before retrying to drop replication slot(s)");
-
-                // Exponential backoff between attempts: 100 ms, then 200 ms.
-                let backoff_ms = INITIAL_BACKOFF_MS * 2_u64.pow(attempt);
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                return Err(err);
             }
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
