@@ -31,7 +31,7 @@ use etl_postgres::{
 };
 use etl_telemetry::tracing::init_test_tracing;
 use rand::random;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use tokio_postgres::{Client, types::PgLsn};
 
 use crate::support::read_replica::wait_until;
@@ -145,6 +145,46 @@ async fn slot_cleanup_isolates_pipeline_ids_and_databases() {
     delete_pipeline_replication_slots(&pool, &neighbor_id).await.unwrap();
     other_client.query_one("select pg_drop_replication_slot($1)", &[&foreign_table]).await.unwrap();
     pool.close().await;
+}
+
+/// Cleanup that can never succeed, here because the role lacks the
+/// replication privilege, fails at once instead of retrying until the cleanup
+/// deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn slot_cleanup_returns_permanent_errors_promptly() {
+    let database = spawn_source_database().await;
+    let client = database.client.as_ref().unwrap();
+    let pipeline_id = format!("cleanup_{}", random::<u32>());
+    let apply: String = EtlReplicationSlot::for_apply_worker(&pipeline_id).try_into().unwrap();
+    client
+        .query_one("select pg_create_logical_replication_slot($1, 'pgoutput')", &[&apply])
+        .await
+        .unwrap();
+    let role = format!("slot_cleanup_{}", random::<u32>());
+    client.batch_execute(&format!("create role {role}")).await.unwrap();
+    let set_role = format!("set role {role}");
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(move |connection, _| {
+            let set_role = set_role.clone();
+            Box::pin(async move {
+                sqlx::raw_sql(AssertSqlSafe(set_role)).execute(connection).await.map(|_| ())
+            })
+        })
+        .connect_with(database.config.with_db(None))
+        .await
+        .unwrap();
+
+    let started = Instant::now();
+    let error = delete_pipeline_replication_slots(&pool, &pipeline_id).await.unwrap_err();
+    let elapsed = started.elapsed();
+
+    assert_eq!(error.as_database_error().unwrap().code().as_deref(), Some("42501"));
+    // Retrying would run until the 10 s cleanup deadline.
+    assert!(elapsed < Duration::from_secs(5));
+    pool.close().await;
+    client.query_one("select pg_drop_replication_slot($1)", &[&apply]).await.unwrap();
+    client.batch_execute(&format!("drop role {role}")).await.unwrap();
 }
 
 /// Copy and streaming use temporary slots, and a fresh pipeline can reuse the
