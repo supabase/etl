@@ -1888,6 +1888,7 @@ async fn run_schema_replay_scenario(
     )
     .await;
 
+    let initial_metadata = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
     destination.clear_events().await;
 
     let event_count = match order {
@@ -2034,6 +2035,9 @@ async fn run_schema_replay_scenario(
     }
 
     fail::remove(SEND_STATUS_UPDATE_FP);
+    // Replay against the copy schema to exercise all historical decoders and
+    // relations. A separate test covers a destination that kept newer DDL.
+    store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
     destination.clear_events().await;
 
     let mut pipeline = create_pipeline(
@@ -2625,6 +2629,7 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
     pipeline.start().await.unwrap();
 
     table_sync_complete_notify.notified().await;
+    let initial_metadata = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
     fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return").unwrap();
 
     // We expect one relation and insert for the initial state, the physical
@@ -2825,7 +2830,9 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
     let initial_events = collect_table_events(&events, table_id);
     let initial_table_schema_snapshots = table_schemas_snapshots.clone();
 
-    // Discard the first run's events before collecting the replay.
+    // Recreate the destination's copy boundary so the replay exercises both
+    // the table DDL relation and the following publication projection.
+    store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
     destination.clear_events().await;
 
     // Remove the failpoint now that run 1 has shut down. Run 1 never acked
