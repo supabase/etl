@@ -1690,7 +1690,7 @@ async fn schema_change_then_update_and_delete() {
 
     let events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
+            EventCondition::TableCount(EventType::Relation, table_id, 2),
             EventCondition::TableCount(EventType::Insert, table_id, 1),
             EventCondition::TableCount(EventType::Update, table_id, 1),
             EventCondition::TableCount(EventType::Delete, table_id, 1),
