@@ -2,7 +2,9 @@
 
 use std::sync::LazyLock;
 
-use sqlx::{Connection, Executor, PgConnection, migrate::Migrator, postgres::PgConnectOptions};
+use sqlx::{
+    Connection, Executor, PgConnection, migrate::Migrator, postgres::PgConnectOptions, query_scalar,
+};
 use tracing::debug;
 
 use crate::{
@@ -96,6 +98,45 @@ fn postgres_store_migrator() -> Migrator {
     // See [`source_migrator`] for why split migrators use `ignore_missing`.
     migrator.set_ignore_missing(true);
     migrator
+}
+
+/// Returns whether every bundled Postgres store migration has completed.
+///
+/// Reads `etl._sqlx_migrations` without creating it, applying migrations, or
+/// acquiring the migration advisory lock. Missing history or an unapplied or
+/// unsuccessful store migration returns `false`. Transactional migrations only
+/// become visible after commit. Source migrations and versions newer than this
+/// library are ignored, so the shared history can serve multiple migration
+/// sets.
+///
+/// This checks migration completion, not schema integrity or checksums.
+/// Database errors are returned to the caller. Callers upgrading this library
+/// must arrange for its store migrations to run before expecting readiness.
+pub async fn postgres_store_migrations_applied(
+    connection: &mut PgConnection,
+) -> Result<bool, sqlx::Error> {
+    let history_exists: bool =
+        query_scalar("select pg_catalog.to_regclass('etl._sqlx_migrations') is not null")
+            .fetch_one(&mut *connection)
+            .await?;
+    if !history_exists {
+        return Ok(false);
+    }
+
+    let versions: Vec<i64> = postgres_store_migrator()
+        .iter()
+        .filter(|migration| migration.migration_type.is_up_migration())
+        .map(|migration| migration.version)
+        .collect();
+
+    query_scalar(
+        "select count(*) = cardinality($1::bigint[])
+         from etl._sqlx_migrations
+         where version = any($1::bigint[]) and success",
+    )
+    .bind(&versions)
+    .fetch_one(connection)
+    .await
 }
 
 /// Runs one ETL migration set against the source database.
