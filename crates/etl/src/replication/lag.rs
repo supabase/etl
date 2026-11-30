@@ -639,6 +639,61 @@ mod tests {
         }
     }
 
+    /// A source connect slower than the query budget still produces known lag:
+    /// the sampler must not cancel a connect that is still in progress.
+    #[cfg(feature = "test-utils")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exclusive_sampler_reports_lag_after_slow_connect() {
+        let database = crate::test_utils::database::spawn_source_database().await;
+        let client = database.client.as_ref().unwrap();
+        let handle = etl_telemetry::metrics::init_metrics_handle().unwrap();
+        let pipeline_id: crate::pipeline::PipelineId =
+            crate::test_utils::pipeline::random_pipeline_id().into();
+        let slot = String::try_from(etl_postgres::slots::EtlReplicationSlot::for_apply_worker(
+            &pipeline_id,
+        ))
+        .unwrap();
+        let point: tokio_postgres::types::PgLsn = client
+            .query_one(
+                "select lsn from pg_create_logical_replication_slot($1, 'pgoutput')",
+                &[&slot],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let connect_delay = crate::postgres::OUT_OF_BAND_QUERY_TIMEOUT + Duration::from_secs(2);
+        let relay =
+            crate::test_utils::source_relay::SourceRelay::start(&database.config, connect_delay)
+                .await;
+        let monitor = ReplicationLagMonitor::new(
+            pipeline_id.clone(),
+            &relay.config(&database.config),
+            Duration::from_secs(1),
+        );
+        let _registration = monitor.register_cdc(WorkerType::Apply, point);
+        let known_lag = || {
+            handle.render().lines().find_map(|line| {
+                let (series, value) = line.split_once(' ')?;
+                (series.starts_with("etl_replication_wal_lag_bytes{")
+                    && series.contains(&format!("pipeline_id=\"{pipeline_id}\""))
+                    && series.contains("worker_type=\"apply\"")
+                    && series.contains("replication_path=\"cdc\""))
+                .then(|| value.parse::<f64>().unwrap())
+                .filter(|value| *value >= 0.0)
+            })
+        };
+
+        let sampler = monitor.spawn_replication_lag_metrics_task();
+
+        let deadline = tokio::time::Instant::now() + connect_delay + Duration::from_secs(10);
+        while known_lag().is_none() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(sampler);
+        client.query_one("select pg_drop_replication_slot($1)", &[&slot]).await.unwrap();
+    }
+
     /// A changed source reference is unknown rather than a false zero.
     #[test]
     fn source_head_behind_captured_progress_is_unavailable() {

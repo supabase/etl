@@ -33,7 +33,7 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 ///
 /// Stays below the default refresh interval so a slow sample does not skip
 /// the next tick.
-const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const _: () = assert!(
     QUERY_TIMEOUT.as_millis()
         < PipelineConfig::DEFAULT_REPLICATION_LAG_REFRESH_INTERVAL_MS.get() as u128
@@ -184,22 +184,9 @@ impl OutOfBandSourcePool {
 
 #[cfg(all(test, feature = "test-utils"))]
 mod tests {
-    use std::{
-        sync::{Arc, Mutex},
-        time::{Duration, Instant},
-    };
+    use std::time::Duration;
 
     use etl_postgres::source::connect_to_source_database;
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        net::{
-            TcpListener, TcpStream,
-            tcp::{OwnedReadHalf, OwnedWriteHalf},
-        },
-        sync::watch,
-        task::JoinSet,
-    };
-    use tokio_util::task::AbortOnDropHandle;
     use uuid::Uuid;
 
     use crate::{
@@ -209,97 +196,14 @@ mod tests {
             client::SlotState,
             source_pool::{OutOfBandSourcePool, QUERY_TIMEOUT},
         },
-        test_utils::database::{local_pg_read_replica_connection_config, spawn_source_database},
+        test_utils::{
+            database::{local_pg_read_replica_connection_config, spawn_source_database},
+            source_relay::SourceRelay,
+        },
     };
 
     /// Monitor cadence used by source-pool tests.
     const TEST_MONITOR_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
-
-    /// Copies bytes in one direction until either side closes.
-    ///
-    /// A stalled connection holds what it read, like a peer that stopped
-    /// responding without closing its socket.
-    async fn forward(
-        mut from: OwnedReadHalf,
-        mut to: OwnedWriteHalf,
-        mut stalled: watch::Receiver<bool>,
-    ) {
-        let mut buffer = vec![0; 8192];
-        loop {
-            let read = match from.read(&mut buffer).await {
-                Ok(0) | Err(_) => return,
-                Ok(read) => read,
-            };
-            if stalled.wait_for(|stalled| !stalled).await.is_err()
-                || to.write_all(&buffer[..read]).await.is_err()
-            {
-                return;
-            }
-        }
-    }
-
-    /// TCP relay to the test database, standing in for a slow or unresponsive
-    /// source.
-    struct SourceRelay {
-        /// Port that clients connect to.
-        port: u16,
-        /// Stall switches of the connections relayed so far.
-        stalls: Arc<Mutex<Vec<watch::Sender<bool>>>>,
-        /// Accept loop; dropping it also drops every relayed connection.
-        _task: AbortOnDropHandle<()>,
-    }
-
-    impl SourceRelay {
-        /// Relays to `upstream`, holding each new connection for
-        /// `connect_delay` before it reaches the database.
-        async fn start(upstream: &PgConnectionConfig, connect_delay: Duration) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let upstream = (upstream.host.clone(), upstream.port);
-            let stalls = Arc::new(Mutex::new(Vec::new()));
-            let accept_stalls = Arc::clone(&stalls);
-            let task = tokio::spawn(async move {
-                let mut connections = JoinSet::new();
-                loop {
-                    let (client, _) = listener.accept().await.unwrap();
-                    let (stall, stalled) = watch::channel(false);
-                    accept_stalls.lock().unwrap().push(stall);
-                    let (host, port) = upstream.clone();
-                    connections.spawn(async move {
-                        tokio::time::sleep(connect_delay).await;
-                        let server = TcpStream::connect((host.as_str(), port)).await.unwrap();
-                        let (client_read, client_write) = client.into_split();
-                        let (server_read, server_write) = server.into_split();
-                        tokio::join!(
-                            forward(client_read, server_write, stalled.clone()),
-                            forward(server_read, client_write, stalled),
-                        );
-                    });
-                }
-            });
-
-            Self { port, stalls, _task: AbortOnDropHandle::new(task) }
-        }
-
-        /// Returns `upstream` settings that reach the database through this
-        /// relay.
-        fn config(&self, upstream: &PgConnectionConfig) -> PgConnectionConfig {
-            PgConnectionConfig {
-                host: "127.0.0.1".into(),
-                hostaddr: None,
-                port: self.port,
-                ..upstream.clone()
-            }
-        }
-
-        /// Stops relaying on every connection made so far, as an unresponsive
-        /// server would. Later connections are unaffected.
-        fn stall_existing_connections(&self) {
-            for stall in self.stalls.lock().unwrap().iter() {
-                stall.send_replace(true);
-            }
-        }
-    }
 
     /// Builds a pool through `relay` whose one connection has answered a
     /// query and sits idle, so the next query reuses it.
@@ -392,25 +296,6 @@ mod tests {
             .execute(&mut *conn)
             .await
             .unwrap();
-    }
-
-    /// A connect slower than the query budget still yields a sample, and local
-    /// progress is captured once the connection is held.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn exclusive_slow_connect_still_yields_lag_sample() {
-        let database = spawn_source_database().await;
-        let connect_delay = QUERY_TIMEOUT + Duration::from_secs(2);
-        let relay = SourceRelay::start(&database.config, connect_delay).await;
-        let pool = OutOfBandSourcePool::new(
-            &relay.config(&database.config),
-            TEST_MONITOR_REFRESH_INTERVAL,
-        );
-
-        let started = Instant::now();
-        let (captured_at, sample) = pool.sample_pipeline_lag(&"1".into(), Instant::now).await;
-
-        assert!(sample.unwrap().source_wal.decoding_lsn().is_some());
-        assert!(captured_at.duration_since(started) >= connect_delay);
     }
 
     /// A query the server stops answering fails at its client deadline, and
