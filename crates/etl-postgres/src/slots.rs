@@ -2,9 +2,9 @@
 
 use std::{fmt::Display, time::Duration};
 
-use sqlx::PgPool;
+use sqlx::{PgPool, error::DatabaseError};
 use thiserror::Error;
-use tokio::time::Instant;
+use tokio::time::{Instant, sleep};
 use tokio_postgres::types::Oid;
 use tracing::{debug, warn};
 
@@ -30,6 +30,9 @@ const MAX_TABLE_OID_LENGTH: usize = 10;
 const SLOT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Pause between pipeline slot cleanup attempts.
 const SLOT_CLEANUP_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+/// SQLSTATE `object_in_use`, raised when dropping a slot that a walsender
+/// still holds.
+const OBJECT_IN_USE_SQLSTATE: &str = "55006";
 
 /// Room for the pipeline ID after the slot prefix, separators, and table OID.
 const MAX_PIPELINE_ID_LENGTH: usize = MAX_SLOT_NAME_LENGTH
@@ -194,6 +197,13 @@ impl TryFrom<EtlReplicationSlot> for String {
     }
 }
 
+/// Returns whether a slot drop failed because a walsender still holds the
+/// slot.
+fn is_slot_in_use(error: &sqlx::Error) -> bool {
+    error.as_database_error().and_then(DatabaseError::code).as_deref()
+        == Some(OBJECT_IN_USE_SQLSTATE)
+}
+
 /// Deletes all replication slots for a given pipeline.
 ///
 /// This function deletes both the apply worker slot and all table sync worker
@@ -210,8 +220,9 @@ impl TryFrom<EtlReplicationSlot> for String {
 /// slot happens to reuse one of these ETL slot names, it could be deleted too.
 ///
 /// This function forcefully terminates active walsender processes and drops
-/// slots even if they are active. It repeats both steps until the drop
-/// succeeds or [`SLOT_CLEANUP_TIMEOUT`] passes.
+/// slots even if they are active. While a terminated walsender still holds a
+/// slot, it repeats both steps until the drop succeeds or
+/// [`SLOT_CLEANUP_TIMEOUT`] passes. Any other error returns at once.
 ///
 /// If the slot name can't be computed, this function logs a warning and skips
 /// deletion.
@@ -276,10 +287,13 @@ pub async fn delete_pipeline_replication_slots(
 
         match result {
             Ok(_) => return Ok(()),
-            Err(err) if Instant::now() + SLOT_CLEANUP_RETRY_INTERVAL < deadline => {
+            Err(err)
+                if is_slot_in_use(&err)
+                    && Instant::now() + SLOT_CLEANUP_RETRY_INTERVAL < deadline =>
+            {
                 debug!(%pipeline_id, %err, "retrying replication slot cleanup");
 
-                tokio::time::sleep(SLOT_CLEANUP_RETRY_INTERVAL).await;
+                sleep(SLOT_CLEANUP_RETRY_INTERVAL).await;
             }
             Err(err) => {
                 warn!(%pipeline_id, %err, "could not drop replication slot(s) for pipeline");
