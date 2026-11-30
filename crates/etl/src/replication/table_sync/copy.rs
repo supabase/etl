@@ -250,6 +250,7 @@ pub(super) async fn table_copy<D: Destination + Clone + Send + 'static>(
     memory_monitor: MemoryMonitor,
     batch_memory_governor: BatchMemoryGovernor,
     copy_attempt: Arc<TableCopyAttempt>,
+    emit_egress_metrics: bool,
 ) -> EtlResult<TableCopyResult> {
     let start_time = Instant::now();
     let ShutdownResult::Ok(copy_partitions) = with_shutdown!(
@@ -340,6 +341,7 @@ pub(super) async fn table_copy<D: Destination + Clone + Send + 'static>(
             destination,
             memory_monitor,
             batch_memory_governor,
+            emit_egress_metrics,
         ));
     }
 
@@ -499,6 +501,7 @@ async fn table_copy_worker<D>(
     destination: D,
     memory_monitor: MemoryMonitor,
     batch_memory_governor: BatchMemoryGovernor,
+    emit_egress_metrics: bool,
 ) -> EtlResult<TableCopyProgress>
 where
     D: Destination + Clone,
@@ -529,6 +532,7 @@ where
             destination.clone(),
             memory_monitor.clone(),
             batch_memory_governor.clone(),
+            emit_egress_metrics,
         )
         .await?;
         total_progress.merge(partition_progress);
@@ -549,6 +553,7 @@ async fn table_copy_partition_rows<D>(
     destination: D,
     memory_monitor: MemoryMonitor,
     batch_memory_governor: BatchMemoryGovernor,
+    emit_egress_metrics: bool,
 ) -> EtlResult<TableCopyProgress>
 where
     D: Destination,
@@ -595,6 +600,7 @@ where
         replicated_table_schema,
         copy_attempt,
         destination,
+        emit_egress_metrics,
     )
     .await?;
 
@@ -625,6 +631,7 @@ async fn table_copy_rows_from_stream<D, S>(
     replicated_table_schema: ReplicatedTableSchema,
     copy_attempt: &TableCopyAttempt,
     destination: D,
+    emit_egress_metrics: bool,
 ) -> EtlResult<TableCopyProgress>
 where
     D: Destination,
@@ -724,7 +731,7 @@ where
                 // batches whose durability is confirmed by the final barrier.
                 activity_handle.ping();
 
-                table_copy_batch_metadata.record_processed(D::name());
+                table_copy_batch_metadata.record_processed(D::name(), emit_egress_metrics);
                 counter!(
                     ETL_EVENTS_PROCESSED_TOTAL,
                     WORKER_TYPE_LABEL => "table_sync",

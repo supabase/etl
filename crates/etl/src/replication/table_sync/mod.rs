@@ -389,6 +389,7 @@ where
                         memory_monitor.clone(),
                         batch_memory_governor.clone(),
                         Arc::clone(&copy_attempt),
+                        config.emit_egress_metrics,
                     )
                     .await?;
 
