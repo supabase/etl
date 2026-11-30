@@ -1,10 +1,11 @@
 //! Named SQLx pools with query duration and count metrics.
 //!
 //! Each polled request records one sample on completion or cancellation,
-//! including pool wait and result consumption. Explicit BEGIN and COMMIT
-//! requests count separately; closing an uncommitted transaction's connection
-//! does not. Raw SQL batches count once, and unpolled requests do not count.
-//! Labels contain only the fixed pool name.
+//! including result consumption. BEGIN also includes the wait for its
+//! connection; waiting in [`InstrumentedPgPool::acquire`] is not recorded.
+//! Explicit BEGIN and COMMIT requests count separately; closing an uncommitted
+//! transaction's connection does not. Raw SQL batches count once, and unpolled
+//! requests do not count. Labels contain only the fixed pool name.
 
 use std::{task::Poll, time::Instant};
 
@@ -40,7 +41,7 @@ impl Drop for QueryTimer {
     }
 }
 
-/// Instruments SQLx requests through a pool or transaction connection.
+/// Instruments SQLx requests on a pooled connection or transaction.
 #[derive(Debug)]
 pub(crate) struct InstrumentedPgExecutor<E> {
     /// Wrapped executor.
@@ -144,9 +145,18 @@ impl InstrumentedPgPool {
         }
     }
 
-    /// Returns an instrumented executor for one request through the pool.
-    pub(crate) fn executor(&self) -> InstrumentedPgExecutor<&PgPool> {
-        InstrumentedPgExecutor { inner: &self.inner, duration: self.duration.clone() }
+    /// Acquires one connection whose requests retain this pool's metric name.
+    ///
+    /// Waiting for the connection is not recorded as a request, so callers can
+    /// bound acquisition and queries separately.
+    pub(crate) async fn acquire(&self) -> Result<InstrumentedPgConnection, sqlx::Error> {
+        let connection = self.inner.acquire().await?;
+
+        Ok(InstrumentedPgConnection {
+            connection,
+            released: false,
+            duration: self.duration.clone(),
+        })
     }
 
     /// Begins a transaction whose statements retain this pool's metric name.
@@ -207,6 +217,44 @@ impl Drop for InstrumentedPgTransaction {
     }
 }
 
+/// A pooled connection that retains its originating pool's query
+/// instrumentation.
+///
+/// Dropping it before [`Self::release`] closes the connection instead of
+/// returning it to the pool. A request abandoned by a timeout or by
+/// cancellation leaves the connection mid-request, and SQLx pings a returned
+/// connection without a deadline, so an unresponsive server would otherwise
+/// hold its pool slot.
+#[derive(Debug)]
+pub(crate) struct InstrumentedPgConnection {
+    /// Pooled connection, closed on drop unless released.
+    connection: PoolConnection<Postgres>,
+    /// Whether its last request completed, so it can return to the pool.
+    released: bool,
+    /// Registered histogram inherited from the pool.
+    duration: Histogram,
+}
+
+impl InstrumentedPgConnection {
+    /// Returns an instrumented executor borrowing this connection.
+    pub(crate) fn executor(&mut self) -> InstrumentedPgExecutor<&mut PgConnection> {
+        InstrumentedPgExecutor { inner: &mut *self.connection, duration: self.duration.clone() }
+    }
+
+    /// Returns the connection to the pool once its last request completed.
+    pub(crate) fn release(mut self) {
+        self.released = true;
+    }
+}
+
+impl Drop for InstrumentedPgConnection {
+    fn drop(&mut self) {
+        if !self.released {
+            self.connection.close_on_drop();
+        }
+    }
+}
+
 #[cfg(all(test, feature = "test-utils"))]
 mod tests {
     use etl_postgres::source::connect_to_source_database;
@@ -251,10 +299,12 @@ mod tests {
         let pool = InstrumentedPgPool::new(raw.clone(), TEST_STORE_POOL);
         let other = InstrumentedPgPool::new(raw, TEST_OUT_OF_BAND_POOL);
 
+        let mut conn = pool.acquire().await.unwrap();
         sqlx::query("create table test.query_metrics (id integer primary key, value text)")
-            .execute(pool.executor())
+            .execute(conn.executor())
             .await
             .unwrap();
+        conn.release();
         let mut tx = pool.begin().await.unwrap();
         sqlx::query("insert into test.query_metrics values ($1, $2)")
             .bind(1)
@@ -270,7 +320,8 @@ mod tests {
             .unwrap();
         tx.commit().await.unwrap();
 
-        let statement = pool
+        let mut conn = pool.acquire().await.unwrap();
+        let statement = conn
             .executor()
             .prepare(sqlx::SqlStr::from_static(
                 "select value from test.query_metrics where id = $1",
@@ -278,23 +329,26 @@ mod tests {
             .await
             .unwrap();
         let value: String =
-            statement.query_scalar().bind(1).fetch_one(pool.executor()).await.unwrap();
+            statement.query_scalar().bind(1).fetch_one(conn.executor()).await.unwrap();
         assert_eq!(value, "updated");
 
         let missing: Option<String> =
             sqlx::query_scalar("select value from test.query_metrics where id = $1")
                 .bind(2)
                 .persistent(false)
-                .fetch_optional(pool.executor())
+                .fetch_optional(conn.executor())
                 .await
                 .unwrap();
         assert_eq!(missing, None);
+        conn.release();
 
+        let mut conn = other.acquire().await.unwrap();
         let values: Vec<String> = sqlx::query_scalar("select value from test.query_metrics")
-            .fetch_all(other.executor())
+            .fetch_all(conn.executor())
             .await
             .unwrap();
         assert_eq!(values, ["updated"]);
+        conn.release();
 
         let mut tx = pool.begin().await.unwrap();
         sqlx::query("delete from test.query_metrics").execute(tx.executor()).await.unwrap();
@@ -302,11 +356,13 @@ mod tests {
 
         // With one connection, this also waits for the dropped transaction's
         // connection to close.
+        let mut conn = pool.acquire().await.unwrap();
         let count: i64 = sqlx::query_scalar("select count(*) from test.query_metrics")
-            .fetch_one(pool.executor())
+            .fetch_one(conn.executor())
             .await
             .unwrap();
         assert_eq!(count, 1);
+        conn.release();
 
         let rendered = handle.render();
         assert_eq!(query_count(&rendered, TEST_STORE_POOL), 11);
@@ -334,21 +390,22 @@ mod tests {
         let database = spawn_source_database().await;
         let raw = connect_to_source_database(&database.config, 0, 1, None).await.unwrap();
         let pool = InstrumentedPgPool::new(raw, TEST_QUERY_POOL);
+        let mut conn = pool.acquire().await.unwrap();
 
-        sqlx::query("select 1 / 0").execute(pool.executor()).await.unwrap_err();
+        sqlx::query("select 1 / 0").execute(conn.executor()).await.unwrap_err();
         assert_eq!(query_count(&handle.render(), TEST_QUERY_POOL), 1);
 
-        let unpolled = sqlx::query("select 1").execute(pool.executor());
+        let unpolled = sqlx::query("select 1").execute(conn.executor());
         drop(unpolled);
         assert_eq!(query_count(&handle.render(), TEST_QUERY_POOL), 1);
 
-        let mut stream = sqlx::query("select generate_series(1, 3)").fetch(pool.executor());
+        let mut stream = sqlx::query("select generate_series(1, 3)").fetch(conn.executor());
         assert!(stream.try_next().await.unwrap().is_some());
         drop(stream);
         assert_eq!(query_count(&handle.render(), TEST_QUERY_POOL), 2);
 
         let rows =
-            sqlx::query("select generate_series(1, 3)").fetch_all(pool.executor()).await.unwrap();
+            sqlx::query("select generate_series(1, 3)").fetch_all(conn.executor()).await.unwrap();
         assert_eq!(rows.len(), 3);
         let rendered = handle.render();
         assert_eq!(query_count(&rendered, TEST_QUERY_POOL), 3);
