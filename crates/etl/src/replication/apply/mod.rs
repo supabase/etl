@@ -1986,7 +1986,9 @@ where
                 );
             }
 
-            metadata.streaming_payload_metadata.record_processed(D::name());
+            metadata
+                .streaming_payload_metadata
+                .record_processed(D::name(), self.config.emit_egress_metrics);
 
             match status {
                 DestinationWriteStatus::Accepted => {

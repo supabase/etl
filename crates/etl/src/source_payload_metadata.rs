@@ -98,12 +98,19 @@ impl TableCopyPayloadMetadata {
     }
 
     /// Records these source bytes after a successful destination write result.
-    pub(crate) fn record_processed(self, destination_type: &'static str) {
+    ///
+    /// Egress metrics are logged only when `emit_egress_metrics` is `true`.
+    pub(crate) fn record_processed(
+        self,
+        destination_type: &'static str,
+        emit_egress_metrics: bool,
+    ) {
         record_processed_metrics(
             [(COPY_EVENT_TYPE, self.copy_bytes)],
             destination_type,
             LEGACY_EGRESS_COPY_PROCESSING_TYPE,
             self.copy_bytes,
+            emit_egress_metrics,
         );
     }
 
@@ -182,12 +189,19 @@ impl StreamingPayloadMetadata {
     }
 
     /// Records represented source bytes after a successful destination write.
-    pub(crate) fn record_processed(self, destination_type: &'static str) {
+    ///
+    /// Egress metrics are logged only when `emit_egress_metrics` is `true`.
+    pub(crate) fn record_processed(
+        self,
+        destination_type: &'static str,
+        emit_egress_metrics: bool,
+    ) {
         record_processed_metrics(
             self.by_event_type(),
             destination_type,
             LEGACY_EGRESS_CDC_PROCESSING_TYPE,
             self.total_bytes(),
+            emit_egress_metrics,
         );
     }
 
@@ -264,19 +278,20 @@ fn merge_optional_bytes(current: &mut Option<u64>, other: Option<u64>) {
     }
 }
 
-/// Records represented source-payload metrics and nonzero billing after
-/// acknowledgement.
+/// Records represented source-payload metrics and, when enabled, nonzero
+/// billing after acknowledgement.
 fn record_processed_metrics(
     event_bytes: impl IntoIterator<Item = (&'static str, u64)>,
     destination_type: &'static str,
     processing_type: &'static str,
     bytes_sent: u64,
+    emit_egress_metrics: bool,
 ) {
     for (event_type, bytes) in event_bytes {
         counter!(ETL_BYTES_PROCESSED_TOTAL, EVENT_TYPE_LABEL => event_type).increment(bytes);
     }
 
-    if bytes_sent == 0 {
+    if !emit_egress_metrics || bytes_sent == 0 {
         return;
     }
 
@@ -455,7 +470,7 @@ mod tests {
             table_copy_batch_metadata.merge(first_metadata);
             table_copy_batch_metadata.merge(second_metadata);
             table_copy_batch_metadata.record_received();
-            table_copy_batch_metadata.record_processed("test_destination");
+            table_copy_batch_metadata.record_processed("test_destination", true);
         });
 
         assert_eq!(
@@ -503,7 +518,7 @@ mod tests {
 
             let mut streaming_payload_metadata = insert_metadata;
             streaming_payload_metadata.merge(update_metadata);
-            streaming_payload_metadata.record_processed("test_destination");
+            streaming_payload_metadata.record_processed("test_destination", true);
         });
 
         assert_eq!(
@@ -551,5 +566,74 @@ mod tests {
                 value: 0.0,
             }]
         );
+    }
+
+    /// Tracing subscriber that counts egress metric events.
+    #[cfg(feature = "egress")]
+    #[derive(Clone, Default)]
+    struct EgressEventCounter {
+        /// Shared number of observed egress metric events.
+        count: Arc<Mutex<usize>>,
+    }
+
+    #[cfg(feature = "egress")]
+    impl tracing::Subscriber for EgressEventCounter {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if event.metadata().fields().field("egress_metric").is_some() {
+                *self.count.lock().unwrap() += 1;
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[cfg(feature = "egress")]
+    #[test]
+    fn processed_metadata_logs_egress_metrics_only_when_enabled() {
+        for emit_egress_metrics in [true, false] {
+            let recorder = CapturingRecorder::default();
+            let subscriber = EgressEventCounter::default();
+
+            tracing::subscriber::with_default(subscriber.clone(), || {
+                with_local_recorder(&recorder, || {
+                    TableCopyPayloadMetadata::new(3)
+                        .record_processed("test_destination", emit_egress_metrics);
+                    StreamingPayloadMetadata::insert(5)
+                        .record_processed("test_destination", emit_egress_metrics);
+                });
+            });
+
+            let expected_egress_events = if emit_egress_metrics { 2 } else { 0 };
+            assert_eq!(*subscriber.count.lock().unwrap(), expected_egress_events);
+            assert_eq!(
+                *recorder.increments.lock().unwrap(),
+                [
+                    CounterIncrement {
+                        metric: ETL_BYTES_PROCESSED_TOTAL.to_owned(),
+                        event_type: "copy".to_owned(),
+                        value: 3,
+                    },
+                    CounterIncrement {
+                        metric: ETL_BYTES_PROCESSED_TOTAL.to_owned(),
+                        event_type: "insert".to_owned(),
+                        value: 5,
+                    },
+                ]
+            );
+        }
     }
 }

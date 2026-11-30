@@ -233,6 +233,7 @@ async fn main_impl() -> Result<(), Box<dyn Error>> {
         run_source_migrations: true,
         drain_on_shutdown: true,
         shutdown_drain_timeout_ms: PipelineConfig::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
+        emit_egress_metrics: PipelineConfig::DEFAULT_EMIT_EGRESS_METRICS,
         replication_slot: Default::default(),
         pg_connection: pg_connection_config,
         store_pg_connection: None,
