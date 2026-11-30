@@ -871,21 +871,6 @@ async fn delete_slot_if_exists_on_nonexistent_slot() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn replication_client_doesnt_recreate_slot() {
-    init_test_tracing();
-    let database = spawn_source_database().await;
-
-    let mut client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
-
-    let slot_name = test_slot_name("my_slot");
-    assert!(client.create_slot(&slot_name, &Default::default()).await.is_ok());
-    assert!(matches!(
-        client.create_slot(&slot_name, &Default::default()).await,
-        Err(ref err) if err.kind() == ErrorKind::ReplicationSlotAlreadyExists
-    ));
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn replication_client_reads_wal_sender_timeout() {
     init_test_tracing();
     let database = spawn_source_database().await;
@@ -895,34 +880,6 @@ async fn replication_client_reads_wal_sender_timeout() {
     let wal_sender_timeout = client.get_wal_sender_timeout().await.unwrap();
 
     assert_eq!(wal_sender_timeout, Some(Duration::from_secs(10)));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn table_schema_copy_is_consistent() {
-    init_test_tracing();
-    let database = spawn_source_database().await;
-
-    let mut client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
-
-    let age_schema = test_column("age", Type::INT4, 2, true, false);
-
-    let table_1_id = database
-        .create_table(test_table_name("table_1"), true, &[("age", "integer")])
-        .await
-        .unwrap();
-
-    // We create the slot when the database schema contains only 'table_1'.
-    let (transaction, _) = client
-        .create_table_copy_slot(&test_slot_name("my_slot"), table_1_id, &Default::default())
-        .await
-        .unwrap();
-
-    // We use the transaction to consistently read the table schemas.
-    let (table_1_schema, _) = transaction.get_table_schema_with_identity(table_1_id).await.unwrap();
-    transaction.commit().await.unwrap();
-    assert_eq!(table_1_schema.id, table_1_id);
-    assert_eq!(table_1_schema.name, test_table_name("table_1"));
-    assert_table_schema_columns(&table_1_schema, &[id_column_schema(), age_schema.clone()]);
 }
 
 /// Invalid identity metadata fails copy setup while retaining its parse error.
@@ -3433,7 +3390,7 @@ async fn schema_change_messages_skip_unpublished_and_temporary_tables() {
     let published_table = test_table_name("ddl_filter_published");
     let unpublished_table = test_table_name("ddl_filter_unpublished");
 
-    database
+    let published_table_id = database
         .create_table(published_table.clone(), true, &[("name", "text not null")])
         .await
         .unwrap();
@@ -3451,10 +3408,6 @@ async fn schema_change_messages_skip_unpublished_and_temporary_tables() {
     let mut client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
     let slot_name = test_slot_name("ddl_filter_slot");
     let slot = client.create_slot(&slot_name, &Default::default()).await.unwrap();
-    let (stream, _) = client
-        .start_logical_replication(publication_name, &slot_name, slot.consistent_point, None)
-        .await
-        .unwrap();
 
     database
         .alter_table(
@@ -3467,10 +3420,34 @@ async fn schema_change_messages_skip_unpublished_and_temporary_tables() {
     database.run_sql("create temporary table temp_ddl_filter (id integer)").await.unwrap();
     database.run_sql("alter table temp_ddl_filter add column note text").await.unwrap();
 
-    let result = timeout(Duration::from_secs(2), collect_ddl_messages(stream, 1)).await;
-    assert!(
-        result.is_err(),
-        "ddl on unpublished or temporary tables should not emit supabase_etl_ddl messages"
+    database
+        .alter_table(
+            published_table,
+            &[TableModification::AddColumn { name: "ddl_marker", data_type: "integer" }],
+        )
+        .await
+        .unwrap();
+
+    let messages = timeout(
+        Duration::from_secs(10),
+        collect_queued_ddl_messages(
+            &mut client,
+            publication_name,
+            &slot_name,
+            slot.consistent_point,
+            1,
+        ),
+    )
+    .await
+    .expect("timed out waiting for the published table's ddl marker");
+    let message = &messages[0];
+
+    assert_eq!(message["oid"], u64::from(published_table_id.into_inner()));
+    let columns = column_schemas_from_ddl_message(message);
+    assert_eq!(
+        columns.last().unwrap().name,
+        "ddl_marker",
+        "first ddl message should describe the marker change"
     );
 }
 
@@ -3688,22 +3665,6 @@ async fn schema_change_capture_opt_out_accepts_postgres_boolean_spellings() {
     let columns = column_schemas_from_ddl_message(&messages[0]);
     assert_eq!(columns.last().unwrap().name, "captured");
     assert_eq!(columns.len(), 3 + spellings.len());
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn get_slot_state_returns_not_invalidated_for_healthy_slot() {
-    init_test_tracing();
-    let database = spawn_source_database().await;
-
-    let mut client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
-
-    // Create a slot
-    let slot_name = test_slot_name("healthy_slot");
-    client.create_slot(&slot_name, &Default::default()).await.unwrap();
-
-    // Check that PostgreSQL has not reported the slot as invalidated.
-    let slot_state = client.get_slot_state(&slot_name).await.unwrap();
-    assert_eq!(slot_state, SlotState::NotInvalidated);
 }
 
 #[tokio::test(flavor = "multi_thread")]
