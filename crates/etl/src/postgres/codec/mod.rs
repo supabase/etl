@@ -17,8 +17,8 @@ pub(crate) use event::{
     parse_event_from_begin_message, parse_event_from_commit_message,
     parse_event_from_delete_message, parse_event_from_insert_message,
     parse_event_from_truncate_message, parse_event_from_update_message,
-    replicated_table_schema_from_relation, schema_snapshot_id_from_message,
-    update_message_payload_bytes,
+    replicated_table_schema_from_ddl, replicated_table_schema_from_relation,
+    schema_snapshot_id_from_message, update_message_payload_bytes,
 };
 #[cfg(feature = "fuzzing")]
 pub(crate) use hex::parse_bytea_hex_string as parse_bytea_hex_string_for_fuzzing;

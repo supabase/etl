@@ -34,10 +34,10 @@ Copy and CDC share three catalog helpers:
 The trigger captures these fields in one statement through stable helpers.
 Publication filters use attribute numbers: `null` means all supported columns,
 while an explicit list preserves its policy when columns are added. Dropped
-column gaps do not change tuple order. Every snapshot records its historical
-filter, which current catalogs or a previous all-one mask cannot recover; ETL
-does not consume it yet (see below). Table DDL captures relevant publications together;
-publication DDL is scoped to the changed publication.
+column gaps do not change tuple order. ETL uses the historical filter to
+synthesize a relation for table DDL. Table DDL captures relevant publications
+together. Publication DDL is scoped to the changed publication and follows
+the protocol relation path.
 
 Table DDL refreshes effective identities in the altered table's subtree, since
 recursive commands change partitions and inheritance children without reporting
@@ -121,14 +121,14 @@ backfill policies, described in the
 
 ### Relations and decoding
 
-The payload's `publication_column_attnums` is not consumed yet. Replication and
-identity masks still come from PostgreSQL's `RELATION` messages: a DDL snapshot
-leaves a pending relation, and the next real relation or row materializes it.
-Each real relation is compared with the installed decoder's column order, names,
-normalized types, and modifiers; a mismatch is logged and counted in
-`etl_relation_schema_mismatches_total`, and one that would misalign values
-stops replication. Unknown type OIDs retain the existing
-text fallback.
+Table DDL with captured publication and identity metadata creates a relation
+at the snapshot's position in WAL. Older payloads and publication DDL leave
+a pending relation, which the next protocol relation or row materializes.
+ETL compares protocol relations with the decoder's column names, order,
+normalized types, and modifiers. A wire projection that disagrees with a
+captured table-DDL projection stops replication. Existing type and order
+checks count mismatches in `etl_relation_schema_mismatches_total` and stop
+replication when values could be misaligned.
 
 Legacy identity fields are normalized during decoding; the emitted
 compatibility field for explicit-index identity remains for older binaries.
@@ -140,7 +140,9 @@ transactions. Stable helpers share the capture statement's snapshot, but
 `pg_get_expr` uses internal catalog caches, and an established `REPEATABLE READ`
 or `SERIALIZABLE` snapshot can be stale. Transactional WAL orders the payload;
 it cannot correct stale capture. Initial-copy locks protect copying, not later
-DDL capture. Ordinary DML can continue.
+DDL capture. PostgreSQL can emit both the old and new projections for a
+writer that overlaps a publication column-list change. Keep writes to the
+affected tables outside that publication change.
 
 Live publication membership, row-filter, and partition-topology changes require
 resynchronization; emitted metadata does not move rows into or out of a

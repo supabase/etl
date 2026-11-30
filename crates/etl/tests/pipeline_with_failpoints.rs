@@ -994,14 +994,25 @@ async fn tx_ordinals_follow_wal_order_across_table_sync_and_apply_workers() {
     assert_insert_ordinals(&destination.get_events().await, 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn table_sync_ddl_without_relation_fails_before_persisting_sync_done() {
+/// Exercises table-sync handover with a DDL message and no wire relation.
+async fn run_table_sync_ddl_without_relation(legacy: bool) {
     let _scenario = FailScenario::setup();
     let finished_copy_pause = pause_failpoint(START_TABLE_SYNC_AFTER_FINISHED_COPY_FP);
 
     init_test_tracing();
 
     let database = spawn_source_database().await;
+    if legacy {
+        // Restore only the trigger body. Initial copy still needs the current
+        // catalog helpers in this upgraded decoder.
+        let legacy_trigger = include_str!(
+            "../migrations/source/20261120120000_ordered_ddl_schema_messages.down.sql"
+        )
+        .split_inclusive("\n$fnc$;")
+        .next()
+        .unwrap();
+        database.client.as_ref().unwrap().batch_execute(legacy_trigger).await.unwrap();
+    }
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let users_schema = database_schema.users_schema();
     let table_id = users_schema.id;
@@ -1037,37 +1048,66 @@ async fn table_sync_ddl_without_relation_fails_before_persisting_sync_done() {
     let target_lsn = database.current_wal_flush_lsn().await.unwrap();
     wait_for_apply_worker_to_reach(&database, pipeline_id.as_str().into(), target_lsn).await;
 
-    let errored_notify = store.notify_on_table_state_type(table_id, TableStateType::Errored).await;
+    let expected_state = if legacy { TableStateType::Errored } else { TableStateType::SyncDone };
+    let state_notify = store.notify_on_table_state_type(table_id, expected_state).await;
     drop(finished_copy_pause);
 
-    errored_notify.notified().await;
+    state_notify.notified().await;
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    let table_state = store.get_table_state(table_id).await.unwrap().unwrap();
-    let TableState::Errored { retry_policy, source_err, .. } = table_state else {
-        panic!("an incomplete row-decoding state must not be persisted as SyncDone");
-    };
-    assert!(matches!(retry_policy, TableRetryPolicy::ManualRetry));
-    assert_eq!(source_err.kind(), ErrorKind::InvalidState);
-    assert_eq!(source_err.description(), Some("Table-sync decoding state is incomplete"));
-
     let state_history = store.get_table_state_history(table_id).await;
-    assert!(state_history.iter().all(|state| !matches!(state, TableState::SyncDone { .. })));
-
-    let table_schemas = store.get_table_schemas().await;
-    assert_table_schema_snapshots(
-        table_schemas.get(&table_id).unwrap(),
-        &[
-            &[("id", Type::INT8), ("name", Type::TEXT), ("age", Type::INT4)],
+    let table_state = store.get_table_state(table_id).await.unwrap().unwrap();
+    if legacy {
+        let TableState::Errored { retry_policy, source_err, .. } = table_state else {
+            panic!("an incomplete row-decoding state must not be persisted as SyncDone");
+        };
+        assert!(matches!(retry_policy, TableRetryPolicy::ManualRetry));
+        assert_eq!(source_err.kind(), ErrorKind::InvalidState);
+        assert_eq!(source_err.description(), Some("Table-sync decoding state is incomplete"));
+        assert!(state_history.iter().all(|state| !matches!(state, TableState::SyncDone { .. })));
+    } else {
+        assert!(state_history.iter().chain([&table_state]).any(|state| matches!(
+            state,
+            TableState::SyncDone { table_decoding_state: Some(_), .. }
+        )));
+        let events = destination.get_events().await;
+        let Some(Event::Relation(relation)) =
+            events.iter().find(|event| matches!(event, Event::Relation(_)))
+        else {
+            panic!("expected a table-sync relation without DML");
+        };
+        assert_replicated_schema_column_names_types(
+            &relation.replicated_table_schema,
             &[
                 ("id", Type::INT8),
                 ("name", Type::TEXT),
                 ("age", Type::INT4),
                 ("handover_value", Type::INT4),
             ],
+        );
+    }
+
+    let table_schemas = store.get_latest_table_schemas().await;
+    assert_table_schema_column_names_types(
+        &table_schemas[&table_id],
+        &[
+            ("id", Type::INT8),
+            ("name", Type::TEXT),
+            ("age", Type::INT4),
+            ("handover_value", Type::INT4),
         ],
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn table_sync_synthesizes_relation_before_persisting_sync_done() {
+    run_table_sync_ddl_without_relation(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn table_sync_legacy_ddl_without_relation_fails_before_persisting_sync_done() {
+    run_table_sync_ddl_without_relation(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2132,6 +2172,70 @@ async fn schema_snapshots_are_pruned_after_durable_relation_batch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn replay_skips_superseded_synthetic_relation() {
+    let _scenario = FailScenario::setup();
+    init_test_tracing();
+
+    let (
+        mut database,
+        table_name,
+        table_id,
+        store,
+        destination,
+        pipeline,
+        pipeline_id,
+        publication,
+    ) = create_database_and_sync_done_pipeline_with_table(
+        "ddl_only_replay",
+        &[("value", "integer")],
+    )
+    .await;
+    let ready = store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
+    database.insert_values(table_name.clone(), &["value"], &[&1_i32]).await.unwrap();
+    ready.notified().await;
+
+    fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return(apply)").unwrap();
+    let applied = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 3)])
+        .await;
+    let table = table_name.as_quoted_identifier();
+    let ddl = database.begin_transaction().await;
+    ddl.run_sql(&format!("alter table {table} add column first integer")).await.unwrap();
+    ddl.run_sql(&format!("alter table {table} add column second integer")).await.unwrap();
+    ddl.commit_transaction().await;
+    applied.notified().await;
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let applied_snapshot = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
+    assert_ne!(applied_snapshot.snapshot_id(), SnapshotId::initial());
+
+    // Both barriers reached the destination, but the whole transaction is
+    // still replayable because its source checkpoint was never persisted.
+    destination.clear_events().await;
+    fail::remove(STORE_REPLICATION_CHECKPOINT_FP);
+
+    let mut pipeline =
+        create_pipeline(&database.config, pipeline_id, publication, store, destination.clone());
+    let inserted = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
+        .await;
+    pipeline.start().await.unwrap();
+    database.insert_values(table_name, &["value"], &[&2_i32]).await.unwrap();
+    inserted.notified().await;
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let events = destination.get_events().await;
+    let replayed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Relation(relation) => Some(relation.replicated_table_schema.inner().snapshot_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replayed, [applied_snapshot.snapshot_id()]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn first_relation_after_restart_retries_schema_cleanup() {
     let _scenario = FailScenario::setup();
     fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return(apply)").unwrap();
@@ -2327,8 +2431,8 @@ async fn publication_schema_snapshots_replay_before_each_table_first_relation() 
         .await
         .unwrap();
 
-    // A physical schema change also advances the schema snapshot without
-    // synthesizing a Relation because no DML has occurred.
+    // The physical schema change emits a relation with the publication's
+    // current explicit projection, which still excludes the new column.
     database
         .run_sql(&format!(
             "alter table {} add column d integer not null default 0",
@@ -2355,14 +2459,20 @@ async fn publication_schema_snapshots_replay_before_each_table_first_relation() 
     pipeline.shutdown_and_wait().await.unwrap();
 
     let first_run_events = destination.get_events().await;
-    assert!(
-        collect_table_events(&first_run_events, first_table_id).is_empty()
-            && collect_table_events(&first_run_events, second_table_id).is_empty()
+    let first_table_events = collect_table_events(&first_run_events, first_table_id);
+    let [Event::Relation(table_ddl_relation)] = first_table_events.as_slice() else {
+        panic!("expected only the table DDL relation, got {first_table_events:?}");
+    };
+    assert_eq!(
+        table_ddl_relation.replicated_table_schema.replication_mask().as_slice(),
+        &[1, 1, 1, 1, 0]
     );
+    assert!(collect_table_events(&first_run_events, second_table_id).is_empty());
 
     let first_run_schemas = store.get_table_schemas().await;
     let first_snapshots = first_run_schemas.get(&first_table_id).unwrap();
     let second_snapshots = first_run_schemas.get(&second_table_id).unwrap();
+    assert_eq!(table_ddl_relation.replicated_table_schema.inner(), &first_snapshots[1].1);
     assert_table_schema_snapshots(
         first_snapshots,
         &[
@@ -2405,7 +2515,7 @@ async fn publication_schema_snapshots_replay_before_each_table_first_relation() 
 
     let row_events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, first_table_id, 1),
+            EventCondition::TableCount(EventType::Relation, first_table_id, 2),
             EventCondition::TableCount(EventType::Insert, first_table_id, 1),
             EventCondition::TableCount(EventType::Relation, second_table_id, 1),
             EventCondition::TableCount(EventType::Insert, second_table_id, 1),
@@ -2437,8 +2547,18 @@ async fn publication_schema_snapshots_replay_before_each_table_first_relation() 
     assert_eq!(replayed_schemas, first_run_schemas);
 
     let events = destination.get_events().await;
+    let (table_ddl_index, replayed_table_ddl) =
+        events.iter().enumerate().find(|(_, event)| event.has_table_id(&first_table_id)).unwrap();
+    let Event::Relation(replayed_table_ddl) = replayed_table_ddl else {
+        panic!("expected the table DDL relation before replayed rows");
+    };
+    let replayed_ddl_schema = &replayed_table_ddl.replicated_table_schema;
+    let ddl_schema = &table_ddl_relation.replicated_table_schema;
+    assert_eq!(replayed_ddl_schema.inner(), ddl_schema.inner());
+    assert_eq!(replayed_ddl_schema.replication_mask(), ddl_schema.replication_mask());
+    assert_eq!(replayed_ddl_schema.identity_mask(), ddl_schema.identity_mask());
     assert_filtered_table_events(
-        &events,
+        &events[table_ddl_index + 1..],
         first_table_id,
         &[("id", Type::INT8), ("a", Type::INT4), ("c", Type::INT4), ("d", Type::INT4)],
         &[1, 1, 0, 1, 1],

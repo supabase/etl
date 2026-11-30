@@ -23,7 +23,7 @@ use etl::{
         test_schema::create_partitioned_table,
     },
 };
-use etl_postgres::tokio::test_utils::TableModification;
+use etl_postgres::{below_version, tokio::test_utils::TableModification, version::POSTGRES_15};
 use etl_telemetry::{metrics::init_metrics_handle, tracing::init_test_tracing};
 use pg_escape::quote_identifier;
 use tokio_postgres::types::Type;
@@ -358,6 +358,153 @@ async fn relation_message_updates_when_column_nullability_changes() {
     run_relation_schema_change(RelationSchemaChange::ChangeColumnNullability).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_table_ddl_emits_ordered_relations_before_any_row() {
+    init_test_tracing();
+
+    for explicit_columns in [false, true] {
+        let mut database = spawn_source_database().await;
+        if explicit_columns && below_version!(database.server_version(), POSTGRES_15) {
+            break;
+        }
+
+        let name = test_table_name("idle_table_ddl");
+        let table_id =
+            database.create_table(name.clone(), true, &[("value", "integer")]).await.unwrap();
+        let table = name.as_quoted_identifier();
+        let column_list = if explicit_columns { " (id, value)" } else { "" };
+        let publication = "idle_table_ddl_pub";
+        database
+            .run_sql(&format!("create publication {publication} for table {table}{column_list}"))
+            .await
+            .unwrap();
+
+        let store = NotifyingStore::new();
+        let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
+        let pipeline_id = random_pipeline_id();
+        let mut pipeline = create_pipeline(
+            &database.config,
+            pipeline_id.as_str(),
+            publication.to_owned(),
+            store.clone(),
+            destination.clone(),
+        );
+        let synced = store.notify_on_table_sync_complete(table_id).await;
+        let ready = store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
+        let warm = destination
+            .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
+            .await;
+
+        pipeline.start().await.unwrap();
+        synced.notified().await;
+        database.run_sql(&format!("insert into {table} (value) values (1)")).await.unwrap();
+        warm.notified().await;
+        ready.notified().await;
+        pipeline.shutdown_and_wait().await.unwrap();
+
+        let previous_events = destination.get_events().await.len();
+        let announced = destination
+            .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 3)])
+            .await;
+        let insert = destination
+            .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 2)])
+            .await;
+        let ddl = database.begin_transaction().await;
+        ddl.run_sql(&format!("alter table {table} add column score integer default 7"))
+            .await
+            .unwrap();
+        ddl.run_sql(&format!("alter table {table} alter column score set default 8"))
+            .await
+            .unwrap();
+        ddl.commit_transaction().await;
+
+        let mut pipeline = create_pipeline(
+            &database.config,
+            pipeline_id,
+            publication.to_owned(),
+            store,
+            destination.clone(),
+        );
+        pipeline.start().await.unwrap();
+        // There is no row to trigger a real pgoutput relation on this
+        // connection.
+        announced.notified().await;
+        database.run_sql(&format!("insert into {table} (value) values (2)")).await.unwrap();
+        insert.notified().await;
+        pipeline.shutdown_and_wait().await.unwrap();
+
+        let events = destination.get_events().await;
+        let schemas: Vec<_> = events[previous_events..]
+            .iter()
+            .filter_map(|event| match event {
+                Event::Relation(relation) => Some(&relation.replicated_table_schema),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(schemas.len(), 2);
+        assert!(schemas[0].inner().snapshot_id < schemas[1].inner().snapshot_id);
+        for (schema, default) in schemas.iter().zip(["7", "8"]) {
+            assert_column_default_contains(&schema.inner().column_schemas, "score", &[default]);
+            assert_eq!(schema.replication_mask().as_slice(), &[1, 1, u8::from(!explicit_columns)]);
+            assert_eq!(schema.identity_mask().as_slice(), &[1, 0, 0]);
+        }
+        let Event::Insert(insert) = get_last_insert_event(&events, table_id) else {
+            unreachable!("expected insert");
+        };
+        assert_eq!(insert.replicated_table_schema.inner(), schemas[1].inner());
+        assert_eq!(
+            insert.replicated_table_schema.replication_mask(),
+            schemas[1].replication_mask()
+        );
+        assert_eq!(insert.tx_ordinal, 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wire_projection_conflict_with_captured_ddl_stops_before_rows() {
+    init_test_tracing();
+
+    let (mut database, table_name, table_id, _, destination, pipeline, _, publication) =
+        create_database_and_sync_done_pipeline_with_table(
+            "captured_projection_conflict",
+            &[("value", "integer")],
+        )
+        .await;
+    if below_version!(database.server_version(), POSTGRES_15) {
+        pipeline.shutdown_and_wait().await.unwrap();
+        return;
+    }
+
+    let table = table_name.as_quoted_identifier();
+    let announced = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 1)])
+        .await;
+    database.run_sql(&format!("alter table {table} add column added integer")).await.unwrap();
+    announced.notified().await;
+
+    // Bypass publication capture to force the next pgoutput frame to disagree
+    // with the projection that ETL already promoted from the table DDL.
+    let transaction = database.begin_transaction().await;
+    transaction.run_sql("set local supabase_etl.skip_ddl_log = on").await.unwrap();
+    transaction
+        .run_sql(&format!(
+            "alter publication {} set table {table} (id, value)",
+            quote_identifier(&publication)
+        ))
+        .await
+        .unwrap();
+    transaction.commit_transaction().await;
+    database.run_sql(&format!("insert into {table} (value, added) values (1, 2)")).await.unwrap();
+
+    let error = wait_for_pipeline_error(&pipeline).await;
+    assert_eq!(error.kind(), ErrorKind::CorruptedTableSchema);
+    assert_eq!(
+        error.description(),
+        Some("Relation message does not match the captured publication projection")
+    );
+    assert!(!destination.get_events().await.iter().any(|event| matches!(event, Event::Insert(_))));
+}
+
 /// Checks stable snapshots through maintenance and truncate, then new snapshots
 /// from no-op DDL before both rows and truncate.
 #[tokio::test(flavor = "multi_thread")]
@@ -416,7 +563,6 @@ async fn relationless_noop_schema_changes_reuse_previous_relation_masks() {
 
     truncated.notified().await;
 
-    let schemas_stored_notify = store.notify_on_table_schema_count(table_id, 3).await;
     let insert_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 5)])
         .await;
@@ -440,7 +586,6 @@ async fn relationless_noop_schema_changes_reuse_previous_relation_masks() {
         .unwrap();
     database.insert_values(table_name.clone(), &["name", "age"], &[&"Alice", &25]).await.unwrap();
 
-    schemas_stored_notify.notified().await;
     insert_notify.notified().await;
 
     // Truncate after no-op DDL still needs a destination schema barrier.
@@ -520,9 +665,8 @@ async fn relationless_noop_schema_changes_reuse_previous_relation_masks() {
         .collect::<Vec<_>>();
     assert_eq!(ages, vec![Cell::I32(1), Cell::I32(2), Cell::I32(3), Cell::I32(4), Cell::I32(25)]);
 
-    // Insert after no-op DDL has no protocol relation, so apply emits the
-    // relation event from the pending schema snapshot. Truncate after no-op DDL
-    // receives a protocol relation first; apply does not synthesize one.
+    // Both events use the captured DDL decoder. The protocol relation that
+    // precedes truncate confirms the already-announced snapshot.
     let insert_schema = &insert.replicated_table_schema;
     let truncate_schema = &truncate.truncated_tables[0];
     assert!(insert_schema.inner().snapshot_id > initial.inner().snapshot_id);
@@ -559,7 +703,9 @@ async fn alter_table_without_dml_stores_schema_snapshot() {
         )
         .await;
 
-    let schema_stored_notify = store.notify_on_table_schema_count(table_id, 2).await;
+    let schema_applied_notify = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 1)])
+        .await;
 
     database
         .alter_table(
@@ -572,20 +718,16 @@ async fn alter_table_without_dml_stores_schema_snapshot() {
         .await
         .unwrap();
 
-    schema_stored_notify.notified().await;
+    schema_applied_notify.notified().await;
 
     pipeline.shutdown_and_wait().await.unwrap();
 
     let table_schemas = store.get_table_schemas().await;
     let snapshots = table_schemas.get(&table_id).unwrap();
-    assert_eq!(snapshots.len(), 2);
-    assert_schema_snapshots_ordering(snapshots, true);
+    // A durable synthetic relation lets the store prune the copy snapshot.
+    assert_eq!(snapshots.len(), 1);
     assert_table_schema_column_names_types(
         &snapshots[0].1,
-        &[("id", Type::INT8), ("name", Type::TEXT), ("age", Type::INT4)],
-    );
-    assert_table_schema_column_names_types(
-        &snapshots[1].1,
         &[("id", Type::INT8), ("name", Type::TEXT), ("age", Type::INT4), ("email", Type::TEXT)],
     );
 
@@ -947,7 +1089,7 @@ async fn pipeline_recovers_after_multiple_schema_changes_and_restart() {
 
     let events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 2),
+            EventCondition::TableCount(EventType::Relation, table_id, 3),
             EventCondition::TableCount(EventType::Insert, table_id, 2),
         ])
         .await;
@@ -992,7 +1134,7 @@ async fn pipeline_recovers_after_multiple_schema_changes_and_restart() {
 
     let events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 3),
+            EventCondition::TableCount(EventType::Relation, table_id, 4),
             EventCondition::TableCount(EventType::Insert, table_id, 3),
         ])
         .await;
@@ -1026,7 +1168,7 @@ async fn pipeline_recovers_after_multiple_schema_changes_and_restart() {
 
     let events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 4),
+            EventCondition::TableCount(EventType::Relation, table_id, 6),
             EventCondition::TableCount(EventType::Insert, table_id, 4),
         ])
         .await;

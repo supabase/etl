@@ -592,6 +592,11 @@ impl ReplicatedTableSchema {
         &self.table_schema
     }
 
+    /// Returns a shared reference to the immutable table schema.
+    pub(crate) fn shared_table_schema(&self) -> Arc<TableSchema> {
+        Arc::clone(&self.table_schema)
+    }
+
     /// Returns the replication mask.
     pub fn replication_mask(&self) -> &ReplicationMask {
         &self.replication_mask

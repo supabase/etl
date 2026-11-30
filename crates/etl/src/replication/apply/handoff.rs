@@ -538,7 +538,10 @@ where
                 persisted_checkpoint_lsn,
                 matches!(
                     table_decoding_states.get(&table_id),
-                    Some(TableDecodingState::WithSchema(_))
+                    Some(
+                        TableDecodingState::WithSchema(_)
+                            | TableDecodingState::WithCapturedSchema(_)
+                    )
                 ),
             )),
         };

@@ -222,10 +222,11 @@ impl TruncateEvent {
 /// no-op commands. Publication column-list changes need a new snapshot to
 /// order replication-mask changes even when the full table schema is unchanged.
 ///
-/// ETL also synthesizes this event before insert, update, or delete when DDL
-/// left a pending snapshot but PostgreSQL omitted a relation message. It uses
-/// the previous masks; a received relation always supplies fresh masks.
-/// Truncate relies on the existing protocol schema state instead.
+/// Table DDL with captured publication and identity metadata emits this
+/// event at the DDL's position even without a row change. A subsequent
+/// protocol relation validates the decoder. An equivalent relation need not be
+/// emitted again. Publication DDL and older payloads use the pending snapshot
+/// and wait for a protocol relation or reuse previous masks before a row.
 ///
 /// Destinations compare the snapshot and replication mask with their applied
 /// metadata. An identical pair needs no schema transition. A newer snapshot

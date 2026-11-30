@@ -2490,12 +2490,11 @@ async fn schema_change_applies_rename_cycle_and_same_name_replacement() {
 
     events_notify.notified().await;
 
-    // PostgreSQL requires each column rename to be a separate statement. With
-    // no intervening DML, pgoutput emits no intermediate Relation, so the
-    // destination observes the old and final names as one rename cycle.
+    // Each ALTER TABLE, including the three statements that form the rename
+    // cycle, emits its own relation before the next insert.
     let events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 2),
+            EventCondition::TableCount(EventType::Relation, table_id, 5),
             EventCondition::TableCount(EventType::Insert, table_id, 2),
         ])
         .await;
