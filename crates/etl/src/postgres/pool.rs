@@ -1,10 +1,11 @@
 //! Named SQLx pools with query duration and count metrics.
 //!
 //! Each polled request records one sample on completion or cancellation,
-//! including pool wait and result consumption. Explicit BEGIN and COMMIT
-//! requests count separately; closing an uncommitted transaction's connection
-//! does not. Raw SQL batches count once, and unpolled requests do not count.
-//! Labels contain only the fixed pool name.
+//! including pool wait when it runs through the pool, and result consumption.
+//! Waiting in [`InstrumentedPgPool::acquire`] is not recorded. Explicit BEGIN
+//! and COMMIT requests count separately; closing an uncommitted transaction's
+//! connection does not. Raw SQL batches count once, and unpolled requests do
+//! not count. Labels contain only the fixed pool name.
 
 use std::{task::Poll, time::Instant};
 
@@ -149,6 +150,16 @@ impl InstrumentedPgPool {
         InstrumentedPgExecutor { inner: &self.inner, duration: self.duration.clone() }
     }
 
+    /// Acquires one connection whose requests retain this pool's metric name.
+    ///
+    /// Waiting for the connection is not recorded as a request, so callers can
+    /// bound acquisition and queries separately.
+    pub(crate) async fn acquire(&self) -> Result<InstrumentedPgConnection, sqlx::Error> {
+        let connection = self.inner.acquire().await?;
+
+        Ok(InstrumentedPgConnection { connection, duration: self.duration.clone() })
+    }
+
     /// Begins a transaction whose statements retain this pool's metric name.
     pub(crate) async fn begin(&self) -> Result<InstrumentedPgTransaction, sqlx::Error> {
         let _timer = QueryTimer::new(self.duration.clone());
@@ -204,6 +215,31 @@ impl Drop for InstrumentedPgTransaction {
         if !self.committed {
             self.connection.close_on_drop();
         }
+    }
+}
+
+/// A pooled connection that retains its originating pool's query
+/// instrumentation.
+#[derive(Debug)]
+pub(crate) struct InstrumentedPgConnection {
+    /// Pooled connection returned on drop unless marked for closing.
+    connection: PoolConnection<Postgres>,
+    /// Registered histogram inherited from the pool.
+    duration: Histogram,
+}
+
+impl InstrumentedPgConnection {
+    /// Returns an instrumented executor borrowing this connection.
+    pub(crate) fn executor(&mut self) -> InstrumentedPgExecutor<&mut PgConnection> {
+        InstrumentedPgExecutor { inner: &mut *self.connection, duration: self.duration.clone() }
+    }
+
+    /// Closes the connection on drop instead of returning it to the pool.
+    ///
+    /// Use after abandoning a request: SQLx pings a returned connection
+    /// without a deadline, so an unresponsive server would hold the pool slot.
+    pub(crate) fn close_on_drop(&mut self) {
+        self.connection.close_on_drop();
     }
 }
 

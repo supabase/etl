@@ -5,7 +5,7 @@ use std::{sync::LazyLock, time::Duration};
 use sqlx::postgres::PgPoolOptions;
 
 use crate::{
-    config::{IntoConnectOptions, PgConnectionConfig, PgConnectionOptions},
+    config::{IntoConnectOptions, PgConnectionConfig, PgConnectionOptions, PipelineConfig},
     error::{ErrorKind, EtlResult},
     etl_error,
     observability::OUT_OF_BAND_POOL,
@@ -21,13 +21,36 @@ const MIN_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_TIMEOUT_REFRESH_PADDING: Duration = Duration::from_secs(30);
 /// Application name for ETL out-of-band source database connections.
 const APP_NAME_REPLICATOR_OUT_OF_BAND: &str = "supabase_etl_replicator_out_of_band";
+/// Upper bound on acquiring a connection, including a lazy connect.
+///
+/// Kept separate from [`QUERY_TIMEOUT`]: cancelling the acquire also cancels
+/// the connect, so a connect slower than the query budget would never finish.
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on one lag query once a connection is held.
+///
+/// Stays below the default refresh interval so a slow sample does not skip
+/// the next tick.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const _: () = assert!(
+    QUERY_TIMEOUT.as_millis()
+        < PipelineConfig::DEFAULT_REPLICATION_LAG_REFRESH_INTERVAL_MS.get() as u128
+);
+/// Server-side statement timeout for out-of-band queries, in milliseconds.
+///
+/// Below [`QUERY_TIMEOUT`] so a healthy server cancels a slow query first and
+/// the pool's only connection stays usable.
+const STATEMENT_TIMEOUT_MS: u32 = 4_000;
+const _: () = assert!((STATEMENT_TIMEOUT_MS as u128) < QUERY_TIMEOUT.as_millis());
 
 /// Connection options for out-of-band source database queries.
 ///
-/// Uses the common bounded-query Postgres defaults because lag sampling queries
-/// should be quick and should not block source database work.
-static OUT_OF_BAND_OPTIONS: LazyLock<PgConnectionOptions> =
-    LazyLock::new(|| PgConnectionOptions::builder(APP_NAME_REPLICATOR_OUT_OF_BAND).build());
+/// Lag sampling and slot state queries should be quick and should not block
+/// source database work.
+static OUT_OF_BAND_OPTIONS: LazyLock<PgConnectionOptions> = LazyLock::new(|| {
+    PgConnectionOptions::builder(APP_NAME_REPLICATOR_OUT_OF_BAND)
+        .statement_timeout(STATEMENT_TIMEOUT_MS)
+        .build()
+});
 
 /// Shared lazy pool for out-of-band source database queries.
 #[derive(Debug, Clone)]
@@ -48,21 +71,62 @@ impl OutOfBandSourcePool {
             .min_connections(0)
             .max_connections(MAX_POOL_CONNECTIONS)
             .idle_timeout(Some(idle_timeout))
+            .acquire_timeout(ACQUIRE_TIMEOUT)
             .connect_lazy_with(connect_options);
 
         Self { pool: InstrumentedPgPool::new(pool, OUT_OF_BAND_POOL) }
     }
 
     /// Samples the source WAL heads and all slots of one pipeline.
-    pub(crate) async fn sample_pipeline_lag(
+    ///
+    /// Calls `before_query` once the connection is held, or once acquisition
+    /// fails, and returns its result with the sample. Local progress captured
+    /// there stays close to the source heads even when a connect is slow.
+    ///
+    /// Acquisition is bounded by [`ACQUIRE_TIMEOUT`] and the query by
+    /// [`QUERY_TIMEOUT`]. A query that outlives its client deadline closes its
+    /// connection, because the server did not honor its statement timeout.
+    pub(crate) async fn sample_pipeline_lag<T>(
         &self,
         pipeline_id: &PipelineId,
-    ) -> EtlResult<etl_postgres::lag::PipelineLagMetrics> {
-        etl_postgres::lag::get_pipeline_lag_metrics(self.pool.executor(), pipeline_id)
-            .await
-            .map_err(|error| {
+        before_query: impl FnOnce() -> T,
+    ) -> (T, EtlResult<etl_postgres::lag::PipelineLagMetrics>) {
+        let mut connection = match self.pool.acquire().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                return (
+                    before_query(),
+                    Err(etl_error!(
+                        ErrorKind::SourceConnectionFailed,
+                        "Source lag connection failed",
+                        source: error
+                    )),
+                );
+            }
+        };
+        let captured = before_query();
+        let sample = tokio::time::timeout(
+            QUERY_TIMEOUT,
+            etl_postgres::lag::get_pipeline_lag_metrics(connection.executor(), pipeline_id),
+        )
+        .await;
+
+        let sample = match sample {
+            Ok(sample) => sample.map_err(|error| {
                 etl_error!(ErrorKind::SourceConnectionFailed, "Source lag query failed", source: error)
-            })
+            }),
+            Err(error) => {
+                connection.close_on_drop();
+
+                Err(etl_error!(
+                    ErrorKind::SourceConnectionFailed,
+                    "Source lag sample timed out",
+                    source: error
+                ))
+            }
+        };
+
+        (captured, sample)
     }
 
     /// Checks whether a copy slot exists and remains usable.
@@ -127,8 +191,9 @@ mod tests {
             let state = pool.get_slot_state(&name).await.unwrap();
             assert!(matches!(state, SlotState::NotInvalidated));
             assert!(
-                pool.sample_pipeline_lag(&"1".into())
+                pool.sample_pipeline_lag(&"1".into(), || ())
                     .await
+                    .1
                     .unwrap()
                     .source_wal
                     .decoding_lsn()
@@ -162,7 +227,8 @@ mod tests {
         let pool = OutOfBandSourcePool::new(&config, TEST_MONITOR_REFRESH_INTERVAL);
         let state = pool.get_slot_state(&name).await.unwrap();
         assert!(matches!(state, SlotState::NotInvalidated));
-        let sample = pool.sample_pipeline_lag(&"1".into()).await.unwrap();
+        let (_, sample) = pool.sample_pipeline_lag(&"1".into(), || ()).await;
+        let sample = sample.unwrap();
         assert!(sample.source_wal.decoding_lsn().is_some());
         assert!(sample.source_wal.write_lsn().is_none());
         sqlx::query("select pg_drop_replication_slot($1)")

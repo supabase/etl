@@ -20,9 +20,8 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
 
 use crate::{
-    config::{PgConnectionConfig, PipelineConfig},
-    error::{ErrorKind, EtlResult},
-    etl_error,
+    config::PgConnectionConfig,
+    error::EtlResult,
     observability::{
         CDC_REPLICATION_PATH, COPY_REPLICATION_PATH, ETL_REPLICATION_RECEIVE_WAL_LAG_BYTES,
         ETL_REPLICATION_WAL_LAG_BYTES, PIPELINE_ID_LABEL, REPLICATION_PATH_LABEL,
@@ -35,15 +34,6 @@ use crate::{
     task::spawn_best_effort_task,
 };
 
-/// Upper bound on a best-effort metrics query, including pool acquisition.
-///
-/// Stays below the default refresh interval so a slow sample does not skip
-/// the next tick.
-const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
-const _: () = assert!(
-    SAMPLE_TIMEOUT.as_millis()
-        < PipelineConfig::DEFAULT_REPLICATION_LAG_REFRESH_INTERVAL_MS.get() as u128
-);
 /// Worker paths refreshed even when their last registration has stopped.
 const WORKER_PATHS: [(&str, &str); 3] = [
     ("apply", CDC_REPLICATION_PATH),
@@ -248,20 +238,10 @@ impl ReplicationLagMonitor {
             loop {
                 interval.tick().await;
 
-                let workers = monitor.snapshot();
-                let sample = match tokio::time::timeout(
-                    SAMPLE_TIMEOUT,
-                    monitor.source_pool.sample_pipeline_lag(&monitor.pipeline_id),
-                )
-                .await
-                {
-                    Ok(sample) => sample,
-                    Err(error) => Err(etl_error!(
-                        ErrorKind::SourceConnectionFailed,
-                        "Source lag sample timed out",
-                        source: error
-                    )),
-                };
+                let (workers, sample) = monitor
+                    .source_pool
+                    .sample_pipeline_lag(&monitor.pipeline_id, || monitor.snapshot())
+                    .await;
 
                 match sample {
                     Ok(source) => monitor.emit(&workers, Some(&source)),
@@ -605,8 +585,9 @@ mod tests {
         let copy = monitor.register_copy(TableId::new(1), points[0]);
         let cdc =
             monitor.register_cdc(WorkerType::TableSync { table_id: TableId::new(2) }, points[1]);
-        let workers = monitor.snapshot();
-        let source = monitor.source_pool.sample_pipeline_lag(&pipeline_id).await.unwrap();
+        let (workers, source) =
+            monitor.source_pool.sample_pipeline_lag(&pipeline_id, || monitor.snapshot()).await;
+        let source = source.unwrap();
         let head = source.source_wal.decoding_lsn().unwrap();
         let read = |name: &str, path: &str| {
             handle.render().lines().find_map(|line| {
