@@ -246,7 +246,9 @@ pub mod postgres;
 #[cfg(not(any(test, feature = "test-utils")))]
 mod postgres;
 pub mod migrations {
-    pub use crate::postgres::migrations::{run_migrations, run_source_migrations};
+    pub use crate::postgres::migrations::{
+        postgres_store_migrations_applied, run_migrations, run_source_migrations,
+    };
 }
 
 mod replication;
