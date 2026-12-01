@@ -500,6 +500,13 @@ pub struct PipelineConfig {
     /// this budget does not include that cleanup time.
     #[serde(default = "default_shutdown_drain_timeout_ms")]
     pub shutdown_drain_timeout_ms: u64,
+    /// Whether acknowledged source bytes are logged as egress metrics.
+    ///
+    /// Defaults to `true`. Set to `false` to stop logging egress metrics for
+    /// this pipeline. This has no effect unless ETL is built with the `egress`
+    /// feature, and Prometheus metrics are recorded either way.
+    #[serde(default = "default_emit_egress_metrics")]
+    pub emit_egress_metrics: bool,
 }
 
 impl PipelineConfig {
@@ -547,6 +554,10 @@ impl PipelineConfig {
 
     /// Default maximum worker drain time after shutdown, in milliseconds.
     pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS: u64 = 30_000;
+
+    /// Default for whether acknowledged source bytes are logged as egress
+    /// metrics.
+    pub const DEFAULT_EMIT_EGRESS_METRICS: bool = true;
 
     /// Default interval in milliseconds between pipeline-wide lag samples.
     pub const DEFAULT_REPLICATION_LAG_REFRESH_INTERVAL_MS: NonZeroU64 =
@@ -700,6 +711,11 @@ const fn default_drain_on_shutdown() -> bool {
     PipelineConfig::DEFAULT_DRAIN_ON_SHUTDOWN
 }
 
+/// Returns the default for logging egress metrics.
+const fn default_emit_egress_metrics() -> bool {
+    PipelineConfig::DEFAULT_EMIT_EGRESS_METRICS
+}
+
 /// Same as [`PipelineConfig`] but without secrets. This type implements
 /// [`Serialize`] because it does not contains secrets so is safe to serialize.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -816,6 +832,10 @@ pub struct PipelineConfigWithoutSecrets {
     /// this budget does not include that cleanup time.
     #[serde(default = "default_shutdown_drain_timeout_ms")]
     pub shutdown_drain_timeout_ms: u64,
+    /// Whether acknowledged source bytes are logged as egress metrics. See the
+    /// field of the same name on [`PipelineConfig`].
+    #[serde(default = "default_emit_egress_metrics")]
+    pub emit_egress_metrics: bool,
 }
 
 impl Validate for PipelineConfigWithoutSecrets {
@@ -857,6 +877,7 @@ impl From<PipelineConfig> for PipelineConfigWithoutSecrets {
             run_source_migrations: value.run_source_migrations,
             drain_on_shutdown: value.drain_on_shutdown,
             shutdown_drain_timeout_ms: value.shutdown_drain_timeout_ms,
+            emit_egress_metrics: value.emit_egress_metrics,
         }
     }
 }
@@ -1279,6 +1300,26 @@ mod tests {
         let config: PipelineConfig = serde_json::from_value(json).unwrap();
         assert!(!config.drain_on_shutdown);
         assert!(!PipelineConfigWithoutSecrets::from(config).drain_on_shutdown);
+    }
+
+    #[test]
+    fn pipeline_config_deserializes_emit_egress_metrics() {
+        // A configuration written before the field existed keeps emitting.
+        let json = pipeline_config_json();
+        let config: PipelineConfig = serde_json::from_value(json).unwrap();
+        assert!(config.emit_egress_metrics);
+        assert!(PipelineConfigWithoutSecrets::from(config).emit_egress_metrics);
+
+        let mut json = pipeline_config_json();
+        json["emit_egress_metrics"] = false.into();
+        let config: PipelineConfig = serde_json::from_value(json).unwrap();
+        assert!(!config.emit_egress_metrics);
+
+        let public = PipelineConfigWithoutSecrets::from(config);
+        assert!(!public.emit_egress_metrics);
+        let roundtrip: PipelineConfigWithoutSecrets =
+            serde_json::from_str(&serde_json::to_string(&public).unwrap()).unwrap();
+        assert!(!roundtrip.emit_egress_metrics);
     }
 
     #[test]

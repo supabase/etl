@@ -15,7 +15,9 @@ use etl::{
     pipeline::Pipeline,
     postgres::{
         client::PgReplicationClient,
-        migrations::{ETL_SCHEMA_LOCK_ID, run_source_migrations},
+        migrations::{
+            ETL_SCHEMA_LOCK_ID, postgres_store_migrations_applied, run_source_migrations,
+        },
     },
     store::{MemoryStore, PostgresStore, StateStore, WorkerType},
     test_utils::{memory_destination::MemoryDestination, pipeline::test_slot_name},
@@ -29,8 +31,10 @@ use etl_postgres::{
 use etl_telemetry::tracing::init_test_tracing;
 use futures::StreamExt;
 use postgres_replication::protocol::{LogicalReplicationMessage, ReplicationMessage};
-use sqlx::{Connection, Executor, PgConnection, migrate::Migrator, postgres::PgConnectOptions};
-use tokio::try_join;
+use sqlx::{
+    Connection, Executor, PgConnection, migrate::Migrator, postgres::PgConnectOptions, query,
+};
+use tokio::{time::timeout, try_join};
 use tokio_postgres::{Client, types::PgLsn};
 use uuid::Uuid;
 
@@ -202,6 +206,7 @@ fn pipeline_config(pg_connection: PgConnectionConfig) -> PipelineConfig {
         run_source_migrations: true,
         drain_on_shutdown: true,
         shutdown_drain_timeout_ms: PipelineConfig::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
+        emit_egress_metrics: PipelineConfig::DEFAULT_EMIT_EGRESS_METRICS,
     }
 }
 
@@ -285,6 +290,107 @@ async fn postgres_store_startup_runs_only_postgres_store_migrations() {
     assert!(!source_helper_exists(&database).await);
     assert!(postgres_store_table_exists(&database).await);
     assert_eq!(applied_migration_versions(&database).await, postgres_store_migration_versions());
+}
+
+/// Readiness checks leave an uninitialized database unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn store_migration_readiness_without_history_is_read_only() {
+    let database = spawn_unmigrated_database().await;
+    let options: PgConnectOptions = database.config.with_db(Some(&TEST_MIGRATION_OPTIONS));
+    let mut conn = PgConnection::connect_with(&options).await.unwrap();
+
+    let mut tx = conn.begin().await.unwrap();
+    tx.execute("set transaction read only").await.unwrap();
+    assert!(!postgres_store_migrations_applied(&mut tx).await.unwrap());
+    assert!(query_bool(&database, "select to_regnamespace('etl') is null").await);
+    tx.commit().await.unwrap();
+
+    conn.execute("create schema etl").await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    tx.execute("set transaction read only").await.unwrap();
+    assert!(!postgres_store_migrations_applied(&mut tx).await.unwrap());
+    assert!(query_bool(&database, "select to_regclass('etl._sqlx_migrations') is null").await);
+    tx.commit().await.unwrap();
+}
+
+/// Store readiness waits for actual schema migrations to commit, independently
+/// of newer source migration versions in the shared history.
+#[tokio::test(flavor = "multi_thread")]
+async fn store_migration_readiness_waits_for_commit() {
+    let database = spawn_unmigrated_database().await;
+    let mut conn = migration_connection(&database.config).await;
+    source_migrator().run_direct(None, &mut conn, false).await.unwrap();
+    postgres_store_migrator()
+        .run_direct(Some(POSTGRES_STORE_PRE_PIPELINE_ID_V2_VERSION), &mut conn, false)
+        .await
+        .unwrap();
+    assert!(postgres_store_table_exists(&database).await);
+
+    let mut reader = migration_connection(&database.config).await;
+    let mut read_tx = reader.begin().await.unwrap();
+    read_tx.execute("set transaction read only").await.unwrap();
+    assert!(!postgres_store_migrations_applied(&mut read_tx).await.unwrap());
+
+    // Hold the real migrations and their history rows in an outer transaction.
+    let mut migration = conn.begin().await.unwrap();
+    postgres_store_migrator().run_direct(None, &mut *migration, false).await.unwrap();
+    assert!(postgres_store_migrations_applied(&mut migration).await.unwrap());
+    assert!(
+        !timeout(Duration::from_secs(5), postgres_store_migrations_applied(&mut read_tx))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+
+    migration.commit().await.unwrap();
+
+    assert!(postgres_store_migrations_applied(&mut read_tx).await.unwrap());
+    read_tx.commit().await.unwrap();
+}
+
+/// Every bundled store version must be successful, even when later versions
+/// are recorded; unrelated versions do not make the store unready.
+#[tokio::test(flavor = "multi_thread")]
+async fn store_migration_readiness_requires_each_successful_version() {
+    let database = spawn_unmigrated_database().await;
+    let mut conn = migration_connection(&database.config).await;
+    postgres_store_migrator().run_direct(None, &mut conn, false).await.unwrap();
+    assert!(postgres_store_migrations_applied(&mut conn).await.unwrap());
+
+    conn.execute(
+        "insert into etl._sqlx_migrations
+             (version, description, success, checksum, execution_time)
+         values (99999999999999, 'future migration', true, ''::bytea, 0)",
+    )
+    .await
+    .unwrap();
+    assert!(postgres_store_migrations_applied(&mut conn).await.unwrap());
+
+    query("update etl._sqlx_migrations set success = false where version = $1")
+        .bind(POSTGRES_STORE_BASE_VERSION)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(!postgres_store_migrations_applied(&mut conn).await.unwrap());
+
+    query("delete from etl._sqlx_migrations where version = $1")
+        .bind(POSTGRES_STORE_BASE_VERSION)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(!postgres_store_migrations_applied(&mut conn).await.unwrap());
+}
+
+/// Invalid history is a database error, not an initialization state.
+#[tokio::test(flavor = "multi_thread")]
+async fn store_migration_readiness_preserves_database_errors() {
+    let database = spawn_unmigrated_database().await;
+    let mut conn = migration_connection(&database.config).await;
+    postgres_store_migrator().run_direct(None, &mut conn, false).await.unwrap();
+    conn.execute("alter table etl._sqlx_migrations drop column success").await.unwrap();
+
+    let error = postgres_store_migrations_applied(&mut conn).await.unwrap_err();
+    assert_eq!(error.as_database_error().unwrap().code().as_deref(), Some("42703"));
 }
 
 /// Backfilled string keys preserve shared checkpoints and reject legacy-only

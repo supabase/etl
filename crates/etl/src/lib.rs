@@ -186,6 +186,7 @@
 //!         run_source_migrations: true,
 //!         drain_on_shutdown: true,
 //!         shutdown_drain_timeout_ms: PipelineConfig::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
+//!         emit_egress_metrics: PipelineConfig::DEFAULT_EMIT_EGRESS_METRICS,
 //!     };
 //!
 //!     // Create and start the pipeline
@@ -246,7 +247,9 @@ pub mod postgres;
 #[cfg(not(any(test, feature = "test-utils")))]
 mod postgres;
 pub mod migrations {
-    pub use crate::postgres::migrations::{run_migrations, run_source_migrations};
+    pub use crate::postgres::migrations::{
+        postgres_store_migrations_applied, run_migrations, run_source_migrations,
+    };
 }
 
 mod replication;
