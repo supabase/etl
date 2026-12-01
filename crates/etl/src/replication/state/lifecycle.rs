@@ -17,8 +17,8 @@ use crate::{
 ///
 /// The three fields are serialized together inside
 /// `SyncDone.table_decoding_state`. This stores the exact schema snapshot and
-/// masks needed to reconstruct `TableDecodingState::WithSchema`, but does not
-/// duplicate the full [`TableSchema`], which remains in the schema store. The
+/// masks needed to reconstruct the current decoder. The full
+/// [`TableSchema`] remains in the schema store. The
 /// masks use the same ordered raw bytes stored in destination table metadata;
 /// JSON represents those bytes as arrays of `0` and `1` values.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,10 +192,9 @@ pub enum TableState {
     /// `Ready` no longer retains the [`StoredTableDecodingState`] from
     /// `SyncDone`. Before persisting `Ready`, the apply worker therefore
     /// requires the current connection to have crossed `SyncDone.lsn`, a
-    /// durable apply checkpoint at or beyond that boundary, and decoding state
-    /// materialized as `WithSchema`. That local state proves this connection
-    /// either received a relation or restored the complete `SyncDone` decoder
-    /// while handling relation-less DML.
+    /// durable apply checkpoint at or beyond that boundary, and a decoder for
+    /// the current schema. Captured table DDL or a wire relation can establish
+    /// that decoder. Relation-less DML can restore it from `SyncDone`.
     ///
     /// These conditions protect different attempts. The local decoder protects
     /// only the current connection, which may not receive another relation

@@ -107,11 +107,9 @@ impl ReadinessInputs {
     ///   `SyncDone` still retains the exact snapshot and masks.
     ///
     /// Apply-side decoding state is cleared before table sync starts.
-    /// Consequently, a later
-    /// [`crate::replication::TableDecodingState::WithSchema`] proves that this
-    /// connection now has a complete decoder: relation-less DML restored it
-    /// from `SyncDone`, or an owned relation materialized it. Only then may
-    /// `Ready` discard the durable fallback.
+    /// Only after captured table DDL or a wire relation establishes the
+    /// decoder, or DML restores it from `SyncDone`, may `Ready` discard the
+    /// durable fallback.
     ///
     /// The decoder check does not make a table that is already `Ready` safer
     /// across restart; the persisted-checkpoint condition provides that. A
@@ -119,10 +117,8 @@ impl ReadinessInputs {
     /// only because it is now the current connection whose decoder must be
     /// established before it stores `Ready`.
     ///
-    /// A handled DDL records a pending relation while retaining any previous
-    /// masks. PostgreSQL's following relation materializes the new exact
-    /// snapshot and masks. A relation-less row instead combines the retained
-    /// masks with the stored new table schema and transitions to `WithSchema`.
+    /// Publication DDL advances the snapshot. A wire relation resolves its
+    /// decoder, or a row can reuse the previous masks if the layout agrees.
     ///
     /// A table which lacks local decoding state remains in `SyncDone`; this
     /// does not block owned changes at or after the boundary. Its first
@@ -394,7 +390,7 @@ async fn execute_active_action<S: StateStore>(
 ///
 /// This also covers explicit table resets. Resetting the durable table state
 /// to `Init` immediately stops apply ownership. Before the replacement copy
-/// begins, this removal prevents an earlier `WithSchema` from satisfying the
+/// begins, this removal prevents an earlier decoder from satisfying the
 /// later `SyncDone → Ready` condition. The table-sync worker then drops the
 /// old destination object, clears the table's stored schemas and metadata, and
 /// stores a fresh initial-copy schema.
@@ -536,13 +532,10 @@ where
             Trigger::AfterCommit => None,
             Trigger::AfterFlush | Trigger::Quiescent => Some(ReadinessInputs::new(
                 persisted_checkpoint_lsn,
-                matches!(
-                    table_decoding_states.get(&table_id),
-                    Some(
-                        TableDecodingState::WithSchema(_)
-                            | TableDecodingState::WithCapturedSchema(_)
-                    )
-                ),
+                table_decoding_states
+                    .get(&table_id)
+                    .and_then(TableDecodingState::current_decoder)
+                    .is_some(),
             )),
         };
 

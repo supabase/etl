@@ -894,15 +894,12 @@ where
     /// schema to be applied. Missing metadata is treated as an invariant
     /// violation since the metadata should have been recorded during initial
     /// table synchronization in [`Self::write_table_rows`]. A newer incoming
-    /// snapshot computes and applies the schema diff. An older snapshot, or an
-    /// equal snapshot with a different replication mask, is rejected before
-    /// DDL.
+    /// snapshot computes and applies the schema diff. An older relation is
+    /// ignored. An equal snapshot with a different mask fails before DDL.
     async fn handle_relation_event(
         &self,
         new_replicated_table_schema: &ReplicatedTableSchema,
     ) -> EtlResult<()> {
-        validate_bigquery_table_capabilities(new_replicated_table_schema)?;
-
         let table_id = new_replicated_table_schema.id();
         let mut table = self.lock_table(table_id).await;
         let new_snapshot_id = new_replicated_table_schema.inner().snapshot_id;
@@ -922,13 +919,24 @@ where
             );
         };
         let current_snapshot_id = metadata.snapshot_id();
+        if new_snapshot_id < current_snapshot_id {
+            debug!(
+                %table_id,
+                %current_snapshot_id,
+                replayed_snapshot_id = %new_snapshot_id,
+                "bigquery stale relation replay skipped"
+            );
+            return Ok(());
+        }
+
+        validate_bigquery_table_capabilities(new_replicated_table_schema)?;
+
         let current_replication_mask = metadata.replication_mask().clone();
         let new_replication_mask = new_replicated_table_schema.replication_mask().clone();
 
         // BigQuery CDC sequence numbers order row mutations, but they do not
-        // make destructive or ambiguously ordered DDL safe. A relation has no
-        // DML sequence number of its own, so reject older snapshots and
-        // equal-snapshot mask conflicts before computing a diff.
+        // make ambiguously ordered DDL safe. An equal-snapshot mask conflict
+        // must fail before computing a diff.
         ensure_relation_schema_transition(
             "BigQuery",
             table_id,
@@ -2587,6 +2595,32 @@ mod tests {
         assert!(!Arc::ptr_eq(&projected_descriptor, &next));
         assert_eq!(next.field_descriptors[0].name, "renamed_id");
         assert!(Arc::ptr_eq(&next, &table.prepare_descriptor(&next_schema, true)));
+    }
+
+    /// Stale relations never contact BigQuery or change the applied endpoint.
+    #[tokio::test]
+    async fn stale_relation_event_is_skipped() {
+        let destination = unavailable_destination(false).await;
+        let schema = replicated_schema(IdentityType::PrimaryKey);
+        let target = table_target(&schema);
+        let newer_snapshot = SnapshotId::new(PgLsn::from(1), PgLsn::from(1));
+        let metadata = DestinationTableMetadata::new_applied(
+            target.physical_id.clone(),
+            newer_snapshot,
+            schema.replication_mask().clone(),
+        );
+        destination
+            .state_store
+            .store_destination_table_metadata(schema.id(), metadata.clone())
+            .await
+            .unwrap();
+
+        destination.handle_relation_event(&schema).await.unwrap();
+
+        assert_eq!(
+            destination.state_store.get_destination_table_metadata(schema.id()).await.unwrap(),
+            Some(metadata)
+        );
     }
 
     /// A warm view cache cannot bypass authoritative schema state or identity.

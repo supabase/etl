@@ -93,6 +93,11 @@ where
         let existing_metadata = self.store.get_destination_table_metadata(table_id).await?;
         let metadata = match existing_metadata {
             Some(metadata)
+                if metadata.snapshot_id() > replicated_table_schema.inner().snapshot_id =>
+            {
+                return Ok(());
+            }
+            Some(metadata)
                 if metadata.snapshot_id() == replicated_table_schema.inner().snapshot_id
                     && metadata.replication_mask()
                         == replicated_table_schema.replication_mask() =>

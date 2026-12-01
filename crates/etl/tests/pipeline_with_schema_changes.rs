@@ -479,16 +479,24 @@ async fn wire_projection_conflict_with_captured_ddl_stops_before_rows() {
     let announced = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 1)])
         .await;
+    database
+        .run_sql(&format!(
+            "alter publication {} set table {table} (id, value)",
+            quote_identifier(&publication)
+        ))
+        .await
+        .unwrap();
     database.run_sql(&format!("alter table {table} add column added integer")).await.unwrap();
     announced.notified().await;
 
     // Bypass publication capture to force the next pgoutput frame to disagree
-    // with the projection that ETL already promoted from the table DDL.
+    // with the projection that ETL already promoted from the table DDL. The
+    // two projections have the same width and types.
     let transaction = database.begin_transaction().await;
     transaction.run_sql("set local supabase_etl.skip_ddl_log = on").await.unwrap();
     transaction
         .run_sql(&format!(
-            "alter publication {} set table {table} (id, value)",
+            "alter publication {} set table {table} (id, added)",
             quote_identifier(&publication)
         ))
         .await
@@ -508,7 +516,7 @@ async fn wire_projection_conflict_with_captured_ddl_stops_before_rows() {
 /// Checks stable snapshots through maintenance and truncate, then new snapshots
 /// from no-op DDL before both rows and truncate.
 #[tokio::test(flavor = "multi_thread")]
-async fn relationless_noop_schema_changes_reuse_previous_relation_masks() {
+async fn noop_table_ddl_announces_schema_before_insert_and_truncate() {
     init_test_tracing();
 
     let (database, table_name, table_id, store, destination, pipeline, _, _) =

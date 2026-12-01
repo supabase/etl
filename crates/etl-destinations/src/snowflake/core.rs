@@ -23,7 +23,7 @@ use etl::{
 };
 use futures::{TryStreamExt, stream};
 use tokio::time::timeout;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::{
     recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
@@ -640,12 +640,21 @@ where
         ensure_snowflake_metadata_applied(table_id, &metadata)?;
 
         let current_snapshot_id = metadata.snapshot_id();
+        if new_snapshot_id < current_snapshot_id {
+            debug!(
+                %table_id,
+                %current_snapshot_id,
+                replayed_snapshot_id = %new_snapshot_id,
+                "snowflake stale relation replay skipped"
+            );
+            return Ok(false);
+        }
+
         let current_replication_mask = metadata.replication_mask().clone();
         let new_replication_mask = new_schema.replication_mask().clone();
 
-        // A relation carries no channel offset proving replay coverage or
-        // ordering between masks. Reject older snapshots and equal-snapshot
-        // mask conflicts before relying on provider offsets or diffing DDL.
+        // A relation carries no channel offset that orders conflicting
+        // masks for the same snapshot. Reject those before diffing DDL.
         ensure_relation_schema_transition(
             "Snowflake",
             table_id,
@@ -1453,9 +1462,9 @@ mod tests {
         assert!(store.get_destination_table_metadata(schema.id()).await.unwrap().is_none());
     }
 
-    /// A stale relation event must fail before driving reverse Snowflake DDL.
+    /// A stale relation leaves the applied Snowflake schema intact.
     #[tokio::test]
-    async fn stale_relation_event_is_rejected() {
+    async fn stale_relation_event_is_skipped() {
         let (destination, store) = test_destination();
         let table_id = TableId::new(3);
         let table_name = TableName::new("public".to_owned(), "users".to_owned());
@@ -1487,15 +1496,14 @@ mod tests {
         );
         store.store_destination_table_metadata(table_id, metadata.clone()).await.unwrap();
 
-        let error = destination
+        destination
             .writer
             .process_admitted_events(vec![Event::Relation(RelationEvent {
                 replicated_table_schema: stale_schema,
             })])
             .await
-            .unwrap_err();
+            .unwrap();
 
-        assert_eq!(error.kind(), ErrorKind::DestinationSchemaRewind);
         assert_eq!(store.get_destination_table_metadata(table_id).await.unwrap(), Some(metadata));
     }
 

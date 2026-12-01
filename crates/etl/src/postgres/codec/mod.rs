@@ -16,7 +16,7 @@ pub(crate) use event::{
     build_table_schema, delete_message_payload_bytes, insert_message_payload_bytes,
     parse_event_from_begin_message, parse_event_from_commit_message,
     parse_event_from_delete_message, parse_event_from_insert_message,
-    parse_event_from_truncate_message, parse_event_from_update_message,
+    parse_event_from_truncate_message, parse_event_from_update_message, relation_confirms_schema,
     replicated_table_schema_from_ddl, replicated_table_schema_from_relation,
     schema_snapshot_id_from_message, update_message_payload_bytes,
 };

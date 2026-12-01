@@ -778,6 +778,32 @@ fn detect_primary_key_mismatch(
     }))
 }
 
+/// Checks whether the wire relation confirms an already materialized decoder.
+///
+/// A mismatch goes through the relation materializer to preserve its
+/// diagnostics and support for refreshing replica identity.
+pub(crate) fn relation_confirms_schema(
+    relation_body: &protocol::RelationBody,
+    schema: &ReplicatedTableSchema,
+) -> EtlResult<bool> {
+    if detect_relation_schema_mismatch(relation_body, schema)?.is_some() {
+        return Ok(false);
+    }
+
+    let full_identity = matches!(relation_body.replica_identity(), protocol::ReplicaIdentity::Full);
+    let mut expected_identity = schema.identity_column_schemas();
+    for column in relation_body.columns() {
+        if (full_identity || column.flags() & 1 == 1)
+            && expected_identity.next().map(|expected| expected.name.as_str())
+                != Some(column.name()?)
+        {
+            return Ok(false);
+        }
+    }
+
+    Ok(expected_identity.next().is_none())
+}
+
 /// Builds the positional row decoder for a relation message from a stored
 /// table schema.
 ///

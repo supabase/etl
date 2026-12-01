@@ -158,9 +158,10 @@ supported `ALTER TABLE` or publication column-list change:
    later insert, update, delete, or truncate.
 4. When PostgreSQL sends a `RELATION`, ETL validates it before decoding
    subsequent data. A matching relation confirms the captured projection.
-   For publication DDL or older WAL without captured filters, the protocol
-   relation still supplies the masks. If PostgreSQL omits one, a following
-   row can use the previous masks where available.
+   For publication DDL, ETL waits for protocol metadata before updating the
+   decoder. If a row arrives first, ETL can reuse compatible masks from the
+   previous decoder. Table DDL without captured projection data is skipped
+   with a warning.
 5. Destinations that support the transition apply any required DDL and record
    the new snapshot before writing following rows.
 
@@ -408,15 +409,12 @@ ETL does not infer missing recovery state:
 - An equal snapshot with a different replication mask is rejected because it
   has no valid schema ordering.
 
-If durable destination metadata already references a newer snapshot, ETL
-restores the older synthetic decoder during replay and omits its destination
-schema event. Row durability and schema checks still apply. ClickHouse,
-BigQuery, and Snowflake reject an older protocol relation replayed against
-their applied destination snapshot. DuckLake skips older relations and uses
-durable per-table progress to discard already-applied rows and truncates before validating the remaining
-events against the applied schema. DuckLake commits that progress in the same
-transaction as the data changes; an older schema on an event outside that
-durable progress still fails validation.
+ETL replays relation events in source order. The built-in destinations ignore
+relations older than their applied snapshot. Rows and truncates still need
+their own replay and schema checks. DuckLake discards events covered by its
+durable per-table progress, which it commits with the data changes. ClickHouse
+checks the schema of each attempted row write and rejects rows whose schema
+no longer matches the destination.
 
 Recovery then follows each destination's DDL guarantees:
 

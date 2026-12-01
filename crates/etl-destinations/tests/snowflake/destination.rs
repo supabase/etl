@@ -1492,8 +1492,8 @@ async fn schema_evolution_add_column_rejects_stale_replay() {
 
         // Recreate the destination to restore the channel's durable offset,
         // then replay the stream from before the schema change. The relation
-        // has no offset of its own, so the destination must reject it before
-        // considering whether the following rows were already committed.
+        // is ignored on replay. Rows still require the applied schema when
+        // the destination cannot prove they were already committed.
         let restarted_destination = Destination::new(
             Client::new(build_auth(), 1_u64.to_string().into()),
             harness.store.clone(),

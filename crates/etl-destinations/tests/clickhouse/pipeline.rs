@@ -2,10 +2,11 @@ use std::time::Duration;
 
 use etl::{
     config::BatchConfig,
+    data::{Cell, TableRow},
     error::ErrorKind,
-    event::{Event, EventType, RelationEvent},
+    event::{Event, EventType, InsertEvent, RelationEvent},
     failpoints::APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP,
-    schema::ReplicatedTableSchema,
+    schema::{PgLsn, ReplicatedTableSchema},
     store::{
         CachedStore, PostgresStore, SchemaStore, StateStore, TableRetryPolicy, TableState,
         TableStateType, WorkerType,
@@ -2917,43 +2918,19 @@ struct StaleReplayRow {
     email: Option<String>,
 }
 
-/// Tests that a stale relation event replayed after a restart is rejected
-/// instead of rewinding the destination schema.
-///
-/// # GIVEN
-///
-/// A Postgres table (id, name) copied to ClickHouse, then `ADD COLUMN email`
-/// and one streamed row carrying data in the new column, so the destination
-/// applied the newer schema snapshot and holds data in `email`.
-///
-/// # WHEN
-///
-/// A fresh destination built on the same store (simulating a process restart
-/// that replays from an older LSN) receives a relation event carrying the
-/// retained pre-change schema snapshot.
-///
-/// # THEN
-///
-/// The write fails with `ErrorKind::DestinationSchemaRewind`, no reverse DDL
-/// runs (the `email` column and its data survive), and destination metadata
-/// still points at the newer snapshot.
-///
-/// # Regression
-///
-/// Without the rewind guard, the destination diffed the applied schema against
-/// the stale one and executed `DROP COLUMN email`, physically deleting the
-/// newer column data before the newer relation event re-added it as empty.
+/// A stale relation is harmless on replay. Rows using the old schema still
+/// require a valid write layout, and newer column data must survive.
 #[tokio::test(flavor = "multi_thread")]
-async fn stale_relation_replay_rejected_merge_tree() {
-    stale_relation_replay_rejected_inner(ClickHouseEngine::MergeTree).await;
+async fn stale_relation_replay_skipped_merge_tree() {
+    stale_relation_replay_skipped_inner(ClickHouseEngine::MergeTree).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn stale_relation_replay_rejected_replacing_merge_tree() {
-    stale_relation_replay_rejected_inner(ClickHouseEngine::ReplacingMergeTree).await;
+async fn stale_relation_replay_skipped_replacing_merge_tree() {
+    stale_relation_replay_skipped_inner(ClickHouseEngine::ReplacingMergeTree).await;
 }
 
-async fn stale_relation_replay_rejected_inner(engine: ClickHouseEngine) {
+async fn stale_relation_replay_skipped_inner(engine: ClickHouseEngine) {
     init_test_tracing();
     install_crypto_provider();
 
@@ -3045,14 +3022,22 @@ async fn stale_relation_replay_rejected_inner(engine: ClickHouseEngine) {
     // ---
     let restarted_destination =
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
-    let result = restarted_destination
+    restarted_destination
         .write_events(vec![Event::Relation(RelationEvent {
-            replicated_table_schema: stale_schema,
+            replicated_table_schema: stale_schema.clone(),
         })])
-        .await;
+        .await
+        .unwrap();
 
-    // --- THEN: the stale snapshot is rejected and no reverse DDL ran ---
-    let err = result.unwrap_err();
+    let err = restarted_destination
+        .write_events(vec![Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(1_u64),
+            tx_ordinal: 0,
+            replicated_table_schema: stale_schema,
+            table_row: TableRow::new(vec![Cell::I64(3), Cell::String("Carol".to_owned())]),
+        })])
+        .await
+        .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::DestinationSchemaRewind);
 
     let columns = clickhouse_db.column_names(&clickhouse_table_name).await;

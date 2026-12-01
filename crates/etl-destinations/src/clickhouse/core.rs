@@ -1661,11 +1661,20 @@ where
         }
 
         let current_snapshot_id = metadata.snapshot_id();
+        if new_snapshot_id < current_snapshot_id {
+            debug!(
+                %table_id,
+                %current_snapshot_id,
+                replayed_snapshot_id = %new_snapshot_id,
+                "clickhouse stale relation replay skipped"
+            );
+            return Ok(());
+        }
+
         let current_replication_mask = metadata.replication_mask().clone();
 
-        // At-least-once delivery can replay an older relation or an
-        // equal-snapshot mask from a deployment that missed its logical schema
-        // message. Neither carries ordering sufficient to drive ClickHouse DDL.
+        // An equal-snapshot mask can come from a deployment that missed its
+        // logical schema message. It has no ordering to drive ClickHouse DDL.
         ensure_relation_schema_transition(
             "ClickHouse",
             table_id,

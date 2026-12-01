@@ -681,7 +681,7 @@ async fn table_copy_is_consistent_during_data_sync_threw_an_error_with_timed_ret
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn table_sync_handover_preserves_decoder_across_post_handoff_noop_ddl() {
+async fn table_sync_handover_announces_noop_ddl_before_first_apply_row() {
     let _scenario = FailScenario::setup();
     let finished_copy_pause = pause_failpoint(START_TABLE_SYNC_AFTER_FINISHED_COPY_FP);
 
@@ -764,7 +764,9 @@ async fn table_sync_handover_preserves_decoder_across_post_handoff_noop_ddl() {
     // Make the first apply-owned table event a no-op DDL. ETL stores a new
     // schema snapshot for its transactional DDL message, but pgoutput keeps the
     // warmed relation cache and therefore emits no protocol relation.
-    let schema_stored_notify = store.notify_on_table_schema_count(table_id, 2).await;
+    let schema_announced = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 2)])
+        .await;
 
     database
         .run_sql(&format!(
@@ -774,13 +776,10 @@ async fn table_sync_handover_preserves_decoder_across_post_handoff_noop_ddl() {
         .await
         .unwrap();
 
-    schema_stored_notify.notified().await;
+    // The destination must see the synthetic relation while the table is
+    // still idle. Apply skipped the wire relation owned by table sync.
+    schema_announced.notified().await;
 
-    // The apply connection already saw and skipped its copy of the relation
-    // used by table sync. Because the no-op DDL does not invalidate that
-    // connection's relation cache, pgoutput sends no protocol relation. Apply
-    // still emits a destination schema barrier before decoding the row with the
-    // SyncDone masks and the pending schema snapshot.
     let post_handover_notify = destination
         .wait_for_all_events(vec![EventCondition::TableCount(
             EventType::Insert,
@@ -825,7 +824,7 @@ async fn table_sync_handover_preserves_decoder_across_post_handoff_noop_ddl() {
     let Event::Relation(table_sync_relation) = &relation_events[0] else {
         unreachable!("grouped relation event should be a relation");
     };
-    let Event::Relation(pending_relation) = &relation_events[1] else {
+    let Event::Relation(synthetic_relation) = &relation_events[1] else {
         unreachable!("grouped relation event should be a relation");
     };
     let Event::Insert(post_handoff_insert) = catchup_events.last().unwrap() else {
@@ -842,30 +841,28 @@ async fn table_sync_handover_preserves_decoder_across_post_handoff_noop_ddl() {
     );
     assert_eq!(
         post_handoff_insert.replicated_table_schema.inner().snapshot_id,
-        pending_relation.replicated_table_schema.inner().snapshot_id
+        synthetic_relation.replicated_table_schema.inner().snapshot_id
     );
     assert!(
         post_handoff_insert.replicated_table_schema.inner().snapshot_id
             > table_sync_relation.replicated_table_schema.inner().snapshot_id
     );
 
-    // Only the snapshot changed. Since pgoutput sent no replacement protocol
-    // relation, both positional masks must come from the decoder persisted in
-    // SyncDone, which was built from the table-sync relation above.
+    // The captured decoder preserves both masks from the table-sync schema.
     assert_eq!(
         post_handoff_insert.replicated_table_schema.replication_mask(),
-        pending_relation.replicated_table_schema.replication_mask()
+        synthetic_relation.replicated_table_schema.replication_mask()
     );
     assert_eq!(
         post_handoff_insert.replicated_table_schema.identity_mask(),
-        pending_relation.replicated_table_schema.identity_mask()
+        synthetic_relation.replicated_table_schema.identity_mask()
     );
     assert_eq!(
-        pending_relation.replicated_table_schema.replication_mask(),
+        synthetic_relation.replicated_table_schema.replication_mask(),
         table_sync_relation.replicated_table_schema.replication_mask()
     );
     assert_eq!(
-        pending_relation.replicated_table_schema.identity_mask(),
+        synthetic_relation.replicated_table_schema.identity_mask(),
         table_sync_relation.replicated_table_schema.identity_mask()
     );
 }
@@ -995,24 +992,14 @@ async fn tx_ordinals_follow_wal_order_across_table_sync_and_apply_workers() {
 }
 
 /// Exercises table-sync handover with a DDL message and no wire relation.
-async fn run_table_sync_ddl_without_relation(legacy: bool) {
+#[tokio::test(flavor = "multi_thread")]
+async fn table_sync_synthesizes_relation_before_persisting_sync_done() {
     let _scenario = FailScenario::setup();
     let finished_copy_pause = pause_failpoint(START_TABLE_SYNC_AFTER_FINISHED_COPY_FP);
 
     init_test_tracing();
 
     let database = spawn_source_database().await;
-    if legacy {
-        // Restore only the trigger body. Initial copy still needs the current
-        // catalog helpers in this upgraded decoder.
-        let legacy_trigger = include_str!(
-            "../migrations/source/20261120120000_ordered_ddl_schema_messages.down.sql"
-        )
-        .split_inclusive("\n$fnc$;")
-        .next()
-        .unwrap();
-        database.client.as_ref().unwrap().batch_execute(legacy_trigger).await.unwrap();
-    }
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let users_schema = database_schema.users_schema();
     let table_id = users_schema.id;
@@ -1048,8 +1035,7 @@ async fn run_table_sync_ddl_without_relation(legacy: bool) {
     let target_lsn = database.current_wal_flush_lsn().await.unwrap();
     wait_for_apply_worker_to_reach(&database, pipeline_id.as_str().into(), target_lsn).await;
 
-    let expected_state = if legacy { TableStateType::Errored } else { TableStateType::SyncDone };
-    let state_notify = store.notify_on_table_state_type(table_id, expected_state).await;
+    let state_notify = store.notify_on_table_state_type(table_id, TableStateType::SyncDone).await;
     drop(finished_copy_pause);
 
     state_notify.notified().await;
@@ -1058,35 +1044,40 @@ async fn run_table_sync_ddl_without_relation(legacy: bool) {
 
     let state_history = store.get_table_state_history(table_id).await;
     let table_state = store.get_table_state(table_id).await.unwrap().unwrap();
-    if legacy {
-        let TableState::Errored { retry_policy, source_err, .. } = table_state else {
-            panic!("an incomplete row-decoding state must not be persisted as SyncDone");
-        };
-        assert!(matches!(retry_policy, TableRetryPolicy::ManualRetry));
-        assert_eq!(source_err.kind(), ErrorKind::InvalidState);
-        assert_eq!(source_err.description(), Some("Table-sync decoding state is incomplete"));
-        assert!(state_history.iter().all(|state| !matches!(state, TableState::SyncDone { .. })));
-    } else {
-        assert!(state_history.iter().chain([&table_state]).any(|state| matches!(
-            state,
-            TableState::SyncDone { table_decoding_state: Some(_), .. }
-        )));
-        let events = destination.get_events().await;
-        let Some(Event::Relation(relation)) =
-            events.iter().find(|event| matches!(event, Event::Relation(_)))
-        else {
-            panic!("expected a table-sync relation without DML");
-        };
-        assert_replicated_schema_column_names_types(
-            &relation.replicated_table_schema,
-            &[
-                ("id", Type::INT8),
-                ("name", Type::TEXT),
-                ("age", Type::INT4),
-                ("handover_value", Type::INT4),
-            ],
-        );
-    }
+    let decoder = state_history
+        .iter()
+        .chain([&table_state])
+        .find_map(|state| match state {
+            TableState::SyncDone { table_decoding_state: Some(decoder), .. } => Some(decoder),
+            _ => None,
+        })
+        .expect("expected a durable SyncDone decoder");
+    let stored_decoder = serde_json::to_value(decoder).unwrap();
+    let events = destination.get_events().await;
+    let relation = events.iter().find_map(|event| match event {
+        Event::Relation(relation) => Some(relation),
+        _ => None,
+    });
+
+    let schema =
+        &relation.expect("expected a table-sync relation without DML").replicated_table_schema;
+    assert_eq!(
+        stored_decoder,
+        serde_json::json!({
+            "snapshot_id": schema.inner().snapshot_id.to_string(),
+            "replication_mask": schema.replication_mask().as_slice(),
+            "identity_mask": schema.identity_mask().as_slice(),
+        }),
+    );
+    assert_replicated_schema_column_names_types(
+        schema,
+        &[
+            ("id", Type::INT8),
+            ("name", Type::TEXT),
+            ("age", Type::INT4),
+            ("handover_value", Type::INT4),
+        ],
+    );
 
     let table_schemas = store.get_latest_table_schemas().await;
     assert_table_schema_column_names_types(
@@ -1098,16 +1089,6 @@ async fn run_table_sync_ddl_without_relation(legacy: bool) {
             ("handover_value", Type::INT4),
         ],
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn table_sync_synthesizes_relation_before_persisting_sync_done() {
-    run_table_sync_ddl_without_relation(false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn table_sync_legacy_ddl_without_relation_fails_before_persisting_sync_done() {
-    run_table_sync_ddl_without_relation(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2176,7 +2157,7 @@ async fn schema_snapshots_are_pruned_after_durable_relation_batch() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn replay_skips_superseded_synthetic_relation() {
+async fn replay_resends_older_relation_events() {
     let _scenario = FailScenario::setup();
     init_test_tracing();
 
@@ -2210,6 +2191,15 @@ async fn replay_skips_superseded_synthetic_relation() {
     applied.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
+    let original_relations: Vec<_> = destination
+        .get_events()
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Relation(relation) => Some(relation.replicated_table_schema.inner().snapshot_id),
+            _ => None,
+        })
+        .collect();
     let applied_snapshot = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
     assert_ne!(applied_snapshot.snapshot_id(), SnapshotId::initial());
 
@@ -2218,8 +2208,13 @@ async fn replay_skips_superseded_synthetic_relation() {
     destination.clear_events().await;
     fail::remove(STORE_REPLICATION_CHECKPOINT_FP);
 
-    let mut pipeline =
-        create_pipeline(&database.config, pipeline_id, publication, store, destination.clone());
+    let mut pipeline = create_pipeline(
+        &database.config,
+        pipeline_id,
+        publication,
+        store.clone(),
+        destination.clone(),
+    );
     let inserted = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
@@ -2236,7 +2231,14 @@ async fn replay_skips_superseded_synthetic_relation() {
             _ => None,
         })
         .collect();
-    assert_eq!(replayed, [applied_snapshot.snapshot_id()]);
+    assert_eq!(replayed.len(), 2);
+    assert_eq!(replayed, original_relations[1..]);
+    assert!(replayed[0] < applied_snapshot.snapshot_id());
+    assert_eq!(replayed[1], applied_snapshot.snapshot_id());
+    assert_eq!(
+        store.get_destination_table_metadata(table_id).await.unwrap(),
+        Some(applied_snapshot)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

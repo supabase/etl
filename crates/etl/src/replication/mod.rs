@@ -17,7 +17,7 @@ pub(crate) use apply::{
     ApplyLoop, ApplyLoopResult, ApplyWorkerContext, DEFAULT_WAL_SENDER_TIMEOUT,
     TableSyncWorkerContext, WorkerContext,
 };
-pub(crate) use decoding_state::{PreviousRelationMasks, TableDecodingState};
+pub(crate) use decoding_state::TableDecodingState;
 pub(crate) use durability::DurabilityMonitor;
 pub(crate) use lag::{ReplicationLagMetrics, ReplicationLagMonitor};
 pub(crate) use table_sync::{TableSyncResult, start_table_sync};

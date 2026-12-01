@@ -1443,15 +1443,24 @@ async fn logical_replication_switches_publication_columns_within_an_open_transac
         .into_inner();
     let publication_name = "publication_columns_overlap_pub";
     database.create_publication(publication_name, &[table_name]).await.unwrap();
+    database
+        .run_sql(&format!(
+            "alter publication {publication_name} set table {quoted_table_name} (id, kept)"
+        ))
+        .await
+        .unwrap();
 
     let (client, stream, slot_name, start_lsn) =
         start_replayable_stream(&database, publication_name, "publication_columns_overlap").await;
-    database.run_sql(&format!("insert into {quoted_table_name} values (1, 1, 1)")).await.unwrap();
+    database
+        .run_sql(&format!("insert into {quoted_table_name} values (1, 10, 100)"))
+        .await
+        .unwrap();
 
     let (mut publication_client, _) = connect_to_pg_database(&database.config).await;
     let writer = database.begin_transaction().await;
     writer.run_sql("set transaction isolation level repeatable read").await.unwrap();
-    writer.run_sql(&format!("insert into {quoted_table_name} values (2, 2, 2)")).await.unwrap();
+    writer.run_sql(&format!("insert into {quoted_table_name} values (2, 20, 200)")).await.unwrap();
 
     // The publication lock permits this change while the writer still holds
     // its table lock. The second insert is written to WAL after that commit.
@@ -1459,34 +1468,36 @@ async fn logical_replication_switches_publication_columns_within_an_open_transac
     publication_change
         .batch_execute(&format!(
             "set local lock_timeout = '5s';
-             alter publication {publication_name} set table {quoted_table_name} (id, kept);"
+             alter publication {publication_name} set table {quoted_table_name} (id, removed);"
         ))
         .await
         .unwrap();
     publication_change.commit().await.unwrap();
 
-    writer.run_sql(&format!("insert into {quoted_table_name} values (3, 3, 3)")).await.unwrap();
+    writer.run_sql(&format!("insert into {quoted_table_name} values (3, 30, 300)")).await.unwrap();
     writer.commit_transaction().await;
 
     // The publication message comes first in commit order. The writer's first
     // row still uses the old projection, and its second uses the new one.
-    let old_columns = vec!["id".to_owned(), "kept".to_owned(), "removed".to_owned()];
+    // Both tuples have the same width and types, so only the relation
+    // messages distinguish the two layouts.
+    let old_projection = vec!["id".to_owned(), "kept".to_owned()];
     let expected = [
         ExpectedStreamMarker::Begin,
-        ExpectedStreamMarker::Relation(table_id, old_columns.clone()),
+        ExpectedStreamMarker::Relation(table_id, old_projection.clone()),
         ExpectedStreamMarker::Insert(table_id),
         ExpectedStreamMarker::Commit,
         ExpectedStreamMarker::Begin,
         ExpectedStreamMarker::DdlMessage(
             table_id,
             Some(publication_name.to_owned()),
-            old_columns.clone(),
+            vec!["id".to_owned(), "kept".to_owned(), "removed".to_owned()],
         ),
         ExpectedStreamMarker::Commit,
         ExpectedStreamMarker::Begin,
-        ExpectedStreamMarker::Relation(table_id, old_columns),
+        ExpectedStreamMarker::Relation(table_id, old_projection),
         ExpectedStreamMarker::Insert(table_id),
-        ExpectedStreamMarker::Relation(table_id, vec!["id".to_owned(), "kept".to_owned()]),
+        ExpectedStreamMarker::Relation(table_id, vec!["id".to_owned(), "removed".to_owned()]),
         ExpectedStreamMarker::Insert(table_id),
         ExpectedStreamMarker::Commit,
     ];
