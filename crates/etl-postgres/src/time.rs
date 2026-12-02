@@ -282,19 +282,34 @@ fn split_utc_offset(value: &str, minimum_sign_index: usize) -> Option<(&str, &st
     })
 }
 
+/// Parses exactly two ASCII digit bytes.
+fn parse_two_digit_bytes([tens, units]: [u8; 2]) -> Option<i32> {
+    if !tens.is_ascii_digit() || !units.is_ascii_digit() {
+        return None;
+    }
+
+    Some(i32::from(tens - b'0') * 10 + i32::from(units - b'0'))
+}
+
 /// Parses a signed UTC offset in +HH, +HHMM, +HHMMSS, +HH:MM, or +HH:MM:SS
 /// form.
 pub fn parse_postgres_utc_offset(value: &str) -> Option<FixedOffset> {
-    let (sign, value) = match value.as_bytes().first()? {
-        b'+' => (1, &value[1..]),
-        b'-' => (-1, &value[1..]),
+    let (sign, body) = match value.as_bytes() {
+        [b'+', body @ ..] => (1, body),
+        [b'-', body @ ..] => (-1, body),
         _ => return None,
     };
-    let (hours, minutes, seconds) = if value.contains(':') {
-        parse_colon_utc_offset(value)?
-    } else {
-        parse_compact_utc_offset(value)?
+    let (hours, minutes, seconds) = match *body {
+        [h1, h2] => ([h1, h2], 0, 0),
+        [h1, h2, m1, m2] | [h1, h2, b':', m1, m2] => {
+            ([h1, h2], parse_two_digit_bytes([m1, m2])?, 0)
+        }
+        [h1, h2, m1, m2, s1, s2] | [h1, h2, b':', m1, m2, b':', s1, s2] => {
+            ([h1, h2], parse_two_digit_bytes([m1, m2])?, parse_two_digit_bytes([s1, s2])?)
+        }
+        _ => return None,
     };
+    let hours = parse_two_digit_bytes(hours)?;
 
     if minutes >= 60 || seconds >= 60 {
         return None;
@@ -306,48 +321,6 @@ pub fn parse_postgres_utc_offset(value: &str) -> Option<FixedOffset> {
     }
 
     FixedOffset::east_opt(sign * total_seconds)
-}
-
-/// Parses an unsigned UTC offset in HH:MM or HH:MM:SS form.
-fn parse_colon_utc_offset(value: &str) -> Option<(i32, i32, i32)> {
-    let mut parts = value.split(':');
-    let hours = parse_two_digits(parts.next()?)?;
-    let minutes = parse_two_digits(parts.next()?)?;
-    let seconds = match parts.next() {
-        Some(seconds) => parse_two_digits(seconds)?,
-        None => 0,
-    };
-
-    parts.next().is_none().then_some((hours, minutes, seconds))
-}
-
-/// Parses an unsigned UTC offset in HH, HHMM, or HHMMSS form.
-fn parse_compact_utc_offset(value: &str) -> Option<(i32, i32, i32)> {
-    let bytes = value.as_bytes();
-    match value.len() {
-        2 => Some((parse_two_digit_bytes(bytes)?, 0, 0)),
-        4 => Some((parse_two_digit_bytes(&bytes[..2])?, parse_two_digit_bytes(&bytes[2..])?, 0)),
-        6 => Some((
-            parse_two_digit_bytes(&bytes[..2])?,
-            parse_two_digit_bytes(&bytes[2..4])?,
-            parse_two_digit_bytes(&bytes[4..])?,
-        )),
-        _ => None,
-    }
-}
-
-/// Parses exactly two ASCII digits.
-fn parse_two_digits(value: &str) -> Option<i32> {
-    parse_two_digit_bytes(value.as_bytes())
-}
-
-/// Parses exactly two ASCII digit bytes.
-fn parse_two_digit_bytes(bytes: &[u8]) -> Option<i32> {
-    if bytes.len() != 2 || !bytes.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-
-    Some((i32::from(bytes[0] - b'0') * 10) + i32::from(bytes[1] - b'0'))
 }
 
 /// Appends a fixed offset the same way Postgres ISO output does.
@@ -453,6 +426,9 @@ mod tests {
         assert!(parse_postgres_utc_offset("+15:60").is_none());
         assert!(parse_postgres_utc_offset("+15:59:60").is_none());
         assert!(parse_postgres_utc_offset("+01:02:03:04").is_none());
+        assert!(parse_postgres_utc_offset("+01:0203").is_none());
+        assert!(parse_postgres_utc_offset("+0102:03").is_none());
+        assert!(parse_postgres_utc_offset("+é").is_none());
         assert!(parse_postgres_utc_offset("+aéa").is_none());
     }
 }
