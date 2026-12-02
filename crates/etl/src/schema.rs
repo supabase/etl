@@ -420,9 +420,13 @@ pub enum ColumnNameMapping {
 }
 
 impl ColumnNameMapping {
-    /// Returns whether two names identify the same destination column.
+    /// Returns whether two names map to the same physical destination name.
     pub fn equivalent(self, left: &str, right: &str) -> bool {
-        self.map_name(left) == self.map_name(right)
+        match self {
+            Self::Identity => left == right,
+            Self::UnicodeLowercase => self.map_name(left) == self.map_name(right),
+            Self::AsciiLowercase => left.eq_ignore_ascii_case(right),
+        }
     }
 
     /// Maps an exact PostgreSQL name to its physical destination name.
@@ -2823,6 +2827,38 @@ mod tests {
                 "rename:supabase_etl_ddl_tmp_column_1_1->b",
             ]
         );
+    }
+
+    #[test]
+    fn column_name_equivalence_matches_physical_names() {
+        let pairs = [
+            ("Display_Name", "Display_Name"),
+            ("Display_Name", "display_NAME"),
+            ("display_name", "display_type"),
+            ("", ""),
+            ("", "a"),
+            ("é", "ø"),
+            ("AÉ", "aÉ"),
+            ("É", "é"),
+            ("İ", "i\u{307}"),
+            ("ΟΣ", "ος"),
+            ("ΟΣ", "οσ"),
+            ("ΟΣΑ", "οσα"),
+        ];
+
+        for mapping in [
+            ColumnNameMapping::Identity,
+            ColumnNameMapping::UnicodeLowercase,
+            ColumnNameMapping::AsciiLowercase,
+        ] {
+            for (left, right) in pairs {
+                assert_eq!(
+                    mapping.equivalent(left, right),
+                    mapping.map_name(left) == mapping.map_name(right),
+                    "{mapping:?}: {left:?} and {right:?}"
+                );
+            }
+        }
     }
 
     #[test]
