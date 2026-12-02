@@ -1,0 +1,1267 @@
+use chrono::NaiveDate;
+use duckdb::arrow::array::{Array, ListArray};
+use etl::{
+    data::{PgTime, Timestamp},
+    schema::{
+        ColumnSchema, ReplicatedTableSchema, TableId, TableName, TableSchema, Type as PgType,
+    },
+};
+
+use super::*;
+
+fn replicated_schema(columns: Vec<ColumnSchema>) -> ReplicatedTableSchema {
+    ReplicatedTableSchema::all(Arc::new(TableSchema::new(
+        TableId::new(1),
+        TableName::new("public".to_owned(), "users".to_owned()),
+        columns,
+    )))
+}
+
+fn copy_schema(columns: &[(&str, PgType, bool)]) -> ReplicatedTableSchema {
+    replicated_schema(
+        columns
+            .iter()
+            .enumerate()
+            .map(|(index, (name, typ, nullable))| {
+                let ordinal = i32::try_from(index + 1).unwrap();
+                ColumnSchema::new((*name).to_owned(), typ.clone(), -1, ordinal, *nullable)
+            })
+            .collect(),
+    )
+}
+
+fn arrow_batch(prepared: PreparedRows) -> RecordBatch {
+    let PreparedRows::ArrowRecordBatch(batch) = prepared else {
+        panic!("expected Arrow record batch");
+    };
+    batch
+}
+
+fn list_column(batch: &RecordBatch, index: usize) -> &ListArray {
+    batch.column(index).as_any().downcast_ref::<ListArray>().unwrap()
+}
+
+fn sql_literals(prepared: PreparedRows) -> Vec<String> {
+    let PreparedRows::SqlLiterals(rows) = prepared else {
+        panic!("expected SQL literal payload");
+    };
+    rows
+}
+
+#[test]
+fn cell_to_value_primitives() {
+    assert_eq!(cell_to_value(Cell::Null), Value::Null);
+    assert_eq!(cell_to_value(Cell::Bool(true)), Value::Boolean(true));
+    assert_eq!(cell_to_value(Cell::String("hello".to_owned())), Value::Text("hello".to_owned()));
+    assert_eq!(cell_to_value(Cell::I32(42)), Value::Int(42));
+    assert_eq!(cell_to_value(Cell::I64(-1)), Value::BigInt(-1));
+    assert_eq!(cell_to_value(Cell::F64(3.46)), Value::Double(3.46));
+}
+
+#[test]
+fn cell_to_value_preserves_time_microseconds_for_scalars_and_arrays() {
+    let time = NaiveTime::from_hms_micro_opt(12, 34, 56, 789_012).unwrap();
+    let micros = 45_296_789_012;
+    let value = Value::Time64(TimeUnit::Microsecond, micros);
+
+    assert_eq!(cell_to_value(Cell::Time(PgTime::Value(time))), value);
+    assert_eq!(
+        array_cell_to_value(ArrayCell::Time(vec![Some(PgTime::Value(time)), None])),
+        Value::List(vec![value, Value::Null])
+    );
+}
+
+#[test]
+fn array_cell_to_sql_literal_preserves_nulls() {
+    assert_eq!(
+        array_cell_to_sql_literal(ArrayCell::I32(vec![Some(1), None, Some(3)])),
+        "[1, NULL, 3]"
+    );
+    assert_eq!(
+        array_cell_to_sql_literal(ArrayCell::Json(vec![Some(serde_json::json!({"a": 1})), None,])),
+        "[CAST('{\"a\":1}' AS JSON), NULL]"
+    );
+}
+
+/// Preserves the exact bytea SQL text used in CDC batch fingerprints.
+#[test]
+fn bytea_literals_preserve_uppercase_hex_and_nulls() {
+    let bytes = (0..=u8::MAX).collect::<Vec<_>>();
+    let expected_hex = bytes.iter().map(|byte| format!("{byte:02X}")).collect::<String>();
+
+    assert_eq!(cell_to_sql_literal(Cell::Bytes(bytes)), format!("from_hex('{expected_hex}')"));
+    assert_eq!(
+        array_cell_to_sql_literal(ArrayCell::Bytes(vec![
+            Some(vec![0x00, 0x0a, 0xff]),
+            Some(vec![]),
+            None,
+        ])),
+        "[from_hex('000AFF'), from_hex(''), NULL]"
+    );
+}
+
+#[test]
+fn prepare_rows_uses_sql_literals_for_arrays() {
+    let prepared = prepare_rows(vec![TableRow::new(vec![
+        Cell::I32(1),
+        Cell::Array(ArrayCell::I32(vec![Some(1), None, Some(3)])),
+    ])]);
+
+    match prepared {
+        PreparedRows::SqlLiterals(rows) => {
+            assert_eq!(rows, vec!["(1, [1, NULL, 3])"]);
+        }
+        PreparedRows::Appender(_) => panic!("expected sql literal fallback"),
+        PreparedRows::ArrowRecordBatch(_) => panic!("expected sql literal fallback"),
+    }
+}
+
+#[test]
+fn prepare_copy_rows_uses_arrow_for_supported_columns() {
+    let schema = replicated_schema(vec![
+        ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false),
+        ColumnSchema::new("name".to_owned(), PgType::TEXT, -1, 2, true),
+        ColumnSchema::new("created_at".to_owned(), PgType::TIMESTAMP, -1, 3, true),
+    ]);
+    let rows = vec![
+        TableRow::new(vec![
+            Cell::I32(1),
+            Cell::String("alice".to_owned()),
+            Cell::Timestamp(Timestamp::Value(
+                chrono::NaiveDate::from_ymd_opt(2026, 1, 2).unwrap().and_hms_opt(3, 4, 5).unwrap(),
+            )),
+        ]),
+        TableRow::new(vec![Cell::I32(2), Cell::Null, Cell::Null]),
+    ];
+
+    let prepared = prepare_copy_rows(&schema, rows).unwrap();
+
+    match prepared {
+        PreparedRows::ArrowRecordBatch(record_batch) => {
+            assert_eq!(record_batch.num_rows(), 2);
+            assert_eq!(record_batch.num_columns(), 3);
+            assert_eq!(record_batch.schema().field(0).data_type(), &DataType::Int32);
+            assert_eq!(record_batch.schema().field(1).data_type(), &DataType::Utf8);
+            assert_eq!(
+                record_batch.schema().field(2).data_type(),
+                &DataType::Timestamp(ArrowTimeUnit::Microsecond, None)
+            );
+        }
+        PreparedRows::Appender(_) | PreparedRows::SqlLiterals(_) => {
+            panic!("expected Arrow record batch")
+        }
+    }
+}
+
+#[test]
+fn prepare_copy_rows_falls_back_for_unsupported_array_columns() {
+    let schema = copy_schema(&[
+        ("id", PgType::INT4, false),
+        ("items", PgType::INT4_ARRAY, true),
+        ("tags", PgType::TEXT_ARRAY, true),
+    ]);
+
+    let rows = vec![TableRow::new(vec![
+        Cell::I32(1),
+        Cell::Array(ArrayCell::I32(vec![Some(7), None])),
+        Cell::Array(ArrayCell::String(vec![Some("hello".to_owned()), None])),
+    ])];
+
+    let expected = sql_literals(prepare_rows(rows.clone()));
+    let actual = sql_literals(prepare_copy_rows(&schema, rows).unwrap());
+
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn prepare_copy_rows_uses_arrow_for_int4_arrays() {
+    let schema = copy_schema(&[("id", PgType::INT4, false), ("values", PgType::INT4_ARRAY, true)]);
+
+    let rows = vec![
+        TableRow::new(vec![
+            Cell::I32(1),
+            Cell::Array(ArrayCell::I32(vec![Some(10), Some(20), Some(30)])),
+        ]),
+        TableRow::new(vec![Cell::I32(2), Cell::Array(ArrayCell::I32(vec![Some(40), None]))]),
+        TableRow::new(vec![Cell::I32(3), Cell::Array(ArrayCell::I32(vec![]))]),
+        TableRow::new(vec![Cell::I32(4), Cell::Null]),
+        TableRow::new(vec![Cell::I32(5), Cell::Array(ArrayCell::I32(vec![None, None]))]),
+        TableRow::new(vec![
+            Cell::I32(6),
+            Cell::Array(ArrayCell::I32(vec![Some(i32::MIN), Some(i32::MAX)])),
+        ]),
+    ];
+
+    let batch = arrow_batch(prepare_copy_rows(&schema, rows).unwrap());
+
+    assert_eq!(batch.num_rows(), 6);
+    assert_eq!(batch.num_columns(), 2);
+
+    let list = list_column(&batch, 1);
+
+    assert_eq!(list.value_offsets(), &[0, 3, 5, 5, 5, 7, 9]);
+
+    assert_eq!(list.null_count(), 1);
+
+    assert_eq!((0..list.len()).find(|&index| list.is_null(index)), Some(3));
+
+    let values = list.values().as_any().downcast_ref::<Int32Array>().unwrap();
+
+    let expected = Int32Array::from(vec![
+        Some(10),
+        Some(20),
+        Some(30),
+        Some(40),
+        None,
+        None,
+        None,
+        Some(i32::MIN),
+        Some(i32::MAX),
+    ]);
+
+    assert_eq!(values, &expected);
+}
+
+#[test]
+fn primitive_array_copy_tracks_independent_offsets_and_validity() {
+    let schema = copy_schema(&[
+        ("id", PgType::INT4, false),
+        ("left", PgType::BOOL_ARRAY, true),
+        ("right", PgType::INT4_ARRAY, false),
+    ]);
+    let rows = vec![
+        TableRow::new(vec![
+            Cell::I32(1),
+            Cell::Null,
+            Cell::Array(ArrayCell::I32(vec![Some(i32::MIN), Some(i32::MAX)])),
+        ]),
+        TableRow::new(vec![
+            Cell::I32(2),
+            Cell::Array(ArrayCell::Bool(Vec::new())),
+            Cell::Array(ArrayCell::I32(Vec::new())),
+        ]),
+        TableRow::new(vec![
+            Cell::I32(3),
+            Cell::Array(ArrayCell::Bool(vec![None])),
+            Cell::Array(ArrayCell::I32(vec![Some(0)])),
+        ]),
+    ];
+
+    let kinds = arrow_column_kinds(&schema).unwrap();
+    let mut child_capacities = [0; 3];
+    assert!(copy_rows_match_arrow_kinds(&kinds, &rows, &mut child_capacities, 3));
+    assert_eq!(child_capacities, [0, 1, 3]);
+
+    // Three child values is exactly the limit for the right column. Each
+    // column has its own limit, so the combined four child values fit.
+    let batch = arrow_batch(prepare_copy_rows_with_list_limit(&schema, rows, 3).unwrap());
+    let left = list_column(&batch, 1);
+    let right = list_column(&batch, 2);
+
+    assert_eq!(left.value_offsets(), &[0, 0, 0, 1]);
+    assert!(left.is_null(0));
+    assert!(left.is_valid(1));
+    assert!(left.values().is_null(0));
+    assert_eq!(right.value_offsets(), &[0, 2, 2, 3]);
+    assert!(right.nulls().is_none());
+    assert!(right.values().nulls().is_none());
+    assert_eq!(
+        right.values().as_any().downcast_ref::<Int32Array>().unwrap().values(),
+        &[i32::MIN, i32::MAX, 0]
+    );
+}
+
+#[test]
+fn primitive_array_copy_accepts_empty_children_and_checks_column_nullability() {
+    let rows = vec![
+        TableRow::new(vec![
+            Cell::Array(ArrayCell::I32(Vec::new())),
+            Cell::Array(ArrayCell::Bool(Vec::new())),
+        ]),
+        TableRow::new(vec![Cell::Null, Cell::Null]),
+    ];
+    let schema = |nullable| {
+        copy_schema(&[("items", PgType::INT4_ARRAY, nullable), ("flags", PgType::BOOL_ARRAY, true)])
+    };
+
+    let batch = arrow_batch(prepare_copy_rows(&schema(true), rows.clone()).unwrap());
+
+    for column in batch.columns() {
+        let list = column.as_any().downcast_ref::<ListArray>().unwrap();
+        assert_eq!(list.value_offsets(), &[0, 0, 0]);
+        assert!(list.is_valid(0));
+        assert!(list.is_null(1));
+        assert!(list.values().is_empty());
+        assert!(list.values().nulls().is_none());
+    }
+    assert!(prepare_copy_rows(&schema(false), rows).is_err());
+}
+
+#[test]
+fn primitive_array_copy_falls_back_before_consuming_rows_on_offset_overflow() {
+    let schema = copy_schema(&[
+        ("id", PgType::INT4, false),
+        ("items", PgType::INT4_ARRAY, true),
+        ("oids", PgType::OID_ARRAY, true),
+    ]);
+    let rows = vec![
+        TableRow::new(vec![
+            Cell::I32(1),
+            Cell::Array(ArrayCell::I32(vec![Some(7), None])),
+            Cell::Array(ArrayCell::U32(vec![Some(0), None])),
+        ]),
+        TableRow::new(vec![
+            Cell::I32(2),
+            Cell::Null,
+            Cell::Array(ArrayCell::U32(vec![Some(u32::MAX)])),
+        ]),
+    ];
+    let expected = sql_literals(prepare_rows(rows.clone()));
+
+    let actual = sql_literals(prepare_copy_rows_with_list_limit(&schema, rows, 2).unwrap());
+
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn prepare_copy_rows_uses_arrow_for_all_primitive_array_columns() {
+    let arrays = [
+        (
+            PgType::BOOL_ARRAY,
+            DataType::Boolean,
+            ArrayCell::Bool(vec![Some(false), None, Some(true)]),
+        ),
+        (
+            PgType::INT2_ARRAY,
+            DataType::Int16,
+            ArrayCell::I16(vec![Some(i16::MIN), None, Some(i16::MAX)]),
+        ),
+        (
+            PgType::INT4_ARRAY,
+            DataType::Int32,
+            ArrayCell::I32(vec![Some(i32::MIN), None, Some(i32::MAX)]),
+        ),
+        (
+            PgType::INT8_ARRAY,
+            DataType::Int64,
+            ArrayCell::I64(vec![Some(i64::MIN), None, Some(i64::MAX)]),
+        ),
+        (PgType::OID_ARRAY, DataType::UInt64, ArrayCell::U32(vec![Some(0), None, Some(u32::MAX)])),
+        (
+            PgType::FLOAT4_ARRAY,
+            DataType::Float32,
+            ArrayCell::F32(vec![Some(1.5), None, Some(-1.5)]),
+        ),
+        (
+            PgType::FLOAT8_ARRAY,
+            DataType::Float64,
+            ArrayCell::F64(vec![Some(0.5), None, Some(-0.5)]),
+        ),
+    ];
+    let columns = std::iter::once(ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false))
+        .chain(arrays.iter().enumerate().map(|(index, (typ, _, _))| {
+            ColumnSchema::new(
+                format!("v{index}"),
+                typ.clone(),
+                -1,
+                i32::try_from(index + 2).unwrap(),
+                index % 2 == 0,
+            )
+        }))
+        .collect();
+    let row = std::iter::once(Cell::I32(1))
+        .chain(arrays.iter().map(|(_, _, array)| Cell::Array(array.clone())))
+        .collect();
+
+    let batch = arrow_batch(
+        prepare_copy_rows(&replicated_schema(columns), vec![TableRow::new(row)]).unwrap(),
+    );
+    let schema = batch.schema();
+
+    for (index, (typ, data_type, _)) in arrays.iter().enumerate() {
+        let column = schema.field(index + 1);
+        let DataType::List(child) = column.data_type() else {
+            panic!("expected list for {typ}");
+        };
+        assert_eq!(column.is_nullable(), index % 2 == 0);
+        assert_eq!(child.data_type(), data_type);
+        assert!(child.is_nullable());
+        let list = list_column(&batch, index + 1);
+        assert_eq!(list.value_offsets(), &[0, 3]);
+        assert!(list.values().is_null(1));
+    }
+    let oids = list_column(&batch, 5);
+    assert_eq!(
+        oids.values().as_any().downcast_ref::<UInt64Array>().unwrap().iter().collect::<Vec<_>>(),
+        vec![Some(0), None, Some(u64::from(u32::MAX))],
+    );
+}
+
+#[test]
+fn prepare_copy_rows_falls_back_for_cast_sensitive_columns() {
+    let schema = replicated_schema(vec![ColumnSchema::new(
+        "payload".to_owned(),
+        PgType::JSON,
+        -1,
+        1,
+        false,
+    )]);
+    let rows = vec![TableRow::new(vec![Cell::Json(serde_json::json!({"id": 1}))])];
+
+    let prepared = prepare_copy_rows(&schema, rows).unwrap();
+
+    match prepared {
+        PreparedRows::Appender(rows) => {
+            assert_eq!(rows.len(), 1);
+        }
+        PreparedRows::SqlLiterals(_) | PreparedRows::ArrowRecordBatch(_) => {
+            panic!("expected row appender fallback")
+        }
+    }
+}
+
+#[test]
+fn special_temporal_values_use_sql_literals_for_copy_and_cdc() {
+    let schema = replicated_schema(vec![
+        ColumnSchema::new("d".to_owned(), PgType::DATE, -1, 1, true),
+        ColumnSchema::new("t".to_owned(), PgType::TIME, -1, 2, true),
+        ColumnSchema::new("ts".to_owned(), PgType::TIMESTAMP, -1, 3, true),
+        ColumnSchema::new("tsz".to_owned(), PgType::TIMESTAMPTZ, -1, 4, true),
+    ]);
+    let row = TableRow::new(vec![
+        Cell::Date(Date::NegInfinity),
+        Cell::Time(PgTime::EndOfDay),
+        Cell::Timestamp(Timestamp::PosInfinity),
+        Cell::TimestampTz(Timestamp::NegInfinity),
+    ]);
+    for prepared in
+        [prepare_copy_rows(&schema, vec![row.clone()]).unwrap(), prepare_rows(vec![row])]
+    {
+        let PreparedRows::SqlLiterals(rows) = prepared else {
+            panic!("expected SQL literals for special temporal values");
+        };
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        let valid: bool = conn
+            .query_row(
+                &format!(
+                    "select d = date '-infinity' and t = time '24:00:00' and t <> time '00:00:00' \
+                     and ts = timestamp 'infinity' and tsz = timestamptz '-infinity' from (values \
+                     {}) as v(d, t, ts, tsz)",
+                    rows.join(",")
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(valid);
+    }
+}
+
+#[test]
+fn temporal_sql_literals_preserve_calendar_years() {
+    let conn = duckdb::Connection::open_in_memory().unwrap();
+    for year in [-43, 0, 12023] {
+        let date = NaiveDate::from_ymd_opt(year, 2, 1).unwrap();
+        let timestamp = date.and_hms_opt(11, 12, 13).unwrap();
+        let row = TableRow::new(vec![
+            Cell::Date(Date::Value(date)),
+            Cell::Timestamp(Timestamp::Value(timestamp)),
+        ]);
+        let literal = table_row_to_sql_literal(row);
+        let valid: bool = conn
+            .query_row(
+                &format!(
+                    "select extract(year from d) = {year} and extract(year from ts) = {year} and \
+                     ts::time = time '11:12:13' from (values {literal}) as v(d, ts)"
+                ),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(valid);
+    }
+}
+
+/// Bit-exact float literal and three-encoder agreement properties.
+///
+/// DuckLake writes the same Postgres value through three encoders: SQL
+/// literals (partial-update `SET`s, array and special-temporal insert
+/// groups), the row appender (plain CDC insert groups), and Arrow (initial
+/// copy). A value that one encoder changes silently diverges between rows
+/// written by COPY and by CDC, so each path must store the original value.
+pub(in crate::ducklake) mod encoder_properties {
+    use std::str::FromStr;
+
+    use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
+    use etl::{
+        data::{PgNumeric, PgTimeTz},
+        test_utils::property::{
+            any_f32, any_f64, f32_matches, f64_matches, pg_text, pg_time, run_property,
+        },
+    };
+    use proptest::{
+        collection::{btree_map, vec},
+        option,
+        prelude::*,
+        strategy::Union,
+    };
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::ducklake::{DuckLakeTableName, schema::build_create_table_sql_ducklake};
+
+    /// Microseconds per day, used to express `24:00:00` as DuckDB stores
+    /// it.
+    const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+    /// Returns the Postgres `numeric(p, s)` type modifier.
+    fn numeric_typmod(precision: i32, scale: i32) -> i32 {
+        ((precision << 16) | (scale & 0x7ff)) + 4
+    }
+
+    /// Parses one SQL float literal back through DuckDB as the target
+    /// type.
+    fn parse_float_literal(conn: &duckdb::Connection, literal: &str, sql_type: &str) -> Value {
+        conn.query_row(&format!("select cast({literal} as {sql_type})"), [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// Checks that DuckDB parses `float_literal(value, true)` back to the
+    /// same `double` bit pattern.
+    fn check_f64_literal(conn: &duckdb::Connection, value: f64) -> Result<(), TestCaseError> {
+        let literal = float_literal(value, true);
+        let Value::Double(parsed) = parse_float_literal(conn, &literal, "double") else {
+            return Err(TestCaseError::fail("expected a double"));
+        };
+        prop_assert!(
+            f64_matches(value, parsed),
+            "literal {literal} for {value:e} ({:#018x}) parsed as {parsed:e} ({:#018x})",
+            value.to_bits(),
+            parsed.to_bits()
+        );
+        Ok(())
+    }
+
+    /// Checks that DuckDB parses `float_literal(value, false)` back to the
+    /// same `float` bit pattern.
+    fn check_f32_literal(conn: &duckdb::Connection, value: f32) -> Result<(), TestCaseError> {
+        let literal = float_literal(f64::from(value), false);
+        let Value::Float(parsed) = parse_float_literal(conn, &literal, "float") else {
+            return Err(TestCaseError::fail("expected a float"));
+        };
+        prop_assert!(
+            f32_matches(value, parsed),
+            "literal {literal} for {value:e} ({:#010x}) parsed as {parsed:e} ({:#010x})",
+            value.to_bits(),
+            parsed.to_bits()
+        );
+        Ok(())
+    }
+
+    /// Checks one double literal on a fresh connection.
+    fn assert_f64_literal_bit_exact(value: f64) {
+        check_f64_literal(&duckdb::Connection::open_in_memory().unwrap(), value).unwrap();
+    }
+
+    /// Checks one float literal on a fresh connection.
+    fn assert_f32_literal_bit_exact(value: f32) {
+        check_f32_literal(&duckdb::Connection::open_in_memory().unwrap(), value).unwrap();
+    }
+
+    #[test]
+    fn float8_sql_literals_parse_bit_exact() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        run_property("ducklake_float8_sql_literal_bit_exact", &any_f64(), |&value| {
+            check_f64_literal(&conn, value)
+        });
+    }
+
+    #[test]
+    fn float4_sql_literals_parse_bit_exact() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        run_property("ducklake_float4_sql_literal_bit_exact", &any_f32(), |&value| {
+            check_f32_literal(&conn, value)
+        });
+    }
+
+    #[test]
+    fn float8_sql_literal_keeps_decimal_fraction_exact() {
+        // As a plain decimal, DuckDB reads 1e-30 as DECIMAL and rounds
+        // again when casting to DOUBLE, landing on 9.999999999999999e-31.
+        assert_f64_literal_bit_exact(1e-30);
+    }
+
+    #[test]
+    fn float4_sql_literal_keeps_decimal_fraction_exact() {
+        // As a plain decimal, the widened f64 text rounds through DECIMAL
+        // to 0x21915b53.
+        assert_f32_literal_bit_exact(f32::from_bits(0x2191_5b52));
+    }
+
+    #[test]
+    fn float8_sql_literal_keeps_magnitude_of_huge_values() {
+        // Plain notation spells 9.223372036854776e273 with 274 integer
+        // digits, wider than any DuckDB integer or DECIMAL type.
+        assert_f64_literal_bit_exact(f64::from_bits(0x78d1_0cb1_32c2_ff63));
+    }
+
+    #[test]
+    fn float8_sql_literal_keeps_negative_zero() {
+        assert_f64_literal_bit_exact(-0.0);
+    }
+
+    #[test]
+    fn float4_sql_literal_keeps_negative_zero() {
+        assert_f32_literal_bit_exact(-0.0);
+    }
+
+    /// One generated destination column with the cells written to it.
+    #[derive(Clone, Debug)]
+    struct EncoderCase {
+        typ: PgType,
+        modifier: i32,
+        cells: Vec<Cell>,
+    }
+
+    /// Encoder path that writes rows into the destination table.
+    #[derive(Clone, Copy, Debug)]
+    enum EncoderPath {
+        SqlLiteral,
+        Appender,
+        Copy,
+    }
+
+    impl EncoderPath {
+        /// Returns the destination table name used for this path.
+        fn table_name(self) -> DuckLakeTableName {
+            let table = match self {
+                Self::SqlLiteral => "sql_literal",
+                Self::Appender => "appender",
+                Self::Copy => "copy",
+            };
+            DuckLakeTableName::new("public", table)
+        }
+    }
+
+    /// Builds cases for one column type from a non-null cell strategy,
+    /// mixing in NULLs.
+    fn case_for(
+        typ: PgType,
+        modifier: i32,
+        cell: impl Strategy<Value = Cell> + 'static,
+    ) -> BoxedStrategy<EncoderCase> {
+        vec(prop_oneof![1 => Just(Cell::Null), 6 => cell], 1..6)
+            .prop_map(move |cells| EncoderCase { typ: typ.clone(), modifier, cells })
+            .boxed()
+    }
+
+    /// Builds cases for one array column type with NULL elements.
+    fn array_case<T: std::fmt::Debug + Clone + 'static>(
+        typ: PgType,
+        element: impl Strategy<Value = T> + 'static,
+        wrap: fn(Vec<Option<T>>) -> ArrayCell,
+    ) -> BoxedStrategy<EncoderCase> {
+        case_for(
+            typ,
+            -1,
+            vec(option::weighted(0.8, element), 0..5).prop_map(move |v| Cell::Array(wrap(v))),
+        )
+    }
+
+    /// Text with SQL-significant characters, so E-string escaping is
+    /// exercised often instead of only by chance.
+    pub(in crate::ducklake) fn sql_text() -> impl Strategy<Value = String> {
+        prop_oneof![pg_text(), "[a\\\\'\"\n ]{0,8}"]
+    }
+
+    /// Calendar dates inside the Postgres and chrono ranges, biased toward
+    /// BC years, year zero, and years past 9999.
+    fn date_value() -> impl Strategy<Value = NaiveDate> {
+        use chrono::Datelike;
+
+        let days = |year: i32| NaiveDate::from_ymd_opt(year, 1, 1).unwrap().num_days_from_ce();
+        // Postgres dates start at 4713-11-24 BC; chrono stops at year
+        // 262142.
+        let min = NaiveDate::from_ymd_opt(-4712, 11, 24).unwrap().num_days_from_ce();
+        let max = NaiveDate::MAX.num_days_from_ce();
+        prop_oneof![
+            min..=max,
+            (days(0) - 800)..(days(0) + 800),
+            (days(10_000) - 800)..(days(10_000) + 800),
+            (days(1970) - 800)..(days(1970) + 800),
+        ]
+        .prop_map(|days| NaiveDate::from_num_days_from_ce_opt(days).unwrap())
+    }
+
+    /// Dates including both infinities.
+    fn pg_date() -> impl Strategy<Value = Date<NaiveDate>> {
+        prop_oneof![
+            8 => date_value().prop_map(Date::Value),
+            1 => Just(Date::PosInfinity),
+            1 => Just(Date::NegInfinity),
+        ]
+    }
+
+    /// Times of day including Postgres `24:00:00`.
+    fn pg_time_or_end_of_day() -> impl Strategy<Value = PgTime> {
+        prop_oneof![9 => pg_time().prop_map(PgTime::Value), 1 => Just(PgTime::EndOfDay)]
+    }
+
+    /// Timestamps including both infinities.
+    fn pg_timestamp() -> impl Strategy<Value = Timestamp<NaiveDateTime>> {
+        prop_oneof![
+            8 => (date_value(), pg_time())
+                .prop_map(|(date, time)| Timestamp::Value(date.and_time(time))),
+            1 => Just(Timestamp::PosInfinity),
+            1 => Just(Timestamp::NegInfinity),
+        ]
+    }
+
+    /// UTC timestamps including both infinities.
+    fn pg_timestamptz() -> impl Strategy<Value = Timestamp<DateTime<Utc>>> {
+        pg_timestamp().prop_map(|timestamp| match timestamp {
+            Timestamp::Value(value) => Timestamp::Value(value.and_utc()),
+            Timestamp::PosInfinity => Timestamp::PosInfinity,
+            Timestamp::NegInfinity => Timestamp::NegInfinity,
+        })
+    }
+
+    /// `timetz` values with any offset Postgres accepts.
+    fn pg_timetz() -> impl Strategy<Value = PgTimeTz> {
+        (pg_time_or_end_of_day(), -57_599i32..=57_599)
+            .prop_map(|(time, offset)| PgTimeTz::new(time, FixedOffset::east_opt(offset).unwrap()))
+    }
+
+    /// JSON numbers: integers, finite doubles, and digits beyond 64 bits.
+    fn json_number() -> impl Strategy<Value = serde_json::Number> {
+        prop_oneof![
+            any::<i64>().prop_map(serde_json::Number::from),
+            any_f64().prop_filter_map("json numbers are finite", serde_json::Number::from_f64),
+            "-?[1-9][0-9]{18,40}(\\.[0-9]{1,20})?"
+                .prop_map(|text| serde_json::Number::from_str(&text).unwrap()),
+        ]
+    }
+
+    /// Nested JSON documents with escaped strings and wide numbers.
+    pub(in crate::ducklake) fn json_value() -> impl Strategy<Value = serde_json::Value> {
+        let leaf = prop_oneof![
+            Just(serde_json::Value::Null),
+            any::<bool>().prop_map(serde_json::Value::Bool),
+            json_number().prop_map(serde_json::Value::Number),
+            sql_text().prop_map(serde_json::Value::String),
+        ];
+        leaf.prop_recursive(3, 16, 4, |inner| {
+            prop_oneof![
+                vec(inner.clone(), 0..4).prop_map(serde_json::Value::Array),
+                btree_map(sql_text(), inner, 0..4)
+                    .prop_map(|map| serde_json::Value::Object(map.into_iter().collect())),
+            ]
+        })
+    }
+
+    /// Renders `digits` as a decimal integer without leading zeros.
+    fn digits_to_integer_text(digits: &[u8]) -> String {
+        let text: String = digits
+            .iter()
+            .skip_while(|digit| **digit == 0)
+            .map(|digit| char::from(b'0' + digit))
+            .collect();
+        if text.is_empty() { "0".to_owned() } else { text }
+    }
+
+    /// `numeric(p, s)` columns that map to DuckDB `decimal(p, s)`, with
+    /// values rendered at the column scale as Postgres sends them.
+    fn decimal_case() -> BoxedStrategy<EncoderCase> {
+        (1i32..=38)
+            .prop_flat_map(|precision| (Just(precision), 0..=precision))
+            .prop_flat_map(|(precision, scale)| {
+                let integer_digits = (precision - scale) as usize;
+                let value = (
+                    any::<bool>(),
+                    (0..=integer_digits).prop_flat_map(|len| vec(0u8..10, len)),
+                    vec(0u8..10, scale as usize),
+                )
+                    .prop_map(|(negative, integer, fraction)| {
+                        let integer = digits_to_integer_text(&integer);
+                        let fraction: String =
+                            fraction.iter().map(|digit| char::from(b'0' + digit)).collect();
+                        let is_zero = integer == "0" && fraction.bytes().all(|b| b == b'0');
+                        let sign = if negative && !is_zero { "-" } else { "" };
+                        let text = if fraction.is_empty() {
+                            format!("{sign}{integer}")
+                        } else {
+                            format!("{sign}{integer}.{fraction}")
+                        };
+                        Cell::Numeric(PgNumeric::from_str(&text).unwrap())
+                    });
+                case_for(PgType::NUMERIC, numeric_typmod(precision, scale), value)
+            })
+            .boxed()
+    }
+
+    /// Numeric values for columns that DuckLake stores as `varchar`.
+    fn varchar_numeric() -> impl Strategy<Value = PgNumeric> {
+        prop_oneof![
+            Just("NaN".to_owned()),
+            Just("Infinity".to_owned()),
+            Just("-Infinity".to_owned()),
+            "-?[0-9]{1,40}(\\.[0-9]{1,40})?",
+        ]
+        .prop_map(|text| PgNumeric::from_str(&text).unwrap())
+    }
+
+    /// Every Postgres type in the DuckLake type map with codec-shaped
+    /// cells.
+    fn encoder_case() -> impl Strategy<Value = EncoderCase> {
+        let uuid = || any::<u128>().prop_map(Uuid::from_u128);
+        let bytes = || vec(any::<u8>(), 0..12);
+        Union::new(vec![
+            case_for(PgType::BOOL, -1, any::<bool>().prop_map(Cell::Bool)),
+            case_for(PgType::INT2, -1, any::<i16>().prop_map(Cell::I16)),
+            case_for(PgType::INT4, -1, any::<i32>().prop_map(Cell::I32)),
+            case_for(PgType::INT8, -1, any::<i64>().prop_map(Cell::I64)),
+            case_for(PgType::OID, -1, any::<u32>().prop_map(Cell::U32)),
+            case_for(PgType::FLOAT4, -1, any_f32().prop_map(Cell::F32)),
+            case_for(PgType::FLOAT8, -1, any_f64().prop_map(Cell::F64)),
+            decimal_case(),
+            prop_oneof![Just(-1), Just(numeric_typmod(50, 10)), Just(numeric_typmod(10, -2))]
+                .prop_flat_map(|modifier| {
+                    case_for(PgType::NUMERIC, modifier, varchar_numeric().prop_map(Cell::Numeric))
+                })
+                .boxed(),
+            case_for(PgType::TEXT, -1, sql_text().prop_map(Cell::String)),
+            case_for(PgType::DATE, -1, pg_date().prop_map(Cell::Date)),
+            case_for(PgType::TIME, -1, pg_time_or_end_of_day().prop_map(Cell::Time)),
+            case_for(PgType::TIMETZ, -1, pg_timetz().prop_map(Cell::TimeTz)),
+            case_for(PgType::TIMESTAMP, -1, pg_timestamp().prop_map(Cell::Timestamp)),
+            case_for(PgType::TIMESTAMPTZ, -1, pg_timestamptz().prop_map(Cell::TimestampTz)),
+            case_for(PgType::UUID, -1, uuid().prop_map(Cell::Uuid)),
+            case_for(PgType::JSON, -1, json_value().prop_map(Cell::Json)),
+            case_for(PgType::JSONB, -1, json_value().prop_map(Cell::Json)),
+            case_for(PgType::BYTEA, -1, bytes().prop_map(Cell::Bytes)),
+            array_case(PgType::BOOL_ARRAY, any::<bool>(), ArrayCell::Bool),
+            array_case(PgType::INT2_ARRAY, any::<i16>(), ArrayCell::I16),
+            array_case(PgType::INT4_ARRAY, any::<i32>(), ArrayCell::I32),
+            array_case(PgType::INT8_ARRAY, any::<i64>(), ArrayCell::I64),
+            array_case(PgType::OID_ARRAY, any::<u32>(), ArrayCell::U32),
+            array_case(PgType::FLOAT4_ARRAY, any_f32(), ArrayCell::F32),
+            array_case(PgType::FLOAT8_ARRAY, any_f64(), ArrayCell::F64),
+            array_case(PgType::NUMERIC_ARRAY, varchar_numeric(), ArrayCell::Numeric),
+            array_case(PgType::TEXT_ARRAY, sql_text(), ArrayCell::String),
+            array_case(PgType::DATE_ARRAY, pg_date(), ArrayCell::Date),
+            array_case(PgType::TIME_ARRAY, pg_time_or_end_of_day(), ArrayCell::Time),
+            array_case(PgType::TIMETZ_ARRAY, pg_timetz(), ArrayCell::TimeTz),
+            array_case(PgType::TIMESTAMP_ARRAY, pg_timestamp(), ArrayCell::Timestamp),
+            array_case(PgType::TIMESTAMPTZ_ARRAY, pg_timestamptz(), ArrayCell::TimestampTz),
+            array_case(PgType::UUID_ARRAY, uuid(), ArrayCell::Uuid),
+            array_case(PgType::JSON_ARRAY, json_value(), ArrayCell::Json),
+            array_case(PgType::JSONB_ARRAY, json_value(), ArrayCell::Json),
+            array_case(PgType::BYTEA_ARRAY, bytes(), ArrayCell::Bytes),
+        ])
+    }
+
+    /// Returns the readback expression that yields a comparable value for
+    /// `column`.
+    ///
+    /// UUID and JSON columns are read as text because the Rust client has
+    /// no native value for them; decimals are read as text so precisions
+    /// above the client's 28-digit decimal type stay exact. DuckDB renders
+    /// `decimal(p, p)` values without the leading zero (`.50`), so that
+    /// zero is restored to match Postgres text; codec numeric text always
+    /// has it, so `varchar` numerics are unaffected.
+    pub(in crate::ducklake) fn readback_expression(typ: &PgType, column: &str) -> String {
+        let column = crate::ducklake::sql::quote_identifier(column);
+        match *typ {
+            PgType::NUMERIC => {
+                format!("regexp_replace(cast({column} as varchar), '^(-?)\\.', '\\10.')")
+            }
+            PgType::UUID | PgType::JSON | PgType::JSONB => {
+                format!("cast({column} as varchar)")
+            }
+            PgType::UUID_ARRAY | PgType::JSON_ARRAY | PgType::JSONB_ARRAY => {
+                format!("cast({column} as varchar[])")
+            }
+            _ => column,
+        }
+    }
+
+    /// Returns DuckDB's day number for a date, using its infinity
+    /// sentinels.
+    fn expected_date_days(date: &Date<NaiveDate>) -> i32 {
+        match date {
+            Date::Value(date) => date
+                .signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
+                .num_days() as i32,
+            Date::PosInfinity => i32::MAX,
+            Date::NegInfinity => -i32::MAX,
+        }
+    }
+
+    /// Returns DuckDB's microsecond value for a timestamp, using its
+    /// infinity sentinels.
+    fn expected_timestamp_micros(micros: Timestamp<i64>) -> i64 {
+        match micros {
+            Timestamp::Value(micros) => micros,
+            Timestamp::PosInfinity => i64::MAX,
+            Timestamp::NegInfinity => -i64::MAX,
+        }
+    }
+
+    /// Returns the value DuckDB must hand back for a source cell, derived
+    /// from the cell's Postgres meaning rather than from any encoder.
+    pub(in crate::ducklake) fn expected_value(cell: &Cell) -> Value {
+        let micros = |unit_micros: i64| Value::Timestamp(TimeUnit::Microsecond, unit_micros);
+        match cell {
+            Cell::Null => Value::Null,
+            Cell::Bool(value) => Value::Boolean(*value),
+            Cell::String(value) => Value::Text(value.clone()),
+            Cell::I16(value) => Value::SmallInt(*value),
+            Cell::I32(value) => Value::Int(*value),
+            Cell::U32(value) => Value::UBigInt(u64::from(*value)),
+            Cell::I64(value) => Value::BigInt(*value),
+            Cell::F32(value) => Value::Float(*value),
+            Cell::F64(value) => Value::Double(*value),
+            Cell::Numeric(value) => Value::Text(value.to_string()),
+            Cell::Date(value) => Value::Date32(expected_date_days(value)),
+            Cell::Time(PgTime::Value(value)) => Value::Time64(
+                TimeUnit::Microsecond,
+                (*value - NaiveTime::MIN).num_microseconds().unwrap(),
+            ),
+            Cell::Time(PgTime::EndOfDay) => Value::Time64(TimeUnit::Microsecond, MICROS_PER_DAY),
+            Cell::TimeTz(value) => Value::Text(value.to_string()),
+            Cell::Timestamp(value) => micros(expected_timestamp_micros(match value {
+                Timestamp::Value(value) => Timestamp::Value(value.and_utc().timestamp_micros()),
+                Timestamp::PosInfinity => Timestamp::PosInfinity,
+                Timestamp::NegInfinity => Timestamp::NegInfinity,
+            })),
+            Cell::TimestampTz(value) => micros(expected_timestamp_micros(match value {
+                Timestamp::Value(value) => Timestamp::Value(value.timestamp_micros()),
+                Timestamp::PosInfinity => Timestamp::PosInfinity,
+                Timestamp::NegInfinity => Timestamp::NegInfinity,
+            })),
+            Cell::Uuid(value) => Value::Text(value.to_string()),
+            Cell::Json(value) => Value::Text(value.to_string()),
+            Cell::Bytes(value) => Value::Blob(value.clone()),
+            Cell::Array(array) => {
+                Value::List(array_elements(array).iter().map(expected_value).collect::<Vec<_>>())
+            }
+        }
+    }
+
+    /// Splits an array cell into one scalar cell per element.
+    fn array_elements(array: &ArrayCell) -> Vec<Cell> {
+        /// Maps optional elements to cells, turning `None` into NULL.
+        fn cells<T: Clone>(values: &[Option<T>], wrap: fn(T) -> Cell) -> Vec<Cell> {
+            values.iter().map(|value| value.clone().map_or(Cell::Null, wrap)).collect()
+        }
+
+        match array {
+            ArrayCell::Bool(values) => cells(values, Cell::Bool),
+            ArrayCell::String(values) => cells(values, Cell::String),
+            ArrayCell::I16(values) => cells(values, Cell::I16),
+            ArrayCell::I32(values) => cells(values, Cell::I32),
+            ArrayCell::U32(values) => cells(values, Cell::U32),
+            ArrayCell::I64(values) => cells(values, Cell::I64),
+            ArrayCell::F32(values) => cells(values, Cell::F32),
+            ArrayCell::F64(values) => cells(values, Cell::F64),
+            ArrayCell::Numeric(values) => cells(values, Cell::Numeric),
+            ArrayCell::Date(values) => cells(values, Cell::Date),
+            ArrayCell::Time(values) => cells(values, Cell::Time),
+            ArrayCell::TimeTz(values) => cells(values, Cell::TimeTz),
+            ArrayCell::Timestamp(values) => cells(values, Cell::Timestamp),
+            ArrayCell::TimestampTz(values) => cells(values, Cell::TimestampTz),
+            ArrayCell::Uuid(values) => cells(values, Cell::Uuid),
+            ArrayCell::Json(values) => cells(values, Cell::Json),
+            ArrayCell::Bytes(values) => cells(values, Cell::Bytes),
+        }
+    }
+
+    /// Compares a read-back value with the expected one: floats bit for
+    /// bit, JSON as parsed documents, and lists element by element.
+    pub(in crate::ducklake) fn values_match(
+        expected: &Value,
+        actual: &Value,
+        is_json: bool,
+    ) -> bool {
+        match (expected, actual) {
+            (Value::Float(expected), Value::Float(actual)) => f32_matches(*expected, *actual),
+            (Value::Double(expected), Value::Double(actual)) => f64_matches(*expected, *actual),
+            (Value::List(expected), Value::List(actual)) => {
+                expected.len() == actual.len()
+                    && expected
+                        .iter()
+                        .zip(actual)
+                        .all(|(expected, actual)| values_match(expected, actual, is_json))
+            }
+            (Value::Text(expected), Value::Text(actual)) if is_json => {
+                serde_json::from_str::<serde_json::Value>(expected).unwrap()
+                    == serde_json::from_str::<serde_json::Value>(actual).unwrap()
+            }
+            _ => expected == actual,
+        }
+    }
+
+    /// Returns the replicated schema for an `id` key plus the case column.
+    fn case_schema(case: &EncoderCase) -> ReplicatedTableSchema {
+        replicated_schema(vec![
+            ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("v".to_owned(), case.typ.clone(), case.modifier, 2, true),
+        ])
+    }
+
+    /// Loads prepared rows through a temp staging table and inserts them
+    /// into the destination, mirroring the production staging path.
+    fn load_prepared_rows(
+        conn: &duckdb::Connection,
+        table_name: &DuckLakeTableName,
+        prepared_rows: &PreparedRows,
+    ) -> Result<(), duckdb::Error> {
+        let target = crate::ducklake::sql::qualified_lake_table_name(table_name);
+        conn.execute_batch(&format!(
+            "create or replace temp table stage as select id, v from {target} limit 0;"
+        ))?;
+        match prepared_rows {
+            PreparedRows::Appender(rows) => {
+                let mut appender = conn.appender("stage")?;
+                for values in rows {
+                    appender.append_row(duckdb::appender_params_from_iter(values))?;
+                }
+                appender.flush()?;
+            }
+            PreparedRows::ArrowRecordBatch(record_batch) => {
+                let mut appender = conn.appender("stage")?;
+                appender.append_record_batch(record_batch.clone())?;
+                appender.flush()?;
+            }
+            PreparedRows::SqlLiterals(rows) if rows.is_empty() => {}
+            PreparedRows::SqlLiterals(rows) => {
+                conn.execute_batch(&format!("insert into stage values {};", rows.join(", ")))?;
+            }
+        }
+        conn.execute_batch(&format!(
+            "insert into {target} select id, v from stage; drop table stage;"
+        ))
+    }
+
+    /// Writes `rows` through one encoder path and returns the read-back
+    /// `(id, value)` pairs ordered by id.
+    fn write_and_read(
+        conn: &duckdb::Connection,
+        case: &EncoderCase,
+        schema: &ReplicatedTableSchema,
+        path: EncoderPath,
+        rows: Vec<TableRow>,
+    ) -> Result<Vec<(i32, Value)>, TestCaseError> {
+        let table_name = path.table_name();
+        let column_schemas = schema.column_schemas().cloned().collect::<Vec<_>>();
+        conn.execute_batch(&build_create_table_sql_ducklake(&table_name, &column_schemas)).unwrap();
+        let prepared_rows = match path {
+            EncoderPath::SqlLiteral => {
+                PreparedRows::SqlLiterals(rows.into_iter().map(table_row_to_sql_literal).collect())
+            }
+            EncoderPath::Appender => PreparedRows::Appender(
+                rows.into_iter()
+                    .map(|row| row.into_values().into_iter().map(cell_to_value).collect())
+                    .collect(),
+            ),
+            EncoderPath::Copy => prepare_copy_rows(schema, rows).unwrap(),
+        };
+        if matches!(path, EncoderPath::Copy) && is_array_type(&case.typ) {
+            let expected_arrow = matches!(
+                case.typ,
+                PgType::BOOL_ARRAY
+                    | PgType::INT2_ARRAY
+                    | PgType::INT4_ARRAY
+                    | PgType::INT8_ARRAY
+                    | PgType::OID_ARRAY
+                    | PgType::FLOAT4_ARRAY
+                    | PgType::FLOAT8_ARRAY
+            );
+            prop_assert_eq!(
+                matches!(prepared_rows, PreparedRows::ArrowRecordBatch(_)),
+                expected_arrow,
+                "unexpected COPY payload for {:?}",
+                case.typ
+            );
+        }
+        load_prepared_rows(conn, &table_name, &prepared_rows).map_err(|error| {
+            TestCaseError::fail(format!("{path:?} write of {:?} failed: {error}", case.typ))
+        })?;
+        let mut statement = conn
+            .prepare(&format!(
+                "select id, {} from {} order by id",
+                readback_expression(&case.typ, "v"),
+                crate::ducklake::sql::qualified_lake_table_name(&table_name)
+            ))
+            .unwrap();
+        Ok(statement
+            .query_map([], |row| Ok((row.get::<_, i32>(0)?, row.get::<_, Value>(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap())
+    }
+
+    /// Checks that every encoder path stores each cell unchanged.
+    fn check_encoders_agree(case: &EncoderCase) -> Result<(), TestCaseError> {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch("attach ':memory:' as lake;").unwrap();
+        let schema = case_schema(case);
+        let is_json = matches!(
+            case.typ,
+            PgType::JSON | PgType::JSONB | PgType::JSON_ARRAY | PgType::JSONB_ARRAY
+        );
+        let rows =
+            case.cells.iter().enumerate().map(|(id, cell)| (id as i32, cell)).collect::<Vec<_>>();
+
+        for path in [EncoderPath::SqlLiteral, EncoderPath::Appender, EncoderPath::Copy] {
+            // Production never appends cells that need SQL literals, so the
+            // appender path only sees cells `prepare_rows` would append.
+            let path_rows = rows
+                .iter()
+                .filter(|(_, cell)| {
+                    !matches!(path, EncoderPath::Appender) || !cell_requires_sql_literals(cell)
+                })
+                .collect::<Vec<_>>();
+            let table_rows = path_rows
+                .iter()
+                .map(|(id, cell)| TableRow::new(vec![Cell::I32(*id), (*cell).clone()]))
+                .collect();
+            let stored = write_and_read(&conn, case, &schema, path, table_rows)?;
+
+            prop_assert_eq!(
+                stored.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                path_rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+                "{:?} stored a different row set",
+                path
+            );
+            for ((id, actual), (_, cell)) in stored.iter().zip(&path_rows) {
+                let expected = expected_value(cell);
+                prop_assert!(
+                    values_match(&expected, actual, is_json),
+                    "{path:?} row {id} of {:?}: wrote {cell:?}, expected {expected:?}, read \
+                     {actual:?}",
+                    case.typ
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sql_literal_appender_and_copy_encoders_store_the_same_value() {
+        run_property("ducklake_encoders_agree", &encoder_case(), check_encoders_agree);
+    }
+
+    #[test]
+    fn sql_literal_encoder_stores_floats_bit_exact() {
+        let float_case = Union::new(vec![
+            case_for(PgType::FLOAT4, -1, any_f32().prop_map(Cell::F32)),
+            case_for(PgType::FLOAT8, -1, any_f64().prop_map(Cell::F64)),
+            array_case(PgType::FLOAT4_ARRAY, any_f32(), ArrayCell::F32),
+            array_case(PgType::FLOAT8_ARRAY, any_f64(), ArrayCell::F64),
+        ]);
+        run_property("ducklake_float_sql_literal_encoder", &float_case, check_encoders_agree);
+    }
+
+    #[test]
+    fn float4_array_sql_literal_accepts_tiny_and_large_elements() {
+        // As plain decimals, the tiny element types the list as a DECIMAL
+        // with too few integer digits for 100000, so the insert fails.
+        let case = EncoderCase {
+            typ: PgType::FLOAT4_ARRAY,
+            modifier: -1,
+            cells: vec![Cell::Array(ArrayCell::F32(vec![Some(1.234_567_8e-20), Some(100_000.0)]))],
+        };
+        check_encoders_agree(&case).unwrap();
+    }
+
+    fn assert_array_encoders_agree(typ: PgType, cells: Vec<Cell>) {
+        check_encoders_agree(&EncoderCase { typ, modifier: -1, cells }).unwrap();
+    }
+
+    #[test]
+    fn floating_point_array_copy_preserves_bits() {
+        let cases = [
+            (
+                PgType::FLOAT4_ARRAY,
+                ArrayCell::F32(vec![
+                    Some(0.0),
+                    Some(-0.0),
+                    Some(f32::INFINITY),
+                    Some(f32::NEG_INFINITY),
+                    Some(f32::from_bits(0x7fc0_0001)),
+                    Some(f32::from_bits(1)),
+                    Some(-f32::from_bits(1)),
+                    Some(f32::MIN_POSITIVE),
+                    Some(f32::MAX),
+                    None,
+                    Some(f32::MIN),
+                    Some(0.1),
+                ]),
+            ),
+            (
+                PgType::FLOAT8_ARRAY,
+                ArrayCell::F64(vec![
+                    Some(0.0),
+                    Some(-0.0),
+                    Some(f64::INFINITY),
+                    Some(f64::NEG_INFINITY),
+                    Some(f64::from_bits(0x7ff8_0000_0000_0001)),
+                    Some(f64::from_bits(1)),
+                    Some(-f64::from_bits(1)),
+                    Some(f64::MIN_POSITIVE),
+                    Some(f64::MAX),
+                    None,
+                    Some(f64::MIN),
+                    Some(0.1 + 0.2),
+                ]),
+            ),
+        ];
+
+        for (typ, values) in cases {
+            assert_array_encoders_agree(typ, vec![Cell::Array(values), Cell::Null]);
+        }
+    }
+
+    #[test]
+    fn bool_array_copy_preserves_values_and_validity_across_bitmap_bytes() {
+        assert_array_encoders_agree(
+            PgType::BOOL_ARRAY,
+            vec![
+                Cell::Array(ArrayCell::Bool(vec![Some(true), None, Some(false)])),
+                Cell::Null,
+                Cell::Array(ArrayCell::Bool(vec![])),
+                Cell::Array(ArrayCell::Bool(vec![
+                    None,
+                    Some(false),
+                    Some(true),
+                    Some(true),
+                    None,
+                    Some(true),
+                    Some(false),
+                    None,
+                    Some(true),
+                    None,
+                    Some(false),
+                    Some(true),
+                ])),
+                Cell::Array(ArrayCell::Bool(vec![None, None])),
+            ],
+        );
+    }
+
+    #[test]
+    fn int4_array_copy_preserves_values() {
+        assert_array_encoders_agree(
+            PgType::INT4_ARRAY,
+            vec![
+                Cell::Array(ArrayCell::I32(vec![Some(1), Some(2), Some(3)])),
+                Cell::Array(ArrayCell::I32(vec![])),
+                Cell::Null,
+                Cell::Array(ArrayCell::I32(vec![Some(1), None, Some(3)])),
+                Cell::Array(ArrayCell::I32(vec![None, None])),
+                Cell::Array(ArrayCell::I32(vec![Some(i32::MIN), Some(i32::MAX)])),
+            ],
+        );
+    }
+}
