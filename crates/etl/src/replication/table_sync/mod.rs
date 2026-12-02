@@ -158,57 +158,7 @@ where
 {
     info!(table_id = table_id.0, "starting initial table sync");
 
-    // We are safe to keep the lock only for this section, since we know that
-    // the state will be changed by the apply worker only if `SyncWait` is set,
-    // which is not the case if we arrive here, so we are good to reduce the
-    // length of the critical section.
-    let state_type = {
-        let inner = table_sync_worker_state.lock().await;
-        let state_type = inner.table_state().as_type();
-
-        // In case the work for this table has been already done, we don't want
-        // to continue and we successfully return.
-        if matches!(
-            state_type,
-            TableStateType::SyncDone | TableStateType::Ready | TableStateType::Errored
-        ) {
-            warn!(
-                table_id = table_id.0,
-                table_state_type = %state_type,
-                "initial table sync not required"
-            );
-
-            return Ok(TableSyncResult::NotRequired);
-        }
-
-        // In case the state is different from the standard states in which a
-        // table sync worker can perform table syncing, we want to return an
-        // error.
-        if !matches!(
-            state_type,
-            TableStateType::Init | TableStateType::DataSync | TableStateType::FinishedCopy
-        ) {
-            warn!(
-                table_id = table_id.0,
-                table_state_type = %state_type,
-                "invalid table state for table sync"
-            );
-
-            bail!(
-                ErrorKind::InvalidState,
-                "Invalid table state",
-                format!(
-                    "Invalid table state '{:?}': expected 'Init', 'DataSync', or 'FinishedCopy'",
-                    state_type
-                )
-            );
-        }
-
-        state_type
-    };
-
-    let slot_name: String =
-        EtlReplicationSlot::for_table_sync_worker(pipeline_id, table_id).try_into()?;
+    let state_type = table_sync_worker_state.lock().await.table_state().as_type();
 
     // There are three states from which table sync can start:
     // - `Init` -> the table sync was never done or the table was reset, so we
@@ -221,10 +171,11 @@ where
     //   Resuming soundly would require persisting the exact runtime relation
     //   decoding state, including identity masks, and making handoff safe when
     //   no further `RELATION` message arrives.
-    //
-    // In case the state is any other state, we will return an error.
     let (start_lsn, replicated_table_schema, _copy_lag) = match state_type {
         TableStateType::Init | TableStateType::DataSync | TableStateType::FinishedCopy => {
+            let slot_name: String =
+                EtlReplicationSlot::for_table_sync_worker(pipeline_id, table_id).try_into()?;
+
             // We must drop the destination table before starting a copy to
             // avoid data inconsistencies when there is a previous table.
             //
@@ -488,7 +439,31 @@ where
 
             (slot.consistent_point, replicated_table_schema, _copy_lag)
         }
-        _ => unreachable!("state type already validated above"),
+        TableStateType::SyncDone | TableStateType::Ready | TableStateType::Errored => {
+            warn!(
+                table_id = table_id.0,
+                table_state_type = %state_type,
+                "initial table sync not required"
+            );
+
+            return Ok(TableSyncResult::NotRequired);
+        }
+        TableStateType::SyncWait | TableStateType::Catchup => {
+            warn!(
+                table_id = table_id.0,
+                table_state_type = %state_type,
+                "invalid table state for table sync"
+            );
+
+            bail!(
+                ErrorKind::InvalidState,
+                "Invalid table state",
+                format!(
+                    "Invalid table state '{:?}': expected 'Init', 'DataSync', or 'FinishedCopy'",
+                    state_type
+                )
+            );
+        }
     };
 
     // We mark this worker as `SyncWait` (in memory only) to signal the apply
