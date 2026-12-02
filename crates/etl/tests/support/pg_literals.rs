@@ -502,6 +502,7 @@ fn decimal_key(literal: &str) -> (bool, String, i64) {
 
 /// JSON number literals: integers, fractions, signed and unsigned exponents in
 /// both cases, and huge exponents such as `1e1000` that overflow `f64`.
+#[cfg(feature = "json-arbitrary-precision")]
 fn json_number() -> impl Strategy<Value = String> {
     let int_digits = prop_oneof![Just("0".to_owned()), "[1-9][0-9]{0,24}"];
     let exponent = (
@@ -528,6 +529,15 @@ fn json_number() -> impl Strategy<Value = String> {
             literal
         },
     )
+}
+
+/// JSON integer literals that keep their spelling through `f64` decoding.
+#[cfg(not(feature = "json-arbitrary-precision"))]
+fn json_number() -> impl Strategy<Value = String> {
+    let digits = prop_oneof![Just("0".to_owned()), "[1-9][0-9]{0,14}"];
+
+    (any::<bool>(), digits)
+        .prop_map(|(negative, digits)| if negative { format!("-{digits}") } else { digits })
 }
 
 /// JSON strings with escapes, surrogate pairs, and (when `allow_nul`) NUL.

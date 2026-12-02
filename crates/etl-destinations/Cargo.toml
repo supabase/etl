@@ -13,7 +13,7 @@ homepage.workspace = true
 doctest = false
 
 [features]
-default = ["tls-rustls-ring"]
+default = ["tls-rustls-ring", "json-arbitrary-precision"]
 tls-rustls-ring = [
     "etl/tls-rustls-ring",
     "etl-maintenance?/tls-rustls-ring",
@@ -24,6 +24,9 @@ tls-rustls-aws-lc-rs = [
     "etl-maintenance?/tls-rustls-aws-lc-rs",
     "sqlx?/tls-rustls-aws-lc-rs",
 ]
+# Forwarding to `etl` is enough: one `serde_json` serves the whole graph, so
+# enabling `arbitrary_precision` there covers every destination encoder.
+json-arbitrary-precision = ["etl/json-arbitrary-precision"]
 ducklake = [
     "dep:thiserror",
     "dep:duckdb",
@@ -130,7 +133,7 @@ reqwest = { workspace = true, optional = true, features = ["json", "rustls-tls",
 rustls = { workspace = true, optional = true, features = ["aws-lc-rs"] }
 secrecy = { workspace = true, optional = true, features = ["serde"] }
 serde = { workspace = true, optional = true, features = ["derive"] }
-serde_json = { workspace = true, optional = true, features = ["arbitrary_precision", "std"] }
+serde_json = { workspace = true, optional = true, features = ["std"] }
 sha2 = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true, features = ["runtime-tokio", "postgres"] }
 thiserror = { workspace = true, optional = true }
@@ -150,7 +153,7 @@ async-trait = { workspace = true }
 base64 = { workspace = true }
 
 chrono = { workspace = true }
-etl = { workspace = true, features = ["test-utils", "failpoints"] }
+etl = { workspace = true, features = ["test-utils", "failpoints", "json-arbitrary-precision"] }
 etl-postgres = { workspace = true, features = ["test-utils", "tokio"] }
 etl-telemetry = { workspace = true }
 fail = { workspace = true }

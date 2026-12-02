@@ -206,6 +206,8 @@
 //!   for SQLx connections
 //! - `tls-rustls-aws-lc-rs`: Use `aws-lc-rs` as the rustls cryptography backend
 //!   for SQLx connections
+//! - `json-arbitrary-precision` (default): Preserve `json` and `jsonb` numbers
+//!   that exceed `f64` precision or range
 //! - `egress`: Enable structured billing usage logs
 //! - `test-utils`: Enable testing utilities and mock implementations
 //! - `failpoints`: Enable fault injection for testing error scenarios
@@ -213,6 +215,16 @@
 //! At least one TLS backend must be enabled; the build fails when neither is.
 //! To link only `aws-lc-rs`, disable default features and enable
 //! `tls-rustls-aws-lc-rs`. When both backends are enabled, SQLx uses `ring`.
+//!
+//! `json-arbitrary-precision` enables `serde_json/arbitrary_precision`, which
+//! Cargo unifies across the dependency graph. An application that cannot
+//! tolerate that representation can disable default features to opt out, at
+//! the cost of source fidelity: a `json` or `jsonb` number outside the `f64`
+//! range then fails to decode, and a higher-precision decimal is rounded.
+//! Disabling default features for any other reason, such as selecting
+//! `tls-rustls-aws-lc-rs`, drops it as well, so re-enable it explicitly unless
+//! the application needs it off. Opting out cannot disable the representation
+//! when another dependency enables the same `serde_json` feature.
 
 // Fail loudly instead of silently building SQLx without TLS.
 #[cfg(not(any(feature = "tls-rustls-ring", feature = "tls-rustls-aws-lc-rs")))]

@@ -929,6 +929,7 @@ mod tests {
         assert!(parse_cell_from_postgres_text(&Type::JSON, "invalid json").is_err());
     }
 
+    #[cfg(feature = "json-arbitrary-precision")]
     #[test]
     fn try_from_str_json_accepts_wide_number_literals() {
         let json_str = r#"{"value":1e309}"#;
@@ -941,6 +942,17 @@ mod tests {
 
         let cell = parse_cell_from_postgres_text(&Type::JSONB, json_str).unwrap();
         assert!(matches!(cell, Cell::Json(_)));
+    }
+
+    /// Without arbitrary precision, `serde_json` rejects a literal outside the
+    /// `f64` range instead of preserving its text, so the source value does
+    /// not reach a destination.
+    #[cfg(not(feature = "json-arbitrary-precision"))]
+    #[test]
+    fn try_from_str_json_rejects_number_literals_outside_f64_range() {
+        let json_str = r#"{"value":1e309}"#;
+        assert!(parse_cell_from_postgres_text(&Type::JSON, json_str).is_err());
+        assert!(parse_cell_from_postgres_text(&Type::JSONB, json_str).is_err());
     }
 
     #[test]

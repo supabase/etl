@@ -283,8 +283,19 @@ fn estimated_pg_numeric_allocated_bytes(value: &PgNumeric) -> usize {
 }
 
 /// Returns the owned text bytes of an arbitrary-precision JSON number.
+#[cfg(feature = "json-arbitrary-precision")]
 fn estimate_json_number_allocated_bytes(value: &serde_json::Number) -> usize {
     value.as_str().len()
+}
+
+/// Returns zero because a JSON number without arbitrary precision is inline.
+///
+/// Another crate in the graph can still enable
+/// `serde_json/arbitrary_precision` through feature unification. That only
+/// makes this an underestimate for batch sizing, never a decoding error.
+#[cfg(not(feature = "json-arbitrary-precision"))]
+fn estimate_json_number_allocated_bytes(_value: &serde_json::Number) -> usize {
+    0
 }
 
 /// Returns an estimate of additional heap bytes owned by a JSON value.
@@ -472,9 +483,14 @@ mod tests {
 
     #[test]
     fn json_size_hint_covers_owned_numbers_arrays_and_objects() {
-        let number: serde_json::Value =
-            serde_json::from_str("123456789012345678901234567890").unwrap();
-        assert_eq!(estimate_json_allocated_bytes(&number), 30);
+        // Only arbitrary precision stores a number as owned text; the array and
+        // object expectations below hold for either build.
+        #[cfg(feature = "json-arbitrary-precision")]
+        {
+            let number: serde_json::Value =
+                serde_json::from_str("123456789012345678901234567890").unwrap();
+            assert_eq!(estimate_json_allocated_bytes(&number), 30);
+        }
 
         let array: serde_json::Value =
             serde_json::from_str(r#"[1,2,3,4,5,"a string payload that owns heap memory"]"#)
@@ -497,6 +513,15 @@ mod tests {
             + key.capacity()
             + estimate_json_allocated_bytes(value);
         assert_eq!(estimate_json_allocated_bytes(&object), expected_object_bytes);
+    }
+
+    /// Without arbitrary precision a JSON number is an inline scalar, so it
+    /// owns no heap bytes.
+    #[cfg(not(feature = "json-arbitrary-precision"))]
+    #[test]
+    fn json_size_hint_counts_no_bytes_for_inline_numbers() {
+        let number: serde_json::Value = serde_json::from_str("123").unwrap();
+        assert_eq!(estimate_json_allocated_bytes(&number), 0);
     }
 
     #[test]

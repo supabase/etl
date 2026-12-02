@@ -72,6 +72,13 @@ sqlx-core = { git = "https://github.com/supabase/sqlx", rev = "ed1c63355ad7430f9
 sqlx-postgres = { git = "https://github.com/supabase/sqlx", rev = "ed1c63355ad7430f9bfba0f3ea5064d5f03ce2c9" }
 ```
 
+ETL's default features enable `serde_json/arbitrary_precision` so that wide
+`json` and `jsonb` numbers reach your destination unchanged. Cargo unifies that
+feature with the `serde_json` above. If your application cannot deserialize
+under it, set `default-features = false` and select a TLS backend, on `etl` and
+on `etl-destinations` if you use it. A number outside the `f64` range then
+fails to decode, and a higher-precision decimal is rounded.
+
 **Check:** `cargo check` succeeds.
 
 ## Implement a custom store [#implement-a-custom-store] [step]
