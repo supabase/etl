@@ -23,3 +23,5 @@ pub mod ducklake;
 pub(crate) mod table_name;
 #[cfg(all(feature = "ducklake", feature = "test-utils"))]
 pub(crate) mod transaction_pooler;
+#[cfg(feature = "ducklake")]
+pub(crate) mod verification_connection;

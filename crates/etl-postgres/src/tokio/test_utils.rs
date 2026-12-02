@@ -643,15 +643,9 @@ impl PgDatabase<Client> {
 
     /// Creates a duplicate connection to the same database.
     ///
-    /// Establishes an additional client connection to the existing database
-    /// without creating a new database.
+    /// The creator keeps ownership of database cleanup.
     pub async fn duplicate(&self) -> Self {
-        let config = self.config.clone();
-        // This connects to the database assuming it already exists since this
-        // is meant to be a duplicate connection.
-        let client = connect_to_pg_database(&config).await;
-
-        Self { config, client: Some(client.0), server_version: client.1, destroy_on_drop: true }
+        Self::try_connect(self.config.clone()).await.expect("failed to connect to Postgres")
     }
 
     /// Returns the database server's current flushed WAL position.

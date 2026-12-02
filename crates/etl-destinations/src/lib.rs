@@ -32,3 +32,6 @@ pub mod snowflake;
 mod sql;
 #[cfg(any(feature = "bigquery", feature = "clickhouse", feature = "snowflake"))]
 mod table_name;
+#[cfg(all(test, feature = "ducklake"))]
+#[path = "../tests/support/verification_connection.rs"]
+mod verification_connection;
