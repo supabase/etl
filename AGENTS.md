@@ -129,6 +129,23 @@ codecs, and store internals private. Public docs live in `site/content/docs`.
   lifetime and termination of any detached task. See
   [Shutdown and replay validation](DEVELOPMENT.md#shutdown-and-replay-validation).
 
+## Unit tests
+
+Put unit tests in a sibling `<module>_test.rs` file. For `mod.rs`, use the
+directory name as the filename stem. Declare the child module from its owner
+so tests can access private items. For example, `time.rs` uses this declaration.
+
+```rust
+#[cfg(test)]
+#[path = "time_test.rs"]
+mod tests;
+```
+
+When moving existing tests, preserve the module name, visibility, and feature
+gates. Inline tests are fine when a sibling would be discovered as a binary in
+`src/bin`, require a path override on an enclosing inline module, or change
+where proptest looks for saved regression seeds.
+
 ## Integration tests
 
 - Reuse [ETL test helpers](crates/etl/src/test_utils/) and add focused
