@@ -977,10 +977,8 @@ where
             )?;
 
         // Build a ReplicatedTableSchema using the stored replication mask.
-        let current_schema = ReplicatedTableSchema::from_mask(
-            current_table_schema,
-            current_replication_mask.clone(),
-        );
+        let current_schema =
+            ReplicatedTableSchema::from_mask(current_table_schema, current_replication_mask);
         ensure_bigquery_primary_key_unchanged(&current_schema, new_replicated_table_schema)?;
 
         let plan = current_schema
@@ -993,20 +991,20 @@ where
         let versioned_table_id =
             metadata_versioned_table_id_for_base(&metadata, &bigquery_table_id)?;
 
-        // Mark as applying before making changes (with the NEW snapshot_id and
-        // mask).
-        //
-        // NOTE: BigQuery does not support transactional DDL, so if the system
-        // crashes while in 'Applying' state, the destination table may be in an
-        // inconsistent state and manual intervention may be required. The
-        // previous endpoint is stored for debugging purposes but automatic
-        // recovery is not possible.
-        let updated_metadata = DestinationTableMetadata::new_applied(
-            metadata.table_id().to_owned(),
-            current_snapshot_id,
-            current_replication_mask.clone(),
-        )
-        .with_schema_change(new_snapshot_id, new_replication_mask.clone())?;
+        let updated_metadata =
+            metadata.with_schema_change(new_snapshot_id, new_replication_mask)?;
+        if plan.is_empty() {
+            // Advance the source endpoint without an in-progress DDL marker.
+            debug!(%table_id, "no schema changes to apply for table");
+            return self
+                .state_store
+                .store_destination_table_metadata(table_id, updated_metadata.to_applied())
+                .await;
+        }
+
+        // Persist Applying before DDL. BigQuery DDL is not transactional, so
+        // an interruption can leave the table partially altered. Retain the
+        // previous endpoint for manual recovery.
         self.state_store
             .store_destination_table_metadata(table_id, updated_metadata.clone())
             .await?;
@@ -1061,11 +1059,6 @@ where
         versioned_table_id: &VersionedBigQueryTableId,
         plan: &SchemaPlan,
     ) -> EtlResult<()> {
-        if plan.is_empty() {
-            debug!(%table_id, "no schema changes to apply for table");
-            return Ok(());
-        }
-
         debug!(
             source_table_id = %table_id,
             destination_table_id = %versioned_table_id,
@@ -2224,9 +2217,10 @@ mod tests {
 
     use etl::{
         data::Cell,
+        event::{InsertEvent, RelationEvent},
         schema::{ColumnSchema, IdentityMask, PgLsn, SnapshotId, TableId, TableSchema, Type},
-        store::{MemoryStore, StateStore},
-        test_utils::destination::write_table_rows,
+        store::{MemoryStore, SchemaStore, StateStore},
+        test_utils::destination::{write_events, write_table_rows},
     };
     use futures::FutureExt;
     use gcp_bigquery_client::{
@@ -2673,6 +2667,74 @@ mod tests {
         let table = destination.lock_table(schema.id()).await;
         assert!(table.view_target.is_none());
         assert!(table.prepared_schema.is_none());
+    }
+
+    /// Source DDL can advance the snapshot without changing the BigQuery
+    /// schema.
+    #[tokio::test]
+    async fn empty_schema_plan_advances_metadata_without_ddl() {
+        let (progress, mut requests) = mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        release.close();
+        let destination =
+            destination_with_authenticator(Arc::new(PausedAuthenticator { progress, release }))
+                .await;
+        let schema = replicated_schema(IdentityType::PrimaryKey);
+        seed_table(&destination, &schema).await;
+        destination.state_store.store_table_schema(schema.inner().clone()).await.unwrap();
+        let (target, descriptor) =
+            destination.prepare_table_for_writes(&schema, true).await.unwrap();
+
+        // Dropping NOT NULL from an already-nullable column only changes the
+        // snapshot ID.
+        let mut next_schema = schema.inner().clone();
+        let snapshot_id = SnapshotId::new(PgLsn::from(1), PgLsn::from(1));
+        next_schema.snapshot_id = snapshot_id;
+        let next_schema = destination.state_store.store_table_schema(next_schema).await.unwrap();
+        let next_schema = ReplicatedTableSchema::all(next_schema);
+        let relation =
+            Event::Relation(RelationEvent { replicated_table_schema: next_schema.clone() });
+
+        let status =
+            write_events(&destination, WriteEventsDurability::RequireDurable, vec![relation])
+                .await
+                .expect("an empty schema plan should succeed without contacting BigQuery");
+
+        assert_eq!(status, DestinationWriteStatus::Durable);
+        assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        let metadata =
+            destination.state_store.get_destination_table_metadata(schema.id()).await.unwrap();
+        assert_eq!(
+            metadata,
+            Some(DestinationTableMetadata::new_applied(
+                target.physical_id.clone(),
+                snapshot_id,
+                next_schema.replication_mask().clone(),
+            ))
+        );
+
+        // The next insert reaches Storage Write authentication using the
+        // existing target and a descriptor prepared for the new
+        // snapshot.
+        let insert = Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(2),
+            tx_ordinal: 0,
+            replicated_table_schema: next_schema,
+            table_row: TableRow::new(vec![Cell::I32(1), Cell::Null]),
+        });
+        assert!(
+            write_events(&destination, WriteEventsDurability::RequireDurable, vec![insert])
+                .await
+                .is_err()
+        );
+        requests.try_recv().expect("the insert should reach Storage Write authentication");
+        destination.shutdown().await.unwrap();
+
+        let table = destination.lock_table(schema.id()).await;
+        assert!(Arc::ptr_eq(&target, table.view_target.as_ref().unwrap()));
+        let prepared = table.prepared_schema.as_ref().unwrap();
+        assert_eq!(prepared.snapshot_id, snapshot_id);
+        assert!(!Arc::ptr_eq(&descriptor, &prepared.descriptor));
     }
 
     /// Even a same-target schema refresh must discard cached state on failure.
