@@ -8,6 +8,7 @@ use std::{future::Future, time::Duration};
 
 #[cfg(feature = "test-utils")]
 pub use batch::BuilderFootprint;
+pub(super) use batch::REQUEST_LIMIT_BYTES;
 pub use batch::{Completed, RowBatch, RowBatchBuilder};
 pub(crate) use channel::{
     AcceptedRowBatch, ChannelHandle, DEFAULT_COMMIT_POLL_INTERVAL, DEFAULT_COMMIT_WAIT_TIMEOUT,

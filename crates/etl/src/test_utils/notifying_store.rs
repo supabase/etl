@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Notify, RwLock, oneshot};
 use tokio_postgres::types::PgLsn;
 
 use crate::{
@@ -45,6 +45,7 @@ type TableSchemaPruneCondition = Arc<Notify>;
 #[derive(Default)]
 struct Inner {
     data: MemoryStoreData,
+    handoff_checkpoints: HashMap<TableId, (oneshot::Sender<()>, oneshot::Receiver<EtlResult<()>>)>,
     table_state_type_conditions: Vec<TableStateTypeCondition>,
     table_state_conditions: Vec<TableStateCondition>,
     table_schema_count_conditions: Vec<TableSchemaCountCondition>,
@@ -115,6 +116,19 @@ impl NotifyingStore {
     /// Creates an empty notifying store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Intercepts the next table-sync checkpoint after this table publishes its
+    /// handoff. The test supplies the store outcome after observing the
+    /// checkpoint attempt.
+    pub async fn intercept_handoff_checkpoint(
+        &self,
+        table: TableId,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<EtlResult<()>>) {
+        let (entered, observed) = oneshot::channel();
+        let (release, outcome) = oneshot::channel();
+        self.inner.write().await.handoff_checkpoints.insert(table, (entered, outcome));
+        (observed, release)
     }
 
     /// Returns the current table states.
@@ -321,7 +335,22 @@ impl StateStore for NotifyingStore {
         worker_type: WorkerType,
         checkpoint_lsn: PgLsn,
     ) -> EtlResult<PgLsn> {
-        Ok(self.inner.write().await.data.upsert_replication_checkpoint(worker_type, checkpoint_lsn))
+        let mut inner = self.inner.write().await;
+        if let WorkerType::TableSync { table_id } = worker_type
+            && inner
+                .data
+                .table_state(table_id)
+                .is_some_and(|s| s.as_type().has_completed_table_sync())
+            && let Some((entered, outcome)) = inner.handoff_checkpoints.remove(&table_id)
+        {
+            drop(inner);
+            let _ = entered.send(());
+            if let Ok(result) = outcome.await {
+                result?;
+            }
+            inner = self.inner.write().await;
+        }
+        Ok(inner.data.upsert_replication_checkpoint(worker_type, checkpoint_lsn))
     }
 
     async fn delete_replication_checkpoint(&self, worker_type: WorkerType) -> EtlResult<()> {

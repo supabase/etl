@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 #[cfg(feature = "failpoints")]
 use crate::failpoints::{
     START_TABLE_SYNC_AFTER_FINISHED_COPY_FP, START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP,
-    etl_fail_point,
+    etl_fail_point, table_sync_wait_failpoint,
 };
 use crate::{
     activity::{ActivityKind, ActivityRegistration},
@@ -35,7 +35,7 @@ use crate::{
     pipeline::PipelineId,
     postgres::client::PgReplicationClient,
     replication::{
-        ReplicationLagMonitor,
+        ReplicationLagMonitor, WorkerType,
         state::{TableState, TableStateType},
     },
     runtime::{
@@ -205,7 +205,8 @@ where
                     "dropping pre-existing destination table before table copy"
                 );
 
-                let (drop_result, pending_drop_result) = DropTableForCopyResult::new(());
+                let (drop_result, pending_drop_result) =
+                    DropTableForCopyResult::new(WorkerType::TableSync { table_id }, ());
                 destination
                     .drop_table_for_copy(&current_replication_table_schema, drop_result)
                     .await?;
@@ -377,7 +378,8 @@ where
                 // only accepted (and not durably committed), the empty write is
                 // also the terminal table-wide durability barrier.
                 if total_table_copy_rows == 0 || table_copy_barrier_required {
-                    let (flush_result, pending_flush_result) = WriteTableRowsResult::new(());
+                    let (flush_result, pending_flush_result) =
+                        WriteTableRowsResult::new(WorkerType::TableSync { table_id }, ());
                     // The copy is still incomplete, so both the method call and
                     // its result wait can be interrupted. Restart drops the
                     // partial destination table and copies
@@ -474,6 +476,9 @@ where
     // apply worker can make that transition.
     let mut inner = table_sync_worker_state.lock().await;
     inner.set_and_store(TableState::SyncWait { lsn: start_lsn }, &store).await?;
+
+    #[cfg(feature = "failpoints")]
+    fail_point!(&table_sync_wait_failpoint(table_id));
 
     let result =
         inner.wait_for_state_type(&[TableStateType::Catchup], shutdown_token.clone()).await;
