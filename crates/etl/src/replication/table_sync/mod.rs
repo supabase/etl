@@ -34,7 +34,7 @@ use crate::{
     pipeline::PipelineId,
     postgres::client::PgReplicationClient,
     replication::{
-        ReplicationLagMonitor,
+        ReplicationLagMonitor, WorkerType,
         state::{TableState, TableStateType},
     },
     runtime::{
@@ -178,7 +178,8 @@ where
                     "dropping pre-existing destination table before table copy"
                 );
 
-                let (drop_result, pending_drop_result) = DropTableForCopyResult::new(());
+                let (drop_result, pending_drop_result) =
+                    DropTableForCopyResult::new(WorkerType::TableSync { table_id }, ());
                 destination
                     .drop_table_for_copy(&current_replication_table_schema, drop_result)
                     .await?;
@@ -324,7 +325,8 @@ where
                 // An empty write creates empty tables and confirms durability
                 // for any previously accepted batches.
                 if total_table_copy_rows == 0 || table_copy_barrier_required {
-                    let (flush_result, pending_flush_result) = WriteTableRowsResult::new(());
+                    let (flush_result, pending_flush_result) =
+                        WriteTableRowsResult::new(WorkerType::TableSync { table_id }, ());
                     // The copy is still incomplete, so both the method call and
                     // its result wait can be interrupted. Restart drops the
                     // partial destination table and copies
