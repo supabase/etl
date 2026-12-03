@@ -10,11 +10,52 @@ when you implement a store or destination.
 
 ## Features
 
-| Feature      | Description                           |
-| ------------ | ------------------------------------- |
-| `test-utils` | Enables testing utilities and helpers |
-| `failpoints` | Enables failure injection for testing |
-| `egress`     | Enables structured billing usage logs |
+| Feature                    | Description                                                |
+| -------------------------- | ---------------------------------------------------------- |
+| `json-arbitrary-precision` | Preserves wide `json`/`jsonb` numbers (enabled by default) |
+| `test-utils`               | Enables testing utilities and helpers                      |
+| `failpoints`               | Enables failure injection for testing                      |
+| `egress`                   | Enables structured billing usage logs                      |
+
+### JSON number precision
+
+`json-arbitrary-precision` enables `serde_json/arbitrary_precision` so a `json`
+or `jsonb` number reaches a destination exactly as Postgres emitted it. Without
+it, a number outside the `f64` range fails to decode and a higher-precision
+decimal is rounded.
+
+Cargo unifies features across the dependency graph, so this also changes how an
+application that shares the same `serde_json` represents numbers. Disable
+default features to opt out:
+
+```toml
+[dependencies.etl]
+git = "https://github.com/supabase/etl"
+default-features = false
+features = ["tls-rustls-ring"]
+```
+
+Any build that disables default features drops it, including one that selects
+the AWS-LC TLS backend. Keep it unless the application needs it off:
+
+```toml
+features = ["tls-rustls-aws-lc-rs", "json-arbitrary-precision"]
+```
+
+`etl-destinations` exposes the same feature, also enabled by default, and
+forwards it here, so an application that uses both crates has to opt out of
+both for the opt-out to take effect:
+
+```toml
+[dependencies.etl-destinations]
+git = "https://github.com/supabase/etl"
+default-features = false
+features = ["tls-rustls-ring", "clickhouse"]
+```
+
+Opting out cannot disable the representation when any other dependency enables
+`serde_json/arbitrary_precision`, because Cargo resolves one feature set for
+the whole graph.
 
 ## Architecture
 

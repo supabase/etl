@@ -25,9 +25,12 @@ egress = ["etl/egress"]
 [dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
 configcat = { workspace = true }
-etl = { workspace = true, features = ["tls-rustls-ring"] }
+# The replicator is a binary, so arbitrary precision is not negotiable here:
+# it is requested in the dependency entries rather than through a feature of
+# this crate, which `--no-default-features` builds would skip.
+etl = { workspace = true, features = ["tls-rustls-ring", "json-arbitrary-precision"] }
 etl-config = { workspace = true }
-etl-destinations = { workspace = true, features = ["tls-rustls-ring"] }
+etl-destinations = { workspace = true, features = ["tls-rustls-ring", "json-arbitrary-precision"] }
 etl-maintenance = { workspace = true, features = ["tls-rustls-ring"] }
 etl-telemetry = { workspace = true }
 k8s-openapi = { workspace = true, features = ["latest"] }

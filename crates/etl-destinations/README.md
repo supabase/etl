@@ -14,6 +14,11 @@ building `etl-replicator`.
 Public alpha describes the managed-service release stage. Local and self-hosted
 use of the open-source destinations is unrestricted.
 
+The `json-arbitrary-precision` feature is enabled by default and forwards to
+`etl`, so every destination encodes wide `json`/`jsonb` numbers without losing
+precision. See [JSON number precision](../etl/README.md#json-number-precision)
+before disabling default features.
+
 ClickHouse is the easiest destination to run locally. BigQuery is the most
 mature cloud destination. See the
 [Destinations reference](https://supabase.github.io/etl/reference/destinations/)
