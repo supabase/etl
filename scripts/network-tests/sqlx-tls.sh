@@ -21,7 +21,7 @@ done
 
 # IANA Supported Groups values in the final TLS 1.3 ServerHello.
 case "$NETWORK_TLS_GROUP" in
-  X25519MLKEM768|X25519:X25519MLKEM768) group_id=4588 ;;
+  X25519MLKEM768|X25519MLKEM768:X25519) group_id=4588 ;;
   X25519) group_id=29 ;;
   *) echo "Unexpected TLS group: $NETWORK_TLS_GROUP" >&2; exit 1 ;;
 esac

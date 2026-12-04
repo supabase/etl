@@ -87,7 +87,7 @@ PYTHON
     ' EXIT
     # In the mixed case PostgreSQL should honor the client's preferred key share.
     "${admin[@]}" -c "alter system set ssl_prefer_server_ciphers = off" >/dev/null
-    for group in X25519MLKEM768 X25519 X25519:X25519MLKEM768; do
+    for group in X25519MLKEM768 X25519 X25519MLKEM768:X25519; do
       "${admin[@]}" -c "alter system set ssl_groups = '$group'" -c "select pg_reload_conf()" >/dev/null
       for ((i = 0; i < 50; i++)); do
         [[ $("${admin[@]}" -c 'show ssl_groups') == "$group" ]] && break
@@ -102,7 +102,7 @@ PYTHON
           -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc \
           -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc -e CARGO_ENCODED_RUSTFLAGS= \
           tester bash /work/etl/scripts/network-tests/sqlx-tls.sh "$workspace" \
-          2>&1 | tee "$NETWORK_LAB_DIR/$workspace-sqlx-$group.log"
+          2>&1 | tee "$NETWORK_LAB_DIR/$workspace-sqlx-${group//:/-}.log"
       done
     done
     ;;
