@@ -11,6 +11,9 @@
 //!
 //! - [`TableDecodingState::WithSchema`] is a complete decoder and can decode a
 //!   row immediately.
+//! - [`TableDecodingState::WithCapturedSchema`] is a complete decoder whose
+//!   publication projection came from the DDL snapshot. A wire relation must
+//!   agree with that projection before it can update the decoder.
 //! - [`TableDecodingState::PendingRelation`] records a schema snapshot while
 //!   ETL waits to see whether pgoutput sends replacement relation metadata.
 //!   When a previous complete decoder exists, the pending state retains both of
@@ -80,6 +83,8 @@ pub(crate) enum TableDecodingState {
     },
     /// Complete row-decoding state ready for immediate use.
     WithSchema(ReplicatedTableSchema),
+    /// Complete DDL decoder with an authoritative captured projection.
+    WithCapturedSchema(ReplicatedTableSchema),
 }
 
 impl TableDecodingState {
@@ -88,7 +93,9 @@ impl TableDecodingState {
     pub(crate) fn pending_relation(snapshot_id: SnapshotId, previous: Option<Self>) -> Self {
         let previous_relation_masks = match previous {
             Some(Self::PendingRelation { previous_relation_masks, .. }) => previous_relation_masks,
-            Some(Self::WithSchema(schema)) => Some(PreviousRelationMasks::from_schema(&schema)),
+            Some(Self::WithSchema(schema) | Self::WithCapturedSchema(schema)) => {
+                Some(PreviousRelationMasks::from_schema(&schema))
+            }
             None => None,
         };
 

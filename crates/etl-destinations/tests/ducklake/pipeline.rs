@@ -1122,11 +1122,11 @@ async fn schema_change_add_column() {
     assert!(initial_metadata.is_applied());
     let initial_snapshot_id = initial_metadata.snapshot_id();
 
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
+    let schema_notify = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 1)])
+        .await;
+    let insert_notify = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
 
     database
@@ -1142,6 +1142,11 @@ async fn schema_change_add_column() {
         )
         .await
         .unwrap();
+    schema_notify.notified().await;
+    let updated_metadata = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
+    assert!(updated_metadata.is_applied());
+    assert!(updated_metadata.snapshot_id() > initial_snapshot_id);
+
     database
         .run_sql(&format!(
             "insert into {} (name, age, email, score) values ('Bob', 30, 'bob@example.com', 7)",
@@ -1150,14 +1155,15 @@ async fn schema_change_add_column() {
         .await
         .unwrap();
 
-    events_notify.notified().await;
+    insert_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
     drop(destination);
     checkpoint_lake(&catalog_url, &data_url);
 
-    let final_metadata = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
-    assert!(final_metadata.is_applied());
-    assert!(final_metadata.snapshot_id() > initial_snapshot_id);
+    assert_eq!(
+        store.get_destination_table_metadata(table_id).await.unwrap(),
+        Some(updated_metadata)
+    );
 
     let conn = open_lake_conn(&catalog_url, &data_url);
     assert_eq!(
@@ -1560,7 +1566,7 @@ async fn schema_change_ordered_name_reuse() {
 
     let events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
+            EventCondition::TableCount(EventType::Relation, table_id, 4),
             EventCondition::TableCount(EventType::Insert, table_id, 1),
         ])
         .await;
@@ -1684,7 +1690,7 @@ async fn schema_change_then_update_and_delete() {
 
     let events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
+            EventCondition::TableCount(EventType::Relation, table_id, 2),
             EventCondition::TableCount(EventType::Insert, table_id, 1),
             EventCondition::TableCount(EventType::Update, table_id, 1),
             EventCondition::TableCount(EventType::Delete, table_id, 1),

@@ -2808,7 +2808,7 @@ async fn schema_change_ordered_name_reuse_inner(engine: ClickHouseEngine) {
 
     let events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
+            EventCondition::TableCount(EventType::Relation, table_id, 4),
             EventCondition::TableCount(EventType::Insert, table_id, 1),
         ])
         .await;
