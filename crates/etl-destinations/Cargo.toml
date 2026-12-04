@@ -76,6 +76,7 @@ clickhouse = [
     "dep:uuid",
 ]
 snowflake = [
+    "dep:parking_lot",
     "dep:futures",
     "dep:base64",
     "dep:bytes",

@@ -14,6 +14,7 @@ use tracing::debug;
 use crate::{
     error::{ErrorKind, EtlResult},
     etl_error,
+    replication::WorkerType,
     schema::TableId,
     source_payload_metadata::StreamingPayloadMetadata,
 };
@@ -169,6 +170,7 @@ pub(crate) struct ApplyLoopAsyncResultMetadata {
 /// side immediately or later, depending on the method.
 #[derive(Debug)]
 pub struct AsyncResult<T> {
+    worker: WorkerType,
     tx: oneshot::Sender<(Instant, EtlResult<T>)>,
 }
 
@@ -178,10 +180,16 @@ impl<T> AsyncResult<T> {
     ///
     /// The metadata is stored only on the pending/completed side so ETL can
     /// carry method-specific context across the asynchronous boundary.
-    pub(crate) fn new<M>(metadata: M) -> (Self, PendingAsyncResult<T, M>) {
+    pub(crate) fn new<M>(worker: WorkerType, metadata: M) -> (Self, PendingAsyncResult<T, M>) {
         let (tx, rx) = oneshot::channel();
 
-        (Self { tx }, PendingAsyncResult { metadata: Some(metadata), rx })
+        (Self { tx, worker }, PendingAsyncResult { metadata: Some(metadata), rx })
+    }
+
+    /// Returns the worker that dispatched this operation. For streaming writes,
+    /// its checkpoint covers every earlier accepted write from this worker.
+    pub fn worker_type(&self) -> WorkerType {
+        self.worker
     }
 
     /// Sends the final result to the waiting receiver and records its
@@ -267,7 +275,7 @@ mod tests {
             streaming_payload_metadata: StreamingPayloadMetadata::insert(7),
             dispatched_at: Instant::now(),
         };
-        let (result_tx, pending_result) = WriteEventsResult::new(metadata);
+        let (result_tx, pending_result) = WriteEventsResult::new(WorkerType::Apply, metadata);
 
         result_tx.send(Ok(7_u64));
 
@@ -283,7 +291,10 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_async_result_surfaces_error() {
-        let (result_tx, pending_result) = WriteTableRowsResult::<()>::new(());
+        let (result_tx, pending_result) = WriteTableRowsResult::<()>::new(
+            WorkerType::TableSync { table_id: TableId::new(1) },
+            (),
+        );
         drop(result_tx);
 
         let err = pending_result.await.into_result().unwrap_err();

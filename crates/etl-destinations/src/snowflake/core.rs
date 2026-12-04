@@ -449,14 +449,17 @@ where
                 };
                 for batch in completed {
                     self.client
-                        .send_streaming_batch(table_id, batch)
+                        .submit_streaming_batch(table_id, batch)
                         .await
                         .map_err(EtlError::from)?;
                 }
             }
 
             for batch in builder.finish().map_err(EtlError::from)? {
-                self.client.send_streaming_batch(table_id, batch).await.map_err(EtlError::from)?;
+                self.client
+                    .submit_streaming_batch(table_id, batch)
+                    .await
+                    .map_err(EtlError::from)?;
             }
         }
         Ok(())
@@ -702,9 +705,9 @@ where
             .await
             .map_err(EtlError::from)?;
 
-        self.client.wait_for_pending_durability().await.map_err(EtlError::from)?;
-
         let table = self.client.lock_table(table_id).await;
+        let mut channel =
+            self.client.lock_durable_channel(table_id).await.map_err(EtlError::from)?;
         self.client.invalidate_view(&table).await;
         if plan.ordered_operations().iter().any(|operation| match operation {
             SchemaOperation::DropColumn { .. } => true,
@@ -735,7 +738,11 @@ where
             return Err(err);
         }
 
-        self.client.refresh_table(&table_id, &target_columns).await.map_err(EtlError::from)?;
+        self.client
+            .refresh_locked_channel(&mut channel, &target_columns)
+            .await
+            .map_err(EtlError::from)?;
+        drop(channel);
         self.store
             .store_destination_table_metadata(table_id, updated_metadata.to_applied())
             .await?;
@@ -957,7 +964,8 @@ where
     ) -> EtlResult<()> {
         self.tasks.try_reap().await?;
 
-        let writer = self.writer.clone();
+        let mut writer = self.writer.clone();
+        writer.client.set_worker(async_result.worker_type());
         self.tasks
             .spawn_with(move || async move {
                 let result = async {

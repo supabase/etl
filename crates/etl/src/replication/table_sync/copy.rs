@@ -45,7 +45,7 @@ use crate::{
             PgReplicationTransaction, PostgresConnectionUpdate,
         },
     },
-    replication::{ReplicationLagMonitor, table_sync::monitor::TableSyncMonitor},
+    replication::{ReplicationLagMonitor, WorkerType, table_sync::monitor::TableSyncMonitor},
     runtime::{
         BatchMemoryGovernor, MemoryMonitor,
         concurrency::{
@@ -698,7 +698,7 @@ where
                 .increment(row_count);
 
                 let dispatched_at = Instant::now();
-                let (flush_result, pending_flush_result) = WriteTableRowsResult::new(());
+                let (flush_result, pending_flush_result) = WriteTableRowsResult::new(WorkerType::TableSync { table_id: replicated_table_schema.id() }, ());
                 let batch_id = copy_attempt.next_batch_id()?;
 
                 // Inline writes are fine here: each partition has its own task
