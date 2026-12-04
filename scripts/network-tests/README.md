@@ -29,6 +29,7 @@ export DOCKER_CONTEXT=your-local-context
 bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" start
 bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" test
 bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" ipv4-first
+bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" sqlx-tls
 bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" down
 ```
 
@@ -79,3 +80,14 @@ Kubernetes interactions use the existing mock; source queries and TLS are real.
 The driver worktrees contain deterministic paused-clock tests for stagger timing,
 slow first-attempt success, bounded concurrency, later-address progress,
 cancellation, simultaneous winners, and exhausted address lists.
+
+The `sqlx-tls` pass checks the Linux ARM64 release package's SQLx provider,
+including the replicator's egress variant. On the disposable PostgreSQL 18
+server it allows a single key exchange group at a time, first
+`X25519MLKEM768`, then `X25519`. Each client checks that its connection uses
+TLS 1.3 and the expected group is the only one the server accepts. It then
+persists and reloads a replication checkpoint or creates and reads a tenant,
+and requires a hostname mismatch when connecting to the same pinned address
+with the wrong name. The fixture reads the selected group from TLS ServerHello
+messages to the pinned endpoint and excludes HelloRetryRequest. The packet
+capture is temporary. The fixture resets the group setting when the pass exits.
