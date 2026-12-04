@@ -91,3 +91,14 @@ and requires a hostname mismatch when connecting to the same pinned address
 with the wrong name. The fixture reads the selected group from TLS ServerHello
 messages to the pinned endpoint and excludes HelloRetryRequest. The packet
 capture is temporary. The fixture resets the group setting when the pass exits.
+
+### WAL TLS key exchange
+
+After `start`, run `bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" wal-tls`.
+This ETL-only check builds the pipeline test together with the replicator package
+so its rustls feature selection applies. It offers both X25519MLKEM768 and X25519
+on PostgreSQL 18, then restricts the same database to X25519 before retiring the
+first endpoint. The pipeline checks copied rows, streamed inserts and checkpoint
+recovery with the fixture CA and source hostname. The runner matches each
+table-sync and apply connection's PostgreSQL log entry to the group in its
+TLS ServerHello by client port.

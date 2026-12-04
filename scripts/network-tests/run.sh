@@ -100,9 +100,12 @@ PYTHON
       done
     done
     ;;
+  wal-tls)
+    python3 "$script_dir/wal_tls.py" "${compose[@]}"
+    ;;
   down)
     # Keep only reusable compiler/dependency caches; PostgreSQL data is tmpfs.
     "${compose[@]}" down
     ;;
-  *) echo 'Usage: bash run.sh start|test|ipv4-first|sqlx-tls|down' >&2; exit 1 ;;
+  *) echo 'Usage: bash run.sh start|test|ipv4-first|sqlx-tls|wal-tls|down' >&2; exit 1 ;;
 esac

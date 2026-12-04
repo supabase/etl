@@ -229,6 +229,24 @@ async fn ipv6_pipeline_and_dns_change() -> TestResult {
     })
     .await??;
 
+    if var("NETWORK_WAL_TLS").as_deref() == Ok("1") {
+        // Only new connections pick up the reloaded group list. The lab records
+        // the apply worker's next handshake after the endpoint is retired.
+        let admin = database.client.as_ref().unwrap();
+        admin.batch_execute("alter system set ssl_groups = 'X25519'").await?;
+        admin.query_one("select pg_reload_conf()", &[]).await?;
+        timeout(DEADLINE, async {
+            loop {
+                let row = admin.query_one("show ssl_groups", &[]).await?;
+                if row.get::<_, String>(0) == "X25519" {
+                    return Ok::<_, tokio_postgres::Error>(());
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await??;
+    }
+
     // The control socket and admin connection are independent of the retired
     // address.
     let transition = control("b").await?;

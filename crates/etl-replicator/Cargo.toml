@@ -34,7 +34,7 @@ k8s-openapi = { workspace = true, features = ["latest"] }
 metrics = { workspace = true }
 rand = { workspace = true, features = ["thread_rng"] }
 reqwest = { workspace = true, features = ["rustls-tls", "rustls-tls-native-roots", "json"] }
-rustls = { workspace = true, features = ["aws-lc-rs", "logging"] }
+rustls = { workspace = true, features = ["aws-lc-rs", "logging", "prefer-post-quantum"] }
 secrecy = { workspace = true }
 sentry = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
