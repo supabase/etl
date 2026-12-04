@@ -102,4 +102,4 @@ on PostgreSQL 18, then restricts the same database to X25519 before retiring the
 first endpoint. The pipeline checks copied rows, streamed inserts and checkpoint
 recovery with the fixture CA and source hostname. The runner matches each
 table-sync and apply connection's PostgreSQL log entry to the group in its
-TLS ServerHello by client port.
+TLS ServerHello by server address and client port.

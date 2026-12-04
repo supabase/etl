@@ -107,6 +107,7 @@ PYTHON
     done
     ;;
   wal-tls)
+    python3 -B -m unittest discover -s "$script_dir" -p test_wal_tls.py
     python3 "$script_dir/wal_tls.py" "${compose[@]}"
     ;;
   down)

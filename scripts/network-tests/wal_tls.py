@@ -9,6 +9,31 @@ import time
 from datetime import datetime, timezone
 
 
+def worker_groups(hellos, logs):
+    """Match worker disconnects to ServerHellos by server address and client port."""
+    groups_by_socket = {}
+    for line in hellos:
+        address, port, group = line.rstrip("\n").split("\t")
+        groups_by_socket.setdefault((address, port), set()).add(int(group))
+
+    # %L identifies the server endpoint. The same client port can connect to both.
+    # ETL preserves the worker suffix even when it truncates the application name.
+    workers = re.findall(
+        r"^(\S+) \S+\((\d+)\) \S+:(apply|table_sync):\S+ LOG:\s+disconnection:",
+        logs, re.MULTILINE,
+    )
+    observed = set()
+    for address, port, role in workers:
+        groups = groups_by_socket.get((address, port), set())
+        if len(groups) != 1:
+            raise RuntimeError(
+                f"Expected one ServerHello group for {role} on {address}, client port {port}: {groups}"
+            )
+        (group,) = groups
+        observed.add((address, role, group))
+    return observed
+
+
 def main(compose):
     tester = [*compose, "exec", "-T", "tester"]
     admin = [*compose, "exec", "-T", "-u", "postgres", "database",
@@ -23,9 +48,8 @@ def main(compose):
         output(*admin, "-c", "select pg_reload_conf()")
 
     started = datetime.now(timezone.utc).isoformat()
-    # %r includes the client port, which also appears in the cleartext ServerHello.
     settings = {"ssl_groups": "X25519MLKEM768:X25519", "ssl_prefer_server_ciphers": "off",
-                "log_disconnections": "on", "log_line_prefix": "%r %a "}
+                "log_disconnections": "on", "log_line_prefix": "%L %r %a "}
     with tempfile.TemporaryFile(mode="w+") as hellos:
         observer = None
         try:
@@ -82,25 +106,8 @@ def main(compose):
                 configure([f"alter system reset {key}" for key in settings])
 
         hellos.seek(0)
-        sockets = {}
-        for line in hellos:
-            address, port, group = line.rstrip("\n").split("\t")
-            if address in {"fd42:6574:6c::11", "fd42:6574:6c::12"}:
-                sockets.setdefault(port, set()).add((address, int(group)))
-
-    # Match the worker's application_name to that exact socket. SQLx stores,
-    # setup connections and standalone TLS probes also use this database.
-    logs = output(*compose, "logs", "--no-log-prefix", "--since", started, "database")
-    # PostgreSQL limits application_name to 63 bytes. ETL preserves the worker
-    # suffix when truncating its base to accommodate a long pipeline identifier.
-    workers = re.findall(r"\((\d+)\) \S+:(apply|table_sync):\S+ LOG:\s+disconnection:", logs)
-    observed = set()
-    for port, role in workers:
-        candidates = sockets.get(port, set())
-        if len(candidates) != 1:
-            raise RuntimeError(f"Expected one ServerHello group for {role} on port {port}: {candidates}")
-        (address, group), = candidates
-        observed.add((address, role, group))
+        logs = output(*compose, "logs", "--no-log-prefix", "--since", started, "database")
+        observed = worker_groups(hellos, logs)
 
     # TLS Supported Groups registry values for X25519MLKEM768 and X25519.
     expected = {("fd42:6574:6c::11", "table_sync", 4588), ("fd42:6574:6c::11", "apply", 4588),
