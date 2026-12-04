@@ -388,6 +388,8 @@ jobs:
         run: bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" test
       - name: Test fallback with IPv4 ordered first
         run: bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" ipv4-first
+      - name: Exercise SQLx hybrid and classical TLS
+        run: bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" sqlx-tls
       - name: Stop the isolated network fixture
         if: always()
         run: bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" down

@@ -66,9 +66,31 @@ case "${1:-test}" in
     "${compose[@]}" logs --no-color database > "$NETWORK_LAB_DIR/database-$mode.log"
     exit "$status"
     ;;
+  sqlx-tls)
+    # This database is private to the lab. Only new sessions see a changed TLS policy.
+    admin=("${compose[@]}" exec -T -u postgres database psql -XAt -v ON_ERROR_STOP=1 -d postgres)
+    trap '"${admin[@]}" -c "alter system reset ssl_groups" -c "select pg_reload_conf()" >/dev/null' EXIT
+    for group in X25519MLKEM768 X25519; do
+      "${admin[@]}" -c "alter system set ssl_groups = '$group'" -c "select pg_reload_conf()" >/dev/null
+      for ((i = 0; i < 50; i++)); do
+        [[ $("${admin[@]}" -c 'show ssl_groups') == "$group" ]] && break
+        sleep 0.1
+      done
+      [[ $("${admin[@]}" -c 'show ssl_groups') == "$group" ]]
+      for workspace in etl api; do
+        [[ $suite == both || $suite == "$workspace" ]] || continue
+        "${compose[@]}" exec -T -w "/work/$workspace" -e CARGO_TARGET_DIR="/targets/$workspace" \
+          -e NETWORK_TLS_GROUP="$group" -e NETWORK_TLS_PIN=fd42:6574:6c::11 \
+          -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc \
+          -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc -e CARGO_ENCODED_RUSTFLAGS= \
+          tester bash /work/etl/scripts/network-tests/sqlx-tls.sh "$workspace" \
+          2>&1 | tee "$NETWORK_LAB_DIR/$workspace-sqlx-$group.log"
+      done
+    done
+    ;;
   down)
     # Keep only reusable compiler/dependency caches; PostgreSQL data is tmpfs.
     "${compose[@]}" down
     ;;
-  *) echo 'Usage: bash run.sh start|test|ipv4-first|down' >&2; exit 1 ;;
+  *) echo 'Usage: bash run.sh start|test|ipv4-first|sqlx-tls|down' >&2; exit 1 ;;
 esac

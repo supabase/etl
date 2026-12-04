@@ -1,4 +1,4 @@
-FROM postgres:18 AS database
+FROM postgres:18-trixie AS database
 RUN apt-get update && apt-get install -y --no-install-recommends \
     dnsmasq python3 iproute2 iptables && rm -rf /var/lib/apt/lists/*
 COPY database.sh controller.py /lab/
@@ -6,9 +6,9 @@ ENTRYPOINT ["bash", "/lab/database.sh"]
 
 FROM rust:1.95.0-slim-trixie AS tester
 ARG TARGETARCH
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     ca-certificates curl cmake make pkg-config libssl-dev \
-    dnsutils iproute2 && rm -rf /var/lib/apt/lists/*
+    dnsutils iproute2 tshark && rm -rf /var/lib/apt/lists/*
 RUN case "$TARGETARCH" in \
       arm64) rust_arch=aarch64; nextest_arch=linux-arm ;; \
       amd64) rust_arch=x86_64; nextest_arch=linux ;; \
