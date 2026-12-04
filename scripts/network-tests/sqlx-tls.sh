@@ -56,13 +56,25 @@ cargo nextest run --locked -p "$package" --no-default-features --test "$test_tar
   --run-ignored only --no-tests fail --success-output immediate --failure-output immediate \
   -E "test(=$test_name)"
 
+# HelloRetryRequest contains a requested group but no key exchange bytes.
+server_groups() {
+  tshark -n -r "$capture" \
+    -Y 'tls.handshake.type == 2 && tls.handshake.extensions_key_share_key_exchange_length' \
+    -T fields -e tls.handshake.extensions_key_share_group | sort -u
+}
+
+# A short test can finish while libpcap still has its packets buffered. Wait
+# for a decoded ServerHello before stopping capture. A live file may end in a
+# partial record; the final read below requires a complete capture.
+for ((i = 0; i < 30; i++)); do
+  [[ -n $(server_groups 2>/dev/null || true) ]] && break
+  kill -0 "$observer" || break
+  sleep 0.1
+done
 kill -INT "$observer"
 wait "$observer"
 observer=
-# HelloRetryRequest contains a requested group but no key exchange bytes.
-selected=$(tshark -n -r "$capture" \
-  -Y 'tls.handshake.type == 2 && tls.handshake.extensions_key_share_key_exchange_length' \
-  -T fields -e tls.handshake.extensions_key_share_group | sort -u)
+selected=$(server_groups)
 if [[ $selected != "$group_id" ]]; then
   echo "Expected ServerHello group $group_id, observed: ${selected:-none}" >&2
   exit 1
