@@ -49,7 +49,7 @@ use tokio::{
     spawn,
     time::{Instant as TokioInstant, pause, resume, sleep, timeout, timeout_at},
 };
-use tokio_postgres::{Config as TokioPgConfig, error::SqlState};
+use tokio_postgres::{Config as TokioPgConfig, Error as PgError, error::SqlState};
 use tokio_util::task::AbortOnDropHandle;
 
 /// Test endpoint addresses, isolated from the host network by Docker.
@@ -239,8 +239,9 @@ async fn ipv6_pipeline_and_dns_change() -> TestResult {
             loop {
                 let row = admin.query_one("show ssl_groups", &[]).await?;
                 if row.get::<_, String>(0) == "X25519" {
-                    return Ok::<_, tokio_postgres::Error>(());
+                    return Ok::<_, PgError>(());
                 }
+
                 sleep(Duration::from_millis(50)).await;
             }
         })
