@@ -81,14 +81,20 @@ PYTHON
 
     # This database is private to the lab. Only new sessions see a changed TLS policy.
     admin=("${compose[@]}" exec -T -u postgres database psql -XAt -v ON_ERROR_STOP=1 -d postgres)
-    trap '"${admin[@]}" -c "alter system reset ssl_groups" -c "select pg_reload_conf()" >/dev/null' EXIT
-    for group in X25519MLKEM768 X25519; do
+    trap '
+      "${admin[@]}" -c "alter system reset ssl_groups" \
+        -c "alter system reset ssl_prefer_server_ciphers" -c "select pg_reload_conf()" >/dev/null
+    ' EXIT
+    # In the mixed case PostgreSQL should honor the client's preferred key share.
+    "${admin[@]}" -c "alter system set ssl_prefer_server_ciphers = off" >/dev/null
+    for group in X25519MLKEM768 X25519 X25519:X25519MLKEM768; do
       "${admin[@]}" -c "alter system set ssl_groups = '$group'" -c "select pg_reload_conf()" >/dev/null
       for ((i = 0; i < 50; i++)); do
         [[ $("${admin[@]}" -c 'show ssl_groups') == "$group" ]] && break
         sleep 0.1
       done
       [[ $("${admin[@]}" -c 'show ssl_groups') == "$group" ]]
+      [[ $("${admin[@]}" -c 'show ssl_prefer_server_ciphers') == off ]]
       for workspace in etl api; do
         [[ $suite == both || $suite == "$workspace" ]] || continue
         "${compose[@]}" exec -T -w "/work/$workspace" -e CARGO_TARGET_DIR="/targets/$workspace" \
