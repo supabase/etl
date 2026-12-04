@@ -83,11 +83,23 @@ cancellation, simultaneous winners, and exhausted address lists.
 
 The `sqlx-tls` pass checks the Linux ARM64 release package's SQLx provider,
 including the replicator's egress variant. On the disposable PostgreSQL 18
-server it allows a single key exchange group at a time, first
-`X25519MLKEM768`, then `X25519`. Each client checks that its connection uses
-TLS 1.3 and the expected group is the only one the server accepts. It then
+server it runs hybrid-only, classical-only and mixed-group cases. With both
+groups in one OpenSSL group tuple, the server honors client preference. Each
+client checks TLS 1.3 and the configured server group list. It then
 persists and reloads a replication checkpoint or creates and reads a tenant,
 and requires a hostname mismatch when connecting to the same pinned address
 with the wrong name. The fixture reads the selected group from TLS ServerHello
-messages to the pinned endpoint and excludes HelloRetryRequest. The packet
-capture is temporary. The fixture resets the group setting when the pass exits.
+messages to the pinned endpoint. The mixed case requires every final ServerHello
+to select X25519MLKEM768 without a HelloRetryRequest. The packet capture is
+temporary. The fixture resets its server TLS settings when the pass exits.
+
+### WAL TLS key exchange
+
+After `start`, run `bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" wal-tls`.
+This ETL-only check builds the pipeline test together with the replicator package
+so its rustls feature selection applies. It offers both X25519MLKEM768 and X25519
+on PostgreSQL 18, then restricts the same database to X25519 before retiring the
+first endpoint. The pipeline checks copied rows, streamed inserts and checkpoint
+recovery with the fixture CA and source hostname. The runner matches each
+table-sync and apply connection's PostgreSQL log entry to the group in its
+TLS ServerHello by server address and client port.
