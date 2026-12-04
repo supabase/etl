@@ -24,6 +24,7 @@ async fn checkpoint_round_trip() -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut config = database.config.clone();
     config.host = "admin.test".to_owned();
     config.hostaddr = Some(pin);
+
     let mut connection = PgConnection::connect_with(&config.with_db(None)).await?;
     let (version, groups, address): (String, String, String) = query_as(
         "select version, current_setting('ssl_groups'), host(inet_server_addr())
@@ -31,21 +32,28 @@ async fn checkpoint_round_trip() -> Result<(), Box<dyn Error + Send + Sync>> {
     )
     .fetch_one(&mut connection)
     .await?;
+
     assert_eq!(version, "TLSv1.3");
     assert_eq!(groups, group);
     assert_eq!(address.parse::<IpAddr>()?, pin);
+
     connection.close().await?;
 
     let id = random_pipeline_id();
     let checkpoint = PgLsn::from(42);
+
     let store = PostgresStore::new(&id, config.clone()).await?;
     store.upsert_replication_checkpoint(WorkerType::Apply, checkpoint).await?;
     drop(store);
+
     let reopened = PostgresStore::new(&id, config.clone()).await?;
-    assert_eq!(reopened.get_replication_checkpoint(WorkerType::Apply).await?, Some(checkpoint));
+    let reloaded = reopened.get_replication_checkpoint(WorkerType::Apply).await?;
+
+    assert_eq!(reloaded, Some(checkpoint));
 
     config.host = "wrong.test".to_owned();
     let error = PgConnection::connect_with(&config.with_db(None)).await.unwrap_err();
+
     assert!(
         matches!(
             error,
@@ -56,6 +64,7 @@ async fn checkpoint_round_trip() -> Result<(), Box<dyn Error + Send + Sync>> {
         ),
         "expected a certificate hostname mismatch, got {error:?}"
     );
+
     println!("SQLx {version} group={groups} checkpoint reloaded, wrong hostname rejected");
 
     Ok(())

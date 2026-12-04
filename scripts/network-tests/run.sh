@@ -67,6 +67,18 @@ case "${1:-test}" in
     exit "$status"
     ;;
   sqlx-tls)
+    # An interrupted hostname test can leave the pinned address blocked.
+    "${compose[@]}" exec -T database python3 - <<'PYTHON'
+import json
+import socket
+
+with socket.create_connection(("127.0.0.1", 8000), timeout=5) as controller:
+    controller.sendall(b'{"mode":"a"}\n')
+    reply = json.loads(controller.makefile("rb").readline())
+    if reply.get("mode") != "a":
+        raise SystemExit(f"Could not reset the network fixture: {reply}")
+PYTHON
+
     # This database is private to the lab. Only new sessions see a changed TLS policy.
     admin=("${compose[@]}" exec -T -u postgres database psql -XAt -v ON_ERROR_STOP=1 -d postgres)
     trap '"${admin[@]}" -c "alter system reset ssl_groups" -c "select pg_reload_conf()" >/dev/null' EXIT
