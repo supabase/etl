@@ -30,6 +30,7 @@ use etl_postgres::{
 };
 use etl_telemetry::tracing::init_test_tracing;
 use futures::StreamExt;
+use pg_escape::quote_literal;
 use postgres_replication::protocol::{LogicalReplicationMessage, ReplicationMessage};
 use sqlx::{
     Connection, Executor, PgConnection, migrate::Migrator, postgres::PgConnectOptions, query,
@@ -37,6 +38,8 @@ use sqlx::{
 use tokio::{time::timeout, try_join};
 use tokio_postgres::{Client, types::PgLsn};
 use uuid::Uuid;
+
+use crate::support::role::with_test_role;
 
 const DEFAULT_DATABASE_HOST: &str = "localhost";
 const DEFAULT_DATABASE_USERNAME: &str = "postgres";
@@ -1471,11 +1474,15 @@ async fn source_upgrade_by_another_role_keeps_capture_working() {
             .expect("system clock should be after unix epoch")
             .as_nanos()
     );
+    with_test_role(database, &installer, check_upgrade_by_another_role).await;
+}
+
+async fn check_upgrade_by_another_role(database: &PgDatabase<Client>, installer: &str) {
+    let alter_function_owner = quote_literal(&format!("alter function %s owner to {installer}"));
     let client = database.client.as_ref().unwrap();
     client
         .batch_execute(&format!(
-            "create role \"{installer}\" nologin nosuperuser;
-             alter schema etl owner to \"{installer}\";
+            "alter schema etl owner to {installer};
              do $do$
              declare v_function pg_catalog.regprocedure;
              begin
@@ -1483,8 +1490,7 @@ async fn source_upgrade_by_another_role_keeps_capture_working() {
                      select p.oid::pg_catalog.regprocedure from pg_catalog.pg_proc p
                      where p.pronamespace = 'etl'::pg_catalog.regnamespace
                  loop
-                     execute pg_catalog.format('alter function %s owner to \"{installer}\"', \
-             v_function);
+                     execute pg_catalog.format({alter_function_owner}, v_function);
                  end loop;
              end
              $do$;

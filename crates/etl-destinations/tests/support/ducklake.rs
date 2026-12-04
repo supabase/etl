@@ -6,7 +6,6 @@ use std::{
     str::FromStr,
 };
 
-use duckdb::{Config, Connection};
 use etl::config::{PgConnectionConfig, TcpKeepaliveConfig};
 use etl_destinations::ducklake::DuckLakeTableName;
 use etl_maintenance::ducklake::RedactedDuckDbError;
@@ -15,6 +14,7 @@ use etl_postgres::{
     tokio::test_utils::PgDatabase,
 };
 use pg_escape::{quote_identifier, quote_literal};
+use tempfile::TempDir;
 use tokio_postgres::{
     Client, Config as PgConfig,
     config::{Host, SslMode},
@@ -22,12 +22,15 @@ use tokio_postgres::{
 use url::Url;
 use uuid::Uuid;
 
+use crate::support::verification_connection::VerificationConnection;
+
 const DUCKDB_EXTENSION_VERSION: &str = "2.0.1";
 const ICU_EXTENSION_FILE: &str = "icu.duckdb_extension";
 const DUCKLAKE_EXTENSION_FILE: &str = "ducklake.duckdb_extension";
 const POSTGRES_SCANNER_EXTENSION_FILE: &str = "postgres_scanner.duckdb_extension";
 pub struct DuckLakeTestEnv {
     catalog_database: PgDatabase<Client>,
+    _data_root: TempDir,
     pub catalog_url: Url,
     pub data_dir: PathBuf,
     pub data_url: Url,
@@ -91,29 +94,8 @@ fn current_vendored_extension_dir() -> Option<PathBuf> {
     None
 }
 
-pub fn open_verification_connection() -> Connection {
-    let duckdb_dir = tempfile::Builder::new()
-        .prefix("etl_ducklake_verify_")
-        .tempdir()
-        .expect("failed to create verification duckdb dir")
-        .keep();
-    let duckdb_path = duckdb_dir.join("verify.duckdb");
-
-    let conn = if current_vendored_extension_dir().is_some() {
-        Connection::open_with_flags(
-            &duckdb_path,
-            Config::default()
-                .enable_autoload_extension(false)
-                .expect("failed to disable DuckDB extension autoload"),
-        )
-        .expect("failed to open verification DuckDB")
-    } else {
-        Connection::open(&duckdb_path).expect("failed to open verification DuckDB")
-    };
-
-    conn.execute_batch("SET preserve_insertion_order = false;")
-        .expect("failed to configure verification DuckDB session");
-    conn
+pub(crate) fn open_verification_connection() -> VerificationConnection {
+    VerificationConnection::open(current_vendored_extension_dir().is_some())
 }
 
 pub fn ducklake_load_sql() -> String {
@@ -135,12 +117,11 @@ pub fn ducklake_load_sql() -> String {
 }
 
 pub async fn create_test_lake(test_name: &str) -> DuckLakeTestEnv {
-    let dir = tempfile::Builder::new()
+    let data_root = tempfile::Builder::new()
         .prefix(&format!("etl_ducklake_{test_name}_"))
         .tempdir()
-        .expect("failed to create temp dir")
-        .keep();
-    let data_dir = dir.join("data");
+        .expect("failed to create temp dir");
+    let data_dir = data_root.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("failed to create DuckLake data dir");
 
     let (catalog_database, catalog_url) = create_catalog_database().await;
@@ -148,7 +129,30 @@ pub async fn create_test_lake(test_name: &str) -> DuckLakeTestEnv {
 
     println!("[{test_name}] data    : {}", data_dir.display());
 
-    DuckLakeTestEnv { catalog_database, catalog_url, data_dir, data_url }
+    DuckLakeTestEnv { catalog_database, _data_root: data_root, catalog_url, data_dir, data_url }
+}
+
+/// Runs a test that pauses Tokio time while its fixture stays on the
+/// multithreaded runtime required for catalog cleanup.
+#[cfg(feature = "test-utils")]
+pub(crate) async fn run_lake_test_on_current_thread<F, Fut>(test_name: &str, test: F)
+where
+    F: FnOnce(Url, Url) -> Fut + Send + 'static,
+    Fut: Future<Output = ()>,
+{
+    let lake = create_test_lake(test_name).await;
+    let catalog_url = lake.catalog_url.clone();
+    let data_url = lake.data_url.clone();
+
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async { test(catalog_url, data_url).await });
+    })
+    .await
+    .unwrap();
 }
 
 pub fn catalog_attach_target(catalog_url: &Url) -> String {
@@ -166,7 +170,7 @@ pub fn path_to_file_url(path: &Path) -> Url {
 ///
 /// Production async code must wrap equivalent DuckDB work in
 /// `run_duckdb_blocking`.
-pub fn open_lake_conn(catalog: &Url, data: &Url) -> Connection {
+pub(crate) fn open_lake_conn(catalog: &Url, data: &Url) -> VerificationConnection {
     let conn = open_verification_connection();
     let catalog_attach_target = catalog_attach_target(catalog);
     conn.execute_batch(&format!(

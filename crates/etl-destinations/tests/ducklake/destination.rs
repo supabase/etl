@@ -103,12 +103,17 @@ use sqlx::{postgres::PgPoolOptions, types::Json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use url::Url;
 
-use crate::support::ducklake::{
-    catalog_attach_target, create_test_lake, ducklake_load_sql, open_verification_connection,
-    path_to_file_url,
-};
+#[cfg(feature = "test-utils")]
+use crate::support::ducklake::run_lake_test_on_current_thread;
 #[cfg(feature = "test-utils")]
 use crate::support::transaction_pooler::TransactionPoolerGuard;
+use crate::support::{
+    ducklake::{
+        catalog_attach_target, create_test_lake, ducklake_load_sql, open_verification_connection,
+        path_to_file_url,
+    },
+    verification_connection::VerificationConnection,
+};
 
 // ── helpers
 // ───────────────────────────────────────────────────────────────────
@@ -312,7 +317,10 @@ fn make_replicated_table_schema(schema: &TableSchema) -> ReplicatedTableSchema {
 ///
 /// Returns `Err` when the catalog cannot be attached (e.g. DuckDB WAL
 /// checkpoint mismatch while another connection is still flushing).
-fn try_open_lake_conn(catalog: &Url, data: &Url) -> Result<Connection, RedactedDuckDbError> {
+fn try_open_lake_conn(
+    catalog: &Url,
+    data: &Url,
+) -> Result<VerificationConnection, RedactedDuckDbError> {
     let conn = open_verification_connection();
     let catalog_attach_target = catalog_attach_target(catalog);
     conn.execute_batch(&format!(
@@ -327,7 +335,7 @@ fn try_open_lake_conn(catalog: &Url, data: &Url) -> Result<Connection, RedactedD
 }
 
 /// Opens a verification connection, panicking on failure.
-fn open_lake_conn(catalog: &Url, data: &Url) -> Connection {
+fn open_lake_conn(catalog: &Url, data: &Url) -> VerificationConnection {
     try_open_lake_conn(catalog, data).unwrap()
 }
 
@@ -340,7 +348,7 @@ async fn open_lake_conn_when_tables_visible(
     catalog: &Url,
     data: &Url,
     table_names: &[&DuckLakeTableName],
-) -> Connection {
+) -> VerificationConnection {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let catalog = catalog.clone();
@@ -1928,11 +1936,20 @@ async fn buffered_copy_continues_while_maintenance_waits_for_session() {
 /// An external maintenance pause that expires while a buffered copy is active
 /// must cancel its queued exclusive lock request.
 #[cfg(feature = "test-utils")]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn buffered_copy_expired_maintenance_pause_resumes_watcher() {
-    let lake = create_test_lake("buffered_copy_expired_maintenance_pause_resumes_watcher").await;
-    let catalog_url = lake.catalog_url.clone();
-    let data_url = lake.data_url.clone();
+    run_lake_test_on_current_thread(
+        "buffered_copy_expired_maintenance_pause_resumes_watcher",
+        check_buffered_copy_expired_maintenance_pause_resumes_watcher,
+    )
+    .await;
+}
+
+#[cfg(feature = "test-utils")]
+async fn check_buffered_copy_expired_maintenance_pause_resumes_watcher(
+    catalog_url: Url,
+    data_url: Url,
+) {
     let run_id = "pipe-1164-buffered-copy-pause";
 
     let schema = make_schema(165, "public", "buffered_copy_expired_pause");
@@ -2034,10 +2051,6 @@ async fn buffered_copy_expired_maintenance_pause_resumes_watcher() {
     let row_count = count_rows_when_visible(&catalog_url, &data_url, &table_name).await;
     assert_eq!(row_count, 2);
     drop(destination);
-
-    // Database cleanup uses block_in_place, which requires a blocking thread
-    // when the test runs on a current-thread executor.
-    tokio::task::spawn_blocking(move || drop(lake)).await.unwrap();
 }
 
 /// Reaching the configured byte target should flush one window while leaving
@@ -2276,18 +2289,10 @@ async fn buffered_copy_ambiguous_commit_requires_full_recopy() {
 /// Non-Postgres DuckLake catalogs should be rejected up front.
 #[tokio::test(flavor = "multi_thread")]
 async fn ducklake_rejects_non_postgres_catalog_url() {
-    let file_catalog = tempfile::Builder::new()
-        .prefix("etl_ducklake_file_catalog_")
-        .tempdir()
-        .unwrap()
-        .keep()
-        .join("catalog.ducklake");
-    let data_dir = tempfile::Builder::new()
-        .prefix("etl_ducklake_non_postgres_catalog_")
-        .tempdir()
-        .unwrap()
-        .keep()
-        .join("data");
+    let directory =
+        tempfile::Builder::new().prefix("etl_ducklake_non_postgres_catalog_").tempdir().unwrap();
+    let file_catalog = directory.path().join("catalog.ducklake");
+    let data_dir = directory.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
 
     let err = new_unbuffered_destination(
@@ -7137,9 +7142,17 @@ async fn startup_layout_failure_is_isolated_and_retried() {
 /// broken table, preserves unmanaged layouts, and leaves matching catalogs
 /// alone.
 #[cfg(feature = "test-utils")]
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables() {
-    let lake = create_test_lake("periodic_layout_reconciliation").await;
+    run_lake_test_on_current_thread(
+        "periodic_layout_reconciliation",
+        check_periodic_layout_reconciliation,
+    )
+    .await;
+}
+
+#[cfg(feature = "test-utils")]
+async fn check_periodic_layout_reconciliation(catalog_url: Url, data_url: Url) {
     let store = MemoryStore::new();
     let mut schemas = Vec::new();
     for (id, name) in [(1, "events"), (2, "broken"), (3, "unmanaged")] {
@@ -7147,7 +7160,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
         schemas.push(make_replicated_table_schema(&schema));
         store.store_table_schema(schema).await.unwrap();
     }
-    let initial = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+    let initial = new_test_destination(&catalog_url, &data_url, store.clone()).await;
     for schema in &schemas {
         initial
             .write_table_rows_for_tests(
@@ -7160,7 +7173,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
     initial.shutdown().await.unwrap();
     drop(initial);
     {
-        let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+        let conn = open_lake_conn(&catalog_url, &data_url);
         conn.execute_batch(
             "alter table lake.public.broken rename id to other; alter table lake.public.unmanaged \
              set partitioned by (id)",
@@ -7168,8 +7181,8 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
         .unwrap();
     }
     let destination = DuckLakeDestination::builder(
-        lake.catalog_url.clone(),
-        lake.data_url.clone(),
+        catalog_url.clone(),
+        data_url.clone(),
         NonZeroU16::MIN,
         store.clone(),
     )
@@ -7216,7 +7229,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
         .await
         .unwrap();
     {
-        let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+        let conn = open_lake_conn(&catalog_url, &data_url);
         conn.execute_batch(
             "alter table lake.public.events reset partitioned by; alter table lake.public.events \
              reset sorted by",
@@ -7228,7 +7241,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
     tokio::time::advance(Duration::from_secs(60 * 60 + 61)).await;
     tokio::time::resume();
 
-    let metadata = sqlx::PgPool::connect(lake.catalog_url.as_str()).await.unwrap();
+    let metadata = sqlx::PgPool::connect(catalog_url.as_str()).await.unwrap();
     let metadata_schema: String = sqlx::query_scalar(
         "select table_schema from information_schema.tables where table_name = \
          'ducklake_partition_info'",
@@ -7259,7 +7272,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
     .await
     .unwrap();
     {
-        let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+        let conn = open_lake_conn(&catalog_url, &data_url);
         conn.execute_batch("alter table lake.public.broken rename other to id").unwrap();
     }
     destination.reconcile_table_layouts_for_tests().await.unwrap();
@@ -7292,7 +7305,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
             ("unmanaged".to_owned(), "identity".to_owned()),
         ]
     );
-    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    let conn = open_lake_conn(&catalog_url, &data_url);
     assert!(
         store
             .get_destination_table_metadata(pending_schema.id)
