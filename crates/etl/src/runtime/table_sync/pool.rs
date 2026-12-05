@@ -9,7 +9,7 @@ use tokio::{
     task::{JoinError, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
     error::{ErrorKind, EtlResult},
@@ -105,9 +105,23 @@ impl TableSyncWorkerPool {
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         let worker_id = TableSyncWorkerId { table_id, run_id };
 
+        // The task owns the exit guard so it is dropped on every exit,
+        // including an abort before the first poll. Waiters then stop waiting
+        // for a state this run can no longer store.
+        let exit_guard = state.exit_guard();
+
         // Spawn the worker task.
         let abort_handle = workers_join_set.spawn(async move {
+            let _exit_guard = exit_guard;
             let result = future.await;
+
+            // The result is retained until `wait_all`, which may never see it
+            // if another worker's failure stops the pipeline first. Log it
+            // here so the cause of an early exit is not lost.
+            if let Err(err) = &result {
+                error!(%worker_id, error = %err, "table sync worker exited with error");
+            }
+
             (worker_id, result)
         });
 
@@ -227,9 +241,42 @@ impl TableSyncWorkerPool {
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt;
     use tokio::sync::oneshot;
+    use tokio_postgres::types::PgLsn;
 
     use super::*;
+    use crate::{
+        replication::state::{TableState, TableStateType},
+        runtime::table_sync::WorkerStateWait,
+    };
+
+    /// Aborting a running worker task signals its exit to waiters on the
+    /// worker's state.
+    #[tokio::test]
+    async fn aborted_worker_signals_exit() {
+        let pool = TableSyncWorkerPool::new();
+        let table_id = TableId::new(1);
+        let state = TableSyncWorkerState::new_for_test(
+            table_id,
+            TableState::Catchup { lsn: PgLsn::from(10) },
+        );
+        pool.spawn(table_id, state.clone(), std::future::pending()).await;
+
+        let force_stop = CancellationToken::new();
+        force_stop.cancel();
+        pool.wait_all(&force_stop).await.unwrap();
+
+        let wait = state
+            .lock()
+            .await
+            .wait_for_state_type_or_worker_exit(
+                &[TableStateType::SyncDone, TableStateType::Errored],
+                CancellationToken::new(),
+            )
+            .now_or_never();
+        assert!(matches!(wait, Some(WorkerStateWait::WorkerExited)));
+    }
 
     /// The escalation path joins every cancelled worker and preserves genuine
     /// failures instead of treating them as successful cancellation.
