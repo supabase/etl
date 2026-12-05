@@ -14,4 +14,5 @@ pub(crate) use error_policy::{ErrorHandlingPolicy, build_error_handling_policy};
 pub(crate) use memory_monitor::{MemoryMonitor, MemoryMonitorSubscription};
 pub(crate) use table_sync::{
     TableSyncWorker, TableSyncWorkerPool, TableSyncWorkerState, TableSyncWorkerStateGuard,
+    WorkerStateWait,
 };

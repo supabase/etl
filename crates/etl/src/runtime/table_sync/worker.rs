@@ -15,7 +15,7 @@ use tokio::{
     sync::{Mutex, MutexGuard, Notify, Semaphore, watch},
     task::AbortHandle,
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, error, info, warn};
 
 #[cfg(feature = "failpoints")]
@@ -57,6 +57,21 @@ pub(crate) enum TableSyncWorkerResult {
     Shutdown,
     /// The worker stopped after persisting the table error state.
     Errored,
+}
+
+/// Outcome of waiting for a table-sync worker to reach a table state.
+///
+/// Returned by
+/// [`TableSyncWorkerStateGuard::wait_for_state_type_or_worker_exit`].
+#[derive(Debug)]
+pub(crate) enum WorkerStateWait<G> {
+    /// The table reached a requested state; the guard holds the state lock.
+    Reached(G),
+    /// The worker task exited without reaching a requested state, so the
+    /// state can no longer change.
+    WorkerExited,
+    /// Shutdown was requested before the table reached a requested state.
+    Shutdown,
 }
 
 /// Builds an error from a panic caught inside the table sync worker.
@@ -193,6 +208,12 @@ impl TableSyncWorkerStateInner {
 #[derive(Debug, Clone)]
 pub(crate) struct TableSyncWorkerState {
     inner: Arc<Mutex<TableSyncWorkerStateInner>>,
+    /// Cancelled once the worker task owning this state has exited.
+    ///
+    /// Kept outside the mutex so a [`Drop`] can signal it without locking,
+    /// and level-triggered so a waiter that subscribes after the exit still
+    /// observes it.
+    exited: CancellationToken,
 }
 
 impl TableSyncWorkerState {
@@ -209,7 +230,7 @@ impl TableSyncWorkerState {
             retry_attempts: 0,
         };
 
-        Self { inner: Arc::new(Mutex::new(inner)) }
+        Self { inner: Arc::new(Mutex::new(inner)), exited: CancellationToken::new() }
     }
 
     /// Creates a worker state outside the pool for apply handoff tests.
@@ -225,6 +246,14 @@ impl TableSyncWorkerState {
     /// guard.
     pub(crate) async fn lock(&self) -> TableSyncWorkerStateGuard<'_> {
         TableSyncWorkerStateGuard { state: self, inner: self.inner.lock().await }
+    }
+
+    /// Returns a guard that marks the owning worker as exited when dropped.
+    ///
+    /// The task running the worker holds it for its whole lifetime, so every
+    /// exit path, including abort, wakes waiters observing worker exit.
+    pub(crate) fn exit_guard(&self) -> DropGuard {
+        self.exited.clone().drop_guard()
     }
 }
 
@@ -247,12 +276,48 @@ impl TableSyncWorkerStateGuard<'_> {
     /// Releases the lock until the table reaches one of `target_state_types`
     /// or shutdown is requested, then returns a guard for the reached state.
     ///
-    /// Returns without waiting when the current state already matches.
+    /// Returns without waiting when the current state already matches. The
+    /// table-sync worker uses this to wait for the apply worker, so it does not
+    /// observe worker exit: a worker cannot outlive its own wait.
     pub(crate) async fn wait_for_state_type(
-        mut self,
+        self,
         target_state_types: &[TableStateType],
         shutdown_token: CancellationToken,
     ) -> ShutdownResult<Self, ()> {
+        match self.wait_until(target_state_types, shutdown_token, false).await {
+            WorkerStateWait::Reached(guard) => ShutdownResult::Ok(guard),
+            WorkerStateWait::Shutdown => ShutdownResult::Shutdown(()),
+            WorkerStateWait::WorkerExited => {
+                unreachable!("worker exit is reported only when observed")
+            }
+        }
+    }
+
+    /// Releases the lock until the table reaches one of `target_state_types`,
+    /// the table-sync worker exits, or shutdown is requested.
+    ///
+    /// For waiters other than the table-sync worker itself. A worker that
+    /// exits without storing a requested state can no longer change it, so
+    /// waiting on would never end. Outcomes take precedence in the order
+    /// reached, shutdown, exit: a worker that stores a requested state and
+    /// then exits returns [`WorkerStateWait::Reached`], and one that exits
+    /// because shutdown was requested returns [`WorkerStateWait::Shutdown`].
+    pub(crate) async fn wait_for_state_type_or_worker_exit(
+        self,
+        target_state_types: &[TableStateType],
+        shutdown_token: CancellationToken,
+    ) -> WorkerStateWait<Self> {
+        self.wait_until(target_state_types, shutdown_token, true).await
+    }
+
+    /// Waits for a requested state, shutdown, and, when `observe_worker_exit`
+    /// is set, worker exit.
+    async fn wait_until(
+        mut self,
+        target_state_types: &[TableStateType],
+        shutdown_token: CancellationToken,
+        observe_worker_exit: bool,
+    ) -> WorkerStateWait<Self> {
         loop {
             let current_state = self.inner.table_state.as_type();
             if target_state_types.contains(&current_state) {
@@ -262,7 +327,31 @@ impl TableSyncWorkerStateGuard<'_> {
                     "table state reached",
                 );
 
-                return ShutdownResult::Ok(self);
+                return WorkerStateWait::Reached(self);
+            }
+
+            // Checked after the state so that a final state stored just before
+            // exit still counts as reached. Workers also exit when shutdown is
+            // requested, so shutdown takes precedence over exit here as it does
+            // in the wait below.
+            if observe_worker_exit && self.state.exited.is_cancelled() {
+                if shutdown_token.is_cancelled() {
+                    info!(
+                        target_table_state_types = %format_state_types(target_state_types),
+                        "shutdown signal received, cancelling wait for state",
+                    );
+
+                    return WorkerStateWait::Shutdown;
+                }
+
+                warn!(
+                    table_id = self.inner.table_id.0,
+                    current_table_state_type = %current_state,
+                    target_table_state_types = %format_state_types(target_state_types),
+                    "table sync worker exited before reaching table state",
+                );
+
+                return WorkerStateWait::WorkerExited;
             }
 
             info!(
@@ -282,19 +371,23 @@ impl TableSyncWorkerStateGuard<'_> {
             let state = self.state;
             drop(self);
 
-            // A stopping worker may never publish the awaited state. For now,
-            // the shared shutdown token is the simplest way to end this wait.
-            // TODO: observe the responsible worker's lifecycle instead,
-            //  so the apply loop can stop waiting when its table-sync worker
-            //  stops, without relying on the same shutdown signal. Worker exit
-            //  must remain distinct from reaching the requested state.
-            if with_shutdown!(state_change_notified, shutdown_token).should_shutdown() {
-                info!(
-                    target_table_state_types = %format_state_types(target_state_types),
-                    "shutdown signal received, cancelling wait for state",
-                );
+            // Exit needs no subscription under the lock: the token stays
+            // cancelled, so an exit at any point ends the next wait.
+            tokio::select! {
+                biased;
 
-                return ShutdownResult::Shutdown(());
+                () = shutdown_token.cancelled() => {
+                    info!(
+                        target_table_state_types = %format_state_types(target_state_types),
+                        "shutdown signal received, cancelling wait for state",
+                    );
+
+                    return WorkerStateWait::Shutdown;
+                }
+
+                () = state.exited.cancelled(), if observe_worker_exit => {}
+
+                () = state_change_notified => {}
             }
 
             self = state.lock().await;
@@ -901,14 +994,129 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{pin::pin, time::Duration};
 
     use chrono::{DateTime, Utc};
+    use futures::FutureExt;
+    use tokio_postgres::types::PgLsn;
+    use tokio_util::sync::CancellationToken;
 
     use crate::{
-        error::ErrorKind, replication::state::TableRetryPolicy,
-        runtime::table_sync::worker::timed_retry_policy,
+        error::ErrorKind,
+        replication::state::{TableRetryPolicy, TableState, TableStateType},
+        runtime::{
+            concurrency::ShutdownResult,
+            table_sync::{TableSyncWorkerState, WorkerStateWait, worker::timed_retry_policy},
+        },
+        schema::TableId,
     };
+
+    /// States the apply worker waits for during catchup.
+    const TARGET_STATE_TYPES: [TableStateType; 2] =
+        [TableStateType::SyncDone, TableStateType::Errored];
+
+    /// Creates worker state for a table waiting in `Catchup`.
+    fn catchup_state() -> TableSyncWorkerState {
+        TableSyncWorkerState::new(TableId::new(1), TableState::Catchup { lsn: PgLsn::from(10) })
+    }
+
+    /// Returns the `SyncDone` state a worker stores after catchup.
+    fn sync_done() -> TableState {
+        TableState::SyncDone { lsn: PgLsn::from(10), table_decoding_state: None }
+    }
+
+    /// A waiter blocked on the state wakes when the worker task exits.
+    #[tokio::test]
+    async fn exit_wait_returns_worker_exited_when_exit_guard_drops() {
+        let state = catchup_state();
+        let exit_guard = state.exit_guard();
+        let mut wait = pin!(
+            state
+                .lock()
+                .await
+                .wait_for_state_type_or_worker_exit(&TARGET_STATE_TYPES, CancellationToken::new())
+        );
+
+        assert!(wait.as_mut().now_or_never().is_none());
+
+        drop(exit_guard);
+
+        assert!(matches!(wait.await, WorkerStateWait::WorkerExited));
+    }
+
+    /// Exit is level-triggered, so a waiter that subscribes after the worker
+    /// has exited returns immediately.
+    #[tokio::test]
+    async fn exit_wait_returns_worker_exited_after_exit() {
+        let state = catchup_state();
+        drop(state.exit_guard());
+
+        let wait = state
+            .lock()
+            .await
+            .wait_for_state_type_or_worker_exit(&TARGET_STATE_TYPES, CancellationToken::new())
+            .now_or_never();
+
+        assert!(matches!(wait, Some(WorkerStateWait::WorkerExited)));
+    }
+
+    /// A worker that stores a requested state and then exits has reached it.
+    #[tokio::test]
+    async fn exit_wait_reports_state_stored_before_exit() {
+        let state = catchup_state();
+        let exit_guard = state.exit_guard();
+        let mut wait = pin!(
+            state
+                .lock()
+                .await
+                .wait_for_state_type_or_worker_exit(&TARGET_STATE_TYPES, CancellationToken::new())
+        );
+
+        assert!(wait.as_mut().now_or_never().is_none());
+
+        state.lock().await.set(sync_done());
+        drop(exit_guard);
+
+        let WorkerStateWait::Reached(guard) = wait.await else {
+            panic!("a stored requested state must take precedence over exit");
+        };
+        assert_eq!(guard.table_state(), sync_done());
+    }
+
+    /// A worker that exits because shutdown was requested ends the wait as
+    /// shutdown, not as an unexpected exit.
+    #[tokio::test]
+    async fn exit_wait_reports_shutdown_when_worker_exits_for_shutdown() {
+        let state = catchup_state();
+        let shutdown_token = CancellationToken::new();
+        shutdown_token.cancel();
+        drop(state.exit_guard());
+
+        let wait = state
+            .lock()
+            .await
+            .wait_for_state_type_or_worker_exit(&TARGET_STATE_TYPES, shutdown_token)
+            .now_or_never();
+
+        assert!(matches!(wait, Some(WorkerStateWait::Shutdown)));
+    }
+
+    /// The worker-side wait does not observe exit, so its behavior is
+    /// unchanged.
+    #[tokio::test]
+    async fn state_wait_ignores_worker_exit() {
+        let state = catchup_state();
+        drop(state.exit_guard());
+        let mut wait = pin!(
+            state.lock().await.wait_for_state_type(&TARGET_STATE_TYPES, CancellationToken::new())
+        );
+
+        assert!(wait.as_mut().now_or_never().is_none());
+
+        state.lock().await.set(sync_done());
+
+        assert!(matches!(wait.await, ShutdownResult::Ok(_)));
+    }
 
     /// Checked retry construction preserves the requested delay at both bounds.
     #[test]

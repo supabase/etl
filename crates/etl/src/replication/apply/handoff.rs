@@ -20,6 +20,8 @@
 //!
 //! `current` is the LSN this connection has reached. "Wait" blocks the apply
 //! loop until the worker stores `SyncDone` or `Errored`, or until shutdown.
+//! If the worker exits first, the apply worker fails: that state was never
+//! recorded and can no longer change.
 //! "If ready" means [`ReadinessInputs::ready_checkpoint`] returned a persisted
 //! checkpoint covering `d`.
 
@@ -32,16 +34,14 @@ use tracing::{debug, error, info};
 use crate::{
     activity::ActivityHandle,
     destination::PipelineDestination,
-    error::EtlResult,
+    error::{ErrorKind, EtlResult},
+    etl_error,
     replication::{
         TableDecodingState, WorkerType,
         apply::{ApplyWorkerContext, ExitIntent, get_syncing_tables},
         state::{TableState, TableStateType},
     },
-    runtime::{
-        TableSyncWorker, TableSyncWorkerPool, TableSyncWorkerStateGuard,
-        concurrency::ShutdownResult,
-    },
+    runtime::{TableSyncWorker, TableSyncWorkerPool, TableSyncWorkerStateGuard, WorkerStateWait},
     schema::TableId,
     store::{PipelineStore, StateStore},
 };
@@ -255,6 +255,10 @@ fn log_ready_transition(
 /// Consumes `guard` so the lock is released while waiting. The table-sync
 /// worker owns the table through `SyncDone`; reaching it releases the apply
 /// loop. Returns [`ExitIntent::Pause`] when shutdown interrupts the wait.
+///
+/// Returns an [`ErrorKind::InvalidState`] error when the worker exits before
+/// storing either state. The table's outcome was then never recorded, so the
+/// apply worker stops instead of waiting for a transition that cannot happen.
 async fn wait_for_table_sync_worker_catchup(
     table_id: TableId,
     guard: TableSyncWorkerStateGuard<'_>,
@@ -262,7 +266,7 @@ async fn wait_for_table_sync_worker_catchup(
     catchup_state: &'static str,
     shutdown_token: &CancellationToken,
     activity_handle: &ActivityHandle,
-) -> Option<ExitIntent> {
+) -> EtlResult<Option<ExitIntent>> {
     info!(
         worker_type = %WorkerType::Apply,
         table_id = table_id.0,
@@ -275,14 +279,14 @@ async fn wait_for_table_sync_worker_catchup(
     // don't want to stall forever.
     let _activity_suspension = activity_handle.suspend();
     let result = guard
-        .wait_for_state_type(
+        .wait_for_state_type_or_worker_exit(
             &[TableStateType::SyncDone, TableStateType::Errored],
             shutdown_token.clone(),
         )
         .await;
 
     match result {
-        ShutdownResult::Ok(result) => {
+        WorkerStateWait::Reached(result) => {
             let final_state = result.table_state();
             if final_state.as_type().is_errored() {
                 info!(
@@ -292,7 +296,7 @@ async fn wait_for_table_sync_worker_catchup(
                     "apply worker unblocked: table sync worker errored, skipping table",
                 );
 
-                return None;
+                return Ok(None);
             }
 
             info!(
@@ -302,16 +306,24 @@ async fn wait_for_table_sync_worker_catchup(
                 "apply worker unblocked: table sync worker reached sync_done",
             );
 
-            None
+            Ok(None)
         }
-        ShutdownResult::Shutdown(_) => {
+        WorkerStateWait::WorkerExited => Err(etl_error!(
+            ErrorKind::InvalidState,
+            "Table sync worker exited during catchup",
+            format!(
+                "Table {table_id} sync worker exited before storing sync_done or errored for \
+                 catchup LSN {catchup_lsn}"
+            )
+        )),
+        WorkerStateWait::Shutdown => {
             info!(
                 worker_type = %WorkerType::Apply,
                 table_id = table_id.0,
                 "apply worker unblocked: shutdown signal received while waiting for table sync worker",
             );
 
-            Some(ExitIntent::Pause)
+            Ok(Some(ExitIntent::Pause))
         }
     }
 }
@@ -346,7 +358,7 @@ async fn execute_active_action<S: StateStore>(
 
             guard.set_and_store(TableState::Catchup { lsn: catchup_lsn }, store).await?;
 
-            Ok(wait_for_table_sync_worker_catchup(
+            wait_for_table_sync_worker_catchup(
                 table_id,
                 guard,
                 catchup_lsn,
@@ -354,13 +366,13 @@ async fn execute_active_action<S: StateStore>(
                 shutdown_token,
                 activity_handle,
             )
-            .await)
+            .await
         }
         HandoffAction::AwaitCatchup { catchup_lsn } => {
             let activity_handle =
                 activity_handle.expect("catchup actions only run when an activity handle exists");
 
-            Ok(wait_for_table_sync_worker_catchup(
+            wait_for_table_sync_worker_catchup(
                 table_id,
                 guard,
                 catchup_lsn,
@@ -368,7 +380,7 @@ async fn execute_active_action<S: StateStore>(
                 shutdown_token,
                 activity_handle,
             )
-            .await)
+            .await
         }
         HandoffAction::PromoteToReady { sync_done_lsn, current_lsn, persisted_checkpoint_lsn } => {
             log_ready_transition(table_id, sync_done_lsn, current_lsn, persisted_checkpoint_lsn);
@@ -945,6 +957,34 @@ mod tests {
         shutdown_token.cancel();
 
         assert!(matches!(handoff.await.unwrap(), Some(ExitIntent::Pause)));
+    }
+
+    #[tokio::test]
+    async fn catchup_wait_fails_when_table_sync_worker_exits() {
+        let store = MemoryStore::new();
+        let shutdown_token = CancellationToken::new();
+        let activity = apply_activity();
+        let activity_handle = activity.handle();
+        let table_id = TableId::new(1);
+        let catchup_lsn = PgLsn::from(20);
+        let worker_state =
+            TableSyncWorkerState::new_for_test(table_id, TableState::Catchup { lsn: catchup_lsn });
+        let exit_guard = worker_state.exit_guard();
+        let guard = worker_state.lock().await;
+        let mut handoff = pin!(execute_active_action(
+            table_id,
+            guard,
+            HandoffAction::AwaitCatchup { catchup_lsn },
+            &store,
+            &shutdown_token,
+            Some(&activity_handle),
+        ));
+
+        assert!(handoff.as_mut().now_or_never().is_none());
+
+        drop(exit_guard);
+
+        assert_eq!(handoff.await.unwrap_err().kind(), ErrorKind::InvalidState);
     }
 
     #[tokio::test]

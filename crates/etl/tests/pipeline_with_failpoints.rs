@@ -1,6 +1,7 @@
 #![cfg(all(feature = "test-utils", feature = "failpoints"))]
 
 use std::{
+    collections::BTreeMap,
     num::NonZeroU64,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -11,8 +12,8 @@ use etl::{
     activity,
     data::{Cell, TableRow},
     destination::{
-        Destination, DestinationWriteStatus, DropTableForCopyResult, TableCopyBatchId,
-        WriteEventsDurability, WriteEventsResult, WriteTableRowsResult,
+        Destination, DestinationTableMetadata, DestinationWriteStatus, DropTableForCopyResult,
+        TableCopyBatchId, WriteEventsDurability, WriteEventsResult, WriteTableRowsResult,
     },
     error::{ErrorKind, EtlResult},
     event::{Event, EventType, InsertEvent},
@@ -24,7 +25,10 @@ use etl::{
     },
     pipeline::{Pipeline, PipelineId},
     schema::{ReplicatedTableSchema, SnapshotId, TableId, TableName, TableSchema},
-    store::{StateStore, TableRetryPolicy, TableState, TableStateType, WorkerType},
+    store::{
+        CachedStore, SchemaStore, StateStore, TableRetryPolicy, TableState,
+        TableStateLifecycleStore, TableStateOperation, TableStateType, TableStates, WorkerType,
+    },
     test_utils::{
         cdc_workload::notify_on_commit,
         database::{
@@ -78,6 +82,12 @@ const FEEDBACK_TEST_WAL_SENDER_TIMEOUT: Duration = Duration::from_secs(2);
 /// Keepalives arrive every few seconds, so a missing write fails the test
 /// instead of hanging it until the CI job times out.
 const IDLE_DURABILITY_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longest wait for a pipeline to fail after its table-sync worker exits.
+///
+/// Exit is observed immediately, so a pipeline that is still running after
+/// this bound is waiting on a worker that can no longer make progress.
+const TABLE_SYNC_WORKER_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Suspends every task reaching `name` until the returned sender is dropped.
 ///
@@ -1629,6 +1639,163 @@ async fn table_sync_catchup_error_does_not_block_apply_worker() {
     assert_eq!(copied_users_table_rows.len(), copied_rows);
     let copied_orders_table_rows = table_rows.get(&orders_table_id).unwrap();
     assert_eq!(copied_orders_table_rows.len(), copied_rows);
+}
+
+/// State store that rejects every attempt to persist an `Errored` table state.
+///
+/// Models a store outage at the moment a table-sync worker records its
+/// failure. Every other operation delegates to the wrapped store.
+#[derive(Clone)]
+struct ErroredWriteFailingStore {
+    inner: NotifyingStore,
+    errored_write_rejected: Arc<tokio::sync::Notify>,
+}
+
+impl ErroredWriteFailingStore {
+    /// Wraps `inner`, rejecting only `Errored` writes.
+    fn new(inner: NotifyingStore) -> Self {
+        Self { inner, errored_write_rejected: Arc::new(tokio::sync::Notify::new()) }
+    }
+}
+
+impl CachedStore for ErroredWriteFailingStore {
+    async fn load_cache(&self) -> EtlResult<()> {
+        self.inner.load_cache().await
+    }
+}
+
+impl StateStore for ErroredWriteFailingStore {
+    async fn get_table_state(&self, table_id: TableId) -> EtlResult<Option<TableState>> {
+        self.inner.get_table_state(table_id).await
+    }
+
+    async fn get_table_states(&self) -> EtlResult<TableStates> {
+        StateStore::get_table_states(&self.inner).await
+    }
+
+    async fn update_table_states(&self, updates: Vec<(TableId, TableState)>) -> EtlResult<()> {
+        if updates.iter().any(|(_, state)| state.as_type() == TableStateType::Errored) {
+            self.errored_write_rejected.notify_one();
+
+            return Err(etl::etl_error!(
+                ErrorKind::SourceConnectionFailed,
+                "Injected state store outage"
+            ));
+        }
+
+        self.inner.update_table_states(updates).await
+    }
+
+    async fn rollback_table_state(&self, table_id: TableId) -> EtlResult<TableState> {
+        self.inner.rollback_table_state(table_id).await
+    }
+
+    async fn get_replication_checkpoint(
+        &self,
+        worker_type: WorkerType,
+    ) -> EtlResult<Option<PgLsn>> {
+        self.inner.get_replication_checkpoint(worker_type).await
+    }
+
+    async fn upsert_replication_checkpoint(
+        &self,
+        worker_type: WorkerType,
+        checkpoint_lsn: PgLsn,
+    ) -> EtlResult<PgLsn> {
+        self.inner.upsert_replication_checkpoint(worker_type, checkpoint_lsn).await
+    }
+
+    async fn delete_replication_checkpoint(&self, worker_type: WorkerType) -> EtlResult<()> {
+        self.inner.delete_replication_checkpoint(worker_type).await
+    }
+
+    async fn get_destination_table_metadata(
+        &self,
+        table_id: TableId,
+    ) -> EtlResult<Option<DestinationTableMetadata>> {
+        self.inner.get_destination_table_metadata(table_id).await
+    }
+
+    async fn store_destination_table_metadata(
+        &self,
+        table_id: TableId,
+        metadata: DestinationTableMetadata,
+    ) -> EtlResult<()> {
+        self.inner.store_destination_table_metadata(table_id, metadata).await
+    }
+}
+
+impl SchemaStore for ErroredWriteFailingStore {
+    async fn get_table_schema(
+        &self,
+        table_id: &TableId,
+        snapshot_id: SnapshotId,
+    ) -> EtlResult<Option<Arc<TableSchema>>> {
+        self.inner.get_table_schema(table_id, snapshot_id).await
+    }
+
+    async fn get_table_schemas(&self) -> EtlResult<Vec<Arc<TableSchema>>> {
+        SchemaStore::get_table_schemas(&self.inner).await
+    }
+
+    async fn store_table_schema(&self, table_schema: TableSchema) -> EtlResult<Arc<TableSchema>> {
+        self.inner.store_table_schema(table_schema).await
+    }
+
+    async fn prune_table_schemas(
+        &self,
+        retention_snapshot_ids: BTreeMap<TableId, SnapshotId>,
+    ) -> EtlResult<u64> {
+        self.inner.prune_table_schemas(retention_snapshot_ids).await
+    }
+}
+
+impl TableStateLifecycleStore for ErroredWriteFailingStore {
+    async fn apply_table_state_operation(&self, operation: TableStateOperation) -> EtlResult<()> {
+        self.inner.apply_table_state_operation(operation).await
+    }
+}
+
+/// A table-sync worker that exits during catchup without storing `SyncDone` or
+/// `Errored` fails the pipeline instead of leaving apply waiting forever.
+///
+/// The worker fails after apply starts waiting on it, then the store rejects
+/// the `Errored` write, so the worker exits while its state is still
+/// `Catchup`.
+#[tokio::test(flavor = "multi_thread")]
+async fn table_sync_catchup_exit_without_final_state_fails_pipeline() {
+    let _scenario = FailScenario::setup();
+    fail::cfg(TABLE_SYNC_WORKER_BEFORE_STREAMING_FP, "1*return(no_retry)").unwrap();
+
+    init_test_tracing();
+
+    let database = spawn_source_database().await;
+    let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
+
+    let store = ErroredWriteFailingStore::new(NotifyingStore::new());
+    let errored_write_rejected = Arc::clone(&store.errored_write_rejected);
+    let destination = MemoryDestination::new(store.clone());
+
+    let pipeline_id = random_pipeline_id();
+    let mut pipeline = create_pipeline(
+        &database.config,
+        pipeline_id.as_str(),
+        database_schema.publication_name(),
+        store,
+        destination,
+    );
+
+    pipeline.start().await.unwrap();
+
+    tokio::time::timeout(DEFAULT_NOTIFY_TIMEOUT, errored_write_rejected.notified())
+        .await
+        .expect("table sync worker never tried to store Errored");
+
+    let result = tokio::time::timeout(TABLE_SYNC_WORKER_EXIT_TIMEOUT, pipeline.wait())
+        .await
+        .expect("pipeline kept waiting on an exited table sync worker");
+
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidState);
 }
 
 #[tokio::test(flavor = "multi_thread")]
