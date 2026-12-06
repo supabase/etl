@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use etl::{
     event::EventType,
     store::{StateStore, TableRetryPolicy, TableState, TableStateType},
@@ -25,11 +27,9 @@ fn unsupported_json_document() -> String {
     format!("{}{}", "[".repeat(UNSUPPORTED_JSON_DEPTH), "]".repeat(UNSUPPORTED_JSON_DEPTH))
 }
 
-/// A permanent decode error during streaming errors only the affected table.
-///
-/// The initial copy already isolates such errors per table. During streaming,
-/// the other tables in the publication must keep replicating, and the affected
-/// table must wait for a manual retry, which resyncs it from a new snapshot.
+/// An unsupported source value during streaming errors only the affected
+/// table, like the initial copy already does, and the other tables keep
+/// replicating.
 #[tokio::test(flavor = "multi_thread")]
 async fn streaming_unsupported_value_errors_only_its_table() {
     init_test_tracing();
@@ -98,15 +98,12 @@ async fn streaming_unsupported_value_errors_only_its_table() {
         .await
         .unwrap();
 
-    // Fail fast with a clear message if the whole pipeline stops instead.
-    tokio::select! {
-        biased;
-
-        _ = audit_log_errored.notified() => {}
-        result = pipeline.wait() => {
-            panic!("pipeline stopped instead of erroring only audit_log: {result:?}")
-        }
-    }
+    // Bounded so a pipeline that stops instead fails fast, not after the
+    // default notification timeout. Racing `Pipeline::wait` would shut the
+    // pipeline down when that future is dropped.
+    tokio::time::timeout(Duration::from_secs(30), audit_log_errored.notified())
+        .await
+        .expect("audit_log was not marked errored, the pipeline likely stopped instead");
 
     let audit_log_state = store.get_table_state(audit_log_id).await.unwrap();
     assert!(
