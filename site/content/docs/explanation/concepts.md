@@ -193,21 +193,36 @@ comparison, or reliable reconstruction of unchanged TOAST columns. See
 [Events](/explanation/events/#old-row-mapping) for the exact pgoutput mapping
 and partial-update behavior.
 
-### Known limitation: keyless partitioned roots published via the root
+### Keyless partitioned roots published via the root
 
 Postgres enforces the **leaf** partition's replica identity, never the root's.
 A publication created with `publish_via_partition_root = true` exposes only the
 root, so ETL reads the root's identity even though the leaves are what Postgres
 checks.
 
-If the root has no usable identity, ETL has no columns to map an incoming
-old-row image onto. Postgres accepts an `UPDATE` because the leaf can identify
-the row, and emits it against the root — but decoding fails, and because that
-happens in the apply worker the whole pipeline stops. Inserts are unaffected, so
-an insert-only publication replicates such a root correctly.
+If the root has no identity but a leaf has one, Postgres accepts an `UPDATE` or
+`DELETE` because the leaf can identify the row, and emits it against the root.
+ETL has no columns to map that old-row image onto. ETL detects this during table
+sync and rejects the table with a `SourceReplicaIdentityError`. The table shows
+`Errored` with a manual retry policy, it never reaches `Ready`, and the other
+tables keep replicating.
 
-Give the root a primary key, or publish the partitions directly with
-`publish_via_partition_root = false`.
+A keyless root whose leaves also have no identity is not rejected, and neither
+is a publication that only publishes inserts, because neither can produce an
+old-row image.
+
+To fix a rejected table, give the root a primary key, or set `REPLICA IDENTITY
+FULL` on the root and on every leaf, or publish the partitions directly with
+`publish_via_partition_root = false`. Then resynchronize the table.
+
+A rejection during the resynchronization of a table that was copied before
+leaves its destination table empty, because ETL drops it before the check. The
+table sync replication slot also stays and keeps retaining WAL until the table is
+resynchronized or removed from the publication.
+
+ETL cannot detect a leaf identity change or a newly attached leaf after the table
+is `Ready`. The next update or delete then stops the apply worker with a
+`SourceReplicaIdentityError`. Fix the source identity and resynchronize the table.
 
 ## LSN (Log Sequence Number)
 
