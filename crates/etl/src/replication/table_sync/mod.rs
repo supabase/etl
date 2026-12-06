@@ -30,10 +30,10 @@ use crate::{
         Destination, DestinationTableMetadata, DestinationWriteStatus, DropTableForCopyResult,
         PipelineDestination, TableCopyAttemptId, UpdateRowRequirement, WriteTableRowsResult,
     },
-    error::{ErrorKind, EtlResult},
+    error::{ErrorKind, EtlError, EtlResult},
     etl_error,
     pipeline::PipelineId,
-    postgres::client::PgReplicationClient,
+    postgres::client::{PgReplicationClient, PgReplicationTransaction},
     replication::{
         ReplicationLagMonitor,
         state::{TableState, TableStateType},
@@ -42,9 +42,12 @@ use crate::{
         BatchMemoryGovernor, MemoryMonitor, TableSyncWorkerState,
         concurrency::{ShutdownResult, with_shutdown},
     },
-    schema::{ReplicatedTableSchema, ReplicationMask, SchemaError, TableId},
+    schema::{ReplicatedTableSchema, ReplicationMask, SchemaError, TableId, TableName},
     store::{PipelineStore, SchemaStore, StateStore},
 };
+
+/// Maximum number of leaf partitions named in a partitioned root rejection.
+const MAX_REPORTED_LEAVES: usize = 5;
 
 /// Result type for table synchronization operations.
 ///
@@ -130,6 +133,73 @@ where
          the source database, and on each partition of a partitioned table, before such an \
          update stops replication"
     );
+}
+
+/// Builds the table-scoped error for a partitioned root without identity.
+///
+/// The detail names the root and up to [`MAX_REPORTED_LEAVES`] leaves so the
+/// message stays bounded for tables with thousands of partitions.
+fn partitioned_root_identity_error(table_name: &TableName, leaves: &[TableName]) -> EtlError {
+    let mut leaf_names = leaves
+        .iter()
+        .take(MAX_REPORTED_LEAVES)
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if leaves.len() > MAX_REPORTED_LEAVES {
+        leaf_names.push_str(&format!(" and {} more", leaves.len() - MAX_REPORTED_LEAVES));
+    }
+
+    etl_error!(
+        ErrorKind::SourceReplicaIdentityError,
+        "Partitioned table has no replica identity at the published root",
+        format!(
+            "Table '{table_name}' is published through its root and has no replica identity, but \
+             {} leaf partition(s) have one ({leaf_names}), so updates and deletes would arrive as \
+             key images that cannot be decoded. Give the root a primary key or REPLICA IDENTITY \
+             USING INDEX on a root unique index. Or set the root and every leaf to REPLICA \
+             IDENTITY FULL. Or publish with publish_via_partition_root = false. Or set the \
+             leaves' identity to NOTHING. Then resynchronize the table. If the table was copied \
+             before, its destination table was dropped for this resynchronization and its table \
+             sync replication slot keeps retaining WAL until the table is resynchronized or \
+             removed from the publication.",
+            leaves.len()
+        )
+    )
+}
+
+/// Rejects a partitioned root that has no identity while a leaf has one.
+///
+/// Postgres enforces the leaf's identity when it writes a change, but a
+/// publication via the root decodes with the root's identity. A keyless root
+/// then receives key images it cannot map, which stops the apply worker on the
+/// first update or delete. Failing here keeps the failure on this table and
+/// before that first update stops the pipeline. The cheap in-memory and
+/// catalog checks run first so ordinary tables add no query.
+async fn reject_partitioned_root_without_identity(
+    replication_transaction: &PgReplicationTransaction<'_>,
+    replicated_table_schema: &ReplicatedTableSchema,
+    publication_name: &str,
+) -> EtlResult<()> {
+    if replicated_table_schema.identity_column_schemas().next().is_some() {
+        return Ok(());
+    }
+
+    let table_id = replicated_table_schema.id();
+    if !replication_transaction.is_partitioned_table(table_id).await? {
+        return Ok(());
+    }
+
+    if !replication_transaction.publication_publishes_row_changes(publication_name).await? {
+        return Ok(());
+    }
+
+    let leaves = replication_transaction.get_leaf_partitions_with_row_identity(table_id).await?;
+    if leaves.is_empty() {
+        return Ok(());
+    }
+
+    Err(partitioned_root_identity_error(replicated_table_schema.name(), &leaves))
 }
 
 /// Starts table synchronization for a specific table.
@@ -314,6 +384,15 @@ where
             // restarts.
             let replicated_table_schema =
                 ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask);
+
+            // Fail on this table before the first update or delete stops the
+            // apply worker for every table.
+            reject_partitioned_root_without_identity(
+                &replication_transaction,
+                &replicated_table_schema,
+                &config.publication_name,
+            )
+            .await?;
             warn_if_partial_updates_rejected::<D>(&replicated_table_schema);
 
             let copy_attempt = Arc::new(TableCopyAttempt::new(TableCopyAttemptId::generate()));
@@ -489,4 +568,32 @@ where
     info!(table_id = table_id.0, "table copy completed, starting table sync catchup stream");
 
     Ok(TableSyncResult::Completed { start_lsn, replicated_table_schema })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::partitioned_root_identity_error;
+    use crate::{error::ErrorKind, schema::TableName};
+
+    #[test]
+    fn partitioned_root_identity_error_names_table_and_caps_leaves() {
+        let root = TableName::new("public".to_owned(), "part_root".to_owned());
+        let leaves = (0..7)
+            .map(|i| TableName::new("public".to_owned(), format!("part_leaf_{i}")))
+            .collect::<Vec<_>>();
+
+        let error = partitioned_root_identity_error(&root, &leaves);
+
+        assert_eq!(error.kind(), ErrorKind::SourceReplicaIdentityError);
+        assert!(error.description().unwrap().starts_with(char::is_uppercase));
+        let detail = error.detail().unwrap();
+        assert!(detail.contains("public.part_root"));
+        for i in 0..5 {
+            assert!(detail.contains(&format!("public.part_leaf_{i}")));
+        }
+        assert!(!detail.contains("public.part_leaf_5"));
+        assert!(detail.contains("and 2 more"));
+        assert!(detail.contains("Then resynchronize"));
+        assert!(detail.contains("retaining WAL"));
+    }
 }
