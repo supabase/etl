@@ -1,7 +1,14 @@
 //! DuckLake-specific configuration helpers.
 
-use std::{io, path::PathBuf, str::FromStr, time::Duration};
+use std::{
+    borrow::Cow,
+    io,
+    path::PathBuf,
+    str::{FromStr, Utf8Error},
+    time::Duration,
+};
 
+use percent_encoding::percent_decode_str;
 use sqlx::{
     ConnectOptions,
     postgres::{PgConnectOptions, PgSslMode},
@@ -95,6 +102,22 @@ pub fn libpq_tcp_host(host: &str) -> &str {
         Some(unbracketed) if unbracketed.contains(':') => unbracketed,
         _ => host,
     }
+}
+
+/// Returns the last explicit CA filename for a native libpq connection.
+///
+/// The PostgreSQL URL parser loads the file into memory, but libpq needs its
+/// path. PostgreSQL URI parameters use percent encoding and preserve literal
+/// plus signs, unlike form-encoded URL queries.
+pub fn libpq_ssl_root_cert_path(url: &Url) -> Result<Option<Cow<'_, str>>, Utf8Error> {
+    let Some(query) = url.query() else { return Ok(None) };
+    for (key, value) in query.rsplit('&').filter_map(|pair| pair.split_once('=')) {
+        if percent_decode_str(key).eq(b"sslrootcert".iter().copied()) {
+            return percent_decode_str(value).decode_utf8().map(Some);
+        }
+    }
+
+    Ok(None)
 }
 
 /// Builds sqlx connection options for DuckLake metadata catalog queries.

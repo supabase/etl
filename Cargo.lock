@@ -1390,6 +1390,7 @@ name = "etl-config"
 version = "0.1.0"
 dependencies = [
  "config",
+ "percent-encoding",
  "secrecy",
  "serde",
  "serde_json",

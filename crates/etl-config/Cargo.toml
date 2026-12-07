@@ -17,6 +17,7 @@ supabase = []
 
 [dependencies]
 config = { workspace = true, features = ["yaml", "json"] }
+percent-encoding = { workspace = true, features = ["alloc"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 sqlx = { workspace = true, features = ["postgres"] }

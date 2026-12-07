@@ -18,7 +18,8 @@ use etl::{
     etl_error,
 };
 use etl_config::{
-    DUCKLAKE_CATALOG_ACQUIRE_TIMEOUT, ducklake_catalog_metadata_connect_options, libpq_tcp_host,
+    DUCKLAKE_CATALOG_ACQUIRE_TIMEOUT, ducklake_catalog_metadata_connect_options,
+    libpq_ssl_root_cert_path, libpq_tcp_host,
     shared::{
         DuckLakeTableName as DuckLakeMaintenanceTableName, DuckLakeWriterConfig,
         validate_ducklake_table_namespace,
@@ -462,15 +463,14 @@ fn catalog_conninfo_from_url(catalog_url: &Url) -> EtlResult<String> {
         })?;
         push_conninfo_pair(&mut parts, "sslkey", ssl_key);
     }
-    if let Some(ssl_root_cert) = config.get_ssl_root_cert() {
-        let ssl_root_cert = std::str::from_utf8(ssl_root_cert).map_err(|source| {
-            etl_error!(
-                ErrorKind::ConfigError,
-                "DuckLake PostgreSQL catalog URL contains non-utf8 sslrootcert",
-                source: source
-            )
-        })?;
-        push_conninfo_pair(&mut parts, "sslrootcert", ssl_root_cert);
+    if let Some(path) = libpq_ssl_root_cert_path(catalog_url).map_err(|source| {
+        etl_error!(
+            ErrorKind::ConfigError,
+            "DuckLake PostgreSQL catalog URL contains non-utf8 sslrootcert",
+            source: source
+        )
+    })? {
+        push_conninfo_pair(&mut parts, "sslrootcert", &path);
     }
 
     if explicit_query_options.contains("sslmode") {
@@ -513,11 +513,16 @@ fn explicit_query_options(catalog_url: &Url) -> BTreeSet<String> {
 }
 
 fn reject_unsupported_query_options(explicit_query_options: &BTreeSet<String>) -> EtlResult<()> {
-    let unsupported =
-        ["channel_binding", "load_balance_hosts", "replication", "target_session_attrs"]
-            .into_iter()
-            .filter(|key| explicit_query_options.contains(*key))
-            .collect::<Vec<_>>();
+    let unsupported = [
+        "channel_binding",
+        "load_balance_hosts",
+        "replication",
+        "sslrootcert_inline",
+        "target_session_attrs",
+    ]
+    .into_iter()
+    .filter(|key| explicit_query_options.contains(*key))
+    .collect::<Vec<_>>();
 
     if unsupported.is_empty() {
         Ok(())
@@ -4120,6 +4125,25 @@ mod tests {
             "CALL ducklake_cleanup_old_files('lake', older_than => CAST(now() AS TIMESTAMP) - \
              CAST('1 hour' AS INTERVAL));"
         );
+    }
+
+    #[test]
+    fn catalog_conninfo_preserves_root_certificate_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog + 'root'.pem");
+        std::fs::write(&path, "test CA contents").unwrap();
+        let mut url = Url::parse("postgres://localhost/catalog?sslmode=verify-full").unwrap();
+        url.query_pairs_mut().append_pair("sslrootcert", path.to_str().unwrap());
+        // Exercise a literal plus alongside a percent-encoded space in a
+        // PostgreSQL URI.
+        let query = url.query().unwrap().replace('+', "%20").replace("%2B", "+");
+        url.set_query(Some(&query));
+
+        let conninfo = catalog_conninfo_from_url(&url).unwrap();
+        let parsed = PgConfig::from_str(conninfo.strip_prefix("postgres:").unwrap()).unwrap();
+
+        assert_eq!(parsed.get_ssl_root_cert(), Some(b"test CA contents".as_slice()));
+        assert_eq!(parsed.get_ssl_mode(), SslMode::VerifyFull);
     }
 
     #[test]
