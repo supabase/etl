@@ -215,16 +215,18 @@ through the environment; Snowflake secrets are not expanded into command-line ar
 
 ### Key-Pair Authentication Setup
 
-Snowflake tests use key-pair authentication (not password). To generate a key:
+Generate a 3072-bit RSA private key in a new directory and print its public key as a single line:
 
 ```bash
-openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -out rsa_key.p8
+umask 077
+openssl genrsa 3072 | openssl pkcs8 -topk8 -nocrypt -out rsa_key.p8
+openssl pkey -in rsa_key.p8 -pubout -outform DER | openssl base64 -A
 ```
 
-Then register the public key with your Snowflake user:
+For a new test user, register the public key in Snowflake:
 
 ```sql
-ALTER USER ETL_USER SET RSA_PUBLIC_KEY='<paste public key without header/footer>';
+alter user ETL_USER set rsa_public_key = 'YOUR_PUBLIC_KEY';
 ```
 
 The user or selected role needs a default warehouse and privileges on the target database/schema:
@@ -254,3 +256,10 @@ GRANT CREATE PIPE ON SCHEMA ETL_BENCH.PUBLIC TO ROLE etl_test_role;
 
 GRANT ROLE etl_test_role TO USER ETL_USER;
 ```
+
+### Rotate the test key
+
+1. Run `desc user ETL_USER` in Snowflake. Check `RSA_PUBLIC_KEY_FP` and `RSA_PUBLIC_KEY_2_FP` to identify the occupied slot. If both slots are occupied, free a slot only after confirming its key is no longer in use.
+2. Generate the replacement in a new directory using the commands above. If the second slot is free, run `alter user ETL_USER set rsa_public_key_2 = 'YOUR_NEW_PUBLIC_KEY'`.
+3. Update `private_key` and its passphrase, if applicable, in each connection JSON that uses the old key. Check both local profiles and their corresponding GitHub Actions secrets. Start a fresh run for each affected consumer and confirm that it writes to Snowflake. If a run fails, restore its previous credential while the old key is still active.
+4. Once all consumers have switched, remove the old key. If it was in the first slot, run `alter user ETL_USER unset rsa_public_key`. Reverse the slot names when rotating in the other direction. Verify that a fresh login with the old key fails and a fresh run with the new key succeeds.
