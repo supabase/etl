@@ -34,7 +34,7 @@ use crate::{
     destination::PipelineDestination,
     error::EtlResult,
     replication::{
-        TableDecodingState, WorkerType,
+        WorkerType,
         apply::{ApplyWorkerContext, ExitIntent, get_syncing_tables},
         state::{TableState, TableStateType},
     },
@@ -42,7 +42,7 @@ use crate::{
         TableSyncWorker, TableSyncWorkerPool, TableSyncWorkerStateGuard,
         concurrency::ShutdownResult,
     },
-    schema::TableId,
+    schema::{ReplicatedTableSchema, TableId},
     store::{PipelineStore, StateStore},
 };
 
@@ -107,7 +107,7 @@ impl ReadinessInputs {
     ///   `SyncDone` still retains the exact snapshot and masks.
     ///
     /// Apply-side decoding state is cleared before table sync starts.
-    /// Only after captured table DDL or a wire relation establishes the
+    /// Only after captured DDL or a wire relation establishes the
     /// decoder, or DML restores it from `SyncDone`, may `Ready` discard the
     /// durable fallback.
     ///
@@ -116,9 +116,6 @@ impl ReadinessInputs {
     /// restarted loop which still finds `SyncDone` applies this same check
     /// only because it is now the current connection whose decoder must be
     /// established before it stores `Ready`.
-    ///
-    /// Publication DDL advances the snapshot. A wire relation resolves its
-    /// decoder, or a row can reuse the previous masks if the layout agrees.
     ///
     /// A table which lacks local decoding state remains in `SyncDone`; this
     /// does not block owned changes at or after the boundary. Its first
@@ -395,7 +392,7 @@ async fn execute_active_action<S: StateStore>(
 /// old destination object, clears the table's stored schemas and metadata, and
 /// stores a fresh initial-copy schema.
 fn reset_table_decoding_state_for_sync(
-    table_decoding_states: &mut HashMap<TableId, TableDecodingState>,
+    table_decoding_states: &mut HashMap<TableId, ReplicatedTableSchema>,
     table_id: TableId,
 ) {
     if table_decoding_states.remove(&table_id).is_some() {
@@ -438,7 +435,7 @@ where
 async fn spawn_table_sync_worker<S, D>(
     ctx: &ApplyWorkerContext<S, D>,
     table_id: TableId,
-    table_decoding_states: &mut HashMap<TableId, TableDecodingState>,
+    table_decoding_states: &mut HashMap<TableId, ReplicatedTableSchema>,
 ) where
     S: PipelineStore,
     D: PipelineDestination,
@@ -475,7 +472,7 @@ async fn execute_idle_action<S, D>(
     ctx: &ApplyWorkerContext<S, D>,
     table_id: TableId,
     action: HandoffAction,
-    table_decoding_states: &mut HashMap<TableId, TableDecodingState>,
+    table_decoding_states: &mut HashMap<TableId, ReplicatedTableSchema>,
 ) -> EtlResult<()>
 where
     S: PipelineStore,
@@ -505,7 +502,7 @@ async fn process_syncing_tables<S, D>(
     trigger: Trigger,
     activity_handle: Option<&ActivityHandle>,
     current_lsn: PgLsn,
-    table_decoding_states: &mut HashMap<TableId, TableDecodingState>,
+    table_decoding_states: &mut HashMap<TableId, ReplicatedTableSchema>,
 ) -> EtlResult<Option<ExitIntent>>
 where
     S: PipelineStore,
@@ -532,10 +529,7 @@ where
             Trigger::AfterCommit => None,
             Trigger::AfterFlush | Trigger::Quiescent => Some(ReadinessInputs::new(
                 persisted_checkpoint_lsn,
-                table_decoding_states
-                    .get(&table_id)
-                    .and_then(TableDecodingState::current_decoder)
-                    .is_some(),
+                table_decoding_states.contains_key(&table_id),
             )),
         };
 
@@ -598,7 +592,7 @@ pub(super) async fn process_syncing_tables_after_commit_event<S, D>(
     ctx: &ApplyWorkerContext<S, D>,
     activity_handle: &ActivityHandle,
     current_lsn: PgLsn,
-    table_decoding_states: &mut HashMap<TableId, TableDecodingState>,
+    table_decoding_states: &mut HashMap<TableId, ReplicatedTableSchema>,
 ) -> EtlResult<Option<ExitIntent>>
 where
     S: PipelineStore,
@@ -632,7 +626,7 @@ where
 pub(super) async fn process_syncing_tables_after_flush<S, D>(
     ctx: &ApplyWorkerContext<S, D>,
     current_lsn: PgLsn,
-    table_decoding_states: &mut HashMap<TableId, TableDecodingState>,
+    table_decoding_states: &mut HashMap<TableId, ReplicatedTableSchema>,
 ) -> EtlResult<()>
 where
     S: PipelineStore,
@@ -656,7 +650,7 @@ pub(super) async fn process_syncing_tables_when_quiescent<S, D>(
     ctx: &ApplyWorkerContext<S, D>,
     activity_handle: &ActivityHandle,
     current_lsn: PgLsn,
-    table_decoding_states: &mut HashMap<TableId, TableDecodingState>,
+    table_decoding_states: &mut HashMap<TableId, ReplicatedTableSchema>,
 ) -> EtlResult<Option<ExitIntent>>
 where
     S: PipelineStore,

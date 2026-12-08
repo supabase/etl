@@ -267,12 +267,12 @@ pub struct RelationEvent {
 
 Pgoutput synthesizes `RELATION` metadata from the catalogs. A reconnect or
 catalog invalidation, including maintenance, can resend an unchanged schema.
-ETL synthesizes a `RelationEvent` for table DDL with captured publication and
-identity metadata, even when the table receives no rows. An equivalent native
-relation confirms the decoder without repeating the event. With older WAL that
-lacks captured masks, ETL can also synthesize the event before an insert,
-update, or delete from a pending DDL snapshot and the previous masks. These
-events have no durable event position and do not consume a transaction ordinal.
+ETL emits a `RelationEvent` immediately for captured table DDL and supported
+publication column-list changes, including changes to an idle table. A native
+relation supplies masks on the first owned change when the connection has no
+decoder or matching sync handoff. Later native relations check the active decoder.
+A conflicting wire layout stops replication before ETL delivers the following row.
+Relation events have no durable event position and consume no transaction ordinal.
 
 The carried `SnapshotId` identifies a stored table-schema version, while the
 masks describe its replicated projection and row identity. Supported publication
@@ -280,9 +280,8 @@ column-list changes receive a new snapshot even when the full table schema is
 unchanged. No-op DDL can also advance the snapshot without changing columns;
 receiving a protocol relation alone does not create a new version.
 
-The source table schema describes the full table. Each pipeline derives its
-projection from captured table DDL metadata or from a protocol relation.
-Publication column-list changes use the protocol relation path. See
+The source table schema describes the full table. Each pipeline selects its own publication's
+projection from the captured DDL. See
 [why snapshots and masks are separate](/explanation/schema-changes/#why-snapshots-and-replication-masks-are-separate).
 
 Destinations compare the snapshot and replication mask with applied metadata.

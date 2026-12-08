@@ -415,13 +415,17 @@ fn assert_relation_insert_schema_pairs(
         })
         .collect::<Vec<_>>();
 
-    assert_eq!(relations.len(), inserts.len());
-    assert_eq!(relations.len(), expected_snapshot_ids.len());
+    assert_eq!(
+        inserts.iter().map(|schema| schema.inner().snapshot_id).collect::<Vec<_>>(),
+        expected_snapshot_ids
+    );
+    let changed = inserts
+        .into_iter()
+        .filter(|schema| schema.inner().snapshot_id != SnapshotId::initial())
+        .collect::<Vec<_>>();
+    assert_eq!(relations.len(), changed.len());
 
-    for ((relation_schema, insert_schema), expected_snapshot_id) in
-        relations.into_iter().zip(inserts).zip(expected_snapshot_ids)
-    {
-        assert_eq!(relation_schema.inner().snapshot_id, *expected_snapshot_id);
+    for (relation_schema, insert_schema) in relations.into_iter().zip(changed) {
         assert_eq!(relation_schema.inner().snapshot_id, insert_schema.inner().snapshot_id);
         assert_eq!(relation_schema.replication_mask(), insert_schema.replication_mask());
         assert_eq!(relation_schema.identity_mask(), insert_schema.identity_mask());
@@ -765,7 +769,7 @@ async fn table_sync_handover_announces_noop_ddl_before_first_apply_row() {
     // schema snapshot for its transactional DDL message, but pgoutput keeps the
     // warmed relation cache and therefore emits no protocol relation.
     let schema_announced = destination
-        .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 2)])
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 1)])
         .await;
 
     database
@@ -807,11 +811,10 @@ async fn table_sync_handover_announces_noop_ddl_before_first_apply_row() {
     let events = destination.get_events().await;
     let grouped_events = group_events_by_type_and_table_id(&events);
 
-    // Table-sync streaming emitted the first relation event. pgoutput did not
-    // send another after the no-op DDL, so apply emits a destination schema
-    // barrier before the first apply-owned row at the new snapshot.
+    // Catchup reused the copy decoder. Only the table DDL needs a destination
+    // barrier.
     let relation_events = grouped_events.get(&(EventType::Relation, table_id)).unwrap();
-    assert_eq!(relation_events.len(), 2);
+    assert_eq!(relation_events.len(), 1);
 
     let catchup_events = grouped_events.get(&(EventType::Insert, table_id)).unwrap();
     let expected_catchup_events = build_expected_users_inserts(
@@ -821,15 +824,17 @@ async fn table_sync_handover_announces_noop_ddl_before_first_apply_row() {
     );
     assert_events_equal(catchup_events, &expected_catchup_events);
 
-    let Event::Relation(table_sync_relation) = &relation_events[0] else {
-        unreachable!("grouped relation event should be a relation");
-    };
-    let Event::Relation(synthetic_relation) = &relation_events[1] else {
+    let Event::Relation(synthetic_relation) = &relation_events[0] else {
         unreachable!("grouped relation event should be a relation");
     };
     let Event::Insert(post_handoff_insert) = catchup_events.last().unwrap() else {
         unreachable!("grouped insert event should be an insert");
     };
+
+    let Event::Insert(catchup_insert) = &catchup_events[0] else {
+        panic!("expected catchup insert")
+    };
+    let catchup_schema = &catchup_insert.replicated_table_schema;
 
     // The row after the no-op DDL must use the new schema snapshot stored for
     // that DDL, and the destination-visible relation barrier must carry the
@@ -845,7 +850,7 @@ async fn table_sync_handover_announces_noop_ddl_before_first_apply_row() {
     );
     assert!(
         post_handoff_insert.replicated_table_schema.inner().snapshot_id
-            > table_sync_relation.replicated_table_schema.inner().snapshot_id
+            > catchup_schema.inner().snapshot_id
     );
 
     // The captured decoder preserves both masks from the table-sync schema.
@@ -859,11 +864,11 @@ async fn table_sync_handover_announces_noop_ddl_before_first_apply_row() {
     );
     assert_eq!(
         synthetic_relation.replicated_table_schema.replication_mask(),
-        table_sync_relation.replicated_table_schema.replication_mask()
+        catchup_schema.replication_mask()
     );
     assert_eq!(
         synthetic_relation.replicated_table_schema.identity_mask(),
-        table_sync_relation.replicated_table_schema.identity_mask()
+        catchup_schema.identity_mask()
     );
 }
 
@@ -1018,6 +1023,7 @@ async fn table_sync_synthesizes_relation_before_persisting_sync_done() {
     let finished_copy_notify =
         store.notify_on_table_state_type(table_id, TableStateType::FinishedCopy).await;
     pipeline.start().await.unwrap();
+
     finished_copy_notify.notified().await;
 
     // Advance the physical schema while both logical connections are alive, but
@@ -1040,6 +1046,15 @@ async fn table_sync_synthesizes_relation_before_persisting_sync_done() {
 
     state_notify.notified().await;
 
+    // The first table event on the apply side is a truncate. Its wire
+    // relation restores the decoder that table sync already announced.
+    let truncated = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Truncate, table_id, 1)])
+        .await;
+    database.truncate_table(users_schema.name.clone()).await.unwrap();
+
+    truncated.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
 
     let state_history = store.get_table_state_history(table_id).await;
@@ -1054,13 +1069,17 @@ async fn table_sync_synthesizes_relation_before_persisting_sync_done() {
         .expect("expected a durable SyncDone decoder");
     let stored_decoder = serde_json::to_value(decoder).unwrap();
     let events = destination.get_events().await;
-    let relation = events.iter().find_map(|event| match event {
-        Event::Relation(relation) => Some(relation),
-        _ => None,
-    });
-
-    let schema =
-        &relation.expect("expected a table-sync relation without DML").replicated_table_schema;
+    let table_events = collect_table_events(&events, table_id);
+    let [Event::Relation(relation), Event::Truncate(truncate)] = table_events.as_slice() else {
+        panic!("expected exactly the table-sync DDL barrier followed by the apply truncate");
+    };
+    let schema = &relation.replicated_table_schema;
+    let [truncated_schema] = truncate.truncated_tables.as_slice() else {
+        panic!("expected one truncated table");
+    };
+    assert_eq!(truncated_schema.inner().snapshot_id, schema.inner().snapshot_id);
+    assert_eq!(truncated_schema.replication_mask(), schema.replication_mask());
+    assert_eq!(truncated_schema.identity_mask(), schema.identity_mask());
     assert_eq!(
         stored_decoder,
         serde_json::json!({
@@ -1232,6 +1251,7 @@ async fn table_sync_quiescent_handover_does_not_persist_received_progress() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ready_waits_for_persisted_apply_checkpoint() {
     let _scenario = FailScenario::setup();
+    let copy_pause = pause_failpoint(START_TABLE_SYNC_AFTER_FINISHED_COPY_FP);
     fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return(apply)").unwrap();
 
     init_test_tracing();
@@ -1253,10 +1273,21 @@ async fn ready_waits_for_persisted_apply_checkpoint() {
         destination.clone(),
     );
 
+    let finished_copy =
+        store.notify_on_table_state_type(table_id, TableStateType::FinishedCopy).await;
     let sync_done_notify =
         store.notify_on_table_state_type(table_id, TableStateType::SyncDone).await;
 
     pipeline.start().await.unwrap();
+
+    finished_copy.notified().await;
+
+    // Apply sees and skips pgoutput's first relation while table sync owns
+    // this transaction. Keep that same connection warm across the handoff.
+    insert_users_data(&mut database, &users_schema.name, 0..=0).await;
+    let target_lsn = database.current_wal_flush_lsn().await.unwrap();
+    wait_for_apply_worker_to_reach(&database, pipeline_id.as_str().into(), target_lsn).await;
+    drop(copy_pause);
 
     sync_done_notify.notified().await;
 
@@ -1264,12 +1295,13 @@ async fn ready_waits_for_persisted_apply_checkpoint() {
     // Confirmed WAL past the row proves its flush and the readiness
     // evaluation that follows the flush completed.
     let apply_row_notify = destination
-        .wait_for_all_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
+        .wait_for_all_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 2)])
         .await;
 
     insert_users_data(&mut database, &users_schema.name, 1..=1).await;
 
     apply_row_notify.notified().await;
+
     let target_lsn = database.current_wal_flush_lsn().await.unwrap();
     wait_for_apply_worker_to_reach(&database, pipeline_id.as_str().into(), target_lsn).await;
 
@@ -1296,6 +1328,8 @@ async fn ready_waits_for_persisted_apply_checkpoint() {
     ready_notify.notified().await;
 
     pipeline.shutdown_and_wait().await.unwrap();
+    let events = destination.get_events().await;
+    assert!(!events.iter().any(|event| matches!(event, Event::Relation(_))));
 }
 
 /// Holds the first dispatch containing a data modification (DML) event.
@@ -1878,7 +1912,7 @@ async fn run_schema_replay_scenario(
     };
     let events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, event_count),
+            EventCondition::TableCount(EventType::Relation, table_id, 2),
             EventCondition::TableCount(EventType::Insert, table_id, event_count),
         ])
         .await;
@@ -1968,10 +2002,7 @@ async fn run_schema_replay_scenario(
     let final_columns = [("id", Type::INT8), ("name", Type::TEXT), ("status", Type::TEXT)];
     let mut expected_events = Vec::new();
     if matches!(order, SchemaReplayOrder::DmlBeforeDdl) {
-        expected_events.extend([
-            ExpectedReplicatedEvent::Relation(initial_columns.as_slice()),
-            ExpectedReplicatedEvent::Insert(initial_columns.as_slice()),
-        ]);
+        expected_events.push(ExpectedReplicatedEvent::Insert(initial_columns.as_slice()));
     }
     expected_events.extend([
         ExpectedReplicatedEvent::Relation(added_columns.as_slice()),
@@ -2031,7 +2062,7 @@ async fn run_schema_replay_scenario(
 
     let events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, event_count),
+            EventCondition::TableCount(EventType::Relation, table_id, 2),
             EventCondition::TableCount(EventType::Insert, table_id, event_count),
         ])
         .await;
@@ -2177,18 +2208,27 @@ async fn replay_resends_older_relation_events() {
     .await;
     let ready = store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
     database.insert_values(table_name.clone(), &["value"], &[&1_i32]).await.unwrap();
+
     ready.notified().await;
 
+    let before_ddl = database.current_wal_flush_lsn().await.unwrap();
+    wait_for_apply_worker_to_reach(&database, pipeline_id.clone(), before_ddl).await;
+
+    // Restart uses the greater of the slot feedback and the store checkpoint.
+    // Hold both at the warm-up boundary so the DDL transaction is replayed.
+    fail::cfg(SEND_STATUS_UPDATE_FP, "return").unwrap();
     fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return(apply)").unwrap();
     let applied = destination
-        .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 3)])
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 2)])
         .await;
     let table = table_name.as_quoted_identifier();
     let ddl = database.begin_transaction().await;
     ddl.run_sql(&format!("alter table {table} add column first integer")).await.unwrap();
     ddl.run_sql(&format!("alter table {table} add column second integer")).await.unwrap();
     ddl.commit_transaction().await;
+
     applied.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
 
     let original_relations: Vec<_> = destination
@@ -2203,9 +2243,9 @@ async fn replay_resends_older_relation_events() {
     let applied_snapshot = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
     assert_ne!(applied_snapshot.snapshot_id(), SnapshotId::initial());
 
-    // Both barriers reached the destination, but the whole transaction is
-    // still replayable because its source checkpoint was never persisted.
+    // Both barriers reached the destination after the last acknowledged commit.
     destination.clear_events().await;
+    fail::remove(SEND_STATUS_UPDATE_FP);
     fail::remove(STORE_REPLICATION_CHECKPOINT_FP);
 
     let mut pipeline = create_pipeline(
@@ -2220,7 +2260,9 @@ async fn replay_resends_older_relation_events() {
         .await;
     pipeline.start().await.unwrap();
     database.insert_values(table_name, &["value"], &[&2_i32]).await.unwrap();
+
     inserted.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
 
     let events = destination.get_events().await;
@@ -2232,7 +2274,7 @@ async fn replay_resends_older_relation_events() {
         })
         .collect();
     assert_eq!(replayed.len(), 2);
-    assert_eq!(replayed, original_relations[1..]);
+    assert_eq!(replayed, original_relations);
     assert!(replayed[0] < applied_snapshot.snapshot_id());
     assert_eq!(replayed[1], applied_snapshot.snapshot_id());
     assert_eq!(
@@ -2291,7 +2333,17 @@ async fn first_relation_after_restart_retries_schema_cleanup() {
         .unwrap();
 
     events_notify.notified().await;
+
+    let resume_lsn = database.current_wal_flush_lsn().await.unwrap();
+    wait_for_apply_worker_to_reach(&database, pipeline_id.clone(), resume_lsn).await;
     pipeline.shutdown_and_wait().await.unwrap();
+
+    let Some(TableState::SyncDone { lsn, table_decoding_state: Some(_) }) =
+        store.get_table_state(table_id).await.unwrap()
+    else {
+        panic!("expected SyncDone to retain the copy decoder while checkpoint writes are disabled");
+    };
+    assert!(resume_lsn > lsn);
 
     // Without a persisted checkpoint, cleanup cannot determine a crash-safe
     // retention boundary. All schema versions therefore remain available.
@@ -2347,7 +2399,7 @@ async fn first_relation_after_restart_retries_schema_cleanup() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn publication_schema_snapshots_replay_before_each_table_first_relation() {
+async fn publication_relations_replay_before_each_tables_first_row() {
     let _scenario = FailScenario::setup();
     fail::cfg(SEND_STATUS_UPDATE_FP, "return").unwrap();
 
@@ -2419,6 +2471,7 @@ async fn publication_schema_snapshots_replay_before_each_table_first_relation() 
 
     first_sync_complete_notify.notified().await;
     second_sync_complete_notify.notified().await;
+
     fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return").unwrap();
 
     let first_schema_stored_notify = store.notify_on_table_schema_count(first_table_id, 3).await;
@@ -2466,14 +2519,27 @@ async fn publication_schema_snapshots_replay_before_each_table_first_relation() 
 
     let first_run_events = destination.get_events().await;
     let first_table_events = collect_table_events(&first_run_events, first_table_id);
-    let [Event::Relation(table_ddl_relation)] = first_table_events.as_slice() else {
-        panic!("expected only the table DDL relation, got {first_table_events:?}");
+    let [Event::Relation(table_ddl_relation), Event::Relation(first_publication_relation)] =
+        first_table_events.as_slice()
+    else {
+        panic!("expected table and publication DDL relations, got {first_table_events:?}");
     };
     assert_eq!(
         table_ddl_relation.replicated_table_schema.replication_mask().as_slice(),
         &[1, 1, 1, 1, 0]
     );
-    assert!(collect_table_events(&first_run_events, second_table_id).is_empty());
+    let second_table_events = collect_table_events(&first_run_events, second_table_id);
+    let [Event::Relation(second_publication_relation)] = second_table_events.as_slice() else {
+        panic!("expected a publication relation for the second table, got {second_table_events:?}");
+    };
+    assert_eq!(
+        first_publication_relation.replicated_table_schema.replication_mask().as_slice(),
+        &[1, 1, 0, 1, 1]
+    );
+    assert_eq!(
+        second_publication_relation.replicated_table_schema.replication_mask().as_slice(),
+        &[1, 0, 1, 1]
+    );
 
     let first_run_schemas = store.get_table_schemas().await;
     let first_snapshots = first_run_schemas.get(&first_table_id).unwrap();
@@ -2631,14 +2697,14 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
     pipeline.start().await.unwrap();
 
     table_sync_complete_notify.notified().await;
+
     let initial_metadata = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
     fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return").unwrap();
 
-    // We expect one relation and insert for the initial state, the physical
-    // table change, and the publication-filter change.
+    // The first row uses the handoff. Both schema changes require barriers.
     let events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 3),
+            EventCondition::TableCount(EventType::Relation, table_id, 2),
             EventCondition::TableCount(EventType::Insert, table_id, 3),
         ])
         .await;
@@ -2694,68 +2760,22 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
     let verify_events = |events: &[Event], table_id: TableId| {
         let grouped = group_events_by_type_and_table_id(events);
 
-        // Verify we have 3 relation events.
-        let relation_events: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                Event::Relation(relation) if relation.replicated_table_schema.id() == table_id => {
-                    Some(relation.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(relation_events.len(), 3);
-
-        assert!(
-            relation_events[0].replicated_table_schema.inner().snapshot_id
-                < relation_events[1].replicated_table_schema.inner().snapshot_id
-        );
-        assert!(
-            relation_events[1].replicated_table_schema.inner().snapshot_id
-                < relation_events[2].replicated_table_schema.inner().snapshot_id
-        );
-
-        // Verify relation column names for each state.
-        let relation_1_cols: Vec<&str> = relation_events[0]
-            .replicated_table_schema
-            .column_schemas()
-            .map(|c| c.name.as_str())
-            .collect();
-        assert_eq!(relation_1_cols, vec!["id", "name", "age", "email"]);
-
-        let relation_2_cols: Vec<&str> = relation_events[1]
-            .replicated_table_schema
-            .column_schemas()
-            .map(|c| c.name.as_str())
-            .collect();
-        assert_eq!(relation_2_cols, vec!["id", "name", "age", "email", "status"]);
-
-        let relation_3_cols: Vec<&str> = relation_events[2]
-            .replicated_table_schema
-            .column_schemas()
-            .map(|c| c.name.as_str())
-            .collect();
-        assert_eq!(relation_3_cols, vec!["id", "name", "email", "status"]);
-
-        // Verify replication masks.
-        assert_eq!(
-            relation_events[0].replicated_table_schema.replication_mask().as_slice(),
-            &[1, 1, 1, 1]
-        );
-        assert_eq!(
-            relation_events[1].replicated_table_schema.replication_mask().as_slice(),
-            &[1, 1, 1, 1, 1]
-        );
-        assert_eq!(
-            relation_events[2].replicated_table_schema.replication_mask().as_slice(),
-            &[1, 1, 0, 1, 1]
-        );
-
-        // The final publication mask removes `age`, but the stored physical
-        // schema still contains it.
-        assert_eq!(relation_events[2].replicated_table_schema.inner().column_schemas.len(), 5);
-
-        let insert_events = grouped.get(&(EventType::Insert, table_id)).unwrap();
+        let insert_events = &grouped[&(EventType::Insert, table_id)];
+        let expected = [
+            (vec!["id", "name", "age", "email"], vec![1, 1, 1, 1]),
+            (vec!["id", "name", "age", "email", "status"], vec![1, 1, 1, 1, 1]),
+            (vec!["id", "name", "email", "status"], vec![1, 1, 0, 1, 1]),
+        ];
+        for (event, (columns, mask)) in insert_events.iter().zip(expected) {
+            let Event::Insert(insert) = event else { unreachable!() };
+            let schema = &insert.replicated_table_schema;
+            assert_eq!(
+                schema.column_schemas().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+                columns
+            );
+            assert_eq!(schema.replication_mask().as_slice(), mask);
+            assert_eq!(schema.inner().column_schemas.len(), mask.len());
+        }
 
         // Verify exact payloads so a publication-column shift cannot pass by
         // preserving only the number of decoded values.
@@ -2854,10 +2874,10 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
         destination.clone(),
     );
 
-    // Wait for 3 relation events and 3 insert events again after restart.
+    // Replay both schema changes and all three inserts.
     let restart_events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 3),
+            EventCondition::TableCount(EventType::Relation, table_id, 2),
             EventCondition::TableCount(EventType::Insert, table_id, 3),
         ])
         .await;
@@ -2865,6 +2885,7 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
     pipeline.start().await.unwrap();
 
     restart_events_notify.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
 
     // Verify the same events are received after restart.

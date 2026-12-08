@@ -84,17 +84,12 @@ impl SchemaChangeMessage {
         true
     }
 
-    /// Takes the captured projection for a table DDL message. Publication DDL
-    /// continues to use the wire relation because a concurrent writer can
-    /// send rows with the old projection after the change commits.
-    pub(crate) fn take_table_ddl_projection(
+    /// Takes the captured projection. A present null publishes every supported
+    /// column.
+    pub(crate) fn take_publication_columns(
         &mut self,
         publication_name: &str,
     ) -> Option<Option<Vec<i32>>> {
-        if self.command_tag != "ALTER TABLE" {
-            return None;
-        }
-
         self.publication_column_attnums.as_mut()?.remove(publication_name)
     }
 
@@ -116,12 +111,12 @@ impl SchemaChangeMessage {
     }
 }
 
-/// Builds a decoder from the projection and identity captured with table DDL.
-pub(crate) fn replicated_table_schema_from_ddl(
-    table_schema: Arc<TableSchema>,
+/// Resolves captured DDL masks against the physical schema before it is stored.
+pub(crate) fn replication_masks_from_ddl(
+    table_schema: &TableSchema,
     column_attnums: Option<Vec<i32>>,
     identity: &IdentityMessage,
-) -> EtlResult<ReplicatedTableSchema> {
+) -> EtlResult<(ReplicationMask, IdentityMask)> {
     let replication_mask = if let Some(attnums) = column_attnums {
         let mut attnums: HashSet<_> = attnums.into_iter().collect();
         let mask = table_schema
@@ -140,11 +135,11 @@ pub(crate) fn replicated_table_schema_from_ddl(
 
         ReplicationMask::from_bytes(mask)
     } else {
-        ReplicationMask::all(&table_schema)
+        ReplicationMask::all(table_schema)
     };
-    let identity_mask = identity.build_identity_mask(&table_schema, &replication_mask)?;
+    let identity_mask = identity.build_identity_mask(table_schema, &replication_mask)?;
 
-    Ok(ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask))
+    Ok((replication_mask, identity_mask))
 }
 
 impl FromStr for SchemaChangeMessage {
@@ -592,6 +587,8 @@ pub(crate) enum RelationSchemaMismatchKind {
     /// Default replica identity flags different key columns than the stored
     /// primary key, so key-based destinations would match rows on a stale key.
     PrimaryKey,
+    /// The relation identifies old tuple values by a different set of columns.
+    ReplicaIdentity,
 }
 
 impl RelationSchemaMismatchKind {
@@ -604,6 +601,7 @@ impl RelationSchemaMismatchKind {
             Self::Type => "type",
             Self::TypeModifier => "type_modifier",
             Self::PrimaryKey => "primary_key",
+            Self::ReplicaIdentity => "replica_identity",
         }
     }
 
@@ -612,7 +610,11 @@ impl RelationSchemaMismatchKind {
     /// the wrong key.
     pub(crate) fn misaligns_values(self) -> bool {
         match self {
-            Self::ColumnCount | Self::NameOrder | Self::Type | Self::PrimaryKey => true,
+            Self::ColumnCount
+            | Self::NameOrder
+            | Self::Type
+            | Self::PrimaryKey
+            | Self::ReplicaIdentity => true,
             Self::TextCompatibleType | Self::TypeModifier => false,
         }
     }
@@ -665,7 +667,7 @@ pub(crate) fn decodes_relation_text_losslessly(stored: &Type) -> bool {
 /// Every column is checked: the first positional disagreement that misaligns
 /// values is reported, then a primary-key disagreement, and otherwise the
 /// first harmless disagreement.
-fn detect_relation_schema_mismatch(
+pub(crate) fn detect_relation_schema_mismatch(
     relation_body: &protocol::RelationBody,
     replicated_table_schema: &ReplicatedTableSchema,
 ) -> EtlResult<Option<RelationSchemaMismatch>> {
@@ -729,6 +731,20 @@ fn detect_relation_schema_mismatch(
         return Ok(Some(mismatch));
     }
 
+    // A cached decoder can have the correct column names and types while
+    // using an older replica identity index to interpret key tuples.
+    let full = matches!(relation_body.replica_identity(), protocol::ReplicaIdentity::Full);
+    let mut keys = replicated_table_schema.identity_column_schemas().peekable();
+    for (wire, stored) in relation_columns.iter().zip(replicated_table_schema.column_schemas()) {
+        let stored_key = keys.next_if(|key| key.name == stored.name).is_some();
+        if stored_key != (full || wire.flags() & 1 != 0) {
+            return Ok(Some(RelationSchemaMismatch {
+                kind: RelationSchemaMismatchKind::ReplicaIdentity,
+                detail: format!("replica identity membership changed for column '{}'", stored.name),
+            }));
+        }
+    }
+
     Ok(first_harmless)
 }
 
@@ -778,55 +794,24 @@ fn detect_primary_key_mismatch(
     }))
 }
 
-/// Checks whether the wire relation confirms an already materialized decoder.
-///
-/// A mismatch goes through the relation materializer to preserve its
-/// diagnostics and support for refreshing replica identity.
-pub(crate) fn relation_confirms_schema(
-    relation_body: &protocol::RelationBody,
-    schema: &ReplicatedTableSchema,
-) -> EtlResult<bool> {
-    if detect_relation_schema_mismatch(relation_body, schema)?.is_some() {
-        return Ok(false);
-    }
-
-    let full_identity = matches!(relation_body.replica_identity(), protocol::ReplicaIdentity::Full);
-    let mut expected_identity = schema.identity_column_schemas();
-    for column in relation_body.columns() {
-        if (full_identity || column.flags() & 1 == 1)
-            && expected_identity.next().map(|expected| expected.name.as_str())
-                != Some(column.name()?)
-        {
-            return Ok(false);
-        }
-    }
-
-    Ok(expected_identity.next().is_none())
-}
-
 /// Builds the positional row decoder for a relation message from a stored
 /// table schema.
 ///
 /// The replication and identity masks are built by column name, so the result
-/// keeps the stored `attnum` order. The returned mismatch is the first
-/// position that would misalign decoded values, or else the first harmless
-/// type or modifier difference.
+/// keeps the stored `attnum` order. The caller validates that order against the
+/// wire.
 ///
 /// Fails when a relation column name is not UTF-8 or is missing from the
 /// stored schema.
 pub(crate) fn replicated_table_schema_from_relation(
     table_schema: Arc<TableSchema>,
     relation_body: &protocol::RelationBody,
-) -> EtlResult<(ReplicatedTableSchema, Option<RelationSchemaMismatch>)> {
+) -> EtlResult<ReplicatedTableSchema> {
     let replicated_column_names = parse_replicated_column_names(relation_body)?;
     let identity_column_names = parse_replica_identity_column_names(relation_body)?;
     let replication_mask = ReplicationMask::try_build(&table_schema, &replicated_column_names)?;
     let identity_mask = IdentityMask::try_build(&table_schema, &identity_column_names)?;
-    let replicated_table_schema =
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask);
-    let mismatch = detect_relation_schema_mismatch(relation_body, &replicated_table_schema)?;
-
-    Ok((replicated_table_schema, mismatch))
+    Ok(ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask))
 }
 
 /// Converts a Postgres insert message into an [`InsertEvent`].
@@ -1491,6 +1476,10 @@ mod tests {
             "nspname": "public",
             "relname": "items",
             "oid": 42,
+            "publication_column_attnums": {
+                "pipeline_publication": [1, 3],
+                "all_columns": null
+            },
             "identity": {
                 "primary_key_attnums": [],
                 "relreplident": "d",
@@ -1498,8 +1487,14 @@ mod tests {
             },
             "columns": []
         }"#;
-        let unscoped = table_ddl.parse::<SchemaChangeMessage>().unwrap();
+        let mut unscoped = table_ddl.parse::<SchemaChangeMessage>().unwrap();
         assert!(unscoped.applies_to_publication("pipeline_publication"));
+        assert_eq!(
+            unscoped.take_publication_columns("pipeline_publication"),
+            Some(Some(vec![1, 3]))
+        );
+        assert_eq!(unscoped.take_publication_columns("all_columns"), Some(None));
+        assert_eq!(unscoped.take_publication_columns("other_publication"), None);
 
         for invalid_oid in ["-1", "4294967296"] {
             let invalid_payload =

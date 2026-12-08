@@ -572,11 +572,12 @@ pub fn check_pgoutput_relation_materialization(data: &[u8]) {
     let materialized =
         codec::replicated_table_schema_from_relation(Arc::clone(&table_schema), &relation);
     assert_eq!(materialized.is_ok(), names_known);
-    let (Ok((replicated_table_schema, mismatch)), Some(replicated_names)) =
-        (materialized, relation_names)
+    let (Ok(replicated_table_schema), Some(replicated_names)) = (materialized, relation_names)
     else {
         return;
     };
+    let mismatch = codec::detect_relation_schema_mismatch(&relation, &replicated_table_schema)
+        .expect("validated relation names are UTF-8");
     let replication_mask = replicated_table_schema.replication_mask();
 
     let valid_relreplident = ["d", "f", "i", "n"].contains(&identity.relreplident.as_str());

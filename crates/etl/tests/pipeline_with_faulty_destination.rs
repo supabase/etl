@@ -294,7 +294,7 @@ async fn destination_shutdown_error_is_returned_by_shutdown_and_wait() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn apply_retry_reselects_relation_snapshots_after_ambiguous_write() {
+async fn apply_retry_restores_pre_ddl_decoder_after_ambiguous_write() {
     init_test_tracing();
 
     let mut database = spawn_source_database().await;
@@ -321,6 +321,7 @@ async fn apply_retry_reselects_relation_snapshots_after_ambiguous_write() {
         store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
     let source_network_failures = pipeline.subscribe_source_network_failures();
     pipeline.start().await.unwrap();
+
     users_sync_complete_notify.notified().await;
 
     // The inner destination applies the transaction, but the apply worker sees
@@ -341,14 +342,13 @@ async fn apply_retry_reselects_relation_snapshots_after_ambiguous_write() {
 
     let replayed_events_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 2),
+            EventCondition::TableCount(EventType::Relation, table_id, 1),
             EventCondition::TableCount(EventType::Insert, table_id, 2),
         ])
         .await;
 
-    // Both schema versions occur in one transaction. On retry, the first
-    // Relation must resolve the pre-DDL schema instead of reusing the post-DDL
-    // runtime schema cached by the failed attempt.
+    // Replay must decode the first row with the saved handoff schema even
+    // though the failed attempt already saw the later DDL in this transaction.
     let transaction = database.begin_transaction().await;
     transaction
         .insert_values(users_schema.name.clone(), &["name", "age"], &[&"before", &1])
@@ -365,6 +365,7 @@ async fn apply_retry_reselects_relation_snapshots_after_ambiguous_write() {
     transaction.commit_transaction().await;
 
     users_ready_notify.notified().await;
+
     assert!(
         wait_for_new_walsender(
             database.client.as_ref().unwrap(),
@@ -376,7 +377,9 @@ async fn apply_retry_reselects_relation_snapshots_after_ambiguous_write() {
         .unwrap()
         .is_some()
     );
+
     replayed_events_notify.notified().await;
+
     assert!(!source_network_failures.has_changed().unwrap());
     pipeline.shutdown_and_wait().await.unwrap();
 
@@ -391,17 +394,11 @@ async fn apply_retry_reselects_relation_snapshots_after_ambiguous_write() {
         })
         .collect::<Vec<_>>();
 
-    assert_eq!(relation_schemas.len(), 2);
+    assert_eq!(relation_schemas.len(), 1);
     assert_eq!(
         relation_schemas[0].column_schemas().map(|column| column.name.as_str()).collect::<Vec<_>>(),
-        vec!["id", "name", "age"]
-    );
-    assert_eq!(
-        relation_schemas[1].column_schemas().map(|column| column.name.as_str()).collect::<Vec<_>>(),
         vec!["id", "name"]
     );
-    assert!(relation_schemas[0].inner().snapshot_id < relation_schemas[1].inner().snapshot_id);
-
     let inserts = events
         .iter()
         .filter_map(|event| match event {
@@ -413,12 +410,20 @@ async fn apply_retry_reselects_relation_snapshots_after_ambiguous_write() {
         .collect::<Vec<_>>();
     assert_eq!(inserts.len(), 2);
     assert_eq!(
-        inserts[0].replicated_table_schema.inner().snapshot_id,
-        relation_schemas[0].inner().snapshot_id
+        inserts[0]
+            .replicated_table_schema
+            .column_schemas()
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["id", "name", "age"]
+    );
+    assert!(
+        inserts[0].replicated_table_schema.inner().snapshot_id
+            < relation_schemas[0].inner().snapshot_id
     );
     assert_eq!(
         inserts[1].replicated_table_schema.inner().snapshot_id,
-        relation_schemas[1].inner().snapshot_id
+        relation_schemas[0].inner().snapshot_id
     );
     assert_eq!(
         inserts.iter().map(|insert| insert.table_row.values().to_vec()).collect::<Vec<_>>(),

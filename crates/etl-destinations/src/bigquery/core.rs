@@ -2232,6 +2232,7 @@ mod tests {
 
     use etl::{
         data::Cell,
+        event::{InsertEvent, TruncateEvent},
         schema::{ColumnSchema, IdentityMask, PgLsn, SnapshotId, TableId, TableSchema, Type},
         store::{MemoryStore, StateStore},
         test_utils::destination::write_table_rows,
@@ -2599,7 +2600,7 @@ mod tests {
 
     /// Stale relations never contact BigQuery or change the applied endpoint.
     #[tokio::test]
-    async fn stale_relation_event_is_skipped() {
+    async fn stale_relation_is_skipped_but_stale_writes_are_rejected() {
         let destination = unavailable_destination(false).await;
         let schema = replicated_schema(IdentityType::PrimaryKey);
         let target = table_target(&schema);
@@ -2616,6 +2617,23 @@ mod tests {
             .unwrap();
 
         destination.handle_relation_event(&schema).await.unwrap();
+
+        let row = Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(1),
+            tx_ordinal: 0,
+            replicated_table_schema: schema.clone(),
+            table_row: TableRow::new(vec![Cell::I32(1), Cell::String("Alice".to_owned())]),
+        });
+        let truncate = Event::Truncate(TruncateEvent {
+            commit_lsn: PgLsn::from(1),
+            tx_ordinal: 1,
+            options: 0,
+            truncated_tables: vec![schema.clone()],
+        });
+        for event in [row, truncate] {
+            let err = destination.write_events(vec![event]).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DestinationSchemaRewind);
+        }
 
         assert_eq!(
             destination.state_store.get_destination_table_metadata(schema.id()).await.unwrap(),

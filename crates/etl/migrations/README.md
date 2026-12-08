@@ -35,9 +35,8 @@ The trigger captures these fields in one statement through stable helpers.
 Publication filters use attribute numbers: `null` means all supported columns,
 while an explicit list preserves its policy when columns are added. Dropped
 column gaps do not change tuple order. ETL uses the historical filter to
-synthesize a relation for table DDL. Table DDL captures relevant publications
-together. Publication DDL is scoped to the changed publication and follows
-the protocol relation path.
+synthesize a relation for both forms of DDL. Table DDL captures relevant publications
+together. Publication DDL is scoped to the changed publication.
 
 Table DDL refreshes effective identities in the altered table's subtree, since
 recursive commands change partitions and inheritance children without reporting
@@ -78,14 +77,9 @@ never captures DDL run directly by superusers or reserved roles, including the
 ETL role itself; tables changed that way may need resynchronization.
 
 Capture never blocks customer DDL. A capture error raises a warning and lets
-the DDL commit without a snapshot. ETL does not learn that a snapshot is
-missing until a later relation disagrees with the stored schema: unknown
-columns, a different column order, a different type, or, under default replica
-identity, a different primary key stop replication before the affected rows are
-written, and the table needs resynchronization.
-Type changes where the stored type is a string type, which keeps any value's
-text, and modifier changes are only reported by
-`etl_relation_schema_mismatches_total`. Messages are emitted outside the
+the DDL commit without a snapshot. An active decoder can continue using its old schema and
+silently map row values to the wrong columns. Resynchronize the table after
+a missed change. Messages are emitted outside the
 exception block, because a subtransaction XID would change their decoded order
 relative to DML in the same transaction. To turn capture
 off, the owner or a superuser runs:
@@ -121,14 +115,16 @@ backfill policies, described in the
 
 ### Relations and decoding
 
-Table DDL with captured publication and identity metadata creates a relation
-at the snapshot's position in WAL. Older payloads and publication DDL leave
-a pending relation, which the next protocol relation or row materializes.
-ETL compares protocol relations with the decoder's column names, order,
-normalized types, and modifiers. A wire projection that disagrees with a
-captured table-DDL projection stops replication. Existing type and order
-checks count mismatches in `etl_relation_schema_mismatches_total` and stop
-replication when values could be misaligned.
+A captured table or publication change supplies the physical columns, projected
+column numbers, and identity needed to emit a relation immediately. For a table owned
+by the worker, a missing entry for the configured publication stops replication
+before ETL stores a snapshot or processes subsequent rows.
+
+The first owned relation can restore the exact sync handoff. When the selected
+schema has no saved masks, ETL builds them from the native relation and checks
+wire metadata against the stored schema. Later native relations validate the
+active decoder. A conflicting row layout or replica identity stops replication
+before ETL delivers the following row. See the [schema-change limits](../../../site/content/docs/explanation/schema-changes.mdx#current-limitations).
 
 Legacy identity fields are normalized during decoding; the emitted
 compatibility field for explicit-index identity remains for older binaries.

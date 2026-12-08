@@ -151,19 +151,26 @@ supported `ALTER TABLE` or publication column-list change:
 1. ETL's `ddl_command_end` trigger describes the table after the command and
    emits a transactional schema snapshot into WAL, before the transaction
    commits. A rollback discards the message with the DDL.
-2. ETL stores the new versioned table schema.
-3. For table DDL with captured publication columns and replica identity, ETL
-   builds the decoder and sends a synthetic `Event::Relation` at the DDL's
-   position in the stream. An idle table can receive this update without a
-   later insert, update, delete, or truncate.
-4. When PostgreSQL sends a `RELATION`, ETL validates it before decoding
-   subsequent data. A matching relation confirms the captured projection.
-   For publication DDL, ETL waits for protocol metadata before updating the
-   decoder. If a row arrives first, ETL can reuse compatible masks from the
-   previous decoder. Table DDL without captured projection data is skipped
-   with a warning.
+2. The pipeline looks up its configured publication name in the captured
+   projection map. For `ALTER PUBLICATION`, the command must also name that
+   publication. For a table the worker owns, a missing entry stops replication
+   before ETL stores the snapshot or processes subsequent rows. An entry
+   with a null projection publishes all supported columns.
+3. ETL validates the captured projection and identity against the table
+   columns before storing the new schema version. It installs the decoder and
+   sends a synthetic `Event::Relation` at the DDL position, even on an idle table.
+4. An apply worker skips native relations and rows for a table before its
+   sync handoff. Once it owns the table, it can restore the handoff's exact
+   decoder on the first relation, row, or truncate. If the selected snapshot
+   has no saved masks, the first native relation supplies them. Later native
+   relations validate the active decoder before ETL processes subsequent rows.
 5. Destinations that support the transition apply any required DDL and record
    the new snapshot before writing following rows.
+
+If a transaction contains two supported DDL statements for a table, the
+destination sees both schema versions in statement order after commit, even
+when there are no rows between them. Each intermediate version must be
+supported by the destination.
 
 Table DDL refreshes every published identity in the altered table's subtree:
 the table itself and its partitions or inheritance children, which recursive
@@ -188,7 +195,7 @@ copying unrelated row literals from queries containing both DDL and DML.
 
 `Relation` is an ordered notification, not a batch boundary. One `write_events()`
 call can contain several relation and row events, which must be processed in
-order. Reconnects and maintenance can resend an unchanged snapshot and mask;
+order. Reconnects can resend an unchanged snapshot and mask;
 that identical pair needs no schema transition. Supported publication
 column-list changes use a newer snapshot even when the full table schema is
 unchanged.
@@ -229,16 +236,16 @@ A table schema and a pipeline's view of that schema are different things. One
 publication might expose `id, email`, while another exposes `id, status` from
 the same table. The source trigger captures the table's columns without
 projecting them separately for every pipeline. Each pipeline selects the
-stored schema version at its position in the stream, then uses its
-`RELATION` column metadata to build a **replication mask**: which columns from
-that version are actually replicated. An identity mask separately describes
-the columns PostgreSQL uses to identify rows.
+stored schema version at its position in the stream. Its **replication mask**
+selects the published columns. Its **identity mask** selects the columns
+PostgreSQL uses to identify rows.
 
-This keeps pipeline-specific projection out of ordinary table-DDL capture.
-The trigger reports that a table changed and supplies its schema snapshot;
-each interested pipeline derives its own `ReplicatedTableSchema`. Snapshot
-selection follows WAL ordering and recovery state; ETL does not select an
-arbitrary historical version merely because its column names match.
+A captured table or publication change supplies both masks through its captured projection and
+replica identity. At initial-sync handoff, the apply worker can restore the
+saved masks for the exact snapshot used by table sync. After a restart past a
+later schema change, ETL selects the newest snapshot strictly before the
+restart position. If the handoff masks belong to an older snapshot, the first
+protocol relation supplies the effective projection.
 
 The same mechanism makes a publication column-list change a logical schema
 change for a destination, even when the physical table has not changed.
@@ -409,12 +416,17 @@ ETL does not infer missing recovery state:
 - An equal snapshot with a different replication mask is rejected because it
   has no valid schema ordering.
 
-ETL replays relation events in source order. The built-in destinations ignore
-relations older than their applied snapshot. Rows and truncates still need
-their own replay and schema checks. DuckLake discards events covered by its
-durable per-table progress, which it commits with the data changes. ClickHouse
-checks the schema of each attempted row write and rejects rows whose schema
-no longer matches the destination.
+ETL replays relation events in source order. If a destination has applied V3
+and receives the V2 relation again, it keeps V3. A V2 row or truncate that
+follows has its own replay rules.
+
+- DuckLake discards the prefix covered by its durable per-table progress,
+  which it commits with the data changes. Remaining events must match the
+  applied snapshot and projection.
+- BigQuery, ClickHouse, and Snowflake reject a V2 write or truncate against
+  V3 with `DestinationSchemaRewind`. A row sequence number or channel offset
+  does not authorize applying an older schema. If replay contains only the V2
+  relation followed by V3 data, it can continue.
 
 Recovery then follows each destination's DDL guarantees:
 
@@ -470,7 +482,8 @@ For example, transaction A takes a `REPEATABLE READ` snapshot of the catalogs.
 Transaction B then adds `score` to a table and commits. If A now alters the
 same table to add `label`, the trigger may capture `label` while omitting
 `score`, even though PostgreSQL's table definition contains both columns.
-ETL can stop when a later relation describes both columns.
+ETL can then install an incomplete decoder. If a later native relation includes
+the omitted column, ETL detects the disagreement and stops before decoding its rows.
 
 Run migrations in short, fresh `READ COMMITTED` transactions on the source.
 Changing ETL's connection isolation does not change the trigger's visibility.
@@ -501,35 +514,39 @@ PostgreSQL cache lookup.
 
 ### Publication changes can overlap a writer
 
-A publication column-list change can commit while another transaction is
-writing to the same table. PostgreSQL can send the publication DDL message
-first, then send rows from the later-committing writer under both the old
-and new projections. A decoding reconnect can also change which projection
-PostgreSQL sends for those overlapping changes. A protocol relation describes
-the rows that follow it, so it cannot establish a single cutover point across
-the two transactions.
+An insert holds a `ROW EXCLUSIVE` lock until its transaction ends. An
+`ALTER TABLE ... ADD COLUMN` on that table must wait. In contrast,
+`ALTER PUBLICATION ... SET TABLE` can acquire its `SHARE UPDATE EXCLUSIVE`
+table lock while the writer is active. The publication DDL can commit first.
+PostgreSQL can then deliver the writer's earlier row under the old projection
+and a later row from that same transaction under the new projection.
 
-Serialize publication column-list changes with writes to the affected tables.
-If an overlapping change produces conflicting projections, replication can
-stop and require resynchronization. A synthetic table-DDL relation does not
-make overlapping publication changes safe.
+For example, switching from `(id, left_value)` to `(id, right_value)` installs
+the new decoder immediately. PostgreSQL can then send a native relation naming
+`left_value` before an older row `(2, 20)`. ETL stops before writing `20` to
+`right_value`, even though both columns are integers. A fresh `READ COMMITTED`
+migration can capture the new projection correctly and still encounter this ordering.
 
-### Relation metadata cannot distinguish every schema mismatch from filtering
+Drain existing writers on the affected tables and prevent new writes until
+the publication change commits. An explicit writer-conflicting table lock
+held in the same migration transaction can enforce this for the locked tables.
+See [PostgreSQL's table lock modes](https://www.postgresql.org/docs/18/explicit-locking.html).
 
-ETL combines stored schema snapshots with PostgreSQL `RELATION` messages to
-identify replicated columns. A column missing from a relation message can
-mean publication filtering or inconsistent schema history. ETL rejects unknown
-columns. Every mismatch in tuple order, decoded types, type modifiers, or the
-default-identity primary key logs a warning and increments
-`etl_relation_schema_mismatches_total`. A different column count, column order,
-type, or primary key stops replication before the affected rows are written,
-because decoding would put values in the wrong columns or key-based
-destinations would match rows on a stale key. A type change where the stored
-type is a string type, which keeps any value's text, or a modifier change keeps
-decoding with the stored schema.
-A valid-looking subset still does not prove
-that the selected schema is correct, and custom source types retain their text
-fallback.
+### What native relations can verify
+
+Each native relation for a table the worker owns describes the wire column
+order, names, types, modifiers, and replica identity. ETL checks those fields
+against the decoder it will use for the following rows. It stops replication
+if values could land in the wrong columns, decode with an incompatible type, or
+identify the wrong row. Harmless differences, such as a changed type modifier,
+are reported through `etl_relation_schema_mismatches_total`.
+
+At bootstrap, the native relation can supply a missing projection. At that
+point a subset of columns can be a valid publication filter, so ETL cannot
+independently verify that membership. Once the decoder exists, captured DDL
+is the only way to change it. Native metadata can detect a disagreement only
+when PostgreSQL sends a relation. It also omits information such as column
+defaults and nullability, so a match cannot prove that all DDL was captured.
 
 If schema history is inconsistent, resolve the source changes and
 resynchronize the affected table. Restarting the pipeline alone cannot repair

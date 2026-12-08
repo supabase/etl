@@ -64,17 +64,17 @@ use crate::{
         client::{PgReplicationClient, PostgresConnectionUpdate, SlotCreationMonitor},
         codec::{
             DDL_MESSAGE_PREFIX, SchemaChangeMessage, delete_message_payload_bytes,
-            insert_message_payload_bytes, parse_event_from_begin_message,
-            parse_event_from_commit_message, parse_event_from_delete_message,
-            parse_event_from_insert_message, parse_event_from_truncate_message,
-            parse_event_from_update_message, relation_confirms_schema,
-            replicated_table_schema_from_ddl, replicated_table_schema_from_relation,
+            detect_relation_schema_mismatch, insert_message_payload_bytes,
+            parse_event_from_begin_message, parse_event_from_commit_message,
+            parse_event_from_delete_message, parse_event_from_insert_message,
+            parse_event_from_truncate_message, parse_event_from_update_message,
+            replicated_table_schema_from_relation, replication_masks_from_ddl,
             schema_snapshot_id_from_message, update_message_payload_bytes,
         },
     },
     replication::{
-        DurabilityMonitor, ReplicationLagMetrics, ReplicationLagMonitor, TableDecodingState,
-        WorkerType, apply::tasks::ApplyLoopTasks, state::TableState,
+        DurabilityMonitor, ReplicationLagMetrics, ReplicationLagMonitor, WorkerType,
+        apply::tasks::ApplyLoopTasks, state::TableState,
     },
     runtime::{
         BatchMemoryGovernor, MemoryMonitor, MemoryMonitorSubscription, TableSyncWorkerPool,
@@ -84,7 +84,7 @@ use crate::{
             table_sync_worker_apply_stream_id, with_shutdown,
         },
     },
-    schema::{ColumnSchema, ReplicatedTableSchema, SnapshotId, TableId, TableSchema},
+    schema::{ReplicatedTableSchema, SnapshotId, TableId, TableSchema},
     source_payload_metadata::{StreamingIngestionMetrics, StreamingPayloadMetadata},
     store::{PipelineStore, StateStore},
 };
@@ -359,43 +359,19 @@ impl ReplicationProgress {
     }
 }
 
-/// Row-decoding schema resolved for a DML message.
-#[derive(Debug)]
-struct ResolvedTableSchema {
-    /// Complete decoder for the row payload.
-    replicated_table_schema: ReplicatedTableSchema,
-    /// Destination schema barrier to emit before the row.
-    ///
-    /// Set when pgoutput omitted a relation after publication DDL and
-    /// the row reuses the previous decoder's masks.
-    relation: Option<RelationEvent>,
-}
-
-impl ResolvedTableSchema {
-    /// Returns a decoder that does not require a destination schema barrier.
-    fn with_schema(replicated_table_schema: ReplicatedTableSchema) -> Self {
-        Self { replicated_table_schema, relation: None }
-    }
-
-    /// Returns the decoder and its destination schema barrier.
-    fn with_relation(replicated_table_schema: ReplicatedTableSchema) -> Self {
-        let relation = RelationEvent { replicated_table_schema: replicated_table_schema.clone() };
-
-        Self { replicated_table_schema, relation: Some(relation) }
-    }
+/// Schema available when an owned table first needs a decoder on this
+/// connection.
+enum BootstrapSchema {
+    Handoff(ReplicatedTableSchema),
+    NeedsRelation(Arc<TableSchema>),
 }
 
 /// Result returned from [`ApplyLoop::handle_replication_message`] and related
 /// functions.
 #[derive(Debug, Default)]
 struct HandleMessageResult {
-    /// Converted event, with an optional destination schema barrier.
-    ///
-    /// The barrier is only representable when an event is present. When set, it
-    /// is written immediately before the event. Protocol relations remain in
-    /// the event itself. Truncate never sets the barrier: pgoutput emits a
-    /// protocol relation first, and a missing decoder is an error.
-    event: Option<(Event, Option<RelationEvent>)>,
+    /// Converted event to deliver to the destination.
+    event: Option<Event>,
     /// PostgreSQL source metadata represented by the returned event.
     streaming_payload_metadata: StreamingPayloadMetadata,
     /// Set to a commit message's end_lsn value, [`None`] otherwise.
@@ -413,20 +389,7 @@ impl HandleMessageResult {
 
     /// Creates a result that returns an event without affecting batch state.
     fn return_event(event: Event) -> Self {
-        Self { event: Some((event, None)), ..Default::default() }
-    }
-
-    /// Creates a result containing a row event and its source metadata.
-    ///
-    /// `relation` is the destination schema barrier from
-    /// [`ResolvedTableSchema`], if a pending snapshot was materialized without
-    /// a protocol relation.
-    fn return_row_event(
-        relation: Option<RelationEvent>,
-        event: Event,
-        streaming_payload_metadata: StreamingPayloadMetadata,
-    ) -> Self {
-        Self { event: Some((event, relation)), streaming_payload_metadata, ..Default::default() }
+        Self { event: Some(event), ..Default::default() }
     }
 }
 
@@ -511,15 +474,6 @@ impl EventBatch {
         let replacement_capacity = self.len();
         std::mem::replace(self, Self::with_capacity(replacement_capacity))
     }
-}
-
-/// Schema lookup required to materialize a relation message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RelationSchemaSelection {
-    /// Resolve an exact schema snapshot recorded by table-sync handoff.
-    Exact(SnapshotId),
-    /// Resolve the newest stored schema at or before an ownership-safe bound.
-    AtOrBefore(SnapshotId),
 }
 
 /// Timing anchors for one deferred durability interval.
@@ -676,13 +630,15 @@ struct ApplyLoopState {
     /// durability interval without emitting one sample for every intermediate
     /// accepted result.
     pending_durability_interval: Option<PendingDurabilityInterval>,
-    /// Tables with relation events awaiting schema-cleanup evaluation.
+    /// Tables with schema barriers or native relations awaiting
+    /// cleanup.
     ///
-    /// Accumulates table IDs from successfully completed batches, including
-    /// accepted writes. A later durable result also confirms earlier accepted
-    /// writes in the same apply-loop stream. Once its commit boundary is
-    /// persisted, these tables are evaluated for cleanup at that boundary.
-    /// Relations beyond that boundary remain protected by schema retention.
+    /// Tracks native relations and barriers from successfully completed
+    /// batches, including accepted writes. A later durable result also confirms
+    /// earlier accepted writes in the same apply-loop stream. Once its
+    /// commit boundary is persisted, these tables are evaluated for cleanup
+    /// at that boundary. Relations beyond that boundary remain protected by
+    /// schema retention.
     ///
     /// Entries remain pending if evaluation fails or the cleanup queue is full.
     pending_schema_cleanup_table_ids: HashSet<TableId>,
@@ -1167,7 +1123,7 @@ pub(crate) struct ApplyLoop<S, D> {
     destination: D,
     /// Connection-local per-table protocol state used to decode relation and
     /// row messages.
-    table_decoding_states: HashMap<TableId, TableDecodingState>,
+    table_decoding_states: HashMap<TableId, ReplicatedTableSchema>,
     /// Cancellation token.
     shutdown_token: CancellationToken,
     /// Worker-specific dependencies and coordination hooks.
@@ -1300,11 +1256,8 @@ where
         if let Some(replicated_table_schema) = initial_replicated_table_schema {
             // Only the table-sync worker supplies this schema. It seeds catchup
             // with the same snapshot `0:0` and publication/identity masks used
-            // by the initial copy before later relation messages replace it.
-            table_decoding_states.insert(
-                replicated_table_schema.id(),
-                TableDecodingState::with_schema(replicated_table_schema),
-            );
+            // by the initial copy.
+            table_decoding_states.insert(replicated_table_schema.id(), replicated_table_schema);
         }
 
         // Slot registration belongs to the apply loop because its state machine
@@ -2149,16 +2102,7 @@ where
     ) -> EtlResult<()> {
         let result = self.handle_replication_message(message).await?;
 
-        if let Some((event, relation)) = result.event {
-            // A schema snapshot that pgoutput did not accompany with a protocol
-            // relation is written first so destinations apply the new schema
-            // before the following row.
-            if let Some(relation) = relation {
-                self.state
-                    .event_batch
-                    .push(Event::Relation(relation), StreamingPayloadMetadata::default());
-            }
-
+        if let Some(event) = result.event {
             // We add the element to the pending batch.
             self.state.event_batch.push(event, result.streaming_payload_metadata);
 
@@ -2501,27 +2445,8 @@ where
 
     /// Handles Postgres MESSAGE messages (pg_logical_emit_message).
     ///
-    /// For `supabase_etl_ddl`, we persist the new table schema as soon as the
-    /// logical message is decoded. Complete table DDL capture also establishes
-    /// the decoder and emits the destination relation before any later rows.
-    ///
-    /// Supported publication DDL also advances this cursor: a column-list
-    /// change needs an ordered snapshot for its new replication mask even
-    /// though the stored full-table columns can remain identical.
-    ///
-    /// `pgoutput_message()` emits the decoded logical message directly. A
-    /// protocol relation follows lazily before a row or truncate when
-    /// PostgreSQL's relation cache needs refreshing. This is independent of
-    /// ETL's snapshot lineage: maintenance can resend a relation without a
-    /// DDL message, and no-op DDL can emit a message without invalidating
-    /// the relation cache.
-    ///
-    /// For legacy or publication DDL, the first row without a relation combines
-    /// the pending schema with the previous masks and emits a
-    /// destination-facing relation event. A received relation replaces
-    /// those fallback masks before row decoding. Without previous masks, a
-    /// table-sync worker must wait for a relation before handing over its
-    /// decoding state.
+    /// Captured table and publication changes install a decoder and emit a
+    /// destination relation at the DDL position, even on an idle table.
     async fn handle_message(
         &mut self,
         message: &protocol::MessageBody,
@@ -2607,26 +2532,32 @@ where
         // The `remote_final_lsn` is the `commit_lsn` of the current
         // transaction.
         let snapshot_id = schema_snapshot_id_from_message(remote_final_lsn, message);
-        let captured_projection = schema_change_message
-            .take_table_ddl_projection(&self.config.publication_name)
-            .map(|columns| (columns, schema_change_message.identity.clone()));
-        if command_tag == "ALTER TABLE" && captured_projection.is_none() {
-            warn!(
-                %table_id,
-                %snapshot_id,
-                "table ddl has no captured publication projection; skipping schema change"
-            );
+        let Some(columns) =
+            schema_change_message.take_publication_columns(&self.config.publication_name)
+        else {
             counter!(
                 ETL_DDL_SCHEMA_CHANGES_TOTAL,
                 WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
                 COMMAND_TAG_LABEL => command_tag,
-                OUTCOME_LABEL => "skipped",
+                OUTCOME_LABEL => "failed_projection",
             )
             .increment(1);
-            return Ok(HandleMessageResult::no_event());
-        }
 
+            bail!(
+                ErrorKind::CorruptedTableSchema,
+                "DDL message is missing the publication projection",
+                format!(
+                    "Table {table_id} at snapshot {snapshot_id} has no captured projection for \
+                     publication {}",
+                    self.config.publication_name
+                )
+            );
+        };
+
+        let identity = schema_change_message.identity.clone();
         let table_schema = schema_change_message.into_table_schema(snapshot_id);
+        let (replication_mask, identity_mask) =
+            replication_masks_from_ddl(&table_schema, columns, &identity)?;
 
         debug!(
             table_id = %table_id,
@@ -2653,20 +2584,9 @@ where
             }
         };
 
-        let relation = if let Some((columns, identity)) = captured_projection {
-            let schema = replicated_table_schema_from_ddl(table_schema, columns, &identity)?;
-            self.table_decoding_states
-                .insert(table_id, TableDecodingState::with_decoder(schema.clone(), true));
-
-            Some(RelationEvent { replicated_table_schema: schema })
-        } else {
-            let previous_state = self.table_decoding_states.remove(&table_id);
-            self.table_decoding_states.insert(
-                table_id,
-                TableDecodingState::with_publication_schema(table_schema, previous_state),
-            );
-            None
-        };
+        let replicated_table_schema =
+            ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask);
+        self.table_decoding_states.insert(table_id, replicated_table_schema.clone());
 
         counter!(
             ETL_DDL_SCHEMA_CHANGES_TOTAL,
@@ -2693,9 +2613,9 @@ where
             "stored schema snapshot from ddl message"
         );
 
-        Ok(relation.map_or_else(HandleMessageResult::no_event, |relation| {
-            HandleMessageResult::return_event(Event::Relation(relation))
-        }))
+        Ok(HandleMessageResult::return_event(Event::Relation(RelationEvent {
+            replicated_table_schema,
+        })))
     }
 
     /// Handles Postgres BEGIN messages.
@@ -2747,7 +2667,7 @@ where
         let event = parse_event_from_commit_message(commit_lsn, tx_ordinal, message);
 
         let mut result = HandleMessageResult {
-            event: Some((Event::Commit(event), None)),
+            event: Some(Event::Commit(event)),
             end_lsn: Some(end_lsn),
             ..Default::default()
         };
@@ -2765,8 +2685,8 @@ where
 
     /// Handles Postgres RELATION messages.
     ///
-    /// Confirms a decoder established by table DDL or materializes the schema
-    /// and masks needed by the DML handlers.
+    /// The first owned relation supplies wire masks only when the connection
+    /// has neither a decoder nor an exact sync handoff.
     async fn handle_relation_message(
         &mut self,
         message: &protocol::RelationBody,
@@ -2778,53 +2698,82 @@ where
             return Ok(HandleMessageResult::no_event());
         }
 
-        fn format_column_names<'a>(columns: impl Iterator<Item = &'a ColumnSchema>) -> String {
-            columns.map(|column| column.name.as_str()).collect::<Vec<_>>().join(",")
+        self.state.pending_schema_cleanup_table_ids.insert(table_id);
+        if let Some(schema) = self.table_decoding_states.get(&table_id) {
+            self.validate_native_relation(message, schema)?;
+            return Ok(HandleMessageResult::no_event());
         }
 
-        let Some(replicated_table_schema) =
-            self.materialize_relation_schema(table_id, remote_final_lsn, message).await?
-        else {
-            return Ok(HandleMessageResult::no_event());
+        let (schema, result) = match self.bootstrap_schema(table_id).await? {
+            BootstrapSchema::Handoff(schema) => (schema, HandleMessageResult::no_event()),
+            BootstrapSchema::NeedsRelation(table_schema) => {
+                let schema = replicated_table_schema_from_relation(table_schema, message)?;
+                let event =
+                    Event::Relation(RelationEvent { replicated_table_schema: schema.clone() });
+                (schema, HandleMessageResult::return_event(event))
+            }
         };
+        self.validate_native_relation(message, &schema)?;
+        self.table_decoding_states.insert(table_id, schema);
 
-        debug!(
-            table_id = %table_id,
-            snapshot_id = %replicated_table_schema.inner().snapshot_id,
-            replication_mask = %replicated_table_schema.replication_mask(),
-            replicated_columns = %format_column_names(replicated_table_schema.column_schemas()),
-            identity_columns =
-                %format_column_names(replicated_table_schema.identity_column_schemas()),
-            "materialized relation decoding state"
-        );
-
-        let relation_event = RelationEvent { replicated_table_schema };
-
-        Ok(HandleMessageResult::return_event(Event::Relation(relation_event)))
+        Ok(result)
     }
 
-    /// Finds the newest stored schema that a fresh decoder can have reached.
+    /// Seeds a decoder at the later of this connection's start and the table
+    /// handoff.
     ///
-    /// The bootstrap boundary covers replay on a fresh connection. SyncDone
-    /// can raise it to include schema changes skipped before apply took over.
-    async fn bootstrap_relation_schema(
-        &self,
-        table_id: TableId,
-        remote_final_lsn: PgLsn,
-    ) -> EtlResult<Arc<TableSchema>> {
-        let bootstrap = self.state.bootstrap_snapshot_id();
-        let upper_bound = match self.get_table_state_for_decoding(table_id).await? {
-            Some(TableState::SyncDone { lsn, .. }) if lsn <= remote_final_lsn => {
-                bootstrap.max(SnapshotId::before_lsn(lsn))
+    /// Both positions are exclusive. A transaction committing exactly there
+    /// will replay its own DDL in message order. After a later restart, the
+    /// selected snapshot can be newer than the handoff and needs wire masks.
+    async fn bootstrap_schema(&self, table_id: TableId) -> EtlResult<BootstrapSchema> {
+        let mut upper_bound = self.state.bootstrap_snapshot_id();
+        let handoff = match self.get_apply_table_state(table_id).await? {
+            Some(TableState::SyncDone { lsn, table_decoding_state }) => {
+                upper_bound = upper_bound.max(SnapshotId::before_lsn(lsn));
+                table_decoding_state.map(|decoder| (lsn, decoder))
             }
-            _ => bootstrap,
+            _ => None,
         };
+        let schema =
+            self.schema_store.get_table_schema(&table_id, upper_bound).await?.ok_or_else(|| {
+                etl_error!(
+                    ErrorKind::MissingTableSchema,
+                    "Table schema not found",
+                    format!("Table {table_id} has no schema at or before snapshot {upper_bound}")
+                )
+            })?;
+        if schema.snapshot_id > upper_bound {
+            bail!(
+                ErrorKind::InvalidState,
+                "Bounded table schema lookup exceeded its upper bound",
+                format!(
+                    "Table {table_id} resolved snapshot {} beyond {upper_bound}",
+                    schema.snapshot_id
+                )
+            );
+        }
 
-        self.get_table_schema_for_relation(
-            table_id,
-            RelationSchemaSelection::AtOrBefore(upper_bound),
-        )
-        .await
+        if let Some((lsn, decoder)) = handoff {
+            if decoder.snapshot_id() == schema.snapshot_id {
+                return Ok(BootstrapSchema::Handoff(decoder.materialize(schema, lsn)?));
+            }
+
+            if schema.snapshot_id < decoder.snapshot_id()
+                || schema.snapshot_id <= SnapshotId::before_lsn(lsn)
+            {
+                bail!(
+                    ErrorKind::InvalidState,
+                    "Table schema snapshot mismatch at SyncDone",
+                    format!(
+                        "Table {table_id} resolved snapshot {} for SyncDone snapshot {}",
+                        schema.snapshot_id,
+                        decoder.snapshot_id()
+                    )
+                );
+            }
+        }
+
+        Ok(BootstrapSchema::NeedsRelation(schema))
     }
 
     /// Returns the apply worker's current state for a table decoder lookup.
@@ -2833,10 +2782,7 @@ where
     /// pool. After a restart or worker cleanup, the durable store supplies the
     /// same `SyncDone` state. A table-sync apply loop never consumes another
     /// worker's decoding state.
-    async fn get_table_state_for_decoding(
-        &self,
-        table_id: TableId,
-    ) -> EtlResult<Option<TableState>> {
+    async fn get_apply_table_state(&self, table_id: TableId) -> EtlResult<Option<TableState>> {
         let WorkerContext::Apply(ctx) = &self.worker_context else {
             return Ok(None);
         };
@@ -2849,49 +2795,23 @@ where
         }
     }
 
-    /// Materializes relation metadata against this attempt's selected table
-    /// schema.
-    ///
-    /// Logs and counts a relation whose column order or types disagree with
-    /// the materialized decoder. A disagreement that would misalign decoded
-    /// values fails before the decoder is installed, so no affected row is
-    /// written or acknowledged; text-compatible type and modifier
-    /// differences keep decoding with the stored schema. When a table DDL
-    /// already announced this projection, suppress its duplicate relation
-    /// unless the wire carries different replica identity metadata.
-    async fn materialize_relation_schema(
-        &mut self,
-        table_id: TableId,
-        remote_final_lsn: PgLsn,
+    /// Checks the wire layout before positional row decoding. DDL capture can
+    /// fail open.
+    fn validate_native_relation(
+        &self,
         relation: &protocol::RelationBody,
-    ) -> EtlResult<Option<ReplicatedTableSchema>> {
-        let state = self.table_decoding_states.get(&table_id);
-        let captured_schema = state.and_then(TableDecodingState::captured_decoder);
-        if let Some(schema) = captured_schema
-            && relation_confirms_schema(relation, schema)?
+        replicated_table_schema: &ReplicatedTableSchema,
+    ) -> EtlResult<()> {
+        if let Some(mismatch) = detect_relation_schema_mismatch(relation, replicated_table_schema)?
         {
-            return Ok(None);
-        }
-
-        let table_schema = match state {
-            Some(state) => Arc::clone(state.table_schema()),
-            None => self.bootstrap_relation_schema(table_id, remote_final_lsn).await?,
-        };
-
-        // Masks are built by name, but tuples decode by position in the
-        // relation's `attnum` order, so a stale snapshot can share names but
-        // not order or types. Capture fails open, so a DDL statement can
-        // commit without the snapshot that would have prevented this.
-        let (replicated_table_schema, mismatch) =
-            replicated_table_schema_from_relation(table_schema, relation)?;
-        if let Some(mismatch) = mismatch {
+            let table_id = replicated_table_schema.id();
             let mismatch_kind = mismatch.kind().as_label();
             warn!(
                 table_id = %table_id,
                 snapshot_id = %replicated_table_schema.inner().snapshot_id,
                 mismatch_kind,
                 mismatch = %mismatch,
-                "relation message does not match the stored table schema"
+                "native relation does not match the table decoder"
             );
             counter!(
                 ETL_RELATION_SCHEMA_MISMATCHES_TOTAL,
@@ -2903,294 +2823,38 @@ where
             if mismatch.kind().misaligns_values() {
                 bail!(
                     ErrorKind::CorruptedTableSchema,
-                    "Relation message does not match the stored table schema",
+                    "Native relation does not match the table decoder",
                     format!(
-                        "Table {table_id} at snapshot {}: {mismatch}. A schema change was \
-                         probably not captured; resynchronize the table",
+                        "Table {table_id} at snapshot {}: {mismatch}. Check DDL capture and \
+                         overlapping publication changes before resynchronizing the table.",
                         replicated_table_schema.inner().snapshot_id
                     )
                 );
             }
         }
 
-        if let Some(captured_schema) = captured_schema {
-            if captured_schema.replication_mask() != replicated_table_schema.replication_mask() {
-                bail!(
-                    ErrorKind::CorruptedTableSchema,
-                    "Relation message does not match the captured publication projection",
-                    format!(
-                        "Table {table_id} at snapshot {}; resynchronize the table",
-                        captured_schema.inner().snapshot_id
-                    )
-                );
-            }
-
-            if captured_schema.identity_mask() == replicated_table_schema.identity_mask() {
-                return Ok(None);
-            }
-        }
-
-        self.table_decoding_states.insert(
-            table_id,
-            TableDecodingState::with_decoder(
-                replicated_table_schema.clone(),
-                captured_schema.is_some(),
-            ),
-        );
-
-        Ok(Some(replicated_table_schema))
+        Ok(())
     }
 
-    /// Resolves a relation's schema according to its selected snapshot
-    /// constraint.
-    ///
-    /// A durable `SyncDone` decoder identifies an exact snapshot. A relation
-    /// without local state uses the bootstrap and applicable handoff boundary
-    /// as its upper bound.
-    async fn get_table_schema_for_relation(
-        &self,
-        table_id: TableId,
-        schema_selection: RelationSchemaSelection,
-    ) -> EtlResult<Arc<TableSchema>> {
-        let requested_snapshot_id = match schema_selection {
-            RelationSchemaSelection::Exact(snapshot_id)
-            | RelationSchemaSelection::AtOrBefore(snapshot_id) => snapshot_id,
-        };
-
-        let table_schema = self
-            .schema_store
-            .get_table_schema(&table_id, requested_snapshot_id)
-            .await?
-            .ok_or_else(|| {
-                etl_error!(
-                    ErrorKind::MissingTableSchema,
-                    "Table schema not found",
-                    format!(
-                        "Table schema for table {} at snapshot {} not found",
-                        table_id, requested_snapshot_id
-                    )
-                )
-            })?;
-
-        match schema_selection {
-            RelationSchemaSelection::Exact(snapshot_id) => {
-                if table_schema.snapshot_id != snapshot_id {
-                    bail!(
-                        ErrorKind::InvalidState,
-                        "Table schema snapshot mismatch",
-                        format!(
-                            "Table schema for table {} resolved to snapshot {} when snapshot {} \
-                             was required",
-                            table_id, table_schema.snapshot_id, snapshot_id
-                        )
-                    );
-                }
-            }
-            RelationSchemaSelection::AtOrBefore(snapshot_upper_bound) => {
-                // Schema stores implement newest-at-or-before lookup. Keep this
-                // validation at the decoding boundary because using a future
-                // schema would corrupt the positional interpretation of row
-                // tuples.
-                if table_schema.snapshot_id > snapshot_upper_bound {
-                    bail!(
-                        ErrorKind::InvalidState,
-                        "Bounded table schema lookup exceeded its upper bound",
-                        format!(
-                            "Schema lookup for table {} resolved snapshot {} beyond upper bound {}",
-                            table_id, table_schema.snapshot_id, snapshot_upper_bound
-                        )
-                    );
-                }
-
-                if table_schema.snapshot_id != snapshot_upper_bound {
-                    debug!(
-                        table_id = %table_id,
-                        snapshot_upper_bound = %snapshot_upper_bound,
-                        resolved_snapshot_id = %table_schema.snapshot_id,
-                        "resolved relation schema below snapshot upper bound"
-                    );
-                }
-            }
-        }
-
-        Ok(table_schema)
-    }
-
-    /// Resolves row-decoding state from an applicable durable `SyncDone` state.
-    ///
-    /// Before the ownership boundary, rows remain owned by table sync and no
-    /// apply decoding state is needed. At or after the boundary, the first
-    /// relation-less DML can use the stored snapshot and masks directly or as
-    /// fallback masks for a preceding DDL snapshot. PostgreSQL may have sent
-    /// the relevant relation while table sync still owned the table and need
-    /// not send it again on the same connection.
-    ///
-    /// `SyncDone` rows written before durable decoders were introduced
-    /// deserialize without a stored snapshot or masks. ETL cannot safely infer
-    /// that historical decoder from the physical schema, so it waits for a
-    /// later relation and rejects relation-less DML.
-    ///
-    /// This method is called only when connection-local state cannot provide a
-    /// complete decoder.
-    async fn resolve_sync_done_replicated_table_schema(
-        &self,
-        table_id: TableId,
-        current_lsn: PgLsn,
-    ) -> EtlResult<Option<ReplicatedTableSchema>> {
-        let Some(table_state) = self.get_table_state_for_decoding(table_id).await? else {
-            return Ok(None);
-        };
-
-        // DML ownership normally establishes the boundary in
-        // `should_apply_changes`. Recheck it here because decoder recovery
-        // independently reads durable table state across an async boundary.
-        let TableState::SyncDone { lsn: sync_done_lsn, table_decoding_state } = table_state else {
-            return Ok(None);
-        };
-
-        if sync_done_lsn > current_lsn {
-            return Ok(None);
-        }
-
-        let Some(table_decoding_state) = table_decoding_state else {
-            return Ok(None);
-        };
-
-        let table_schema = self
-            .get_table_schema_for_relation(
-                table_id,
-                RelationSchemaSelection::Exact(table_decoding_state.snapshot_id()),
-            )
-            .await?;
-        let replicated_table_schema =
-            table_decoding_state.materialize(table_schema, sync_done_lsn)?;
-
-        debug!(
-            table_id = %table_id,
-            snapshot_id = %replicated_table_schema.inner().snapshot_id,
-            replication_mask = %replicated_table_schema.replication_mask(),
-            identity_mask = %replicated_table_schema.identity_mask(),
-            %sync_done_lsn,
-            %current_lsn,
-            "resolved sync_done table decoding state"
-        );
-
-        Ok(Some(replicated_table_schema))
-    }
-
-    /// Installs the current decoder after a row arrives without a new
-    /// protocol relation.
-    ///
-    /// A DDL message can advance the stored snapshot even if pgoutput keeps
-    /// using the previous relation metadata. Reuse the previous decoder's
-    /// masks when they still address the same physical column positions.
-    ///
-    /// The returned [`ResolvedTableSchema::relation`] is the destination schema
-    /// barrier for that snapshot. Destinations require a [`RelationEvent`]
-    /// before they will accept rows at a newer schema.
-    fn reuse_previous_decoder(
-        &mut self,
-        table_id: TableId,
-        table_schema: Arc<TableSchema>,
-        previous_schema: ReplicatedTableSchema,
-    ) -> EtlResult<ResolvedTableSchema> {
-        let snapshot_id = table_schema.snapshot_id;
-        let previous_columns = &previous_schema.inner().column_schemas;
-        let current_columns = &table_schema.column_schemas;
-        let same_positions = previous_columns
-            .iter()
-            .map(|column| column.ordinal_position)
-            .eq(current_columns.iter().map(|column| column.ordinal_position));
-        // Older snapshots used dense positions even when PostgreSQL's attnums
-        // had gaps. Matching names in order also preserves mask alignment.
-        let same_names = previous_columns
-            .iter()
-            .map(|column| &column.name)
-            .eq(current_columns.iter().map(|column| &column.name));
-        if !same_positions && !same_names {
-            bail!(
-                ErrorKind::CorruptedTableSchema,
-                "Relation message missing after physical column layout changed",
-                format!(
-                    "Table {table_id} cannot reuse relation masks from snapshot {} at snapshot \
-                     {snapshot_id}; resynchronize the table",
-                    previous_schema.inner().snapshot_id,
-                )
-            );
-        }
-
-        let replicated_table_schema = ReplicatedTableSchema::from_masks(
-            table_schema,
-            previous_schema.replication_mask().clone(),
-            previous_schema.identity_mask().clone(),
-        );
-
-        self.table_decoding_states
-            .insert(table_id, TableDecodingState::with_schema(replicated_table_schema.clone()));
-
-        debug!(
-            table_id = %table_id,
-            snapshot_id = %replicated_table_schema.inner().snapshot_id,
-            replication_mask = %replicated_table_schema.replication_mask(),
-            identity_mask = %replicated_table_schema.identity_mask(),
-            "reused previous masks for publication schema without a wire relation"
-        );
-
-        Ok(ResolvedTableSchema::with_relation(replicated_table_schema))
-    }
-
-    /// Resolves the row decoder from local state or the durable sync handoff.
+    /// The apply connection may have skipped the wire relation before handoff.
     async fn get_replicated_table_schema(
         &mut self,
         table_id: TableId,
-        remote_final_lsn: PgLsn,
-    ) -> EtlResult<ResolvedTableSchema> {
-        let local_state = self.table_decoding_states.get(&table_id);
-        if let Some(schema) = local_state.and_then(TableDecodingState::current_decoder) {
-            return Ok(ResolvedTableSchema::with_schema(schema.clone()));
-        }
-
-        let table_schema = local_state.map(|state| Arc::clone(state.table_schema()));
-        let last_decoder = local_state.and_then(TableDecodingState::last_decoder).cloned();
-        let decoder = match last_decoder {
-            Some(decoder) => Some(decoder),
-            None => {
-                self.resolve_sync_done_replicated_table_schema(table_id, remote_final_lsn).await?
-            }
-        }
-        .ok_or_else(|| {
-            etl_error!(
-                ErrorKind::InvalidState,
-                "Relation state missing for row event",
-                format!("Table {table_id} has no relation or complete SyncDone decoder")
-            )
-        })?;
-
-        if let Some(schema) = table_schema {
-            return self.reuse_previous_decoder(table_id, schema, decoder);
-        }
-
-        self.table_decoding_states
-            .insert(table_id, TableDecodingState::with_schema(decoder.clone()));
-        Ok(ResolvedTableSchema::with_schema(decoder))
-    }
-
-    /// Truncate requires a wire or captured decoder for the current snapshot.
-    fn replicated_table_schema_for_truncate(
-        &self,
-        table_id: TableId,
     ) -> EtlResult<ReplicatedTableSchema> {
-        self.table_decoding_states
-            .get(&table_id)
-            .and_then(TableDecodingState::current_decoder)
-            .cloned()
-            .ok_or_else(|| {
-                etl_error!(
-                    ErrorKind::InvalidState,
-                    "Relation state missing for truncate event",
-                    format!("Table {table_id} has no decoder for the current snapshot")
-                )
-            })
+        if let Some(schema) = self.table_decoding_states.get(&table_id) {
+            return Ok(schema.clone());
+        }
+
+        let BootstrapSchema::Handoff(schema) = self.bootstrap_schema(table_id).await? else {
+            bail!(
+                ErrorKind::InvalidState,
+                "Relation state missing for data event",
+                format!("Table {table_id} has no relation or complete SyncDone decoder")
+            );
+        };
+
+        self.table_decoding_states.insert(table_id, schema.clone());
+        Ok(schema)
     }
 
     /// Handles Postgres INSERT, UPDATE, and DELETE messages.
@@ -3214,15 +2878,13 @@ where
             return Ok(HandleMessageResult::no_event());
         }
 
-        let resolved = self.get_replicated_table_schema(table_id, remote_final_lsn).await?;
-        let event =
-            row_change.decode(resolved.replicated_table_schema, remote_final_lsn, tx_ordinal)?;
-
-        Ok(HandleMessageResult::return_row_event(
-            resolved.relation,
-            event,
+        let schema = self.get_replicated_table_schema(table_id).await?;
+        let event = row_change.decode(schema, remote_final_lsn, tx_ordinal)?;
+        Ok(HandleMessageResult {
+            event: Some(event),
             streaming_payload_metadata,
-        ))
+            ..Default::default()
+        })
     }
 
     /// Handles Postgres TRUNCATE messages.
@@ -3243,7 +2905,7 @@ where
             // time, so non-owning workers skip truncation handling for that
             // table as well.
             if self.should_apply_changes(table_id, remote_final_lsn).await? {
-                truncated_tables.push(self.replicated_table_schema_for_truncate(table_id)?);
+                truncated_tables.push(self.get_replicated_table_schema(table_id).await?);
             }
         }
 
@@ -3273,14 +2935,17 @@ where
         table_id: TableId,
         remote_final_lsn: PgLsn,
     ) -> EtlResult<bool> {
-        match &self.worker_context {
-            WorkerContext::Apply(ctx) => {
-                apply_worker::should_apply_changes(ctx, table_id, remote_final_lsn).await
-            }
-            WorkerContext::TableSync(ctx) => {
-                Ok(table_sync_worker::should_apply_changes(ctx, table_id))
-            }
+        if let WorkerContext::TableSync(ctx) = &self.worker_context {
+            return Ok(ctx.table_id == table_id);
         }
+
+        Ok(match self.get_apply_table_state(table_id).await? {
+            Some(TableState::Ready) => true,
+            // A.end_lsn can equal B.commit_lsn. Table sync stopped after A,
+            // so apply owns B even when its commit starts exactly at SyncDone.
+            Some(TableState::SyncDone { lsn, .. }) => lsn <= remote_final_lsn,
+            _ => false,
+        })
     }
 
     /// Processes syncing tables after a commit message.
@@ -3518,7 +3183,7 @@ where
     }
 
     /// Returns the table-sync worker's current row-decoding state.
-    fn table_sync_decoding_state(&self) -> Option<TableDecodingState> {
+    fn table_sync_decoding_state(&self) -> Option<ReplicatedTableSchema> {
         let WorkerContext::TableSync(ctx) = &self.worker_context else {
             return None;
         };
@@ -3540,64 +3205,6 @@ where
         .collect())
 }
 
-/// Functions specific to the apply worker.
-mod apply_worker {
-    use tokio_postgres::types::PgLsn;
-
-    use crate::{
-        error::EtlResult,
-        replication::{apply::ApplyWorkerContext, state::TableState},
-        schema::TableId,
-        store::SharedStateStore,
-    };
-
-    /// Determines whether changes should be applied for a given table.
-    ///
-    /// If an active worker exists for the table, its state is checked while
-    /// holding the lock. Otherwise, the table state is read from the store.
-    pub(super) async fn should_apply_changes<S, D>(
-        ctx: &ApplyWorkerContext<S, D>,
-        table_id: TableId,
-        remote_final_lsn: PgLsn,
-    ) -> EtlResult<bool>
-    where
-        S: SharedStateStore,
-    {
-        fn is_state_ready_for_changes(state: TableState, remote_final_lsn: PgLsn) -> bool {
-            match state {
-                TableState::Ready => true,
-                // SyncDone records an exclusive progress boundary. For example, table sync
-                // finishes A at A.end_lsn = 100, durably flushes, publishes SyncDone
-                // at 100, and stops before processing B. With adjacent COMMIT records,
-                // B.commit_lsn can also be 100 even though B's row WAL precedes it.
-                // Apply receives B on its own stream, where BEGIN's final LSN sets
-                // remote_final_lsn = B.commit_lsn = 100. Equality must admit B here:
-                // table sync did not apply B, so a strict comparison would lose it.
-                // The initial slot's consistent point can likewise equal the next
-                // COMMIT's start when that transaction was excluded from the copied snapshot.
-                TableState::SyncDone { lsn, .. } => lsn <= remote_final_lsn,
-                _ => false,
-            }
-        }
-
-        let active_worker_state = ctx.pool.get_active_worker_state(table_id).await;
-
-        if let Some(active_worker_state) = active_worker_state {
-            let inner = active_worker_state.lock().await;
-            return Ok(is_state_ready_for_changes(inner.table_state(), remote_final_lsn));
-        }
-
-        // If we didn't find an active worker, we need to read the table state
-        // from the store. This could happen if the event is from a table that
-        // has to be synced, or it was synced.
-        let Some(state) = ctx.store.get_table_state(table_id).await? else {
-            return Ok(false);
-        };
-
-        Ok(is_state_ready_for_changes(state, remote_final_lsn))
-    }
-}
-
 /// Functions specific to the table sync worker.
 mod table_sync_worker {
     use tokio_postgres::types::PgLsn;
@@ -3607,11 +3214,11 @@ mod table_sync_worker {
         error::{ErrorKind, EtlResult},
         etl_error,
         replication::{
-            TableDecodingState, WorkerType,
+            WorkerType,
             apply::{ExitIntent, TableSyncWorkerContext},
             state::TableState,
         },
-        schema::TableId,
+        schema::{ReplicatedTableSchema, TableId},
         store::SharedStateStore,
     };
 
@@ -3626,17 +3233,6 @@ mod table_sync_worker {
             inner.table_state(),
             TableState::Catchup { lsn: catchup_lsn } if current_lsn >= catchup_lsn
         )
-    }
-
-    /// Determines whether changes should be applied for a given table.
-    ///
-    /// For table sync workers, changes are only applied if the table matches
-    /// the worker's assigned table.
-    pub(super) fn should_apply_changes<S>(
-        ctx: &TableSyncWorkerContext<S>,
-        table_id: TableId,
-    ) -> bool {
-        ctx.table_id == table_id
     }
 
     /// Processes syncing tables after commit.
@@ -3685,7 +3281,7 @@ mod table_sync_worker {
     pub(super) async fn try_complete_catchup<S>(
         ctx: &mut TableSyncWorkerContext<S>,
         current_lsn: PgLsn,
-        table_decoding_state: Option<&TableDecodingState>,
+        table_decoding_state: Option<&ReplicatedTableSchema>,
     ) -> EtlResult<Option<ExitIntent>>
     where
         S: SharedStateStore,
@@ -3733,7 +3329,7 @@ mod table_sync_worker {
     fn build_sync_done_state(
         table_id: TableId,
         sync_done_lsn: PgLsn,
-        table_decoding_state: Option<&TableDecodingState>,
+        table_decoding_state: Option<&ReplicatedTableSchema>,
     ) -> EtlResult<TableState> {
         let state = table_decoding_state.ok_or_else(|| {
             etl_error!(
@@ -3742,18 +3338,7 @@ mod table_sync_worker {
                 format!("Table {table_id} has no row-decoding state at SyncDone")
             )
         })?;
-        let decoder = state.current_decoder().ok_or_else(|| {
-            etl_error!(
-                ErrorKind::InvalidState,
-                "Table-sync decoding state is incomplete",
-                format!(
-                    "Table {table_id} has no decoder for snapshot {} at SyncDone",
-                    state.table_schema().snapshot_id
-                )
-            )
-        })?;
-
-        Ok(TableState::sync_done(sync_done_lsn, decoder))
+        Ok(TableState::sync_done(sync_done_lsn, state))
     }
 }
 
@@ -3780,7 +3365,7 @@ mod tests {
         etl_error,
         event::{BeginEvent, Event},
         replication::{
-            ReplicationLagMetrics, TableDecodingState,
+            ReplicationLagMetrics,
             apply::{
                 ApplyLoop, ApplyLoopResult, ApplyLoopState, EventBatch, ExitIntent,
                 OpenTransaction, ReplicationProgress, schema_cleanup_retention_snapshot_id,
@@ -4005,32 +3590,6 @@ mod tests {
         assert_eq!(loaded_schema.identity_mask(), replicated_table_schema.identity_mask());
     }
 
-    #[test]
-    fn successive_publication_changes_retain_the_last_decoder() {
-        let previous_snapshot_id = test_snapshot_id(10, 10);
-        let first_publication_snapshot_id = test_snapshot_id(20, 20);
-        let second_publication_snapshot_id = test_snapshot_id(30, 30);
-        let previous_schema = replicated_schema(previous_snapshot_id);
-        let previous_replication_mask = previous_schema.replication_mask().clone();
-        let previous_identity_mask = previous_schema.identity_mask().clone();
-
-        let first_change = TableDecodingState::with_publication_schema(
-            replicated_schema(first_publication_snapshot_id).shared_table_schema(),
-            Some(TableDecodingState::with_schema(previous_schema)),
-        );
-        let second_change = TableDecodingState::with_publication_schema(
-            replicated_schema(second_publication_snapshot_id).shared_table_schema(),
-            Some(first_change),
-        );
-
-        assert_eq!(second_change.table_schema().snapshot_id, second_publication_snapshot_id);
-        assert!(second_change.current_decoder().is_none());
-        let previous_schema = second_change.last_decoder().unwrap();
-        assert_eq!(previous_schema.inner().snapshot_id, previous_snapshot_id);
-        assert_eq!(previous_schema.replication_mask(), &previous_replication_mask);
-        assert_eq!(previous_schema.identity_mask(), &previous_identity_mask);
-    }
-
     fn state_with_progress_at(lsn: u64) -> ApplyLoopState {
         let activity_registration = ActivityRegistration::register(ActivityKind::WalApply {
             wal_sender_timeout: std::time::Duration::from_secs(60),
@@ -4204,7 +3763,7 @@ mod tests {
 
         use crate::{
             postgres::codec::{
-                RelationSchemaMismatchKind, relation_confirms_schema,
+                RelationSchemaMismatchKind, detect_relation_schema_mismatch,
                 replicated_table_schema_from_relation,
             },
             schema::{ColumnSchema, TableId, TableName, TableSchema},
@@ -4421,8 +3980,9 @@ mod tests {
         /// decoder.
         fn mismatch_kind(case: &RelationCase) -> Option<RelationSchemaMismatchKind> {
             let relation = parse_relation(&encode_relation(case));
-            let (_, mismatch) =
+            let schema =
                 replicated_table_schema_from_relation(stored_schema(case), &relation).unwrap();
+            let mismatch = detect_relation_schema_mismatch(&relation, &schema).unwrap();
             mismatch.map(|mismatch| mismatch.kind())
         }
 
@@ -4430,7 +3990,7 @@ mod tests {
         /// exactly when it disagrees with the relation position by position.
         fn check_relation_agreement(case: &RelationCase) -> Result<(), TestCaseError> {
             let relation = parse_relation(&encode_relation(case));
-            let Ok((replicated_table_schema, mismatch)) =
+            let Ok(replicated_table_schema) =
                 replicated_table_schema_from_relation(stored_schema(case), &relation)
             else {
                 return Ok(());
@@ -4439,6 +3999,8 @@ mod tests {
             // Generated cases always use modifier -1; the dedicated
             // `relation_with_changed_type_modifier_is_detected` test covers
             // modifier mismatches.
+            let mismatch =
+                detect_relation_schema_mismatch(&relation, &replicated_table_schema).unwrap();
             let decoder_columns: Vec<(String, u32)> = replicated_table_schema
                 .column_schemas()
                 .map(|column| (column.name.clone(), column.typ.oid()))
@@ -4449,10 +4011,6 @@ mod tests {
                 .map(|column| (column.name().unwrap().to_owned(), column.type_id().cast_unsigned()))
                 .collect();
             prop_assert_eq!(mismatch.is_some(), decoder_columns != relation_columns);
-            prop_assert_eq!(
-                relation_confirms_schema(&relation, &replicated_table_schema).unwrap(),
-                mismatch.is_none()
-            );
             if mismatch.is_some() {
                 return Ok(());
             }
@@ -4582,6 +4140,27 @@ mod tests {
             assert_eq!(mismatch_kind(&case), None);
         }
 
+        /// A different replica identity index can keep the same names, types,
+        /// and tuple width.
+        #[test]
+        fn cached_decoder_detects_a_changed_replica_identity_index() {
+            let columns = [("a", Type::INT4), ("b", Type::INT4)];
+            let mut case = published_case(&columns, &columns);
+            case.replica_identity = b'i';
+            case.relation_columns[0].2 = true;
+            case.relation_columns[1].2 = false;
+            let original = parse_relation(&encode_relation(&case));
+            let cached =
+                replicated_table_schema_from_relation(stored_schema(&case), &original).unwrap();
+            assert!(detect_relation_schema_mismatch(&original, &cached).unwrap().is_none());
+
+            case.relation_columns[0].2 = false;
+            case.relation_columns[1].2 = true;
+            let changed = parse_relation(&encode_relation(&case));
+            let mismatch = detect_relation_schema_mismatch(&changed, &cached).unwrap().unwrap();
+            assert_eq!(mismatch.kind(), RelationSchemaMismatchKind::ReplicaIdentity);
+        }
+
         /// A stale integer type would reject or misrepresent later row values.
         #[test]
         fn relation_with_changed_column_type_is_detected() {
@@ -4630,8 +4209,9 @@ mod tests {
             let relation = parse_relation(&Bytes::from(bytes));
 
             // WHEN: the relation is materialized against the stored schema.
-            let (_, mismatch) =
+            let schema =
                 replicated_table_schema_from_relation(stored_schema(&case), &relation).unwrap();
+            let mismatch = detect_relation_schema_mismatch(&relation, &schema).unwrap();
 
             // THEN: a TypeModifier mismatch is reported.
             assert_eq!(

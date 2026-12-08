@@ -1384,8 +1384,8 @@ async fn cold_open_rejects_unexpected_column() {
     .await;
 }
 
-/// A restart replay must reject an older relation snapshot before reverse DDL
-/// or replayed rows can be applied.
+/// A replayed relation preserves the applied schema, and an older row is
+/// rejected before reaching the streaming channel.
 #[tokio::test]
 #[ignore = "requires Snowflake credentials"]
 async fn schema_evolution_add_column_rejects_stale_replay() {

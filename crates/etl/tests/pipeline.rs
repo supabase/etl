@@ -2653,10 +2653,7 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
 
     // Wait for an insert event to be processed.
     let insert_events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
 
     // Insert test data with all columns (including email and phone).
@@ -2672,6 +2669,9 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
     insert_events_notify.notified().await;
     table_ready_notify.notified().await;
 
+    let publication_changed = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 1)])
+        .await;
     // Add email column to publication -> (id, name, age, email).
     database
         .run_sql(&format!(
@@ -2681,10 +2681,12 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
         .await
         .unwrap();
 
+    publication_changed.notified().await;
+
     // Wait for 1 insert event with 4 columns.
     let insert_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 2),
+            EventCondition::TableCount(EventType::Relation, table_id, 1),
             EventCondition::TableCount(EventType::Insert, table_id, 2),
         ])
         .await;
@@ -2712,7 +2714,7 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
     // Wait for 1 insert event with 3 columns (different set than before).
     let insert_notify = destination
         .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 3),
+            EventCondition::TableCount(EventType::Relation, table_id, 2),
             EventCondition::TableCount(EventType::Insert, table_id, 3),
         ])
         .await;
@@ -2749,7 +2751,7 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
             _ => None,
         })
         .collect::<Vec<_>>();
-    assert_eq!(relations.len(), 3);
+    assert_eq!(relations.len(), 2);
     assert_eq!(inserts.len(), 3);
 
     let expected_column_names = [
@@ -2759,17 +2761,17 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
     ];
     let expected_masks = [vec![1_u8, 1, 1, 0, 0], vec![1, 1, 1, 1, 0], vec![1, 1, 0, 1, 0]];
 
-    for ((relation, expected_names), expected_mask) in
-        relations.iter().zip(expected_column_names).zip(expected_masks)
+    for ((insert, expected_names), expected_mask) in
+        inserts.iter().zip(expected_column_names).zip(expected_masks)
     {
-        let column_names = relation
+        let column_names = insert
             .replicated_table_schema
             .column_schemas()
             .map(|column| column.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(column_names, expected_names);
-        assert_eq!(relation.replicated_table_schema.replication_mask().as_slice(), expected_mask);
-        assert_eq!(relation.replicated_table_schema.inner().column_schemas.len(), 5);
+        assert_eq!(insert.replicated_table_schema.replication_mask().as_slice(), expected_mask);
+        assert_eq!(insert.replicated_table_schema.inner().column_schemas.len(), 5);
     }
 
     let relation_snapshot_ids = relations
@@ -2785,7 +2787,8 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
         .iter()
         .map(|insert| insert.replicated_table_schema.inner().snapshot_id)
         .collect::<Vec<_>>();
-    assert_eq!(insert_snapshot_ids, relation_snapshot_ids);
+    assert!(insert_snapshot_ids.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(insert_snapshot_ids[1..], relation_snapshot_ids);
     let insert_values =
         inserts.iter().map(|insert| insert.table_row.values().to_vec()).collect::<Vec<_>>();
     assert_eq!(
@@ -2809,7 +2812,7 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
     let stored_snapshots = state_store.get_table_schemas().await;
     let stored_snapshot_ids =
         stored_snapshots[&table_id].iter().map(|(snapshot_id, _)| *snapshot_id).collect::<Vec<_>>();
-    assert_eq!(stored_snapshot_ids, vec![relation_snapshot_ids[2]]);
+    assert_eq!(stored_snapshot_ids, vec![insert_snapshot_ids[2]]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

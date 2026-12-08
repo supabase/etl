@@ -12,8 +12,7 @@ use crate::{
     schema::{IdentityMask, ReplicatedTableSchema, ReplicationMask, SnapshotId, TableSchema},
 };
 
-/// Compact durable form of `crate::replication::TableDecodingState` stored at
-/// `SyncDone`.
+/// Compact durable form of the replicated table schema at sync handoff.
 ///
 /// The three fields are serialized together inside
 /// `SyncDone.table_decoding_state`. This stores the exact schema snapshot and
@@ -193,7 +192,7 @@ pub enum TableState {
     /// `SyncDone`. Before persisting `Ready`, the apply worker therefore
     /// requires the current connection to have crossed `SyncDone.lsn`, a
     /// durable apply checkpoint at or beyond that boundary, and a decoder for
-    /// the current schema. Captured table DDL or a wire relation can establish
+    /// the current schema. Captured DDL or a wire relation can establish
     /// that decoder. Relation-less DML can restore it from `SyncDone`.
     ///
     /// These conditions protect different attempts. The local decoder protects

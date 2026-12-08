@@ -211,22 +211,11 @@ impl TruncateEvent {
 ///   `VACUUM`, index creation, or `TRUNCATE` can trigger a resend without
 ///   changing columns.
 ///
-/// These protocol messages are generated from session-local metadata, not
-/// decoded as individual WAL changes, and do not create schema versions. ETL
-/// selects the exact pending DDL snapshot or the current decoder snapshot;
-/// only bootstrap uses the newest stored snapshot at or before its safe lookup
-/// boundary.
-///
-/// The [`crate::schema::SnapshotId`] starts at `0:0` and advances with ETL's
-/// transactional messages for supported table and publication DDL, including
-/// no-op commands. Publication column-list changes need a new snapshot to
-/// order replication-mask changes even when the full table schema is unchanged.
-///
-/// Table DDL with captured publication and identity metadata emits this
-/// event at the DDL's position even without a row change. A subsequent
-/// protocol relation validates the decoder. An equivalent relation need not be
-/// emitted again. Publication DDL and older payloads use the pending snapshot
-/// and wait for a protocol relation or reuse previous masks before a row.
+/// A native relation supplies wire column and identity masks when a connection
+/// first sees a table without a decoder or a matching sync handoff. Later
+/// native relations verify the decoder before positional row decoding. Captured
+/// table and publication DDL each produce a new ordered snapshot and emit this
+/// event immediately, even when the table receives no rows.
 ///
 /// Destinations compare the snapshot and replication mask with their applied
 /// metadata. An identical pair needs no schema transition. A newer snapshot
@@ -237,11 +226,9 @@ impl TruncateEvent {
 ///
 /// PostgreSQL emits relation-message columns in `pg_attribute.attnum` order,
 /// skipping unpublished columns, and sends tuple data in that same order. The
-/// masks are built by unique column name, so ordering is not needed for mask
-/// membership. Applying those masks to ETL's `attnum`-ordered stored table
-/// schema creates a [`ReplicatedTableSchema`] whose column order matches the
-/// tuple payloads. Event conversion can then decode row values by
-/// replicated-column position.
+/// DDL masks use captured attribute numbers. A native relation used at
+/// bootstrap identifies columns by name. Applying either mask to the stored
+/// schema preserves tuple order for positional row decoding.
 ///
 /// Relation messages have no durable replay identity, so this event has no
 /// LSN or event position and does not consume a transaction ordinal.

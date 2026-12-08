@@ -1002,6 +1002,7 @@ mod tests {
     };
 
     use etl::{
+        data::Cell,
         destination::Destination as _,
         event::{RelationEvent, TruncateEvent},
         schema::{IdentityMask, PgLsn, ReplicationMask, SnapshotId, TableName, TableSchema, Type},
@@ -1464,7 +1465,7 @@ mod tests {
 
     /// A stale relation leaves the applied Snowflake schema intact.
     #[tokio::test]
-    async fn stale_relation_event_is_skipped() {
+    async fn stale_relation_is_skipped_but_stale_writes_are_rejected() {
         let (destination, store) = test_destination();
         let table_id = TableId::new(3);
         let table_name = TableName::new("public".to_owned(), "users".to_owned());
@@ -1499,10 +1500,27 @@ mod tests {
         destination
             .writer
             .process_admitted_events(vec![Event::Relation(RelationEvent {
-                replicated_table_schema: stale_schema,
+                replicated_table_schema: stale_schema.clone(),
             })])
             .await
             .unwrap();
+
+        let row = Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(1),
+            tx_ordinal: 0,
+            replicated_table_schema: stale_schema.clone(),
+            table_row: TableRow::new(vec![Cell::I32(1), Cell::String("Alice".to_owned())]),
+        });
+        let truncate = Event::Truncate(TruncateEvent {
+            commit_lsn: PgLsn::from(1),
+            tx_ordinal: 1,
+            options: 0,
+            truncated_tables: vec![stale_schema.clone()],
+        });
+        for event in [row, truncate] {
+            let err = destination.writer.process_admitted_events(vec![event]).await.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DestinationSchemaRewind);
+        }
 
         assert_eq!(store.get_destination_table_metadata(table_id).await.unwrap(), Some(metadata));
     }

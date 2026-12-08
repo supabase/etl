@@ -99,15 +99,15 @@ enforces a configured retention limit. Long initial copies can also increase
 ### Schema Changes
 
 Schema-change handling is in **public beta**. A source-side event trigger
-captures table-schema snapshots for supported `ALTER TABLE` and publication
-column-list changes. Each pipeline combines the stored snapshot with its
-`RELATION` column metadata to select the columns it actually replicates.
-Destinations observe the resulting logical schema through an ordered
-`Relation` event before following rows.
+captures the table columns, replica identity, and publication projection for
+supported `ALTER TABLE` and publication column-list changes. Each pipeline
+uses the captured projection for its publication and emits an ordered
+`Relation` event at the DDL position, even on an idle table. On restart, the
+first native relation supplies masks if the selected schema has no saved decoder.
+Subsequent native relations check the active decoder before rows reach a destination.
 
-Initial-copy locks protect table layout while copying; they do not resolve
-the known catalog-helper visibility, outdated transaction snapshots, separate
-capture-query races, or relation-mask ambiguity in schema-change capture and replay. See
+Initial-copy locks protect the copied table's layout. Streaming capture uses
+the DDL transaction's catalog snapshot. See
 [Schema Changes](/explanation/schema-changes/) for the design, capture behavior,
 and operating guidance.
 

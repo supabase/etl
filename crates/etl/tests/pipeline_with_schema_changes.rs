@@ -23,7 +23,11 @@ use etl::{
         test_schema::create_partitioned_table,
     },
 };
-use etl_postgres::{below_version, tokio::test_utils::TableModification, version::POSTGRES_15};
+use etl_postgres::{
+    below_version,
+    tokio::test_utils::{TableModification, connect_to_pg_database},
+    version::POSTGRES_15,
+};
 use etl_telemetry::{metrics::init_metrics_handle, tracing::init_test_tracing};
 use pg_escape::quote_identifier;
 use tokio_postgres::types::Type;
@@ -42,65 +46,6 @@ fn get_last_insert_event(events: &[Event], table_id: TableId) -> &Event {
         .rev()
         .find(|e| matches!(e, Event::Insert(i) if i.replicated_table_schema.id() == table_id))
         .expect("no insert events for table")
-}
-
-/// Returns the nearest preceding relation for `table_id` before `index`.
-fn get_relation_before_index(events: &[Event], table_id: TableId, index: usize) -> &Event {
-    events[..index]
-        .iter()
-        .rev()
-        .find(|event| {
-            matches!(
-                event,
-                Event::Relation(relation) if relation.replicated_table_schema.id() == table_id
-            )
-        })
-        .expect("no relation event before the target event")
-}
-
-/// Returns the nearest preceding relation for `table_id` before its last
-/// insert.
-fn get_relation_before_last_insert(events: &[Event], table_id: TableId) -> &Event {
-    let last_insert_index = events
-        .iter()
-        .rposition(|event| {
-            matches!(event, Event::Insert(insert) if insert.replicated_table_schema.id() == table_id)
-        })
-        .expect("no insert events for table");
-
-    get_relation_before_index(events, table_id, last_insert_index)
-}
-
-/// Returns the last truncate event that includes `table_id`.
-fn get_last_truncate_event(events: &[Event], table_id: TableId) -> &Event {
-    events
-        .iter()
-        .rev()
-        .find(|event| {
-            matches!(
-                event,
-                Event::Truncate(truncate)
-                    if truncate.truncated_tables.iter().any(|schema| schema.id() == table_id)
-            )
-        })
-        .expect("no truncate events for table")
-}
-
-/// Returns the nearest preceding relation for `table_id` before its last
-/// truncate.
-fn get_relation_before_last_truncate(events: &[Event], table_id: TableId) -> &Event {
-    let last_truncate_index = events
-        .iter()
-        .rposition(|event| {
-            matches!(
-                event,
-                Event::Truncate(truncate)
-                    if truncate.truncated_tables.iter().any(|schema| schema.id() == table_id)
-            )
-        })
-        .expect("no truncate events for table");
-
-    get_relation_before_index(events, table_id, last_truncate_index)
 }
 
 fn assert_column_default_contains<'a>(
@@ -396,19 +341,24 @@ async fn replayed_table_ddl_emits_ordered_relations_before_any_row() {
             .await;
 
         pipeline.start().await.unwrap();
+
         synced.notified().await;
+
         database.run_sql(&format!("insert into {table} (value) values (1)")).await.unwrap();
+
         warm.notified().await;
         ready.notified().await;
+
         pipeline.shutdown_and_wait().await.unwrap();
 
         let previous_events = destination.get_events().await.len();
         let announced = destination
-            .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 3)])
+            .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 2)])
             .await;
         let insert = destination
             .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 2)])
             .await;
+
         let ddl = database.begin_transaction().await;
         ddl.run_sql(&format!("alter table {table} add column score integer default 7"))
             .await
@@ -429,8 +379,11 @@ async fn replayed_table_ddl_emits_ordered_relations_before_any_row() {
         // There is no row to trigger a real pgoutput relation on this
         // connection.
         announced.notified().await;
+
         database.run_sql(&format!("insert into {table} (value) values (2)")).await.unwrap();
+
         insert.notified().await;
+
         pipeline.shutdown_and_wait().await.unwrap();
 
         let events = destination.get_events().await;
@@ -458,59 +411,6 @@ async fn replayed_table_ddl_emits_ordered_relations_before_any_row() {
         );
         assert_eq!(insert.tx_ordinal, 1);
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn wire_projection_conflict_with_captured_ddl_stops_before_rows() {
-    init_test_tracing();
-
-    let (mut database, table_name, table_id, _, destination, pipeline, _, publication) =
-        create_database_and_sync_done_pipeline_with_table(
-            "captured_projection_conflict",
-            &[("value", "integer")],
-        )
-        .await;
-    if below_version!(database.server_version(), POSTGRES_15) {
-        pipeline.shutdown_and_wait().await.unwrap();
-        return;
-    }
-
-    let table = table_name.as_quoted_identifier();
-    let announced = destination
-        .wait_for_events(vec![EventCondition::TableCount(EventType::Relation, table_id, 1)])
-        .await;
-    database
-        .run_sql(&format!(
-            "alter publication {} set table {table} (id, value)",
-            quote_identifier(&publication)
-        ))
-        .await
-        .unwrap();
-    database.run_sql(&format!("alter table {table} add column added integer")).await.unwrap();
-    announced.notified().await;
-
-    // Bypass publication capture to force the next pgoutput frame to disagree
-    // with the projection that ETL already promoted from the table DDL. The
-    // two projections have the same width and types.
-    let transaction = database.begin_transaction().await;
-    transaction.run_sql("set local supabase_etl.skip_ddl_log = on").await.unwrap();
-    transaction
-        .run_sql(&format!(
-            "alter publication {} set table {table} (id, added)",
-            quote_identifier(&publication)
-        ))
-        .await
-        .unwrap();
-    transaction.commit_transaction().await;
-    database.run_sql(&format!("insert into {table} (value, added) values (1, 2)")).await.unwrap();
-
-    let error = wait_for_pipeline_error(&pipeline).await;
-    assert_eq!(error.kind(), ErrorKind::CorruptedTableSchema);
-    assert_eq!(
-        error.description(),
-        Some("Relation message does not match the captured publication projection")
-    );
-    assert!(!destination.get_events().await.iter().any(|event| matches!(event, Event::Insert(_))));
 }
 
 /// Checks stable snapshots through maintenance and truncate, then new snapshots
@@ -616,88 +516,59 @@ async fn noop_table_ddl_announces_schema_before_insert_and_truncate() {
     pipeline.shutdown_and_wait().await.unwrap();
 
     let events = destination.get_events().await;
-    let grouped = group_events_by_type_and_table_id(&events);
-    let relations = grouped.get(&(EventType::Relation, table_id)).unwrap();
-    assert!(relations.len() > 3);
-    assert_eq!(grouped.get(&(EventType::Truncate, table_id)).unwrap().len(), 2);
+    let mut table_events = events.iter().filter(|event| event.has_table_id(&table_id));
 
-    let Event::Insert(insert) = get_last_insert_event(&events, table_id) else {
-        panic!("expected insert event");
-    };
-    let Event::Truncate(truncate) = get_last_truncate_event(&events, table_id) else {
-        panic!("expected truncate event");
-    };
-    let Event::Relation(warm_relation) = &relations[0] else {
-        panic!("expected warm relation event");
-    };
-    let Event::Relation(insert_relation) = get_relation_before_last_insert(&events, table_id)
-    else {
-        panic!("expected relation event before last insert");
-    };
-    let Event::Relation(truncate_relation) = get_relation_before_last_truncate(&events, table_id)
-    else {
-        panic!("expected relation event before last truncate");
-    };
-    assert_eq!(insert.table_row.values()[1], Cell::String("Alice".to_owned()));
-    assert_eq!(truncate.truncated_tables.len(), 1);
-    assert_eq!(truncate.truncated_tables[0].id(), table_id);
-
-    // Every event through the first truncate retains the original decoder.
-    let initial = &warm_relation.replicated_table_schema;
-    let first_truncate =
-        events.iter().position(|event| matches!(event, Event::Truncate(_))).unwrap();
-    for event in &events[..=first_truncate] {
-        let schema = match event {
-            Event::Relation(relation) => &relation.replicated_table_schema,
-            Event::Insert(insert) => {
-                assert_eq!(insert.tx_ordinal, 1);
-                &insert.replicated_table_schema
-            }
-            Event::Truncate(truncate) => {
-                assert_eq!(truncate.tx_ordinal, 1);
-                assert_eq!(truncate.truncated_tables.len(), 1);
-                &truncate.truncated_tables[0]
-            }
-            _ => continue,
+    // The warmup and the three maintenance commands all use the copy decoder.
+    for expected_age in 1..=4 {
+        let Some(Event::Insert(row)) = table_events.next() else {
+            panic!("expected an insert without a preceding schema change");
         };
-        assert_eq!(schema.inner(), initial.inner());
-        assert_eq!(schema.replication_mask(), initial.replication_mask());
-        assert_eq!(schema.identity_mask(), initial.identity_mask());
-    }
-    let ages = grouped[&(EventType::Insert, table_id)]
-        .iter()
-        .map(|event| match event {
-            Event::Insert(insert) => insert.table_row.values()[2].clone(),
-            _ => unreachable!("the group contains only inserts"),
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(ages, vec![Cell::I32(1), Cell::I32(2), Cell::I32(3), Cell::I32(4), Cell::I32(25)]);
-
-    // Both events use the captured DDL decoder. The protocol relation that
-    // precedes truncate confirms the already-announced snapshot.
-    let insert_schema = &insert.replicated_table_schema;
-    let truncate_schema = &truncate.truncated_tables[0];
-    assert!(insert_schema.inner().snapshot_id > initial.inner().snapshot_id);
-    assert!(truncate_schema.inner().snapshot_id > insert_schema.inner().snapshot_id);
-    assert_eq!(insert.tx_ordinal, 1);
-    assert_eq!(truncate.tx_ordinal, 1);
-
-    for (schema, relation_schema) in [
-        (insert_schema, &insert_relation.replicated_table_schema),
-        (truncate_schema, &truncate_relation.replicated_table_schema),
-    ] {
-        assert_eq!(schema.inner(), relation_schema.inner());
-        assert_eq!(schema.replication_mask(), relation_schema.replication_mask());
-        assert_eq!(schema.identity_mask(), relation_schema.identity_mask());
-        assert_eq!(schema.replication_mask(), initial.replication_mask());
-        assert_eq!(schema.identity_mask(), initial.identity_mask());
+        assert_eq!(row.replicated_table_schema.inner().snapshot_id, SnapshotId::initial());
+        assert_eq!(row.tx_ordinal, 1);
+        assert_eq!(row.table_row.values()[2], Cell::I32(expected_age));
     }
 
-    let table_schemas = store.get_table_schemas().await;
-    let snapshots = table_schemas.get(&table_id).unwrap();
-    let (_, newest_table_schema) =
-        snapshots.iter().max_by_key(|(snapshot_id, _)| *snapshot_id).unwrap();
-    assert_eq!(truncate_schema.inner(), newest_table_schema);
+    let remaining: Vec<_> = table_events.collect();
+    let [
+        Event::Truncate(before),
+        Event::Relation(first),
+        Event::Relation(second),
+        Event::Insert(row),
+        Event::Relation(third),
+        Event::Truncate(after),
+    ] = remaining.as_slice()
+    else {
+        panic!("unexpected schema and row order after maintenance: {remaining:?}");
+    };
+    let [initial_schema] = before.truncated_tables.as_slice() else {
+        panic!("expected to truncate one table");
+    };
+    let [final_schema] = after.truncated_tables.as_slice() else {
+        panic!("expected to truncate one table");
+    };
+    assert_eq!(initial_schema.inner().snapshot_id, SnapshotId::initial());
+    assert_eq!((before.tx_ordinal, row.tx_ordinal, after.tx_ordinal), (1, 1, 1));
+    assert_eq!(&row.table_row.values()[1..], &[Cell::String("Alice".to_owned()), Cell::I32(25)]);
+
+    let versions =
+        [first, second, third].map(|relation| relation.replicated_table_schema.inner().snapshot_id);
+    assert!(
+        versions[0] > initial_schema.inner().snapshot_id
+            && versions[0] < versions[1]
+            && versions[1] < versions[2]
+    );
+    for (decoder, announced) in [(&row.replicated_table_schema, second), (final_schema, third)] {
+        assert_eq!(decoder.inner(), announced.replicated_table_schema.inner());
+        assert_eq!(decoder.replication_mask(), initial_schema.replication_mask());
+        assert_eq!(decoder.identity_mask(), initial_schema.identity_mask());
+        assert_eq!(
+            decoder.replication_mask(),
+            announced.replicated_table_schema.replication_mask()
+        );
+        assert_eq!(decoder.identity_mask(), announced.replicated_table_schema.identity_mask());
+    }
+    let latest = store.get_latest_table_schemas().await;
+    assert_eq!(final_schema.inner(), &latest[&table_id]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1461,6 +1332,7 @@ async fn ddl_metric_labels_preserve_supported_tags_and_bound_unknown_tags() {
         .unwrap()
         .get(0);
 
+    payload["publication_column_attnums"] = serde_json::json!({ &publication_name: null });
     let unexpected_tags = ["unexpected_a".to_owned(), "unexpected_b".to_owned(), "x".repeat(4096)];
     let transaction = client.transaction().await.unwrap();
     for command_tag in &unexpected_tags {
@@ -1482,9 +1354,9 @@ async fn ddl_metric_labels_preserve_supported_tags_and_bound_unknown_tags() {
     payload["oid"] = table_id.into_inner().into();
     payload["command_tag"] = "ALTER PUBLICATION".into();
     payload["publication_name"] = "other_publication".into();
-    // An invalid schema would break the following row if publication filtering
-    // were accidentally bypassed while normalizing labels.
+    // A foreign publication must be skipped before validating its projection.
     payload["columns"] = serde_json::json!([]);
+    payload["publication_column_attnums"] = serde_json::json!({});
     transaction
         .query_one(
             "select pg_catalog.pg_logical_emit_message(true, 'supabase_etl_ddl', $1::text)",
@@ -1499,8 +1371,10 @@ async fn ddl_metric_labels_preserve_supported_tags_and_bound_unknown_tags() {
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
     database.insert_values(table_name, &["value"], &[&7_i32]).await.unwrap();
+
     inserted.notified().await;
     ready.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
 
     let events = destination.get_events().await;
@@ -1546,30 +1420,180 @@ async fn ddl_metric_labels_preserve_supported_tags_and_bound_unknown_tags() {
     }
 }
 
-/// A column swap whose snapshot was never captured stops replication before
-/// the stale decoder writes source values into the wrong columns, including
-/// when a harmless width change precedes the swapped columns.
+/// An overlapping writer can commit after publication DDL and still send its
+/// first row under the old projection. Equal-width integer tuples must fail
+/// closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn overlapping_publication_change_stops_before_writing_an_old_projection() {
+    init_test_tracing();
+
+    let (database, table, table_id, _, destination, pipeline, _, publication) =
+        create_database_and_sync_done_pipeline_with_table(
+            "overlapping_projection",
+            &[("a", "integer"), ("b", "integer")],
+        )
+        .await;
+    if below_version!(database.server_version(), POSTGRES_15) {
+        pipeline.shutdown_and_wait().await.unwrap();
+        return;
+    }
+
+    let table = table.as_quoted_identifier();
+    let publication = quote_identifier(&publication);
+    let warmup = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
+        .await;
+
+    database
+        .run_sql(&format!("alter publication {publication} set table {table} (id, a)"))
+        .await
+        .unwrap();
+    database.run_sql(&format!("insert into {table} (a, b) values (10, 100)")).await.unwrap();
+
+    warmup.notified().await;
+
+    let (mut client, _) = connect_to_pg_database(&database.config).await;
+    let writer = client.transaction().await.unwrap();
+    writer
+        .batch_execute(&format!(
+            "set transaction isolation level repeatable read; insert into {table} (a, b) values \
+             (20, 200)"
+        ))
+        .await
+        .unwrap();
+    database
+        .run_sql(&format!("alter publication {publication} set table {table} (id, b)"))
+        .await
+        .unwrap();
+    writer.batch_execute(&format!("insert into {table} (a, b) values (30, 300)")).await.unwrap();
+    writer.commit().await.unwrap();
+
+    let error = wait_for_pipeline_error(&pipeline).await;
+    assert_eq!(error.kind(), ErrorKind::CorruptedTableSchema);
+    let events = destination.get_events().await;
+    let rows: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Insert(row) if row.replicated_table_schema.id() == table_id => {
+                Some(row.table_row.values())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][1], Cell::I32(10));
+}
+
+/// Invalid or missing publication projections must stop both snapshot
+/// persistence and delivery of subsequent rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_ddl_projection_fails_before_storing_a_snapshot() {
+    init_test_tracing();
+
+    for (command_tag, missing) in
+        [("ALTER TABLE", false), ("ALTER TABLE", true), ("ALTER PUBLICATION", true)]
+    {
+        let (mut database, table, table_id, store, destination, pipeline, _, publication) =
+            create_database_and_sync_done_pipeline_with_table(
+                "invalid_projection",
+                &[("value", "integer")],
+            )
+            .await;
+        let before = store.get_table_schemas().await;
+        let projections = if missing {
+            serde_json::json!({ "other_publication": null })
+        } else {
+            serde_json::json!({ &publication: [99] })
+        };
+        let payload = serde_json::json!({
+            "command_tag": command_tag,
+            "publication_name": (command_tag == "ALTER PUBLICATION").then_some(&publication),
+            "oid": table_id.into_inner(),
+            "nspname": table.schema,
+            "relname": table.name,
+            "columns": [],
+            "identity": { "primary_key_attnums": [], "relreplident": "n" },
+            "publication_column_attnums": projections
+        });
+        let transaction = database.client.as_mut().unwrap().transaction().await.unwrap();
+        transaction
+            .query_one(
+                "select pg_logical_emit_message(true, 'supabase_etl_ddl', $1::text)",
+                &[&payload.to_string()],
+            )
+            .await
+            .unwrap();
+        transaction
+            .batch_execute(&format!(
+                "insert into {} (value) values (42)",
+                table.as_quoted_identifier()
+            ))
+            .await
+            .unwrap();
+        transaction.commit().await.unwrap();
+
+        let error = wait_for_pipeline_error(&pipeline).await;
+        assert_eq!(error.kind(), ErrorKind::CorruptedTableSchema);
+        let expected = if missing {
+            "DDL message is missing the publication projection"
+        } else {
+            "DDL publication projection references unknown columns"
+        };
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(store.get_table_schemas().await, before);
+        assert!(destination.get_events().await.iter().all(|event| !matches!(
+            event, Event::Insert(row) if row.replicated_table_schema.id() == table_id
+        )));
+    }
+}
+
+/// An uncaptured column swap stops both a running decoder and a fresh
+/// bootstrap, even when a harmless width change precedes the swapped columns.
 #[tokio::test(flavor = "multi_thread")]
 async fn uncaptured_column_swap_stops_replication_before_writing_rows() {
     init_test_tracing();
 
-    for widen_earlier_column in [false, true] {
+    for restart in [false, true] {
         // GIVEN: a synced pipeline replicating a table whose swapped columns
         // follow a varchar column.
-        let (database, table_name, table_id, _store, destination, pipeline, _pipeline_id, _pub) =
-            create_database_and_sync_done_pipeline_with_table(
-                "uncaptured_swap",
-                &[("label", "varchar(10)"), ("col_a", "integer"), ("col_b", "integer")],
-            )
-            .await;
+        let (
+            database,
+            table_name,
+            table_id,
+            store,
+            destination,
+            mut pipeline,
+            pipeline_id,
+            publication,
+        ) = create_database_and_sync_done_pipeline_with_table(
+            "uncaptured_swap",
+            &[("label", "varchar(10)"), ("col_a", "integer"), ("col_b", "integer")],
+        )
+        .await;
         let table = table_name.as_quoted_identifier();
-        let widen = if widen_earlier_column {
-            format!("alter table {table} alter column label type varchar(20);")
-        } else {
-            String::new()
-        };
+        // A captured DDL installs the decoder. Restarting after Ready instead
+        // exercises the native bootstrap without a saved handoff.
+        let ready = store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
+        database
+            .run_sql(&format!("alter table {table} alter column id set not null"))
+            .await
+            .unwrap();
 
-        // WHEN: col_a and col_b are swapped, optionally after widening the
+        ready.notified().await;
+
+        if restart {
+            pipeline.shutdown_and_wait().await.unwrap();
+            pipeline = create_pipeline(
+                &database.config,
+                pipeline_id,
+                publication,
+                store,
+                destination.clone(),
+            );
+            pipeline.start().await.unwrap();
+        }
+
+        // WHEN: col_a and col_b are swapped, after widening the
         // earlier column, while DDL capture fails open, then a row is
         // inserted. Renaming a helper makes capture fail open.
         database
@@ -1585,7 +1609,7 @@ async fn uncaptured_column_swap_stops_replication_before_writing_rows() {
             .unwrap()
             .batch_execute(&format!(
                 "begin;
-                 {widen}
+                 alter table {table} alter column label type varchar(20);
                  alter table {table} rename column col_a to col_tmp;
                  alter table {table} rename column col_b to col_a;
                  alter table {table} rename column col_tmp to col_b;
@@ -1609,7 +1633,7 @@ async fn uncaptured_column_swap_stops_replication_before_writing_rows() {
         // inserted row.
         let error = wait_for_pipeline_error(&pipeline).await;
 
-        assert_eq!(error.kind(), ErrorKind::CorruptedTableSchema, "widen: {widen_earlier_column}");
+        assert_eq!(error.kind(), ErrorKind::CorruptedTableSchema, "restart: {restart}");
         let inserted_rows = destination
             .get_events()
             .await
@@ -1618,7 +1642,7 @@ async fn uncaptured_column_swap_stops_replication_before_writing_rows() {
                 matches!(event, Event::Insert(insert) if insert.replicated_table_schema.id() == table_id)
             })
             .count();
-        assert_eq!(inserted_rows, 0, "widen: {widen_earlier_column}");
+        assert_eq!(inserted_rows, 0, "restart: {restart}");
     }
 }
 
