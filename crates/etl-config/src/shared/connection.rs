@@ -240,6 +240,8 @@ impl Validate for PgConnectionConfigWithoutSecrets {}
 
 impl From<PgConnectionConfig> for PgConnectionConfigWithoutSecrets {
     fn from(value: PgConnectionConfig) -> Self {
+        // An exhaustive pattern makes new fields a compile error here until
+        // the conversion explicitly forwards or discards them.
         let PgConnectionConfig {
             host,
             hostaddr,
