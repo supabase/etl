@@ -74,3 +74,26 @@ jobs:
         env:
           TESTS_SNOWFLAKE_CONNECTION: ${{ secrets.TESTS_SNOWFLAKE_CONNECTION }}
         run: cargo --locked xtask test-snowflake --credentials required
+
+  notify-slack:
+    name: Notify Slack of daily Snowflake failure
+    needs: test
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Post failed run to Slack
+        shell: bash
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_NOTIFICATIONS_WEBHOOK }}
+          SLACK_CHANNEL: ${{ vars.ETL_ALERT_SLACK_CHANNEL }}
+          SLACK_USER_ID: ${{ vars.ETL_ALERT_SLACK_USER_ID }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          payload=$(jq -n \
+            --arg channel "${SLACK_CHANNEL:?Missing Slack channel}" \
+            --arg user "${SLACK_USER_ID:?Missing Slack member ID}" \
+            --arg url "$RUN_URL" \
+            '{channel: $channel, text: "<@\($user)> Daily Snowflake tests failed. <\($url)|View failed run>"}')
+          curl --fail --silent --show-error --max-time 30 --output /dev/null \
+            --json "$payload" "$SLACK_WEBHOOK"
