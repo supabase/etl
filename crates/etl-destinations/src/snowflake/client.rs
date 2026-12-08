@@ -321,6 +321,7 @@ impl<T: TokenProvider, C: StreamClient> Clone for Client<T, C> {
 impl Client<AuthManager<HttpExchanger>> {
     pub fn new(auth: Arc<AuthManager<HttpExchanger>>, pipeline_id: PipelineId) -> Self {
         let http = reqwest::Client::builder()
+            .https_only(true)
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .timeout(HTTP_REQUEST_TIMEOUT)
             .build()
@@ -345,6 +346,7 @@ impl Client<AuthManager<HttpExchanger>> {
         let auth = Arc::new(AuthManager::new(config)?);
 
         let http = reqwest::Client::builder()
+            .https_only(true)
             .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .timeout(HTTP_REQUEST_TIMEOUT)
             .build()
