@@ -2462,15 +2462,16 @@ async fn json_null_preservation_and_legacy_defaults() {
     );
 
     let test = async {
-        // Reproduce the schema created by earlier ETL versions, including
-        // ownership metadata required to reopen an existing table.
+        // A legacy VARIANT default on a table with the current CDC columns
+        // must be removed so an omitted field remains SQL NULL.
         harness
             .sql
             .execute_ddl(&format!(
                 r#"create table {fqn} (
                 "id" integer, "j" variant, "jb" variant,
                 "jd" variant default parse_json('{{"default":true}}'), "a" array,
-                "_cdc_operation" varchar not null, "_cdc_sequence_number" varchar not null
+                "_cdc_operation" varchar not null, "_cdc_sequence_number" varchar not null,
+                "_cdc_missing_columns" array
             )"#
             ))
             .await
