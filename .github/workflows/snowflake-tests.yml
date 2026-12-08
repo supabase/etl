@@ -86,8 +86,8 @@ jobs:
         shell: bash
         env:
           SLACK_WEBHOOK: ${{ secrets.SLACK_NOTIFICATIONS_WEBHOOK }}
-          SLACK_CHANNEL: ${{ vars.ETL_ALERT_SLACK_CHANNEL }}
-          SLACK_USER_ID: ${{ vars.ETL_ALERT_SLACK_USER_ID }}
+          SLACK_CHANNEL: ${{ vars.SNOWFLAKE_ALERT_SLACK_CHANNEL }}
+          SLACK_USER_ID: ${{ vars.SNOWFLAKE_ALERT_SLACK_USER_ID }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           payload=$(jq -n \
