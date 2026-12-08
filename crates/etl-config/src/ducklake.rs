@@ -3,7 +3,7 @@
 use std::{
     borrow::Cow,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     str::{FromStr, Utf8Error},
     time::Duration,
 };
@@ -151,6 +151,32 @@ pub fn libpq_ssl_cert_path(url: &Url) -> Result<Option<Cow<'_, str>>, Utf8Error>
 /// semantics.
 pub fn libpq_ssl_key_path(url: &Url) -> Result<Option<Cow<'_, str>>, Utf8Error> {
     libpq_query_parameter(url, b"sslkey")
+}
+
+/// Checks the permissions of a configured client key before handing it to
+/// libpq.
+///
+/// On Unix, libpq permits group read access only for root-owned keys. Follow
+/// symlinks so the mode of a mounted key is checked instead of the link's mode.
+pub fn validate_libpq_ssl_key_permissions(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::{fs, os::unix::fs::MetadataExt};
+
+        let metadata = fs::metadata(path)?;
+        let forbidden = if metadata.uid() == 0 { 0o037 } else { 0o077 };
+
+        if metadata.mode() & forbidden != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "The sslkey file must have mode 0600 or tighter (0640 or tighter if root-owned)",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+
+    Ok(())
 }
 
 /// Builds sqlx connection options for DuckLake metadata catalog queries.

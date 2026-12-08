@@ -11,7 +11,7 @@ use etl::{
 };
 use etl_config::{
     libpq_ssl_cert_path, libpq_ssl_key_path, libpq_ssl_root_cert_path, libpq_tcp_host,
-    shared::DuckLakeWriterConfig,
+    shared::DuckLakeWriterConfig, validate_libpq_ssl_key_permissions,
 };
 use etl_maintenance::ducklake::{configure_parquet_settings_sql, duckdb_version_check_sql};
 use pg_escape::{quote_identifier, quote_literal};
@@ -403,6 +403,9 @@ pub(super) fn catalog_conninfo_from_url(catalog_url: &Url) -> EtlResult<String> 
     if let Some(application_name) = config.get_application_name() {
         push_conninfo_pair(&mut parts, "application_name", application_name);
     }
+
+    let has_tls_client_cert =
+        config.get_ssl_mode() != SslMode::Disable && config.get_ssl_cert().is_some();
     // PgConfig holds the file contents, but libpq expects filenames here.
     for (parameter, path) in [
         ("sslcert", libpq_ssl_cert_path(catalog_url)),
@@ -417,6 +420,16 @@ pub(super) fn catalog_conninfo_from_url(catalog_url: &Url) -> EtlResult<String> 
                 source,
             )
         })? {
+            if parameter == "sslkey" && has_tls_client_cert {
+                validate_libpq_ssl_key_permissions(Path::new(path.as_ref())).map_err(|source| {
+                    classified_error(
+                        ErrorKind::ConfigError,
+                        "Invalid DuckLake PostgreSQL catalog client key permissions",
+                        source,
+                    )
+                })?;
+            }
+
             push_conninfo_pair(&mut parts, parameter, &path);
         }
     }
@@ -772,6 +785,8 @@ fn build_setup_plan_with_strategy(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     use duckdb::Connection;
     use tempfile::TempDir;
@@ -943,7 +958,12 @@ mod tests {
         for (parameter, filename) in [("sslcert", "client cert.pem"), ("sslkey", "client key.pem")]
         {
             let path = dir.path().join(filename);
-            std::fs::write(&path, "test TLS file contents").unwrap();
+            fs::write(&path, "test TLS file contents").unwrap();
+            #[cfg(unix)]
+            if parameter == "sslkey" {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+
             url.query_pairs_mut().append_pair(parameter, path.to_str().unwrap());
         }
         let query = url.query().unwrap().replace('+', "%20");
@@ -955,6 +975,37 @@ mod tests {
         assert_eq!(parsed.get_ssl_cert(), Some(b"test TLS file contents".as_slice()));
         assert_eq!(parsed.get_ssl_key(), Some(b"test TLS file contents".as_slice()));
         assert!(!conninfo.contains("test TLS file contents"));
+    }
+
+    /// Validates the mounted key when libpq is configured to use a client cert.
+    #[cfg(unix)]
+    #[test]
+    fn catalog_conninfo_rejects_an_insecure_client_key() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("client-cert.pem");
+        let key = dir.path().join("client-key.pem");
+        let mount = dir.path().join("mounted-key.pem");
+        fs::write(&cert, "test certificate").unwrap();
+        fs::write(&key, "test key").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&key, &mount).unwrap();
+        let mut url = Url::parse("postgres://localhost/catalog").unwrap();
+        url.query_pairs_mut()
+            .append_pair("sslcert", cert.to_str().unwrap())
+            .append_pair("sslkey", mount.to_str().unwrap());
+
+        let error = catalog_conninfo_from_url(&url).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::ConfigError);
+        assert!(error.to_string().contains("0600 or tighter (0640 or tighter if root-owned)"));
+        assert!(!format!("{error:?}").contains(mount.to_str().unwrap()));
+        assert!(!error.to_string().contains(key.to_str().unwrap()));
+
+        url.query_pairs_mut().append_pair("sslmode", "disable");
+
+        assert!(catalog_conninfo_from_url(&url).is_ok());
     }
 
     #[test]
