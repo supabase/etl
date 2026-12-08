@@ -50,6 +50,9 @@ pub(crate) struct SchemaChangeMessage {
     /// schema change messages were introduced. Publication DDL without this
     /// field is rejected by [`SchemaChangeMessage::applies_to_publication`].
     pub(crate) publication_name: Option<String>,
+    /// Effective projection per publication. A null value selects every
+    /// supported column, while an absent map is a legacy payload.
+    publication_column_attnums: Option<HashMap<String, Option<Vec<i32>>>>,
     /// The schema name from `pg_namespace.nspname`.
     pub(crate) nspname: String,
     /// The table name from `pg_class.relname`.
@@ -81,6 +84,20 @@ impl SchemaChangeMessage {
         true
     }
 
+    /// Takes the captured projection for a table DDL message. Publication DDL
+    /// continues to use the wire relation because a concurrent writer can
+    /// send rows with the old projection after the change commits.
+    pub(crate) fn take_table_ddl_projection(
+        &mut self,
+        publication_name: &str,
+    ) -> Option<Option<Vec<i32>>> {
+        if self.command_tag != "ALTER TABLE" {
+            return None;
+        }
+
+        self.publication_column_attnums.as_mut()?.remove(publication_name)
+    }
+
     /// Converts a [`SchemaChangeMessage`] to a [`TableSchema`] with a specific
     /// snapshot ID.
     ///
@@ -97,6 +114,37 @@ impl SchemaChangeMessage {
             snapshot_id,
         )
     }
+}
+
+/// Builds a decoder from the projection and identity captured with table DDL.
+pub(crate) fn replicated_table_schema_from_ddl(
+    table_schema: Arc<TableSchema>,
+    column_attnums: Option<Vec<i32>>,
+    identity: &IdentityMessage,
+) -> EtlResult<ReplicatedTableSchema> {
+    let replication_mask = if let Some(attnums) = column_attnums {
+        let mut attnums: HashSet<_> = attnums.into_iter().collect();
+        let mask = table_schema
+            .column_schemas
+            .iter()
+            .map(|column| u8::from(attnums.remove(&column.ordinal_position)))
+            .collect();
+
+        if !attnums.is_empty() {
+            bail!(
+                ErrorKind::CorruptedTableSchema,
+                "DDL publication projection references unknown columns",
+                format!("Table {} at snapshot {}", table_schema.id, table_schema.snapshot_id)
+            );
+        }
+
+        ReplicationMask::from_bytes(mask)
+    } else {
+        ReplicationMask::all(&table_schema)
+    };
+    let identity_mask = identity.build_identity_mask(&table_schema, &replication_mask)?;
+
+    Ok(ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask))
 }
 
 impl FromStr for SchemaChangeMessage {

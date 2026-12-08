@@ -1427,6 +1427,82 @@ async fn logical_replication_replays_consecutive_renames_as_one_final_relation()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn logical_replication_switches_publication_columns_within_an_open_transaction() {
+    init_test_tracing();
+    let mut database = spawn_source_database().await;
+    if below_version!(database.server_version(), POSTGRES_15) {
+        return;
+    }
+
+    let table_name = test_table_name("publication_columns_overlap");
+    let quoted_table_name = table_name.as_quoted_identifier();
+    let table_id = database
+        .create_table(table_name.clone(), true, &[("kept", "integer"), ("removed", "integer")])
+        .await
+        .unwrap()
+        .into_inner();
+    let publication_name = "publication_columns_overlap_pub";
+    database.create_publication(publication_name, &[table_name]).await.unwrap();
+
+    let (client, stream, slot_name, start_lsn) =
+        start_replayable_stream(&database, publication_name, "publication_columns_overlap").await;
+    database.run_sql(&format!("insert into {quoted_table_name} values (1, 1, 1)")).await.unwrap();
+
+    let (mut publication_client, _) = connect_to_pg_database(&database.config).await;
+    let writer = database.begin_transaction().await;
+    writer.run_sql("set transaction isolation level repeatable read").await.unwrap();
+    writer.run_sql(&format!("insert into {quoted_table_name} values (2, 2, 2)")).await.unwrap();
+
+    // The publication lock permits this change while the writer still holds
+    // its table lock. The second insert is written to WAL after that commit.
+    let publication_change = publication_client.transaction().await.unwrap();
+    publication_change
+        .batch_execute(&format!(
+            "set local lock_timeout = '5s';
+             alter publication {publication_name} set table {quoted_table_name} (id, kept);"
+        ))
+        .await
+        .unwrap();
+    publication_change.commit().await.unwrap();
+
+    writer.run_sql(&format!("insert into {quoted_table_name} values (3, 3, 3)")).await.unwrap();
+    writer.commit_transaction().await;
+
+    // The publication message comes first in commit order. The writer's first
+    // row still uses the old projection, and its second uses the new one.
+    let old_columns = vec!["id".to_owned(), "kept".to_owned(), "removed".to_owned()];
+    let expected = [
+        ExpectedStreamMarker::Begin,
+        ExpectedStreamMarker::Relation(table_id, old_columns.clone()),
+        ExpectedStreamMarker::Insert(table_id),
+        ExpectedStreamMarker::Commit,
+        ExpectedStreamMarker::Begin,
+        ExpectedStreamMarker::DdlMessage(
+            table_id,
+            Some(publication_name.to_owned()),
+            old_columns.clone(),
+        ),
+        ExpectedStreamMarker::Commit,
+        ExpectedStreamMarker::Begin,
+        ExpectedStreamMarker::Relation(table_id, old_columns),
+        ExpectedStreamMarker::Insert(table_id),
+        ExpectedStreamMarker::Relation(table_id, vec!["id".to_owned(), "kept".to_owned()]),
+        ExpectedStreamMarker::Insert(table_id),
+        ExpectedStreamMarker::Commit,
+    ];
+    assert_stream_markers_and_replay(
+        client,
+        stream,
+        &database,
+        publication_name,
+        &slot_name,
+        start_lsn,
+        &expected,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn logical_replication_orders_concurrent_ddl_transactions_by_commit_lsn() {
     init_test_tracing();
     let mut database = spawn_source_database().await;

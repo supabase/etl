@@ -152,12 +152,15 @@ supported `ALTER TABLE` or publication column-list change:
    emits a transactional schema snapshot into WAL, before the transaction
    commits. A rollback discards the message with the DDL.
 2. ETL stores the new versioned table schema.
-3. ETL combines the snapshot with column masks from PostgreSQL's `RELATION`
-   metadata. If no-op DDL produces no fresh relation, ETL reuses the previous
-   masks before the next insert, update, or delete.
-4. ETL sends the destination an ordered `Event::Relation` containing the new
-   `ReplicatedTableSchema` before the affected data event. PostgreSQL supplies
-   a protocol relation before truncate.
+3. For table DDL with captured publication columns and replica identity, ETL
+   builds the decoder and sends a synthetic `Event::Relation` at the DDL's
+   position in the stream. An idle table can receive this update without a
+   later insert, update, delete, or truncate.
+4. When PostgreSQL sends a `RELATION`, ETL validates it before decoding
+   subsequent data. A matching relation confirms the captured projection.
+   For publication DDL or older WAL without captured filters, the protocol
+   relation still supplies the masks. If PostgreSQL omits one, a following
+   row can use the previous masks where available.
 5. Destinations that support the transition apply any required DDL and record
    the new snapshot before writing following rows.
 
@@ -206,11 +209,11 @@ arrays, custom types, heap rewrites, and volatile defaults retain the existing
 portability limitations. Publication-revealed columns still receive no
 historical backfill.
 
-The trigger also records each table's publication column filters, but ETL does
-not consume them yet; replication masks still come from `RELATION` metadata.
-Older payloads and stored schemas without captured missing values retain their
-previous default behavior. Updating the pipeline cannot recover historical
-information that those messages did not record.
+The captured filter distinguishes an all-column publication from an explicit
+list that happens to contain every current column. Adding a column includes it
+automatically in the first case. The second publication keeps its explicit
+list. Older payloads and stored schemas without captured missing values retain
+their previous default behavior.
 
 ETL captures an unprojected table-schema description instead of replaying raw
 PostgreSQL SQL. It matches columns by PostgreSQL `attnum`, so a rename keeps its
@@ -405,9 +408,12 @@ ETL does not infer missing recovery state:
 - An equal snapshot with a different replication mask is rejected because it
   has no valid schema ordering.
 
-Older relations never rewind destination DDL. ClickHouse, BigQuery, and Snowflake reject a replayed relation older than their applied destination
-snapshot. DuckLake skips older relations and uses durable per-table progress
-to discard already-applied rows and truncates before validating the remaining
+If durable destination metadata already references a newer snapshot, ETL
+restores the older synthetic decoder during replay and omits its destination
+schema event. Row durability and schema checks still apply. ClickHouse,
+BigQuery, and Snowflake reject an older protocol relation replayed against
+their applied destination snapshot. DuckLake skips older relations and uses
+durable per-table progress to discard already-applied rows and truncates before validating the remaining
 events against the applied schema. DuckLake commits that progress in the same
 transaction as the data changes; an older schema on an event outside that
 durable progress still fails validation.
@@ -462,6 +468,12 @@ catalog queries. PostgreSQL's internal relation cache can recognize the newer
 table definition without refreshing the SQL snapshot. Acquiring a table lock
 or committing the transaction does not repair an incomplete captured schema.
 
+For example, transaction A takes a `REPEATABLE READ` snapshot of the catalogs.
+Transaction B then adds `score` to a table and commits. If A now alters the
+same table to add `label`, the trigger may capture `label` while omitting
+`score`, even though PostgreSQL's table definition contains both columns.
+ETL can stop when a later relation describes both columns.
+
 Run migrations in short, fresh `READ COMMITTED` transactions on the source.
 Changing ETL's connection isolation does not change the trigger's visibility.
 `SERIALIZABLE` is not a workaround: it does not guarantee that every affected
@@ -488,6 +500,21 @@ shared-object DDL remains unsupported; serialize these changes in short, fresh
 `READ COMMITTED` transactions. One statement snapshot reduces mixed-state
 capture but does not repair stale transaction snapshots or every internal
 PostgreSQL cache lookup.
+
+### Publication changes can overlap a writer
+
+A publication column-list change can commit while another transaction is
+writing to the same table. PostgreSQL can send the publication DDL message
+first, then send rows from the later-committing writer under both the old
+and new projections. A decoding reconnect can also change which projection
+PostgreSQL sends for those overlapping changes. A protocol relation describes
+the rows that follow it, so it cannot establish a single cutover point across
+the two transactions.
+
+Serialize publication column-list changes with writes to the affected tables.
+If an overlapping change produces conflicting projections, replication can
+stop and require resynchronization. A synthetic table-DDL relation does not
+make overlapping publication changes safe.
 
 ### Relation metadata cannot distinguish every schema mismatch from filtering
 
@@ -522,7 +549,8 @@ objects they depend on:
 | --- | --- |
 | Ordinary reads, inserts, updates, and deletes | Continue during initial copy and CDC; account for copy resource usage |
 | Table DDL, truncation, or publication changes during initial copy | Wait for the affected table to finish initial sync, or stop the affected pipelines for maintenance |
-| Supported column DDL or publication column-list changes during CDC | Run one migration at a time in a short, fresh source-side `READ COMMITTED` transaction |
+| Supported column DDL during CDC | Run one migration at a time in a short, fresh source-side `READ COMMITTED` transaction |
+| Publication column-list changes during CDC | Prevent overlapping writes on the affected tables and run the change in a short, fresh source-side `READ COMMITTED` transaction |
 | Publication membership, row filters, published operations, or partition topology | Stop affected pipelines and follow the lifecycle and resynchronization requirements for the change |
 | Types, enum values, functions, or namespaces used by replicated tables | Plan maintenance with affected pipelines stopped and resynchronize affected tables as needed |
 | Primary keys or replica identity | Stop affected pipelines for maintenance, check destination compatibility, and plan any required resynchronization before changing row identity |
