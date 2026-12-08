@@ -555,11 +555,6 @@ pub(super) fn table_row_to_sql_literal_ref(row: &TableRow) -> String {
     format!("({})", row.values().iter().map(cell_to_sql_literal_ref).collect::<Vec<_>>().join(", "))
 }
 
-/// Serializes a borrowed cell into a DuckDB SQL literal expression.
-pub(super) fn cell_to_sql_literal_ref(cell: &Cell) -> String {
-    cell_to_sql_literal(cell.clone())
-}
-
 /// Returns whether a cell must bypass the DuckDB appender path.
 fn cell_requires_sql_literals(cell: &Cell) -> bool {
     matches!(
@@ -577,46 +572,46 @@ fn table_row_to_sql_literal(row: TableRow) -> String {
     table_row_to_sql_literal_ref(&row)
 }
 
-/// Converts a [`Cell`] into a DuckDB SQL literal expression.
-fn cell_to_sql_literal(cell: Cell) -> String {
+/// Serializes a borrowed cell into a DuckDB SQL literal expression.
+pub(super) fn cell_to_sql_literal_ref(cell: &Cell) -> String {
     match cell {
         Cell::Null => "NULL".to_owned(),
         Cell::Bool(b) => {
-            if b {
+            if *b {
                 "TRUE".to_owned()
             } else {
                 "FALSE".to_owned()
             }
         }
-        Cell::String(s) => quote_literal(&s),
+        Cell::String(s) => quote_literal(s),
         Cell::I16(i) => i.to_string(),
         Cell::I32(i) => i.to_string(),
         Cell::U32(u) => u.to_string(),
         Cell::I64(i) => i.to_string(),
-        Cell::F32(f) => float_literal(f64::from(f), false),
-        Cell::F64(f) => float_literal(f, true),
+        Cell::F32(f) => float_literal(f64::from(*f), false),
+        Cell::F64(f) => float_literal(*f, true),
         Cell::Numeric(n) => quote_literal(&n.to_string()),
-        Cell::Date(d) => format!("DATE '{}'", format_date(&d)),
+        Cell::Date(d) => format!("DATE '{}'", format_date(d)),
         Cell::Time(t) => format!("TIME '{t}'"),
         Cell::TimeTz(t) => quote_literal(&t.to_string()),
         Cell::Timestamp(dt) => {
-            format!("TIMESTAMP '{}'", format_timestamp(&dt))
+            format!("TIMESTAMP '{}'", format_timestamp(dt))
         }
         Cell::TimestampTz(dt) => {
-            format!("TIMESTAMPTZ '{}'", format_timestamptz(&dt))
+            format!("TIMESTAMPTZ '{}'", format_timestamptz(dt))
         }
         Cell::Uuid(u) => format!("CAST({} AS UUID)", quote_literal(&u.to_string())),
         Cell::Json(j) => format!("CAST({} AS JSON)", quote_literal(&j.to_string())),
-        Cell::Bytes(b) => format!("from_hex('{}')", encode_hex(&b)),
+        Cell::Bytes(b) => format!("from_hex('{}')", encode_hex(b)),
         Cell::Array(arr) => array_cell_to_sql_literal(arr),
     }
 }
 
 /// Converts an [`ArrayCell`] into a DuckDB list literal expression.
-fn array_cell_to_sql_literal(arr: ArrayCell) -> String {
+fn array_cell_to_sql_literal(arr: &ArrayCell) -> String {
     let values: Vec<String> = match arr {
         ArrayCell::Bool(v) => v
-            .into_iter()
+            .iter()
             .map(|o| {
                 o.map_or_else(
                     || "NULL".to_owned(),
@@ -625,41 +620,44 @@ fn array_cell_to_sql_literal(arr: ArrayCell) -> String {
             })
             .collect(),
         ArrayCell::String(v) => v
-            .into_iter()
-            .map(|o| o.map_or_else(|| "NULL".to_owned(), |value| quote_literal(&value)))
+            .iter()
+            .map(|o| o.as_ref().map_or_else(|| "NULL".to_owned(), |value| quote_literal(value)))
             .collect(),
         ArrayCell::I16(v) => v
-            .into_iter()
+            .iter()
             .map(|o| o.map_or_else(|| "NULL".to_owned(), |value| value.to_string()))
             .collect(),
         ArrayCell::I32(v) => v
-            .into_iter()
+            .iter()
             .map(|o| o.map_or_else(|| "NULL".to_owned(), |value| value.to_string()))
             .collect(),
         ArrayCell::U32(v) => v
-            .into_iter()
+            .iter()
             .map(|o| o.map_or_else(|| "NULL".to_owned(), |value| value.to_string()))
             .collect(),
         ArrayCell::I64(v) => v
-            .into_iter()
+            .iter()
             .map(|o| o.map_or_else(|| "NULL".to_owned(), |value| value.to_string()))
             .collect(),
         ArrayCell::F32(v) => v
-            .into_iter()
+            .iter()
             .map(|o| {
                 o.map_or_else(|| "NULL".to_owned(), |value| float_literal(f64::from(value), false))
             })
             .collect(),
         ArrayCell::F64(v) => v
-            .into_iter()
+            .iter()
             .map(|o| o.map_or_else(|| "NULL".to_owned(), |value| float_literal(value, true)))
             .collect(),
         ArrayCell::Numeric(v) => v
-            .into_iter()
-            .map(|o| o.map_or_else(|| "NULL".to_owned(), |value| quote_literal(&value.to_string())))
+            .iter()
+            .map(|o| {
+                o.as_ref()
+                    .map_or_else(|| "NULL".to_owned(), |value| quote_literal(&value.to_string()))
+            })
             .collect(),
         ArrayCell::Date(v) => v
-            .into_iter()
+            .iter()
             .map(|o| {
                 o.map_or_else(
                     || "NULL".to_owned(),
@@ -668,15 +666,15 @@ fn array_cell_to_sql_literal(arr: ArrayCell) -> String {
             })
             .collect(),
         ArrayCell::Time(v) => v
-            .into_iter()
+            .iter()
             .map(|o| o.map_or_else(|| "NULL".to_owned(), |value| format!("TIME '{value}'")))
             .collect(),
         ArrayCell::TimeTz(v) => v
-            .into_iter()
+            .iter()
             .map(|o| o.map_or_else(|| "NULL".to_owned(), |value| quote_literal(&value.to_string())))
             .collect(),
         ArrayCell::Timestamp(v) => v
-            .into_iter()
+            .iter()
             .map(|o| {
                 o.map_or_else(
                     || "NULL".to_owned(),
@@ -685,7 +683,7 @@ fn array_cell_to_sql_literal(arr: ArrayCell) -> String {
             })
             .collect(),
         ArrayCell::TimestampTz(v) => v
-            .into_iter()
+            .iter()
             .map(|o| {
                 o.map_or_else(
                     || "NULL".to_owned(),
@@ -694,7 +692,7 @@ fn array_cell_to_sql_literal(arr: ArrayCell) -> String {
             })
             .collect(),
         ArrayCell::Uuid(v) => v
-            .into_iter()
+            .iter()
             .map(|o| {
                 o.map_or_else(
                     || "NULL".to_owned(),
@@ -703,20 +701,20 @@ fn array_cell_to_sql_literal(arr: ArrayCell) -> String {
             })
             .collect(),
         ArrayCell::Json(v) => v
-            .into_iter()
+            .iter()
             .map(|o| {
-                o.map_or_else(
+                o.as_ref().map_or_else(
                     || "NULL".to_owned(),
                     |value| format!("CAST({} AS JSON)", quote_literal(&value.to_string())),
                 )
             })
             .collect(),
         ArrayCell::Bytes(v) => v
-            .into_iter()
+            .iter()
             .map(|o| {
-                o.map_or_else(
+                o.as_ref().map_or_else(
                     || "NULL".to_owned(),
-                    |value| format!("from_hex('{}')", encode_hex(&value)),
+                    |value| format!("from_hex('{}')", encode_hex(value)),
                 )
             })
             .collect(),
@@ -923,11 +921,11 @@ pub(super) mod tests {
     #[test]
     fn array_cell_to_sql_literal_preserves_nulls() {
         assert_eq!(
-            array_cell_to_sql_literal(ArrayCell::I32(vec![Some(1), None, Some(3)])),
+            array_cell_to_sql_literal(&ArrayCell::I32(vec![Some(1), None, Some(3)])),
             "[1, NULL, 3]"
         );
         assert_eq!(
-            array_cell_to_sql_literal(ArrayCell::Json(vec![
+            array_cell_to_sql_literal(&ArrayCell::Json(vec![
                 Some(serde_json::json!({"a": 1})),
                 None,
             ])),
@@ -941,9 +939,12 @@ pub(super) mod tests {
         let bytes = (0..=u8::MAX).collect::<Vec<_>>();
         let expected_hex = bytes.iter().map(|byte| format!("{byte:02X}")).collect::<String>();
 
-        assert_eq!(cell_to_sql_literal(Cell::Bytes(bytes)), format!("from_hex('{expected_hex}')"));
         assert_eq!(
-            array_cell_to_sql_literal(ArrayCell::Bytes(vec![
+            cell_to_sql_literal_ref(&Cell::Bytes(bytes)),
+            format!("from_hex('{expected_hex}')")
+        );
+        assert_eq!(
+            array_cell_to_sql_literal(&ArrayCell::Bytes(vec![
                 Some(vec![0x00, 0x0a, 0xff]),
                 Some(vec![]),
                 None,
