@@ -68,6 +68,16 @@ pub enum DuckLakeCatalogConnectOptionsError {
     #[error("DuckLake PostgreSQL catalog CA path is not valid UTF-8")]
     InvalidSslRootCertPath(#[source] Utf8Error),
 
+    /// A client certificate or key path cannot be represented as UTF-8.
+    #[error("DuckLake PostgreSQL catalog {parameter} path is not valid UTF-8")]
+    InvalidSslClientPath {
+        /// Name of the invalid parameter.
+        parameter: &'static str,
+        /// Filename decoding failure.
+        #[source]
+        source: Utf8Error,
+    },
+
     /// The catalog URL uses an SSL mode that cannot be represented for sqlx.
     #[error("DuckLake PostgreSQL catalog URL uses an unsupported sslmode")]
     UnsupportedSslMode,
@@ -108,20 +118,39 @@ pub fn libpq_tcp_host(host: &str) -> &str {
     }
 }
 
-/// Returns the last explicit CA filename using PostgreSQL URI semantics.
+/// Looks up the final occurrence of a PostgreSQL URI query parameter.
 ///
-/// The PostgreSQL URL parser loads the file into memory, but libpq and SQLx
-/// need its path. PostgreSQL URI parameters use percent encoding and preserve
-/// literal plus signs, unlike form-encoded URL queries.
-pub fn libpq_ssl_root_cert_path(url: &Url) -> Result<Option<Cow<'_, str>>, Utf8Error> {
+/// PostgreSQL URI parameters use percent encoding and preserve literal plus
+/// signs, unlike form-encoded URL queries.
+fn libpq_query_parameter<'a>(
+    url: &'a Url,
+    parameter: &[u8],
+) -> Result<Option<Cow<'a, str>>, Utf8Error> {
     let Some(query) = url.query() else { return Ok(None) };
     for (key, value) in query.rsplit('&').filter_map(|pair| pair.split_once('=')) {
-        if percent_decode_str(key).eq(b"sslrootcert".iter().copied()) {
+        if percent_decode_str(key).eq(parameter.iter().copied()) {
             return percent_decode_str(value).decode_utf8().map(Some);
         }
     }
 
     Ok(None)
+}
+
+/// Returns the last explicit CA filename using PostgreSQL URI semantics.
+pub fn libpq_ssl_root_cert_path(url: &Url) -> Result<Option<Cow<'_, str>>, Utf8Error> {
+    libpq_query_parameter(url, b"sslrootcert")
+}
+
+/// Returns the last explicit client certificate filename using PostgreSQL URI
+/// semantics.
+pub fn libpq_ssl_cert_path(url: &Url) -> Result<Option<Cow<'_, str>>, Utf8Error> {
+    libpq_query_parameter(url, b"sslcert")
+}
+
+/// Returns the last explicit private key filename using PostgreSQL URI
+/// semantics.
+pub fn libpq_ssl_key_path(url: &Url) -> Result<Option<Cow<'_, str>>, Utf8Error> {
+    libpq_query_parameter(url, b"sslkey")
 }
 
 /// Builds sqlx connection options for DuckLake metadata catalog queries.
@@ -165,7 +194,7 @@ pub fn ducklake_catalog_metadata_connect_options(
     let mut url = catalog_url.clone();
     url.query_pairs_mut().clear().extend_pairs(catalog_url.query_pairs().filter(|(key, _)| {
         match key.as_ref() {
-            "host" | "hostaddr" | "sslrootcert" => false,
+            "host" | "hostaddr" | "sslrootcert" | "sslcert" | "sslkey" => false,
             "port" => first_port.is_none(),
             _ => true,
         }
@@ -197,6 +226,16 @@ pub fn ducklake_catalog_metadata_connect_options(
         .map_err(DuckLakeCatalogConnectOptionsError::InvalidSslRootCertPath)?
     {
         options = options.ssl_root_cert(path.as_ref());
+    }
+    if let Some(path) = libpq_ssl_cert_path(catalog_url).map_err(|source| {
+        DuckLakeCatalogConnectOptionsError::InvalidSslClientPath { parameter: "sslcert", source }
+    })? {
+        options = options.ssl_client_cert(path.as_ref());
+    }
+    if let Some(path) = libpq_ssl_key_path(catalog_url).map_err(|source| {
+        DuckLakeCatalogConnectOptionsError::InvalidSslClientPath { parameter: "sslkey", source }
+    })? {
+        options = options.ssl_client_key(path.as_ref());
     }
 
     options = options.ssl_mode(sqlx_ssl_mode(config.get_ssl_mode())?);
@@ -553,6 +592,29 @@ mod tests {
 
             assert!(actual_url == expected_url, "unexpected SQLx CA path for {encoded}");
         }
+    }
+
+    /// SQLx and libpq interpret escapes in client TLS paths the same way.
+    #[test]
+    fn catalog_metadata_preserves_client_tls_paths() {
+        let dir = TempDir::new().unwrap();
+        let cert_path = dir.path().join("client+cert.pem");
+        let key_path = dir.path().join("client key.pem");
+        write(&cert_path, "test certificate contents").unwrap();
+        write(&key_path, "test key file contents").unwrap();
+        let encoded_dir = utf8_percent_encode(dir.path().to_str().unwrap(), NON_ALPHANUMERIC);
+        let url = Url::parse(&format!(
+            "postgres://localhost/db?sslcert={encoded_dir}/client+cert.pem&sslkey={encoded_dir}/\
+             client%20key.pem"
+        ))
+        .unwrap();
+
+        let options = ducklake_catalog_metadata_connect_options(&url).unwrap();
+        let actual_url = options.to_url_lossy();
+        let expected_url =
+            options.ssl_client_cert(cert_path).ssl_client_key(key_path).to_url_lossy();
+
+        assert!(actual_url == expected_url, "unexpected SQLx client TLS paths");
     }
 
     /// Unix sockets retain SQLx's precedence over a TCP address pin.

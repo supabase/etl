@@ -9,7 +9,10 @@ use etl::{
     error::{ErrorKind, EtlResult},
     etl_error,
 };
-use etl_config::{libpq_ssl_root_cert_path, libpq_tcp_host, shared::DuckLakeWriterConfig};
+use etl_config::{
+    libpq_ssl_cert_path, libpq_ssl_key_path, libpq_ssl_root_cert_path, libpq_tcp_host,
+    shared::DuckLakeWriterConfig,
+};
 use etl_maintenance::ducklake::{configure_parquet_settings_sql, duckdb_version_check_sql};
 use pg_escape::{quote_identifier, quote_literal};
 use tokio_postgres::{
@@ -18,7 +21,10 @@ use tokio_postgres::{
 };
 use url::Url;
 
-use crate::{ducklake::LAKE_CATALOG, retry::classified_error};
+use crate::{
+    ducklake::LAKE_CATALOG,
+    retry::{classified_error, classified_error_with_detail},
+};
 
 const DUCKDB_EXTENSION_ROOT_ENV_VAR: &str = "ETL_DUCKDB_EXTENSION_ROOT";
 const CONTAINER_DUCKDB_EXTENSION_ROOT: &str = "/app/duckdb_extensions";
@@ -397,34 +403,22 @@ pub(super) fn catalog_conninfo_from_url(catalog_url: &Url) -> EtlResult<String> 
     if let Some(application_name) = config.get_application_name() {
         push_conninfo_pair(&mut parts, "application_name", application_name);
     }
-    if let Some(ssl_cert) = config.get_ssl_cert() {
-        let ssl_cert = std::str::from_utf8(ssl_cert).map_err(|e| {
-            classified_error(
+    // PgConfig holds the file contents, but libpq expects filenames here.
+    for (parameter, path) in [
+        ("sslcert", libpq_ssl_cert_path(catalog_url)),
+        ("sslkey", libpq_ssl_key_path(catalog_url)),
+        ("sslrootcert", libpq_ssl_root_cert_path(catalog_url)),
+    ] {
+        if let Some(path) = path.map_err(|source| {
+            classified_error_with_detail(
                 ErrorKind::ConfigError,
-                "DuckLake PostgreSQL catalog URL contains non-utf8 sslcert",
-                e,
+                "Invalid DuckLake PostgreSQL catalog TLS filename",
+                format!("parameter={parameter}"),
+                source,
             )
-        })?;
-        push_conninfo_pair(&mut parts, "sslcert", ssl_cert);
-    }
-    if let Some(ssl_key) = config.get_ssl_key() {
-        let ssl_key = std::str::from_utf8(ssl_key).map_err(|e| {
-            classified_error(
-                ErrorKind::ConfigError,
-                "DuckLake PostgreSQL catalog URL contains non-utf8 sslkey",
-                e,
-            )
-        })?;
-        push_conninfo_pair(&mut parts, "sslkey", ssl_key);
-    }
-    if let Some(path) = libpq_ssl_root_cert_path(catalog_url).map_err(|e| {
-        classified_error(
-            ErrorKind::ConfigError,
-            "DuckLake PostgreSQL catalog URL contains non-utf8 sslrootcert",
-            e,
-        )
-    })? {
-        push_conninfo_pair(&mut parts, "sslrootcert", &path);
+        })? {
+            push_conninfo_pair(&mut parts, parameter, &path);
+        }
     }
 
     if explicit_query_options.contains("sslmode") {
@@ -471,6 +465,8 @@ fn reject_unsupported_query_options(explicit_query_options: &BTreeSet<String>) -
         "channel_binding",
         "load_balance_hosts",
         "replication",
+        "sslcert_inline",
+        "sslkey_inline",
         "sslrootcert_inline",
         "target_session_attrs",
     ]
@@ -939,6 +935,28 @@ mod tests {
         assert_eq!(catalog_attach_target(&catalog_url).unwrap(), catalog_url.as_str());
     }
 
+    /// libpq loads client TLS files from paths in the attachment.
+    #[test]
+    fn catalog_conninfo_preserves_client_tls_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut url = Url::parse("postgres://localhost/catalog").unwrap();
+        for (parameter, filename) in [("sslcert", "client cert.pem"), ("sslkey", "client key.pem")]
+        {
+            let path = dir.path().join(filename);
+            std::fs::write(&path, "test TLS file contents").unwrap();
+            url.query_pairs_mut().append_pair(parameter, path.to_str().unwrap());
+        }
+        let query = url.query().unwrap().replace('+', "%20");
+        url.set_query(Some(&query));
+
+        let conninfo = catalog_conninfo_from_url(&url).unwrap();
+        let parsed = PgConfig::from_str(conninfo.strip_prefix("postgres:").unwrap()).unwrap();
+
+        assert_eq!(parsed.get_ssl_cert(), Some(b"test TLS file contents".as_slice()));
+        assert_eq!(parsed.get_ssl_key(), Some(b"test TLS file contents".as_slice()));
+        assert!(!conninfo.contains("test TLS file contents"));
+    }
+
     #[test]
     fn quote_libpq_conninfo_value_test() {
         assert_eq!(quote_libpq_conninfo_value("pa'ss\\word"), "'pa\\'ss\\\\word'");
@@ -1038,6 +1056,8 @@ mod tests {
             "channel_binding=require",
             "load_balance_hosts=random",
             "replication=database",
+            "sslcert_inline=unsupported",
+            "sslkey_inline=unsupported",
             "sslrootcert_inline=unsupported",
             "target_session_attrs=read-write",
         ] {
