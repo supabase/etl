@@ -1,7 +1,14 @@
 //! DuckLake-specific configuration helpers.
 
-use std::{io, path::PathBuf, str::FromStr, time::Duration};
+use std::{
+    borrow::Cow,
+    io,
+    path::PathBuf,
+    str::{FromStr, Utf8Error},
+    time::Duration,
+};
 
+use percent_encoding::percent_decode_str;
 use sqlx::{
     ConnectOptions,
     postgres::{PgConnectOptions, PgSslMode},
@@ -57,6 +64,10 @@ pub enum DuckLakeCatalogConnectOptionsError {
     #[error("DuckLake PostgreSQL catalog socket path is not valid UTF-8")]
     InvalidSocketPath,
 
+    /// The catalog CA path cannot be represented as UTF-8.
+    #[error("DuckLake PostgreSQL catalog CA path is not valid UTF-8")]
+    InvalidSslRootCertPath(#[source] Utf8Error),
+
     /// The catalog URL uses an SSL mode that cannot be represented for sqlx.
     #[error("DuckLake PostgreSQL catalog URL uses an unsupported sslmode")]
     UnsupportedSslMode,
@@ -95,6 +106,22 @@ pub fn libpq_tcp_host(host: &str) -> &str {
         Some(unbracketed) if unbracketed.contains(':') => unbracketed,
         _ => host,
     }
+}
+
+/// Returns the last explicit CA filename using PostgreSQL URI semantics.
+///
+/// The PostgreSQL URL parser loads the file into memory, but libpq and SQLx
+/// need its path. PostgreSQL URI parameters use percent encoding and preserve
+/// literal plus signs, unlike form-encoded URL queries.
+pub fn libpq_ssl_root_cert_path(url: &Url) -> Result<Option<Cow<'_, str>>, Utf8Error> {
+    let Some(query) = url.query() else { return Ok(None) };
+    for (key, value) in query.rsplit('&').filter_map(|pair| pair.split_once('=')) {
+        if percent_decode_str(key).eq(b"sslrootcert".iter().copied()) {
+            return percent_decode_str(value).decode_utf8().map(Some);
+        }
+    }
+
+    Ok(None)
 }
 
 /// Builds sqlx connection options for DuckLake metadata catalog queries.
@@ -138,7 +165,7 @@ pub fn ducklake_catalog_metadata_connect_options(
     let mut url = catalog_url.clone();
     url.query_pairs_mut().clear().extend_pairs(catalog_url.query_pairs().filter(|(key, _)| {
         match key.as_ref() {
-            "host" | "hostaddr" => false,
+            "host" | "hostaddr" | "sslrootcert" => false,
             "port" => first_port.is_none(),
             _ => true,
         }
@@ -164,6 +191,12 @@ pub fn ducklake_catalog_metadata_connect_options(
 
     if let Some(hostaddr) = hostaddr {
         options = options.hostaddr(*hostaddr);
+    }
+
+    if let Some(path) = libpq_ssl_root_cert_path(catalog_url)
+        .map_err(DuckLakeCatalogConnectOptionsError::InvalidSslRootCertPath)?
+    {
+        options = options.ssl_root_cert(path.as_ref());
     }
 
     options = options.ssl_mode(sqlx_ssl_mode(config.get_ssl_mode())?);
@@ -212,6 +245,7 @@ mod tests {
         sync::{Mutex, OnceLock},
     };
 
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
     use sqlx::postgres::PgSslMode;
     use tempfile::{NamedTempFile, TempDir};
 
@@ -492,6 +526,32 @@ mod tests {
                     .query_pairs()
                     .any(|(key, value)| { key == "sslmode" && value == mode })
             );
+        }
+    }
+
+    /// SQLx uses the same CA filename as libpq for PostgreSQL URI escapes.
+    #[test]
+    fn catalog_metadata_preserves_root_certificate_path() {
+        let dir = TempDir::new().unwrap();
+        let encoded_dir = utf8_percent_encode(dir.path().to_str().unwrap(), NON_ALPHANUMERIC);
+
+        for (encoded, expected) in [
+            ("ca+root.pem", "ca+root.pem"),
+            ("ca%2Broot.pem", "ca+root.pem"),
+            ("ca%20root.pem", "ca root.pem"),
+        ] {
+            let path = dir.path().join(expected);
+            write(&path, "test CA contents").unwrap();
+            let url = Url::parse(&format!(
+                "postgres://localhost/db?sslmode=verify-full&sslrootcert={encoded_dir}/{encoded}"
+            ))
+            .unwrap();
+
+            let options = ducklake_catalog_metadata_connect_options(&url).unwrap();
+            let actual_url = options.to_url_lossy();
+            let expected_url = options.ssl_root_cert(path).to_url_lossy();
+
+            assert!(actual_url == expected_url, "unexpected SQLx CA path for {encoded}");
         }
     }
 

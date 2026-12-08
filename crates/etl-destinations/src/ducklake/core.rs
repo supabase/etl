@@ -6491,12 +6491,50 @@ mod tests {
             ExternalMaintenancePausePolicy, ExternalMaintenanceStore,
             ExternalMaintenanceWatcherConfig, PostgresExternalMaintenanceStore,
         };
+        use etl_postgres::test_utils::{test_tls_enabled_from_env, test_tls_root_cert_path};
         use etl_telemetry::metrics::init_metrics_handle;
         use sqlx::error::DatabaseError;
         use tokio::{net::TcpListener, time::timeout};
 
         use super::*;
-        use crate::ducklake::external_maintenance::run_external_maintenance_watcher;
+        use crate::ducklake::{
+            config::build_setup_sql, external_maintenance::run_external_maintenance_watcher,
+        };
+
+        /// Verifies the configured DNS identity even when libpq dials a pinned
+        /// IP.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn catalog_attach_verifies_hostname_with_hostaddr() {
+            if !test_tls_enabled_from_env() {
+                return;
+            }
+
+            let (_database, mut catalog) = create_catalog_database().await;
+            let data_dir = TempDir::new().unwrap();
+            let data = path_to_file_url(data_dir.path());
+            let ca = test_tls_root_cert_path();
+            catalog.set_host(Some("localhost")).unwrap();
+            catalog.query_pairs_mut().extend_pairs([
+                ("hostaddr", "127.0.0.1"),
+                ("sslmode", "verify-full"),
+                ("sslrootcert", ca.to_str().unwrap()),
+            ]);
+
+            // PostgreSQL URIs encode spaces as %20, while query_pairs_mut uses
+            // '+'.
+            catalog.set_query(catalog.query().map(|query| query.replace('+', "%20")).as_deref());
+
+            let attach = |catalog: &Url| {
+                let setup = build_setup_sql(catalog, &data, None, None).unwrap();
+                Connection::open_in_memory().unwrap().execute_batch(&setup)
+            };
+            attach(&catalog).map_err(RedactedDuckDbError::from).unwrap();
+
+            catalog.set_host(Some("wrong-name.invalid")).unwrap();
+            let err = attach(&catalog).expect_err("wrong catalog hostname was accepted");
+
+            assert!(err.to_string().contains("does not match host name"));
+        }
 
         /// Timed-out metadata queries stop on PostgreSQL, and successful reads
         /// leave the shared foreground session's timeout unchanged.

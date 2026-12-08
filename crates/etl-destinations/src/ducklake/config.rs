@@ -9,7 +9,7 @@ use etl::{
     error::{ErrorKind, EtlResult},
     etl_error,
 };
-use etl_config::{libpq_tcp_host, shared::DuckLakeWriterConfig};
+use etl_config::{libpq_ssl_root_cert_path, libpq_tcp_host, shared::DuckLakeWriterConfig};
 use etl_maintenance::ducklake::{configure_parquet_settings_sql, duckdb_version_check_sql};
 use pg_escape::{quote_identifier, quote_literal};
 use tokio_postgres::{
@@ -417,15 +417,14 @@ pub(super) fn catalog_conninfo_from_url(catalog_url: &Url) -> EtlResult<String> 
         })?;
         push_conninfo_pair(&mut parts, "sslkey", ssl_key);
     }
-    if let Some(ssl_root_cert) = config.get_ssl_root_cert() {
-        let ssl_root_cert = std::str::from_utf8(ssl_root_cert).map_err(|e| {
-            classified_error(
-                ErrorKind::ConfigError,
-                "DuckLake PostgreSQL catalog URL contains non-utf8 sslrootcert",
-                e,
-            )
-        })?;
-        push_conninfo_pair(&mut parts, "sslrootcert", ssl_root_cert);
+    if let Some(path) = libpq_ssl_root_cert_path(catalog_url).map_err(|e| {
+        classified_error(
+            ErrorKind::ConfigError,
+            "DuckLake PostgreSQL catalog URL contains non-utf8 sslrootcert",
+            e,
+        )
+    })? {
+        push_conninfo_pair(&mut parts, "sslrootcert", &path);
     }
 
     if explicit_query_options.contains("sslmode") {
@@ -468,11 +467,16 @@ fn explicit_query_options(catalog_url: &Url) -> BTreeSet<String> {
 }
 
 fn reject_unsupported_query_options(explicit_query_options: &BTreeSet<String>) -> EtlResult<()> {
-    let unsupported =
-        ["channel_binding", "load_balance_hosts", "replication", "target_session_attrs"]
-            .into_iter()
-            .filter(|key| explicit_query_options.contains(*key))
-            .collect::<Vec<_>>();
+    let unsupported = [
+        "channel_binding",
+        "load_balance_hosts",
+        "replication",
+        "sslrootcert_inline",
+        "target_session_attrs",
+    ]
+    .into_iter()
+    .filter(|key| explicit_query_options.contains(*key))
+    .collect::<Vec<_>>();
 
     if unsupported.is_empty() {
         Ok(())
@@ -1034,6 +1038,7 @@ mod tests {
             "channel_binding=require",
             "load_balance_hosts=random",
             "replication=database",
+            "sslrootcert_inline=unsupported",
             "target_session_attrs=read-write",
         ] {
             let url = Url::parse(&format!("postgres://user@localhost/mydb?{parameter}")).unwrap();
