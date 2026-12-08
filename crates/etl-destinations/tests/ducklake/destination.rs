@@ -2878,14 +2878,15 @@ async fn dotted_names_cannot_alias_another_tables_replay_key() {
 
 /// Renames preserve the durable streaming watermark across a restart, including
 /// case-only changes that retain DuckLake's existing physical identifier.
-/// An uncertain metadata commit after a physical rename fails closed until a
-/// reset drops the renamed table, after which a fresh copy succeeds.
+/// A pending rename can be reset when both endpoint names are unclaimed by
+/// another source table.
 #[tokio::test(flavor = "multi_thread")]
 async fn table_rename_preserves_replay_progress_after_restart() {
     use etl::event::{InsertEvent, RelationEvent};
 
     for (schema_name, old_name, target_name) in [
         ("public", "orders", "renamed"),
+        ("public", "orders", "renamed_without_reuse"),
         ("public", "orders", "Orders"),
         ("MixedSchema", "MixedCase", "MixedCase"),
         ("MixedSchema", "MixedCase", "mixedcase"),
@@ -3029,15 +3030,14 @@ async fn table_rename_preserves_replay_progress_after_restart() {
         drop(statement);
         drop(conn);
 
-        // Simulate an interrupted Applied write. Reset owns both snapshot
-        // names, including the previous name now used by another source.
+        // Simulate an interrupted Applied write after the physical rename.
         let pending = original
             .with_schema_change(new.inner().snapshot_id, new.replication_mask().clone())
             .unwrap();
         store.store_destination_table_metadata(new.id(), pending.clone(), "").await.unwrap();
         let destination =
             new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
-        if target_name == "renamed" {
+        if !old_name.eq_ignore_ascii_case(target_name) {
             let error = destination.startup().await.unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidState);
             for state in [TableState::DataSync, TableState::FinishedCopy, TableState::Init] {
@@ -3059,15 +3059,38 @@ async fn table_rename_preserves_replay_progress_after_restart() {
             store.store_destination_table_metadata(new.id(), pending.clone(), "").await.unwrap();
         }
 
-        drop_table_for_copy_with_result(&destination, &new).await.unwrap();
+        let reset = drop_table_for_copy_with_result(&destination, &new).await;
         destination.shutdown().await.unwrap();
 
         assert_eq!(store.get_destination_table_metadata(new.id()).await.unwrap(), Some(pending));
         let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
-        assert!(!lake_table_exists(&conn, &table));
+
         if target_name == "renamed" {
-            assert!(!lake_table_exists(&conn, &DuckLakeTableName::new("public", "orders")));
+            let error = reset.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidState);
+            assert!(lake_table_exists(&conn, &table));
+
+            let reused_table = DuckLakeTableName::new(schema_name, old_name);
+            let value: String = conn
+                .query_row(
+                    &format!("select name from {}", qualified_lake_table_name(&reused_table)),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(value, "reused");
+            assert!(
+                store
+                    .get_destination_table_metadata(reused.id())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_applied()
+            );
+            continue;
         }
+        reset.unwrap();
+        assert!(!lake_table_exists(&conn, &table));
         drop(conn);
 
         store.prepare_table_state_for_copy(new.id()).await.unwrap();

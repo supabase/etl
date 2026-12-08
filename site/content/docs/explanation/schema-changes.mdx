@@ -332,12 +332,11 @@ which affects only future inserts.
 ### Table renames
 
 `ALTER TABLE ... RENAME TO ...` preserves the source table OID. ETL captures its
-new name through the existing DDL trigger. At the next relation barrier, the
-destination compares the previous and target snapshot names and performs the
-rename before executing the column plan. A single schema transition can
-therefore include a table rename and column changes captured by earlier
-statements before the next row arrives. A table-only rename runs even when the
-column plan is empty.
+new name through the existing DDL trigger. When only the table name changes and
+ETL knows the preceding publication projection, it sends a relation at that DDL
+message. The destination compares the previous and target snapshot names and
+performs the rename before executing the column plan. If ETL needs a fresh
+projection, the rename waits for the next relation barrier.
 
 | Destination | Table-rename behavior |
 | --- | --- |
@@ -356,10 +355,10 @@ The active destinations also reject initial setup under an occupied name before
 recording ownership; an unrelated source cannot adopt a table while its rename
 is still waiting for the next relation barrier.
 
-The destination observes the rename with the next relation barrier, which
-PostgreSQL normally sends before the next row event. Until then, the old
-destination name remains occupied. Coordinate name reuse and table swaps with
-that barrier; ETL does not coordinate renames across different source tables.
+Name-only renames with a known projection run in source order. In a swap, an
+idle table can release the old name before the replacement claims it, even when
+only the replacement receives writes. If a rename has to wait for a fresh
+projection, the old destination name stays occupied until that relation barrier.
 
 Destination metadata records `Applying` before DDL and `Applied` only after the
 rename, supported column changes, and required ingestion state updates succeed.
@@ -374,19 +373,13 @@ same stable source table OID.
 
 These transitions are not atomic with ETL's metadata store. An interrupted
 rename stays `Applying` and blocks ordinary writes; reset the affected table for
-a fresh copy. ETL owns the names derived from both endpoints of a pending
-change, so reset drops the destination object under each of them that exists:
-the table for ClickHouse, DuckLake, and Snowflake, and the view plus the table
-it selects for BigQuery. Fresh creation then rejects any other occupied name;
-drop that object and retry.
+a fresh copy. Reset checks the destination names derived from both snapshots
+and drops the associated objects that exist. For BigQuery, each object is a
+view and the table it selects. Fresh creation rejects an occupied name.
 
-For reset, reachability through either recorded snapshot's destination name is
-sufficient to establish ownership during `Applying`. If table `a` is renamed
-to `b` and the rename is interrupted after the destination moved it, and
-another replicated table is then renamed to `a`, resetting the first table
-drops both objects now named `a` and `b`. This is the intended cleanup of the
-intermediate state: ETL does not reconstruct ownership through rename cycles
-or select only the endpoint it thinks completed.
+DuckLake checks both recorded names before a rename reset. If another source
+table claims either name, the reset reports the conflict and preserves both
+objects.
 
 DuckLake commits its planned DDL and replay-marker relocation together, but its
 replay-epoch metadata and ETL metadata still commit separately. DuckLake captures

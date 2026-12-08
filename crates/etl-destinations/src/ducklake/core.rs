@@ -2182,14 +2182,64 @@ where
         let mut table_names = Vec::new();
         for source_name in owned_source_table_names(&self.store, table_id, &metadata).await? {
             let table_name = table_name_to_ducklake_table_name(&source_name)?;
-            self.ensure_replay_key_unambiguous(table_id, &table_name).await?;
             if !table_names.contains(&table_name) {
                 table_names.push(table_name);
             }
         }
 
+        self.ensure_applied_batches_table_exists().await?;
+        self.ensure_streaming_progress_table_exists().await?;
+
+        // A foreground rename or create cannot change name ownership
+        // physically between validation and the drops while this gate is held.
+        let rename_reset_guard = if table_names.len() > 1 {
+            let guard = Arc::new(Arc::clone(&self.checkpoint_gate).write_owned().await);
+            self.ensure_rename_reset_names_unclaimed(table_id, &table_names).await?;
+            Some(guard)
+        } else {
+            None
+        };
+
+        for table_name in &table_names {
+            self.ensure_replay_key_unambiguous(table_id, table_name).await?;
+        }
         for table_name in table_names {
-            self.drop_owned_table(table_name).await?;
+            self.drop_owned_table(table_name, rename_reset_guard.clone()).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Rejects a reset before dropping either name if another source table
+    /// has recorded ownership of one of them.
+    async fn ensure_rename_reset_names_unclaimed(
+        &self,
+        table_id: TableId,
+        table_names: &[DuckLakeTableName],
+    ) -> EtlResult<()> {
+        let table_ids: HashSet<_> =
+            self.store.get_table_schemas().await?.iter().map(|schema| schema.id).collect();
+        for other_table_id in table_ids {
+            if other_table_id == table_id {
+                continue;
+            }
+            let Some(metadata) = self.store.get_destination_table_metadata(other_table_id).await?
+            else {
+                continue;
+            };
+            for name in owned_source_table_names(&self.store, other_table_id, &metadata).await? {
+                let other_name = table_name_to_ducklake_table_name(&name)?;
+                if table_names.iter().any(|table_name| other_name.same_table(table_name)) {
+                    return Err(etl_error!(
+                        ErrorKind::InvalidState,
+                        "DuckLake reset overlaps another table's destination",
+                        format!(
+                            "Table {table_id} cannot reset a pending rename while table \
+                             {other_table_id} also owns a recorded destination name"
+                        )
+                    ));
+                }
+            }
         }
 
         Ok(())
@@ -2197,20 +2247,27 @@ where
 
     /// Drops one owned table and rotates its replay epoch so stale markers
     /// cannot prove progress for a recreated table.
-    async fn drop_owned_table(&self, table_name: DuckLakeTableName) -> EtlResult<()> {
-        let table_write_permit = self.acquire_table_write_slot(&table_name).await?;
+    async fn drop_owned_table(
+        &self,
+        table_name: DuckLakeTableName,
+        rename_reset_guard: Option<Arc<OwnedRwLockWriteGuard<()>>>,
+    ) -> EtlResult<()> {
+        let write_guard = if rename_reset_guard.is_none() {
+            let table_write_permit = self.acquire_table_write_slot(&table_name).await?;
+            let checkpoint_guard = self.acquire_mutation_guard().await;
+            Some(DuckLakeWriteGuard::new(&table_write_permit, &checkpoint_guard))
+        } else {
+            None
+        };
+
         self.copy_buffers.lock().remove(&table_name);
         #[cfg(feature = "test-utils")]
         maybe_fail_drop_table_for_copy_for_tests()?;
-        self.ensure_applied_batches_table_exists().await?;
-        self.ensure_streaming_progress_table_exists().await?;
-        let checkpoint_guard = self.acquire_mutation_guard().await;
-        let write_guard = DuckLakeWriteGuard::new(&table_write_permit, &checkpoint_guard);
         let replay_epoch = self.begin_table_replay_epoch_transition(&table_name).await?;
         let table_name_for_drop = table_name.clone();
 
         self.run_duckdb_blocking(move |conn| -> EtlResult<()> {
-            let _write_guard = write_guard;
+            let _guards = (rename_reset_guard, write_guard);
             conn.execute_batch("begin transaction").map_err(|e| {
                 classified_error(
                     ErrorKind::DestinationQueryFailed,

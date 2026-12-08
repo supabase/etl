@@ -412,6 +412,99 @@ async fn table_only_renames_preserve_identity_and_relation_barriers() {
     }
 }
 
+/// An idle table releases its name before a replacement claims it after
+/// restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn table_swap_emits_the_idle_rename_before_the_replacement() {
+    init_test_tracing();
+    let database = spawn_source_database().await;
+    let orders = test_table_name("orders");
+    let replacement = test_table_name("orders_new");
+    let archived = test_table_name("orders_old");
+    let columns = [("value", "text not null")];
+    let orders_id = database.create_table(orders.clone(), true, &columns).await.unwrap();
+    let replacement_id = database.create_table(replacement.clone(), true, &columns).await.unwrap();
+    let publication = "orders_swap_pub";
+    database.create_publication(publication, &[orders.clone(), replacement.clone()]).await.unwrap();
+
+    let store = NotifyingStore::new();
+    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
+    let pipeline_id: PipelineId = random();
+    let mut pipeline = create_pipeline(
+        &database.config,
+        pipeline_id,
+        publication.to_owned(),
+        store.clone(),
+        destination.clone(),
+    );
+    let orders_synced = store.notify_on_table_sync_complete(orders_id).await;
+    let replacement_synced = store.notify_on_table_sync_complete(replacement_id).await;
+    let orders_ready = store.notify_on_table_state_type(orders_id, TableStateType::Ready).await;
+    let replacement_ready =
+        store.notify_on_table_state_type(replacement_id, TableStateType::Ready).await;
+    let initial_writes = destination
+        .wait_for_events(vec![
+            EventCondition::TableCount(EventType::Insert, orders_id, 1),
+            EventCondition::TableCount(EventType::Insert, replacement_id, 1),
+        ])
+        .await;
+
+    pipeline.start().await.unwrap();
+    orders_synced.notified().await;
+    replacement_synced.notified().await;
+    database.insert_values(orders.clone(), &["value"], &[&"original"]).await.unwrap();
+    database.insert_values(replacement.clone(), &["value"], &[&"prepared"]).await.unwrap();
+    initial_writes.notified().await;
+    orders_ready.notified().await;
+    replacement_ready.notified().await;
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let mut pipeline = create_pipeline(
+        &database.config,
+        pipeline_id,
+        publication.to_owned(),
+        store,
+        destination.clone(),
+    );
+    let replacement_written = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, replacement_id, 2)])
+        .await;
+
+    pipeline.start().await.unwrap();
+    database
+        .client
+        .as_ref()
+        .unwrap()
+        .batch_execute(&format!(
+            "begin;
+             alter table {orders_table} rename to {archived_name};
+             alter table {replacement_table} rename to {orders_name};
+             insert into {orders_table} (value) values ('replacement');
+             commit;",
+            orders_table = orders.as_quoted_identifier(),
+            archived_name = quote_identifier(&archived.name),
+            replacement_table = replacement.as_quoted_identifier(),
+            orders_name = quote_identifier(&orders.name),
+        ))
+        .await
+        .unwrap();
+    replacement_written.notified().await;
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let events = destination.get_events().await;
+    let rename_index = |table_id, name: &TableName| {
+        events
+            .iter()
+            .position(|event| {
+                matches!(event, Event::Relation(relation)
+                if relation.replicated_table_schema.id() == table_id
+                    && relation.replicated_table_schema.name() == name)
+            })
+            .expect("expected the table rename in the stream")
+    };
+    assert!(rename_index(orders_id, &archived) < rename_index(replacement_id, &orders));
+}
+
 /// Table renames retain the source identity and publish the final
 /// name together with column changes before the following row.
 #[tokio::test(flavor = "multi_thread")]

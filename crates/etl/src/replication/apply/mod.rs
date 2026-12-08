@@ -61,7 +61,7 @@ use crate::{
         OutOfBandSourcePool, ReplicationMessageStream,
         client::{PgReplicationClient, PostgresConnectionUpdate},
         codec::{
-            DDL_MESSAGE_PREFIX, SchemaChangeMessage, delete_message_payload_bytes,
+            DDL_MESSAGE_PREFIX, IdentityMessage, SchemaChangeMessage, delete_message_payload_bytes,
             insert_message_payload_bytes, parse_event_from_begin_message,
             parse_event_from_commit_message, parse_event_from_delete_message,
             parse_event_from_insert_message, parse_event_from_truncate_message,
@@ -2100,6 +2100,93 @@ where
         .increment(1);
     }
 
+    /// Builds a relation for a name-only change when the preceding projection
+    /// is known. Delivering it at the DDL message lets an idle table release
+    /// its previous destination name before another table can claim it.
+    async fn materialize_table_rename(
+        &self,
+        table_schema: &Arc<TableSchema>,
+        identity: &IdentityMessage,
+    ) -> EtlResult<Option<ReplicatedTableSchema>> {
+        let table_id = table_schema.id;
+        let snapshot_id = table_schema.snapshot_id;
+        let Some(previous_message_lsn) = u64::from(snapshot_id.message_lsn()).checked_sub(1) else {
+            return Ok(None);
+        };
+        let previous_bound =
+            SnapshotId::new(snapshot_id.commit_lsn(), PgLsn::from(previous_message_lsn));
+        let Some(previous) = self.schema_store.get_table_schema(&table_id, previous_bound).await?
+        else {
+            return Ok(None);
+        };
+
+        if previous.name.schema != table_schema.name.schema
+            || previous.name == table_schema.name
+            || previous.column_schemas != table_schema.column_schemas
+            || previous.primary_key_deferrable != table_schema.primary_key_deferrable
+        {
+            return Ok(None);
+        }
+
+        let replication_mask = match self.table_decoding_states.get(&table_id) {
+            Some(TableDecodingState::WithSchema(schema))
+                if schema.inner().snapshot_id == previous.snapshot_id =>
+            {
+                schema.replication_mask().clone()
+            }
+            // An earlier change may still be waiting for pgoutput to supply
+            // its publication mask, even when it left the columns intact.
+            Some(_) => return Ok(None),
+            None => {
+                let Some(metadata) =
+                    self.schema_store.get_destination_table_metadata(table_id).await?
+                else {
+                    return Ok(None);
+                };
+                match metadata.table_schema() {
+                    DestinationTableSchema::Applied {
+                        snapshot_id: applied_snapshot,
+                        replication_mask,
+                    } if *applied_snapshot == previous.snapshot_id
+                        || *applied_snapshot == snapshot_id =>
+                    {
+                        replication_mask.clone()
+                    }
+                    DestinationTableSchema::Applying {
+                        snapshot_id: target_snapshot,
+                        previous_snapshot_id,
+                        previous_replication_mask,
+                        ..
+                    } if *previous_snapshot_id == previous.snapshot_id
+                        && *target_snapshot == snapshot_id =>
+                    {
+                        previous_replication_mask.clone()
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        };
+
+        if replication_mask.len() != table_schema.column_schemas.len() {
+            bail!(
+                ErrorKind::CorruptedTableSchema,
+                "Stored publication mask has the wrong width for a table rename",
+                format!(
+                    "Table {table_id} snapshot {snapshot_id} has {} columns and {} mask entries",
+                    table_schema.column_schemas.len(),
+                    replication_mask.len()
+                )
+            );
+        }
+
+        let identity_mask = identity.build_identity_mask(table_schema, &replication_mask)?;
+        Ok(Some(ReplicatedTableSchema::from_masks(
+            Arc::clone(table_schema),
+            replication_mask,
+            identity_mask,
+        )))
+    }
+
     /// Handles Postgres MESSAGE messages (pg_logical_emit_message).
     ///
     /// For `supabase_etl_ddl`, we persist the new table schema as soon as the
@@ -2117,11 +2204,10 @@ where
     /// DDL message, and no-op DDL can emit a message without invalidating
     /// the relation cache.
     ///
-    /// When no relation follows DDL, the first row combines the pending schema
-    /// with the previous masks and emits a destination-facing relation event.
-    /// A received relation replaces those fallback masks before row decoding.
-    /// Without previous masks, a table-sync worker must wait for a relation
-    /// before handing over its decoding state.
+    /// A name-only change with a known projection emits its relation at DDL
+    /// time. For other DDL, the next relation supplies the masks or the first
+    /// row combines the pending schema with the previous masks. A table-sync
+    /// worker without masks waits for a relation before handing over.
     async fn handle_message(
         &mut self,
         message: &protocol::MessageBody,
@@ -2205,16 +2291,9 @@ where
         // The `remote_final_lsn` is the `commit_lsn` of the current
         // transaction.
         let snapshot_id = schema_snapshot_id_from_message(remote_final_lsn, message);
+        let rename_identity = (schema_change_message.command_tag == "ALTER TABLE")
+            .then(|| schema_change_message.identity.clone());
         let table_schema = schema_change_message.into_table_schema(snapshot_id);
-        // TODO: Deliver intermediate DDL snapshots to destinations when their
-        //  historical effects matter. Replacing PendingRelation coalesces all
-        //  changes before the next row: ADD COLUMN DEFAULT 1 followed by SET
-        //  DEFAULT 2 exposes only the final default, although PostgreSQL filled
-        //  existing rows using 1. Replaying just the endpoint diff cannot
-        //  reproduce that backfill.
-        let previous_state = self.table_decoding_states.remove(&table_id);
-        self.table_decoding_states
-            .insert(table_id, TableDecodingState::pending_relation(snapshot_id, previous_state));
 
         debug!(
             table_id = %table_id,
@@ -2226,17 +2305,20 @@ where
         );
 
         // Store the new schema version in the store.
-        if let Err(err) = self.schema_store.store_table_schema(table_schema).await {
-            counter!(
-                ETL_DDL_SCHEMA_CHANGES_TOTAL,
-                WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
-                COMMAND_TAG_LABEL => command_tag,
-                OUTCOME_LABEL => "failed_store",
-            )
-            .increment(1);
+        let table_schema = match self.schema_store.store_table_schema(table_schema).await {
+            Ok(table_schema) => table_schema,
+            Err(error) => {
+                counter!(
+                    ETL_DDL_SCHEMA_CHANGES_TOTAL,
+                    WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
+                    COMMAND_TAG_LABEL => command_tag,
+                    OUTCOME_LABEL => "failed_store",
+                )
+                .increment(1);
 
-            return Err(err);
-        }
+                return Err(error);
+            }
+        };
 
         counter!(
             ETL_DDL_SCHEMA_CHANGES_TOTAL,
@@ -2262,6 +2344,28 @@ where
             %snapshot_id,
             "stored schema snapshot from ddl message"
         );
+
+        if let Some(identity) = rename_identity
+            && let Some(replicated_table_schema) =
+                self.materialize_table_rename(&table_schema, &identity).await?
+        {
+            self.table_decoding_states
+                .insert(table_id, TableDecodingState::WithSchema(replicated_table_schema.clone()));
+
+            return Ok(HandleMessageResult::return_event(Event::Relation(RelationEvent {
+                replicated_table_schema,
+            })));
+        }
+
+        // TODO: Deliver intermediate DDL snapshots to destinations when their
+        // historical effects matter. Replacing PendingRelation coalesces all
+        // changes before the next row: ADD COLUMN DEFAULT 1 followed by SET
+        // DEFAULT 2 exposes only the final default, although PostgreSQL filled
+        // existing rows using 1. Replaying just the endpoint diff cannot
+        // reproduce that backfill.
+        let previous_state = self.table_decoding_states.remove(&table_id);
+        self.table_decoding_states
+            .insert(table_id, TableDecodingState::pending_relation(snapshot_id, previous_state));
 
         Ok(HandleMessageResult::no_event())
     }
