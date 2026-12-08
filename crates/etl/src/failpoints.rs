@@ -11,6 +11,12 @@ use crate::{
     error::{ErrorKind, EtlResult},
 };
 
+/// Signals that the specified table is waiting for the apply worker's catchup
+/// LSN.
+pub fn table_sync_wait_failpoint(table_id: crate::schema::TableId) -> String {
+    format!("start_table_sync.sync_wait.{table_id}")
+}
+
 pub const START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP: &str =
     "start_table_sync.before_data_sync_slot_creation_fp";
 pub const START_TABLE_SYNC_DURING_DATA_SYNC_FP: &str = "start_table_sync.during_data_sync_fp";

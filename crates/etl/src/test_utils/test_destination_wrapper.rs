@@ -296,7 +296,8 @@ where
             inner.wrapped_destination.clone()
         };
 
-        let (wrapped_drop_result, pending_drop_result) = DropTableForCopyResult::new(());
+        let (wrapped_drop_result, pending_drop_result) =
+            DropTableForCopyResult::new(async_result.worker_type(), ());
         destination.drop_table_for_copy(replicated_table_schema, wrapped_drop_result).await?;
 
         // We send the result back before doing the internal checks for this
@@ -346,7 +347,8 @@ where
             inner.wrapped_destination.clone()
         };
 
-        let (wrapped_flush_result, pending_flush_result) = WriteTableRowsResult::new(());
+        let (wrapped_flush_result, pending_flush_result) =
+            WriteTableRowsResult::new(async_result.worker_type(), ());
         destination
             .write_table_rows(
                 replicated_table_schema,
@@ -390,15 +392,17 @@ where
             inner.wrapped_destination.clone()
         };
 
-        let (wrapped_flush_result, pending_flush_result) =
-            WriteEventsResult::new(ApplyLoopAsyncResultMetadata {
+        let (wrapped_flush_result, pending_flush_result) = WriteEventsResult::new(
+            async_result.worker_type(),
+            ApplyLoopAsyncResultMetadata {
                 commit_end_lsn: None,
                 durability,
                 event_count: events.len(),
                 relation_table_ids: Default::default(),
                 streaming_payload_metadata: Default::default(),
                 dispatched_at: Instant::now(),
-            });
+            },
+        );
         destination.write_events(events.clone(), durability, wrapped_flush_result).await?;
 
         // We spawn a task to handle the result, this way the wrapper behaves
