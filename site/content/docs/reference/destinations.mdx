@@ -483,6 +483,17 @@ inserts, updates and deletes as CDC records. For tables meeting the requirements
 below, ETL creates a companion view exposing current state. The raw table remains
 available as event history.
 
+### Rotate a Snowflake key pair
+
+Generate a new RSA-3072 key pair in a separate directory. On the same Snowflake
+user, register the new public key in the unused slot and keep the old key active.
+Update the private key and optional passphrase in each replicator configuration
+that uses the old key, then restart those replicators. Confirm a new source row
+arrives in Snowflake after the restart. Once every consumer has switched, remove
+the old public key and verify that it can no longer authenticate in a fresh session.
+See [Snowflake key-pair rotation](https://docs.snowflake.com/en/user-guide/key-pair-auth#configuring-key-pair-rotation)
+for the commands to check and update the two slots.
+
 ### Partial updates and materialization
 
 Snowflake supports complete rows and partial updates. With a supported primary
