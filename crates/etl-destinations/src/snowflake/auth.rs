@@ -160,6 +160,7 @@ impl AuthManager<HttpExchanger> {
             config,
             HttpExchanger::new(
                 reqwest::Client::builder()
+                    .https_only(true)
                     .connect_timeout(HTTP_CONNECT_TIMEOUT)
                     .timeout(HTTP_REQUEST_TIMEOUT)
                     .build()

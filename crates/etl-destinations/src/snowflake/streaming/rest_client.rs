@@ -1,11 +1,11 @@
 use std::{string::String, sync::Arc};
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, StatusCode, Url};
 use secrecy::zeroize::Zeroizing;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::{
     retry::retry_with_backoff,
@@ -24,6 +24,39 @@ const USER_AGENT: &str = "supabase-etl/0.1.0";
 /// Encodes everything except RFC 3986 unreserved characters in path segments.
 const PATH_SEGMENT_ENCODE_SET: &AsciiSet =
     &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+
+/// Resolves Snowflake's discovery result to an HTTPS origin.
+fn ingest_origin(hostname: &str) -> Result<String> {
+    let invalid_origin =
+        || Error::Channel("Expected an HTTPS origin from hostname discovery".into());
+    let hostname = hostname.trim();
+    if hostname
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control() || byte == b'\\')
+    {
+        return Err(invalid_origin());
+    }
+
+    let url = if hostname.contains("://") {
+        Url::parse(hostname)
+    } else {
+        Url::parse(&format!("https://{hostname}"))
+    }
+    .map_err(|_| invalid_origin())?;
+
+    if url.scheme() != "https"
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(invalid_origin());
+    }
+
+    Ok(url.origin().ascii_serialization())
+}
 
 /// [`StreamClient`] backed by the Snowpipe Streaming REST API.
 ///
@@ -60,24 +93,12 @@ impl<T: TokenProvider> RestStreamClient<T> {
 
                 // Actual server returns plain text (even with Accept:
                 // application/json). Docs say JSON: https://docs.snowflake.com/en/user-guide/snowpipe-streaming/snowpipe-streaming-high-performance-rest-api#get-hostname
-                let body_text = resp.text().await.unwrap_or_default();
+                let body_text =
+                    resp.text().await.map_err(|error| Error::HttpTransport(error.without_url()))?;
                 let hostname = serde_json::from_str::<HostnameResponse>(&body_text)
-                    .map_or_else(|_| body_text.trim().to_owned(), |r| r.hostname);
+                    .map_or_else(|_| body_text, |r| r.hostname);
 
-                if hostname.is_empty() {
-                    return Err(Error::Channel(
-                        "hostname discovery returned empty hostname".into(),
-                    ));
-                }
-
-                debug!(hostname = %hostname, "discovered ingest host");
-                let host = if hostname.starts_with("http://") || hostname.starts_with("https://") {
-                    hostname
-                } else {
-                    format!("https://{hostname}")
-                };
-
-                Ok(host)
+                ingest_origin(&hostname)
             })
             .await
             .map(String::as_str)
@@ -520,7 +541,6 @@ mod tests {
         error::Retryability,
         schema::{ColumnSchema, TableId, Type},
     };
-    use reqwest::Url;
     use serde_json::json;
 
     use super::*;
@@ -532,6 +552,30 @@ mod tests {
             test_server::{CountingTokenProvider, serve_requests, serve_responses},
         },
     };
+
+    /// Discovery accepts hostnames and HTTPS origins.
+    #[test]
+    fn ingest_origin_accepts_https_endpoints() {
+        assert_eq!(ingest_origin("ingest.example.com").unwrap(), "https://ingest.example.com");
+        assert_eq!(
+            ingest_origin("https://ingest.example.com:8443/").unwrap(),
+            "https://ingest.example.com:8443"
+        );
+    }
+
+    /// Discovery must return an origin suitable for sending authenticated
+    /// requests.
+    #[test]
+    fn ingest_origin_rejects_non_https_or_non_origin_endpoints() {
+        for endpoint in [
+            "",
+            "http://ingest.example.com",
+            "https://ingest.example.com/api",
+            "https://ingest.example.com?region=example",
+        ] {
+            assert!(matches!(ingest_origin(endpoint), Err(Error::Channel(_))));
+        }
+    }
 
     /// Every identifier stays in its own segment after reqwest parses the URL.
     #[test]
