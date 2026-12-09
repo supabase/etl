@@ -6537,12 +6537,13 @@ mod tests {
         }
 
         /// Timed-out metadata queries stop on PostgreSQL, and successful reads
-        /// leave the shared foreground session's timeout unchanged.
+        /// leave the shared foreground session's settings unchanged.
         #[tokio::test(flavor = "multi_thread")]
         async fn metadata_timeout_stops_server_queries_and_preserves_session_settings() {
-            /// Identifies the backend and its statement timeout in
-            /// milliseconds.
-            const SESSION_SETTINGS_QUERY: &str = "select pg_backend_pid(), setting::bigint
+            /// Identifies the backend, its statement timeout in
+            /// milliseconds, and its search path.
+            const SESSION_SETTINGS_QUERY: &str = "select pg_backend_pid(), setting::bigint,
+                current_setting('search_path')
                 from pg_settings where name = 'statement_timeout'";
             /// Exported counter contract for shared metadata readers.
             const METADATA_READ_ERRORS: &str = "etl_ducklake_catalog_metadata_read_errors_total";
@@ -6553,10 +6554,10 @@ mod tests {
             let direct = build_ducklake_catalog_pg_pool(&catalog).unwrap();
             let reader = DuckLakeMetadataPool::new(direct.clone(), None).unwrap();
 
-            let before: (i32, i64) =
+            let before: (i32, i64, String) =
                 sqlx::query_as(SESSION_SETTINGS_QUERY).fetch_one(&direct).await.unwrap();
 
-            let during: (i32, i64) = reader
+            let during: (i32, i64, String) = reader
                 .read("session_settings", (), |connection, _| {
                     Box::pin(
                         sqlx::query_as(SESSION_SETTINGS_QUERY)
@@ -6567,11 +6568,12 @@ mod tests {
                 .await
                 .unwrap();
 
-            let after: (i32, i64) =
+            let after: (i32, i64, String) =
                 sqlx::query_as(SESSION_SETTINGS_QUERY).fetch_one(&direct).await.unwrap();
 
             assert_eq!(during.0, before.0);
             assert!(during.1 > 0);
+            assert_eq!(during.2, "pg_catalog, pg_temp");
             assert_eq!(after, before);
 
             // Follow the configured budget so tuning it does not require

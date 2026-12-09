@@ -160,6 +160,7 @@ impl AuthManager<HttpExchanger> {
             config,
             HttpExchanger::new(
                 reqwest::Client::builder()
+                    .https_only(true)
                     .connect_timeout(HTTP_CONNECT_TIMEOUT)
                     .timeout(HTTP_REQUEST_TIMEOUT)
                     .build()
@@ -305,7 +306,17 @@ fn decode_and_load_rsa_key(
     Ok((der_bytes, key_pair))
 }
 
-/// Extract `exp` from a raw JWT (RFC 7519) and convert to monotonic Instant.
+/// Converts a Unix timestamp to a monotonic deadline for token refresh.
+fn token_expiry_deadline(exp: u64) -> Result<Instant> {
+    let remaining = exp.saturating_sub(jsonwebtoken::get_current_timestamp());
+
+    Instant::now()
+        .checked_add(Duration::from_secs(remaining))
+        .ok_or_else(|| Error::Auth("Scoped token expiry is out of range".into()))
+}
+
+/// Extracts `exp` from a raw JWT (RFC 7519) and converts it to a monotonic
+/// deadline.
 ///
 /// Returned value is adjusted accordingly to how much time remains for original
 /// expiry to happen.
@@ -326,14 +337,21 @@ fn decode_token_expiry(token: &str) -> Result<Instant> {
         .as_u64()
         .ok_or_else(|| Error::Auth("scoped token is missing the `exp` claim".into()))?;
 
-    let remaining = exp.saturating_sub(jsonwebtoken::get_current_timestamp());
-
-    Ok(Instant::now() + Duration::from_secs(remaining))
+    token_expiry_deadline(exp)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Token refresh deadlines must fit on the monotonic clock.
+    #[test]
+    fn token_expiry_deadline_must_be_representable() {
+        let now = jsonwebtoken::get_current_timestamp();
+
+        assert!(token_expiry_deadline(now + TOKEN_LIFETIME_SECS).is_ok());
+        assert!(matches!(token_expiry_deadline(u64::MAX), Err(Error::Auth(_))));
+    }
 
     /// Failed OAuth exchanges must not retain a provider's echoed token.
     #[tokio::test]

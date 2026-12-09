@@ -19,11 +19,12 @@ use etl::{
 };
 use etl_config::{
     DUCKLAKE_CATALOG_ACQUIRE_TIMEOUT, ducklake_catalog_metadata_connect_options,
-    libpq_ssl_root_cert_path, libpq_tcp_host,
+    libpq_ssl_cert_path, libpq_ssl_key_path, libpq_ssl_root_cert_path, libpq_tcp_host,
     shared::{
         DuckLakeTableName as DuckLakeMaintenanceTableName, DuckLakeWriterConfig,
         validate_ducklake_table_namespace,
     },
+    validate_libpq_ssl_key_permissions,
 };
 use metrics::{gauge, histogram};
 use pg_escape::{quote_identifier, quote_literal};
@@ -443,34 +444,35 @@ fn catalog_conninfo_from_url(catalog_url: &Url) -> EtlResult<String> {
     if let Some(application_name) = config.get_application_name() {
         push_conninfo_pair(&mut parts, "application_name", application_name);
     }
-    if let Some(ssl_cert) = config.get_ssl_cert() {
-        let ssl_cert = std::str::from_utf8(ssl_cert).map_err(|source| {
+
+    let has_tls_client_cert =
+        config.get_ssl_mode() != SslMode::Disable && config.get_ssl_cert().is_some();
+    // PgConfig holds the file contents, but libpq expects filenames here.
+    for (parameter, path) in [
+        ("sslcert", libpq_ssl_cert_path(catalog_url)),
+        ("sslkey", libpq_ssl_key_path(catalog_url)),
+        ("sslrootcert", libpq_ssl_root_cert_path(catalog_url)),
+    ] {
+        if let Some(path) = path.map_err(|source| {
             etl_error!(
                 ErrorKind::ConfigError,
-                "DuckLake PostgreSQL catalog URL contains non-utf8 sslcert",
+                "Invalid DuckLake PostgreSQL catalog TLS filename",
+                format!("parameter={parameter}"),
                 source: source
             )
-        })?;
-        push_conninfo_pair(&mut parts, "sslcert", ssl_cert);
-    }
-    if let Some(ssl_key) = config.get_ssl_key() {
-        let ssl_key = std::str::from_utf8(ssl_key).map_err(|source| {
-            etl_error!(
-                ErrorKind::ConfigError,
-                "DuckLake PostgreSQL catalog URL contains non-utf8 sslkey",
-                source: source
-            )
-        })?;
-        push_conninfo_pair(&mut parts, "sslkey", ssl_key);
-    }
-    if let Some(path) = libpq_ssl_root_cert_path(catalog_url).map_err(|source| {
-        etl_error!(
-            ErrorKind::ConfigError,
-            "DuckLake PostgreSQL catalog URL contains non-utf8 sslrootcert",
-            source: source
-        )
-    })? {
-        push_conninfo_pair(&mut parts, "sslrootcert", &path);
+        })? {
+            if parameter == "sslkey" && has_tls_client_cert {
+                validate_libpq_ssl_key_permissions(Path::new(path.as_ref())).map_err(|source| {
+                    etl_error!(
+                        ErrorKind::ConfigError,
+                        "Invalid DuckLake PostgreSQL catalog client key permissions",
+                        source: source
+                    )
+                })?;
+            }
+
+            push_conninfo_pair(&mut parts, parameter, &path);
+        }
     }
 
     if explicit_query_options.contains("sslmode") {
@@ -517,6 +519,8 @@ fn reject_unsupported_query_options(explicit_query_options: &BTreeSet<String>) -
         "channel_binding",
         "load_balance_hosts",
         "replication",
+        "sslcert_inline",
+        "sslkey_inline",
         "sslrootcert_inline",
         "target_session_attrs",
     ]
@@ -3433,6 +3437,8 @@ fn resolve_ducklake_metadata_schema_blocking(conn: &duckdb::Connection) -> EtlRe
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     use tokio::sync::Semaphore;
@@ -4128,12 +4134,19 @@ mod tests {
     }
 
     #[test]
-    fn catalog_conninfo_preserves_root_certificate_path() {
+    fn catalog_conninfo_preserves_tls_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("catalog + 'root'.pem");
-        std::fs::write(&path, "test CA contents").unwrap();
         let mut url = Url::parse("postgres://localhost/catalog?sslmode=verify-full").unwrap();
-        url.query_pairs_mut().append_pair("sslrootcert", path.to_str().unwrap());
+        let root = dir.path().join("catalog + 'root'.pem");
+        let cert = dir.path().join("catalog + 'client'.pem");
+        let key = dir.path().join("catalog + 'key'.pem");
+        for (parameter, path) in [("sslrootcert", &root), ("sslcert", &cert), ("sslkey", &key)] {
+            std::fs::write(path, "test TLS file contents").unwrap();
+            url.query_pairs_mut().append_pair(parameter, path.to_str().unwrap());
+        }
+        #[cfg(unix)]
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+
         // Exercise a literal plus alongside a percent-encoded space in a
         // PostgreSQL URI.
         let query = url.query().unwrap().replace('+', "%20").replace("%2B", "+");
@@ -4142,8 +4155,22 @@ mod tests {
         let conninfo = catalog_conninfo_from_url(&url).unwrap();
         let parsed = PgConfig::from_str(conninfo.strip_prefix("postgres:").unwrap()).unwrap();
 
-        assert_eq!(parsed.get_ssl_root_cert(), Some(b"test CA contents".as_slice()));
+        assert_eq!(parsed.get_ssl_root_cert(), Some(b"test TLS file contents".as_slice()));
+        assert_eq!(parsed.get_ssl_cert(), Some(b"test TLS file contents".as_slice()));
+        assert_eq!(parsed.get_ssl_key(), Some(b"test TLS file contents".as_slice()));
         assert_eq!(parsed.get_ssl_mode(), SslMode::VerifyFull);
+        assert!(!conninfo.contains("test TLS file contents"));
+
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            let error = catalog_conninfo_from_url(&url).unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::ConfigError);
+            assert!(error.to_string().contains("0600 or tighter (0640 or tighter if root-owned)"));
+            assert!(!error.to_string().contains(key.to_str().unwrap()));
+        }
     }
 
     #[test]

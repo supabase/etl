@@ -55,9 +55,13 @@ async fn read_metadata<T, Args>(
         let connection = checked_out.0.as_mut().expect("Metadata connection was just acquired");
         let mut transaction = connection.begin().await?;
 
-        let statement_timeout_sql =
-            format!("set local statement_timeout = '{}ms'", METADATA_STATEMENT_TIMEOUT.as_millis());
-        sqlx::raw_sql(AssertSqlSafe(statement_timeout_sql)).execute(&mut *transaction).await?;
+        // The metadata tables are schema-qualified. Keep built-in name
+        // resolution independent of the catalog role's session defaults.
+        let setup_sql = format!(
+            "set local statement_timeout = '{}ms'; set local search_path = pg_catalog, pg_temp",
+            METADATA_STATEMENT_TIMEOUT.as_millis()
+        );
+        sqlx::raw_sql(AssertSqlSafe(setup_sql)).execute(&mut *transaction).await?;
 
         let result = query(&mut transaction, args).await?;
         transaction.commit().await?;
@@ -150,9 +154,10 @@ impl DuckLakeMetadataPool {
     /// Each attempt has seven seconds after checkout to run the transaction and
     /// release the connection. A transaction-local six-second statement
     /// timeout also stops server work after a client disconnect. The query
-    /// must be read-only and disable statement persistence for transaction
-    /// poolers. Keep borrowed query inputs in `args` so the callback can borrow
-    /// them alongside the connection.
+    /// must qualify metadata table names under the transaction-local search
+    /// path and disable statement persistence for transaction poolers. Keep
+    /// borrowed query inputs in `args` so the callback can borrow them
+    /// alongside the connection.
     pub async fn read<T, Args>(
         &self,
         operation: &'static str,
@@ -284,8 +289,9 @@ mod tests {
             let stalled = Arc::new(Notify::new());
             let signal = Arc::clone(&stalled);
             let task = AbortOnDropHandle::new(tokio::spawn(async move {
-                let statement_timeout_sql = format!(
-                    "set local statement_timeout = '{}ms'\0",
+                let setup_sql = format!(
+                    "set local statement_timeout = '{}ms'; set local search_path = pg_catalog, \
+                     pg_temp\0",
                     METADATA_STATEMENT_TIMEOUT.as_millis()
                 );
 
@@ -305,7 +311,8 @@ mod tests {
                                 frame(&mut socket, b'C', b"BEGIN\0").await;
                                 frame(&mut socket, b'Z', b"T").await;
                             }
-                            (b'Q', body) if body == statement_timeout_sql.as_bytes() => {
+                            (b'Q', body) if body == setup_sql.as_bytes() => {
+                                frame(&mut socket, b'C', b"SET\0").await;
                                 frame(&mut socket, b'C', b"SET\0").await;
                                 frame(&mut socket, b'Z', b"T").await;
                             }
