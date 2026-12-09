@@ -181,11 +181,28 @@ persisted across restarts.
 
 | State | Set By | Description |
 |-------|--------|-------------|
-| **Init** | Pipeline | Table discovered, ready for initial sync |
+| **Init** | Pipeline or Table Sync Worker | Eligible for a fresh snapshot after discovery, reset, or a timed retry |
 | **DataSync** | Table Sync Worker | Initial table copy in progress |
-| **FinishedCopy** | Table Sync Worker | Copy complete, waiting for catch-up coordination |
+| **FinishedCopy** | Table Sync Worker | Bulk copy complete. A restart in this state starts a fresh copy |
 | **SyncWait** | Table Sync Worker | Waiting for Apply Worker to pause (in-memory only) |
 | **Catchup** | Apply Worker | Apply Worker paused; Table Sync Worker catching up to its LSN (in-memory only) |
-| **SyncDone** | Table Sync Worker | Catch-up complete; awaiting a persisted apply checkpoint and local decoder before handover |
-| **Ready** | Apply Worker | Apply Worker now handles this table exclusively |
-| **Errored** | Either | Error occurred; contains reason, solution hint, and retry policy |
+| **SyncDone** | Table Sync Worker | Durable handoff. Apply Worker can process changes from the handoff LSN onward |
+| **Ready** | Apply Worker | Apply Worker persisted a checkpoint covering the handoff and materialized the table decoder |
+| **Errored** | Table Sync Worker | Table sync failed. The state records the error and retry policy |
+
+### Retries and recovery
+
+While retries remain, the table-sync worker stores a retryable copy or catch-up
+failure as `Errored` with the next retry time. Apply can continue processing
+other tables during backoff. When the delay expires, the worker stores `Init`
+and starts a fresh snapshot, replacing any incomplete destination copy. If the
+retry budget is exhausted, the table stays `Errored` until an explicit reset.
+
+If a table-sync worker exits while the table is still in `Catchup`, Apply
+fails the pipeline. A restart uses the last durable state to decide whether
+to recopy, resume streaming after a completed handoff, or skip an errored
+table. See [Restarting table sync](/guides/standalone-replicator/#restarting-table-sync).
+
+On a retryable Apply Worker failure, a new connection can resume from the
+stored checkpoint and the existing valid slot. See
+[Replication checkpoints](/explanation/traits/#replication-checkpoint-methods).

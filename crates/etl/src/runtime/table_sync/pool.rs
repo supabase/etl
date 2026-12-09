@@ -9,7 +9,7 @@ use tokio::{
     task::{JoinError, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, warn};
+use tracing::{debug, warn};
 
 use crate::{
     error::{ErrorKind, EtlResult},
@@ -105,22 +105,13 @@ impl TableSyncWorkerPool {
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         let worker_id = TableSyncWorkerId { table_id, run_id };
 
-        // The task owns the exit guard so it is dropped on every exit,
-        // including an abort before the first poll. Waiters then stop waiting
-        // for a state this run can no longer store.
+        // Capture the guard before spawning so even an abort before the first
+        // poll signals exit.
         let exit_guard = state.exit_guard();
 
-        // Spawn the worker task.
         let abort_handle = workers_join_set.spawn(async move {
             let _exit_guard = exit_guard;
             let result = future.await;
-
-            // The result is retained until `wait_all`, which may never see it
-            // if another worker's failure stops the pipeline first. Log it
-            // here so the cause of an early exit is not lost.
-            if let Err(err) = &result {
-                error!(%worker_id, error = %err, "table sync worker exited with error");
-            }
 
             (worker_id, result)
         });
@@ -246,53 +237,36 @@ mod tests {
     use tokio_postgres::types::PgLsn;
 
     use super::*;
-    use crate::{
-        replication::state::{TableState, TableStateType},
-        runtime::table_sync::WorkerStateWait,
-    };
+    use crate::replication::state::TableState;
 
-    /// Aborting a running worker task signals its exit to waiters on the
-    /// worker's state.
+    /// Escalation signals exit for an unpolled worker and preserves failures.
     #[tokio::test]
-    async fn aborted_worker_signals_exit() {
+    async fn shutdown_deadline_joins_workers_and_preserves_errors() {
         let pool = TableSyncWorkerPool::new();
         let table_id = TableId::new(1);
         let state = TableSyncWorkerState::new_for_test(
             table_id,
             TableState::Catchup { lsn: PgLsn::from(10) },
         );
-        pool.spawn(table_id, state.clone(), std::future::pending()).await;
+        let (started, mut started_rx) = oneshot::channel();
 
-        let force_stop = CancellationToken::new();
-        force_stop.cancel();
-        pool.wait_all(&force_stop).await.unwrap();
-
-        let wait = state
-            .lock()
-            .await
-            .wait_for_state_type_or_worker_exit(
-                &[TableStateType::SyncDone, TableStateType::Errored],
-                CancellationToken::new(),
-            )
-            .now_or_never();
-        assert!(matches!(wait, Some(WorkerStateWait::WorkerExited)));
-    }
-
-    /// The escalation path joins every cancelled worker and preserves genuine
-    /// failures instead of treating them as successful cancellation.
-    #[tokio::test]
-    async fn shutdown_deadline_joins_workers_and_preserves_errors() {
-        let pool = TableSyncWorkerPool::new();
-        let (lifetime, dropped) = oneshot::channel::<()>();
-        pool.workers_join_set.lock().await.spawn(async move {
-            let _lifetime = lifetime;
+        pool.spawn(table_id, state.clone(), async move {
+            let _ = started.send(());
             std::future::pending().await
-        });
+        })
+        .await;
+
         let force_stop = CancellationToken::new();
         force_stop.cancel();
+
         pool.wait_all(&force_stop).await.unwrap();
-        assert!(dropped.await.is_err());
+
+        assert_eq!(started_rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
         assert!(pool.workers_join_set.lock().await.is_empty());
+        assert!(matches!(
+            state.lock().await.wait_for_catchup_end(&CancellationToken::new()).now_or_never(),
+            Some(Err(error)) if error.kind() == ErrorKind::InvalidState,
+        ));
 
         let task = pool.workers_join_set.lock().await.spawn(async {
             (
@@ -300,9 +274,11 @@ mod tests {
                 Err(etl_error!(ErrorKind::DestinationError, "Test worker failure")),
             )
         });
+
         while !task.is_finished() {
             tokio::task::yield_now().await;
         }
+
         assert_eq!(
             pool.wait_all(&force_stop).await.unwrap_err().kind(),
             ErrorKind::DestinationError

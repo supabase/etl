@@ -11,7 +11,7 @@
 //!
 //! | Sync worker | Observed state | After COMMIT | After flush | Quiescent |
 //! |---|---|---|---|---|
-//! | running | `SyncWait(s)` | store `Catchup(max(s, current))`, wait | keep | as COMMIT |
+//! | running | `SyncWait(s)` | enter `Catchup(max(s, current))`, wait | keep | as COMMIT |
 //! | running | `Catchup(c)` | wait | keep | as COMMIT |
 //! | running | `SyncDone(d)` | keep | store `Ready` if ready | as flush |
 //! | running | any other | keep | keep | keep |
@@ -19,9 +19,9 @@
 //! | none | any other | spawn worker | spawn worker | spawn worker |
 //!
 //! `current` is the LSN this connection has reached. "Wait" blocks the apply
-//! loop until the worker stores `SyncDone` or `Errored`, or until shutdown.
-//! If the worker exits first, the apply worker fails: that state was never
-//! recorded and can no longer change.
+//! loop while the table is in `Catchup`. A retry ends the current wait and
+//! Apply coordinates the next attempt. Shutdown can interrupt the wait. If the
+//! task exits while the table is still in `Catchup`, the apply worker fails.
 //! "If ready" means [`ReadinessInputs::ready_checkpoint`] returned a persisted
 //! checkpoint covering `d`.
 
@@ -34,14 +34,13 @@ use tracing::{debug, error, info};
 use crate::{
     activity::ActivityHandle,
     destination::PipelineDestination,
-    error::{ErrorKind, EtlResult},
-    etl_error,
+    error::EtlResult,
     replication::{
         TableDecodingState, WorkerType,
         apply::{ApplyWorkerContext, ExitIntent, get_syncing_tables},
-        state::{TableState, TableStateType},
+        state::TableState,
     },
-    runtime::{TableSyncWorker, TableSyncWorkerPool, TableSyncWorkerStateGuard, WorkerStateWait},
+    runtime::{TableSyncWorker, TableSyncWorkerPool, TableSyncWorkerStateGuard},
     schema::TableId,
     store::{PipelineStore, StateStore},
 };
@@ -139,7 +138,8 @@ impl ReadinessInputs {
 /// Action the apply worker should take for one syncing table.
 #[derive(Debug, PartialEq, Eq)]
 enum HandoffAction {
-    /// Move `SyncWait` to `Catchup` at `catchup_lsn`, then wait for `SyncDone`.
+    /// Move `SyncWait` to `Catchup` at `catchup_lsn`, then wait for that
+    /// catchup attempt to end.
     StartCatchup {
         /// LSN of the snapshot the table was copied from.
         snapshot_lsn: PgLsn,
@@ -148,7 +148,7 @@ enum HandoffAction {
         /// LSN the table-sync worker must stream up to.
         catchup_lsn: PgLsn,
     },
-    /// Wait for a worker already in `Catchup` to reach `SyncDone`.
+    /// Wait for a catchup attempt that is already in progress.
     AwaitCatchup {
         /// LSN the table-sync worker is streaming up to.
         catchup_lsn: PgLsn,
@@ -250,20 +250,11 @@ fn log_ready_transition(
     );
 }
 
-/// Waits until the table-sync worker reaches `SyncDone` or `Errored`.
-///
-/// Consumes `guard` so the lock is released while waiting. The table-sync
-/// worker owns the table through `SyncDone`; reaching it releases the apply
-/// loop. Returns [`ExitIntent::Pause`] when shutdown interrupts the wait.
-///
-/// Returns an [`ErrorKind::InvalidState`] error when the worker exits before
-/// storing either state. The table's outcome was then never recorded, so the
-/// apply worker stops instead of waiting for a transition that cannot happen.
+/// Suspends Apply activity while waiting for the catchup attempt to end.
 async fn wait_for_table_sync_worker_catchup(
     table_id: TableId,
     guard: TableSyncWorkerStateGuard<'_>,
     catchup_lsn: PgLsn,
-    catchup_state: &'static str,
     shutdown_token: &CancellationToken,
     activity_handle: &ActivityHandle,
 ) -> EtlResult<Option<ExitIntent>> {
@@ -271,61 +262,23 @@ async fn wait_for_table_sync_worker_catchup(
         worker_type = %WorkerType::Apply,
         table_id = table_id.0,
         %catchup_lsn,
-        catchup_state,
-        "apply worker blocking until table sync worker reaches sync_done",
+        "apply worker waiting for table sync catchup",
     );
 
-    // We wait for both states since if the table sync worker errors, we
-    // don't want to stall forever.
     let _activity_suspension = activity_handle.suspend();
-    let result = guard
-        .wait_for_state_type_or_worker_exit(
-            &[TableStateType::SyncDone, TableStateType::Errored],
-            shutdown_token.clone(),
-        )
-        .await;
 
-    match result {
-        WorkerStateWait::Reached(result) => {
-            let final_state = result.table_state();
-            if final_state.as_type().is_errored() {
-                info!(
-                    worker_type = %WorkerType::Apply,
-                    table_id = table_id.0,
-                    table_state_type = %final_state.as_type(),
-                    "apply worker unblocked: table sync worker errored, skipping table",
-                );
+    if guard.wait_for_catchup_end(shutdown_token).await?.should_shutdown() {
+        info!(
+            worker_type = %WorkerType::Apply,
+            table_id = table_id.0,
+            %catchup_lsn,
+            "shutdown interrupted apply worker catchup wait",
+        );
 
-                return Ok(None);
-            }
-
-            info!(
-                worker_type = %WorkerType::Apply,
-                table_id = table_id.0,
-                table_state_type = %final_state.as_type(),
-                "apply worker unblocked: table sync worker reached sync_done",
-            );
-
-            Ok(None)
-        }
-        WorkerStateWait::WorkerExited => Err(etl_error!(
-            ErrorKind::InvalidState,
-            "Table sync worker exited during catchup",
-            format!(
-                "Table {table_id} sync worker exited before storing sync_done or errored for \
-                 catchup LSN {catchup_lsn}"
-            )
-        )),
-        WorkerStateWait::Shutdown => {
-            info!(
-                worker_type = %WorkerType::Apply,
-                table_id = table_id.0,
-                "apply worker unblocked: shutdown signal received while waiting for table sync worker",
-            );
-
-            Ok(Some(ExitIntent::Pause))
-        }
+        return Ok(Some(ExitIntent::Pause));
     }
+
+    Ok(None)
 }
 
 /// Carries out a handoff action for a table whose sync worker is running,
@@ -362,7 +315,6 @@ async fn execute_active_action<S: StateStore>(
                 table_id,
                 guard,
                 catchup_lsn,
-                "entered",
                 shutdown_token,
                 activity_handle,
             )
@@ -376,7 +328,6 @@ async fn execute_active_action<S: StateStore>(
                 table_id,
                 guard,
                 catchup_lsn,
-                "already_in",
                 shutdown_token,
                 activity_handle,
             )
@@ -692,6 +643,7 @@ where
 mod tests {
     use std::{pin::pin, time::Duration};
 
+    use chrono::DateTime;
     use futures::FutureExt;
     use tokio_postgres::types::PgLsn;
     use tokio_util::sync::CancellationToken;
@@ -882,28 +834,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn catchup_blocks_until_table_sync_hands_back_without_holding_the_lock() {
+    async fn catchup_wait_releases_lock_until_attempt_ends() {
         let store = MemoryStore::new();
         let shutdown_token = CancellationToken::new();
         let activity = apply_activity();
         let activity_handle = activity.handle();
         let table_id = TableId::new(1);
         let catchup_lsn = PgLsn::from(20);
-        let final_states = [
-            TableState::SyncDone { lsn: catchup_lsn, table_decoding_state: None },
-            TableState::Errored {
-                reason: "copy failed".to_owned(),
-                solution: None,
-                retry_policy: TableRetryPolicy::ManualRetry,
-                source_err: etl_error!(ErrorKind::Unknown, "Copy failed"),
-            },
+
+        let sync_done = TableState::SyncDone { lsn: catchup_lsn, table_decoding_state: None };
+        let errored = |retry_policy| TableState::Errored {
+            reason: "Copy failed".to_owned(),
+            solution: None,
+            retry_policy,
+            source_err: etl_error!(ErrorKind::Unknown, "Copy failed"),
+        };
+        let retrying = errored(TableRetryPolicy::TimedRetry { next_retry: DateTime::UNIX_EPOCH });
+        let cases = [
+            (vec![sync_done], true),
+            (vec![errored(TableRetryPolicy::ManualRetry)], true),
+            // Apply can miss both intermediate states if the next copy is fast.
+            (vec![retrying, TableState::Init, TableState::SyncWait { lsn: catchup_lsn }], false),
         ];
 
-        for final_state in final_states {
+        for (transitions, worker_exits) in cases {
             let worker_state = TableSyncWorkerState::new_for_test(
                 table_id,
                 TableState::SyncWait { lsn: PgLsn::from(10) },
             );
+            let exit_guard = worker_state.exit_guard();
+
             let guard = worker_state.lock().await;
             let mut handoff = pin!(execute_active_action(
                 table_id,
@@ -920,71 +880,69 @@ mod tests {
 
             assert!(handoff.as_mut().now_or_never().is_none());
 
-            // The table-sync worker must be able to take its state lock
-            // while the apply worker waits.
-            let mut worker =
-                tokio::time::timeout(Duration::from_secs(5), worker_state.lock()).await.unwrap();
+            let mut worker = worker_state.lock().now_or_never().expect("Apply retained the lock");
             assert_eq!(worker.table_state(), TableState::Catchup { lsn: catchup_lsn });
-            worker.set(final_state);
-            drop(worker);
 
-            assert!(handoff.await.unwrap().is_none());
+            for state in transitions {
+                worker.set_and_store(state, &store).await.unwrap();
+            }
+
+            drop(worker);
+            if worker_exits {
+                drop(exit_guard);
+            }
+
+            assert!(matches!(handoff.as_mut().now_or_never(), Some(Ok(None))));
         }
     }
 
     #[tokio::test]
-    async fn catchup_wait_pauses_when_shutdown_interrupts_it() {
+    async fn catchup_wait_pauses_on_shutdown_even_while_reacquiring_the_lock() {
         let store = MemoryStore::new();
-        let shutdown_token = CancellationToken::new();
         let activity = apply_activity();
         let activity_handle = activity.handle();
         let table_id = TableId::new(1);
         let catchup_lsn = PgLsn::from(20);
-        let worker_state =
-            TableSyncWorkerState::new_for_test(table_id, TableState::Catchup { lsn: catchup_lsn });
-        let guard = worker_state.lock().await;
-        let mut handoff = pin!(execute_active_action(
-            table_id,
-            guard,
-            HandoffAction::AwaitCatchup { catchup_lsn },
-            &store,
-            &shutdown_token,
-            Some(&activity_handle),
-        ));
 
-        assert!(handoff.as_mut().now_or_never().is_none());
+        for state_changed in [false, true] {
+            let shutdown_token = CancellationToken::new();
+            let worker_state = TableSyncWorkerState::new_for_test(
+                table_id,
+                TableState::Catchup { lsn: catchup_lsn },
+            );
+            let exit_guard = worker_state.exit_guard();
 
-        shutdown_token.cancel();
+            let guard = worker_state.lock().await;
+            let mut handoff = pin!(execute_active_action(
+                table_id,
+                guard,
+                HandoffAction::AwaitCatchup { catchup_lsn },
+                &store,
+                &shutdown_token,
+                Some(&activity_handle),
+            ));
 
-        assert!(matches!(handoff.await.unwrap(), Some(ExitIntent::Pause)));
-    }
+            assert!(handoff.as_mut().now_or_never().is_none());
 
-    #[tokio::test]
-    async fn catchup_wait_fails_when_table_sync_worker_exits() {
-        let store = MemoryStore::new();
-        let shutdown_token = CancellationToken::new();
-        let activity = apply_activity();
-        let activity_handle = activity.handle();
-        let table_id = TableId::new(1);
-        let catchup_lsn = PgLsn::from(20);
-        let worker_state =
-            TableSyncWorkerState::new_for_test(table_id, TableState::Catchup { lsn: catchup_lsn });
-        let exit_guard = worker_state.exit_guard();
-        let guard = worker_state.lock().await;
-        let mut handoff = pin!(execute_active_action(
-            table_id,
-            guard,
-            HandoffAction::AwaitCatchup { catchup_lsn },
-            &store,
-            &shutdown_token,
-            Some(&activity_handle),
-        ));
+            let mut worker = worker_state.lock().now_or_never().expect("Apply retained the lock");
+            if state_changed {
+                worker
+                    .set_and_store(
+                        TableState::SyncDone { lsn: catchup_lsn, table_decoding_state: None },
+                        &store,
+                    )
+                    .await
+                    .unwrap();
 
-        assert!(handoff.as_mut().now_or_never().is_none());
+                assert!(handoff.as_mut().now_or_never().is_none());
+            }
 
-        drop(exit_guard);
+            drop(exit_guard);
+            shutdown_token.cancel();
 
-        assert_eq!(handoff.await.unwrap_err().kind(), ErrorKind::InvalidState);
+            assert!(matches!(handoff.as_mut().now_or_never(), Some(Ok(Some(ExitIntent::Pause)))));
+            drop(worker);
+        }
     }
 
     #[tokio::test]

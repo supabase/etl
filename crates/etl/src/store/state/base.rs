@@ -46,7 +46,10 @@ pub trait StateStore: CachedStore {
         self.update_table_states(vec![(table_id, state)])
     }
 
-    /// Rolls back to the previous table state.
+    /// Restores and returns the previous table state on explicit rollback.
+    ///
+    /// Automatic table-sync retries persist [`crate::store::TableState::Init`]
+    /// through [`Self::update_table_state`].
     fn rollback_table_state(
         &self,
         table_id: TableId,

@@ -209,12 +209,12 @@ asynchronous initialization, so pending startup can be cancelled. If a signal
 interrupts startup of a constructed pipeline, its destination is cleaned up.
 Initialization errors return immediately.
 
-Once running, the pipeline stops intake and drains pending apply work under
-existing retry and durability rules. Interrupted initial copies restart from a
-fresh snapshot. The pipeline joins the apply worker, then table-sync workers,
-then shuts down the destination. Lag and memory sampling remain alive through
-this sequence and are stopped and joined afterward. Enabled probes report
-stopping while liveness remains healthy.
+Once running, the pipeline stops intake and drains pending apply work within
+`shutdown_drain_timeout_ms` under existing retry and durability rules. At the
+deadline, the pipeline cancels and joins its workers before shutting down
+the destination. Lag and memory sampling remain alive through this sequence
+and are stopped and joined afterward. Enabled probes report stopping while
+liveness remains healthy.
 
 Lag and memory monitors are optional: a monitor panic is logged without
 stopping replication. If lag sampling stops, lag becomes unavailable. If memory
@@ -230,13 +230,10 @@ and unexpected cancellations return immediately, requesting abort of remaining
 owned tasks without awaiting further cleanup. This does not roll back writes
 or guarantee that native work has stopped. Recovery uses persisted checkpoints;
 uncheckpointed work may be replayed even after a successful exit.
-Persisted table errors remain stopped across process restarts, including when
-shutdown interrupted a timed retry; restarting the process does not clear them.
 
-There is no internal shutdown grace timer or second-signal force-exit behavior.
-Destination or store operations can delay exit. Configure an external termination
-limit, such as Kubernetes' grace period followed by SIGKILL, which cannot run
-cleanup.
+The drain timeout bounds the worker drain. Destination or store cleanup can
+extend process shutdown, so configure an external termination limit in your
+service manager.
 
 ## Activity probes
 
@@ -291,6 +288,17 @@ non-production environment before operating the replicator on production data.
   process memory, replication lag, and terminal errors.
 - Back up configuration metadata, but never include credentials in diagnostic
   bundles or public issues.
+
+### Restarting table sync
+
+On a restart that reuses the Apply slot, a table whose last durable state is
+`Errored` stays skipped until its state is reset to `Init`. This includes
+tables with a past-due timed retry, since the original task owned the timer.
+
+If the worker already stored `Init` before it stopped, Apply can start a fresh
+copy on restart. A table interrupted in `DataSync` or `FinishedCopy` also
+starts a fresh copy. A table with a durable `SyncDone` or `Ready` handoff
+continues streaming from the Apply slot. See [Table states](/explanation/architecture/#table-states).
 
 ### Outstanding CDC durability age
 

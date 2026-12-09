@@ -1,10 +1,4 @@
-use std::{
-    any::Any,
-    ops::{Deref, DerefMut},
-    panic::AssertUnwindSafe,
-    sync::Arc,
-    time::Duration,
-};
+use std::{any::Any, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use etl_config::shared::PipelineConfig;
@@ -12,14 +6,18 @@ use etl_postgres::slots::EtlReplicationSlot;
 use futures::FutureExt;
 use metrics::counter;
 use tokio::{
-    sync::{Mutex, MutexGuard, Notify, Semaphore, watch},
+    sync::{Mutex, MutexGuard, Notify, Semaphore, futures::Notified, watch},
     task::AbortHandle,
+    time::Instant,
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, error, info, warn};
 
 #[cfg(feature = "failpoints")]
-use crate::failpoints::{TABLE_SYNC_WORKER_BEFORE_STREAMING_FP, etl_fail_point};
+use crate::failpoints::{
+    TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP, TABLE_SYNC_WORKER_BEFORE_STREAMING_FP,
+    etl_fail_point,
+};
 use crate::{
     bail,
     destination::PipelineDestination,
@@ -31,7 +29,7 @@ use crate::{
     replication::{
         ApplyLoop, ApplyLoopResult, ReplicationLagMonitor, TableSyncResult, TableSyncWorkerContext,
         WorkerContext, WorkerType, start_table_sync,
-        state::{TableError, TableRetryPolicy, TableState, TableStateType},
+        state::{TableRetryPolicy, TableState, TableStateType},
     },
     runtime::{
         BatchMemoryGovernor, MemoryMonitor, TableSyncWorkerPool,
@@ -43,11 +41,6 @@ use crate::{
     store::{PipelineStore, StateStore},
 };
 
-/// Formats state types without using debug output.
-fn format_state_types(state_types: &[TableStateType]) -> String {
-    state_types.iter().copied().map(Into::into).collect::<Vec<&'static str>>().join(",")
-}
-
 /// Result for a table sync worker task.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub(crate) enum TableSyncWorkerResult {
@@ -57,21 +50,6 @@ pub(crate) enum TableSyncWorkerResult {
     Shutdown,
     /// The worker stopped after persisting the table error state.
     Errored,
-}
-
-/// Outcome of waiting for a table-sync worker to reach a table state.
-///
-/// Returned by
-/// [`TableSyncWorkerStateGuard::wait_for_state_type_or_worker_exit`].
-#[derive(Debug)]
-pub(crate) enum WorkerStateWait<G> {
-    /// The table reached a requested state; the guard holds the state lock.
-    Reached(G),
-    /// The worker task exited without reaching a requested state, so the
-    /// state can no longer change.
-    WorkerExited,
-    /// Shutdown was requested before the table reached a requested state.
-    Shutdown,
 }
 
 /// Builds an error from a panic caught inside the table sync worker.
@@ -95,74 +73,91 @@ fn timed_retry_policy(delay: Duration, now: DateTime<Utc>) -> EtlResult<TableRet
     let next_retry = now.checked_add_signed(delay).ok_or_else(|| {
         etl_error!(ErrorKind::ConfigError, "Table retry timestamp is out of range")
     })?;
+
     Ok(TableRetryPolicy::TimedRetry { next_retry })
 }
 
-/// Internal state of [`TableSyncWorkerState`].
+/// The table state and the signals used during one worker task.
 #[derive(Debug)]
-pub(crate) struct TableSyncWorkerStateInner {
-    /// Unique identifier for the table whose state this structure tracks.
+struct TableSyncWorkerStateInner {
+    /// Source table assigned to this task.
     table_id: TableId,
-    /// Current table state, this is the authoritative in-memory state.
-    table_state: TableState,
-    /// Notification mechanism for notifying state changes to waiting workers.
-    state_change: Arc<Notify>,
-    /// Number of consecutive automatic retry attempts.
-    retry_attempts: u16,
+    /// Current replication phase shared by Apply and the table-sync worker.
+    table_state: Mutex<TableState>,
+    /// Wakes waiters after the phase changes under the state mutex.
+    changed: Notify,
+    /// Cancelled when the task's exit guard drops, even if the task exits
+    /// before publishing a final phase.
+    exited: CancellationToken,
 }
 
-impl TableSyncWorkerStateInner {
-    /// Updates the table's table state and notifies all waiting workers.
-    ///
-    /// This method provides the core state transition mechanism for table
-    /// synchronization. It atomically updates the in-memory state and
-    /// broadcasts the change to any workers that may be waiting for state
-    /// transitions.
-    pub(crate) fn set(&mut self, state: TableState) {
-        info!(
-            table_id = self.table_id.0,
-            from_state = %self.table_state,
-            to_state = %state,
-            "table state changing",
-        );
+/// State shared by Apply and all attempts of one table-sync task.
+#[derive(Debug, Clone)]
+pub(crate) struct TableSyncWorkerState {
+    /// Shared across handles for this task, including its retry attempts.
+    inner: Arc<TableSyncWorkerStateInner>,
+}
 
-        self.table_state = state;
-
-        // Broadcast notification to all active waiters.
-        //
-        // Note that this notify will not wake up waiters that will be coming in
-        // the future since no permit is stored, only active listeners will be
-        // notified.
-        self.state_change.notify_waiters();
+impl TableSyncWorkerState {
+    fn new(table_id: TableId, table_state: TableState) -> Self {
+        Self {
+            inner: Arc::new(TableSyncWorkerStateInner {
+                table_id,
+                table_state: Mutex::new(table_state),
+                changed: Notify::new(),
+                exited: CancellationToken::new(),
+            }),
+        }
     }
 
-    /// Returns the number of consecutive automatic retry attempts.
-    pub(crate) fn retry_attempts(&self) -> u16 {
-        self.retry_attempts
+    /// Creates a worker state outside the pool for handoff tests.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(table_id: TableId, table_state: TableState) -> Self {
+        Self::new(table_id, table_state)
     }
 
-    /// Increments the retry attempt counter and returns the updated value.
-    pub(crate) fn increment_retry_attempts(&mut self) -> u16 {
-        self.retry_attempts = self.retry_attempts.saturating_add(1);
-        self.retry_attempts
+    /// Locks the state for reading or changing it.
+    pub(crate) async fn lock(&self) -> TableSyncWorkerStateGuard<'_> {
+        TableSyncWorkerStateGuard { state: self, table_state: self.inner.table_state.lock().await }
     }
 
-    /// Resets the automatic retry attempt counter to zero.
-    pub(crate) fn reset_retry_attempts(&mut self) {
-        self.retry_attempts = 0;
+    /// Returns the task-owned guard that signals exit when dropped.
+    pub(crate) fn exit_guard(&self) -> DropGuard {
+        self.inner.exited.clone().drop_guard()
+    }
+}
+
+/// Exclusive access to one table's synchronization state.
+///
+/// The catchup waits consume the guard so the other worker can make its
+/// transition.
+#[derive(Debug)]
+pub(crate) struct TableSyncWorkerStateGuard<'a> {
+    /// Provides access to the signals and lets the wait reacquire the lock.
+    state: &'a TableSyncWorkerState,
+    /// Holds exclusive access to the replication phase until released.
+    table_state: MutexGuard<'a, TableState>,
+}
+
+impl<'a> TableSyncWorkerStateGuard<'a> {
+    /// Returns the current table state.
+    pub(crate) fn table_state(&self) -> TableState {
+        self.table_state.clone()
     }
 
-    /// Persists the table state when required, then updates it in memory.
-    ///
-    /// Persisted transitions are not visible to waiting workers until storage
-    /// succeeds. In-memory-only transitions are applied immediately.
+    /// Publishes a transition only after any required durable write succeeds.
     pub(crate) async fn set_and_store<S: StateStore>(
         &mut self,
         state: TableState,
         state_store: &S,
     ) -> EtlResult<()> {
         if state.as_type().should_store() {
-            state_store.update_table_state(self.table_id, state.clone()).await?;
+            state_store.update_table_state(self.state.inner.table_id, state.clone()).await?;
+
+            #[cfg(feature = "failpoints")]
+            if matches!(state, TableState::SyncDone { .. }) {
+                etl_fail_point(TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP)?;
+            }
         }
 
         self.set(state);
@@ -170,242 +165,112 @@ impl TableSyncWorkerStateInner {
         Ok(())
     }
 
-    /// Rolls back the table's table state to the previous version.
-    ///
-    /// This method coordinates rollback operations between persistent storage
-    /// and in-memory state. It first queries the state store to retrieve the
-    /// previous state, then applies that state to the in-memory representation
-    /// and notifies any waiting workers of the change.
-    pub(crate) async fn rollback<S: StateStore>(&mut self, state_store: &S) -> EtlResult<()> {
-        // We rollback the state in the store and then also set the rolled back
-        // state in memory.
-        let previous_state = state_store.rollback_table_state(self.table_id).await?;
-        self.set(previous_state);
-
-        Ok(())
-    }
-
-    /// Returns the current table state for this table.
-    ///
-    /// This method provides access to the authoritative in-memory state without
-    /// requiring coordination with external storage. The returned state
-    /// represents the most current state as seen by the local worker.
-    pub(crate) fn table_state(&self) -> TableState {
-        self.table_state.clone()
-    }
-}
-
-/// Thread-safe handle for table synchronization worker state management.
-///
-/// [`TableSyncWorkerState`] provides a thread-safe wrapper around table
-/// synchronization state, enabling multiple workers to coordinate and react to
-/// state changes. It serves as the primary coordination mechanism between table
-/// sync workers and apply workers.
-///
-/// The state handle supports atomic updates, notifications, and blocking waits
-/// for specific state transitions, making it suitable for complex multi-worker
-/// scenarios.
-#[derive(Debug, Clone)]
-pub(crate) struct TableSyncWorkerState {
-    inner: Arc<Mutex<TableSyncWorkerStateInner>>,
-    /// Cancelled once the worker task owning this state has exited.
-    ///
-    /// Kept outside the mutex so a [`Drop`] can signal it without locking,
-    /// and level-triggered so a waiter that subscribes after the exit still
-    /// observes it.
-    exited: CancellationToken,
-}
-
-impl TableSyncWorkerState {
-    /// Creates a new table sync worker state with the given initial state.
-    ///
-    /// This constructor initializes the state management structure with the
-    /// specified table ID and table state. It sets up the notification
-    /// mechanism for coordinating state changes between workers.
-    fn new(table_id: TableId, table_state: TableState) -> Self {
-        let inner = TableSyncWorkerStateInner {
-            table_id,
-            table_state,
-            state_change: Arc::new(Notify::new()),
-            retry_attempts: 0,
-        };
-
-        Self { inner: Arc::new(Mutex::new(inner)), exited: CancellationToken::new() }
-    }
-
-    /// Creates a worker state outside the pool for apply handoff tests.
-    #[cfg(test)]
-    pub(crate) fn new_for_test(table_id: TableId, table_state: TableState) -> Self {
-        Self::new(table_id, table_state)
-    }
-
-    /// Locks the state for reading or changing it.
-    ///
-    /// Waiting for another worker's transition goes through
-    /// [`TableSyncWorkerStateGuard::wait_for_state_type`], which consumes the
-    /// guard.
-    pub(crate) async fn lock(&self) -> TableSyncWorkerStateGuard<'_> {
-        TableSyncWorkerStateGuard { state: self, inner: self.inner.lock().await }
-    }
-
-    /// Returns a guard that marks the owning worker as exited when dropped.
-    ///
-    /// The task running the worker holds it for its whole lifetime, so every
-    /// exit path, including abort, wakes waiters observing worker exit.
-    pub(crate) fn exit_guard(&self) -> DropGuard {
-        self.exited.clone().drop_guard()
-    }
-}
-
-/// Exclusive access to one table's synchronization state.
-///
-/// The apply worker and the table sync worker hand a table back and forth by
-/// waiting for each other's transitions on this state, and each needs the lock
-/// to make its transition. Waiting therefore consumes the guard: a task cannot
-/// keep the lock while it waits for a transition that the other task needs
-/// the lock to make.
-#[derive(Debug)]
-pub(crate) struct TableSyncWorkerStateGuard<'a> {
-    /// Handle used to lock the state again after a wait.
-    state: &'a TableSyncWorkerState,
-    /// Held lock on the state.
-    inner: MutexGuard<'a, TableSyncWorkerStateInner>,
-}
-
-impl TableSyncWorkerStateGuard<'_> {
-    /// Releases the lock until the table reaches one of `target_state_types`
-    /// or shutdown is requested, then returns a guard for the reached state.
-    ///
-    /// Returns without waiting when the current state already matches. The
-    /// table-sync worker uses this to wait for the apply worker, so it does not
-    /// observe worker exit: a worker cannot outlive its own wait.
-    pub(crate) async fn wait_for_state_type(
-        self,
-        target_state_types: &[TableStateType],
-        shutdown_token: CancellationToken,
-    ) -> ShutdownResult<Self, ()> {
-        match self.wait_until(target_state_types, shutdown_token, false).await {
-            WorkerStateWait::Reached(guard) => ShutdownResult::Ok(guard),
-            WorkerStateWait::Shutdown => ShutdownResult::Shutdown(()),
-            WorkerStateWait::WorkerExited => {
-                unreachable!("worker exit is reported only when observed")
-            }
-        }
-    }
-
-    /// Releases the lock until the table reaches one of `target_state_types`,
-    /// the table-sync worker exits, or shutdown is requested.
-    ///
-    /// For waiters other than the table-sync worker itself. A worker that
-    /// exits without storing a requested state can no longer change it, so
-    /// waiting on would never end. Outcomes take precedence in the order
-    /// reached, shutdown, exit: a worker that stores a requested state and
-    /// then exits returns [`WorkerStateWait::Reached`], and one that exits
-    /// because shutdown was requested returns [`WorkerStateWait::Shutdown`].
-    pub(crate) async fn wait_for_state_type_or_worker_exit(
-        self,
-        target_state_types: &[TableStateType],
-        shutdown_token: CancellationToken,
-    ) -> WorkerStateWait<Self> {
-        self.wait_until(target_state_types, shutdown_token, true).await
-    }
-
-    /// Waits for a requested state, shutdown, and, when `observe_worker_exit`
-    /// is set, worker exit.
-    async fn wait_until(
+    /// Waits for Apply to assign a catchup target or request shutdown.
+    pub(crate) async fn wait_for_catchup_start(
         mut self,
-        target_state_types: &[TableStateType],
-        shutdown_token: CancellationToken,
-        observe_worker_exit: bool,
-    ) -> WorkerStateWait<Self> {
-        loop {
-            let current_state = self.inner.table_state.as_type();
-            if target_state_types.contains(&current_state) {
-                info!(
-                    table_id = self.inner.table_id.0,
-                    current_table_state_type = %current_state,
-                    "table state reached",
-                );
+        shutdown_token: &CancellationToken,
+    ) -> ShutdownResult<(), ()> {
+        while !matches!(*self.table_state, TableState::Catchup { .. }) {
+            let (state, changed) = self.subscribe_and_unlock();
 
-                return WorkerStateWait::Reached(self);
-            }
+            let ShutdownResult::Ok(guard) = with_shutdown!(
+                async {
+                    changed.await;
+                    state.lock().await
+                },
+                shutdown_token,
+            ) else {
+                return ShutdownResult::Shutdown(());
+            };
 
-            // Checked after the state so that a final state stored just before
-            // exit still counts as reached. Workers also exit when shutdown is
-            // requested, so shutdown takes precedence over exit here as it does
-            // in the wait below.
-            if observe_worker_exit && self.state.exited.is_cancelled() {
+            self = guard;
+        }
+
+        ShutdownResult::Ok(())
+    }
+
+    /// Waits for the current attempt to leave `Catchup` or for shutdown.
+    ///
+    /// A retry can pass through several states while Apply is waiting. Only
+    /// Apply can put the next attempt in `Catchup`. After the task signals
+    /// exit, the wait checks the state under the lock before deciding whether
+    /// the handoff is incomplete.
+    ///
+    /// Returns [`ErrorKind::InvalidState`] if the task exits while the table
+    /// remains in `Catchup`.
+    ///
+    /// # Panics
+    ///
+    /// In debug builds, panics if the table is outside `Catchup` on entry.
+    pub(crate) async fn wait_for_catchup_end(
+        mut self,
+        shutdown_token: &CancellationToken,
+    ) -> EtlResult<ShutdownResult<(), ()>> {
+        debug_assert!(
+            matches!(*self.table_state, TableState::Catchup { .. }),
+            "Apply must enter catchup before waiting for it to end",
+        );
+
+        while let TableState::Catchup { lsn } = *self.table_state {
+            if self.state.inner.exited.is_cancelled() {
                 if shutdown_token.is_cancelled() {
-                    info!(
-                        target_table_state_types = %format_state_types(target_state_types),
-                        "shutdown signal received, cancelling wait for state",
-                    );
-
-                    return WorkerStateWait::Shutdown;
+                    return Ok(ShutdownResult::Shutdown(()));
                 }
 
-                warn!(
-                    table_id = self.inner.table_id.0,
-                    current_table_state_type = %current_state,
-                    target_table_state_types = %format_state_types(target_state_types),
-                    "table sync worker exited before reaching table state",
-                );
+                let table_id = self.state.inner.table_id;
 
-                return WorkerStateWait::WorkerExited;
+                bail!(
+                    ErrorKind::InvalidState,
+                    "Table sync worker exited during catchup",
+                    format!("Table {table_id} was still in catchup at LSN {lsn}")
+                );
             }
 
-            info!(
-                table_id = self.inner.table_id.0,
-                current_table_state_type = %current_state,
-                target_table_state_types = %format_state_types(target_state_types),
-                "waiting for table state",
-            );
+            let (state, changed) = self.subscribe_and_unlock();
 
-            // Subscribe while holding the lock: a change between releasing the
-            // lock and subscribing would otherwise be missed and stall the
-            // wait.
-            let state_change = Arc::clone(&self.inner.state_change);
-            let state_change_notified = state_change.notified();
-
-            // Release the lock so the other worker can make the transition.
-            let state = self.state;
-            drop(self);
-
-            // Exit needs no subscription under the lock: the token stays
-            // cancelled, so an exit at any point ends the next wait.
             tokio::select! {
                 biased;
 
-                () = shutdown_token.cancelled() => {
-                    info!(
-                        target_table_state_types = %format_state_types(target_state_types),
-                        "shutdown signal received, cancelling wait for state",
-                    );
+                () = shutdown_token.cancelled() => return Ok(ShutdownResult::Shutdown(())),
 
-                    return WorkerStateWait::Shutdown;
-                }
+                () = changed => {}
 
-                () = state.exited.cancelled(), if observe_worker_exit => {}
-
-                () = state_change_notified => {}
+                () = state.inner.exited.cancelled() => {}
             }
 
-            self = state.lock().await;
+            let ShutdownResult::Ok(guard) = with_shutdown!(state.lock(), shutdown_token) else {
+                return Ok(ShutdownResult::Shutdown(()));
+            };
+
+            self = guard;
         }
+
+        Ok(ShutdownResult::Ok(()))
     }
-}
 
-impl Deref for TableSyncWorkerStateGuard<'_> {
-    type Target = TableSyncWorkerStateInner;
+    /// Updates the in-memory state and notifies waiters under the same lock.
+    fn set(&mut self, state: TableState) {
+        info!(
+            table_id = self.state.inner.table_id.0,
+            from_state = %*self.table_state,
+            to_state = %state,
+            "table state changing",
+        );
 
-    fn deref(&self) -> &Self::Target {
-        &self.inner
+        *self.table_state = state;
+        self.state.inner.changed.notify_waiters();
     }
-}
 
-impl DerefMut for TableSyncWorkerStateGuard<'_> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
+    /// Subscribes before unlocking so a transition cannot slip between the
+    /// predicate check and subscription.
+    fn subscribe_and_unlock(self) -> (&'a TableSyncWorkerState, Notified<'a>) {
+        let state = self.state;
+
+        // notify_waiters() also reaches a Notified that has yet to be polled.
+        let changed = state.inner.changed.notified();
+        drop(self);
+
+        (state, changed)
     }
 }
 
@@ -520,166 +385,7 @@ where
     S: PipelineStore,
     D: PipelineDestination,
 {
-    /// Handles a table sync worker failure using the configured retry policy.
-    ///
-    /// Returns `Some(TableSyncWorkerResult)` when error handling terminates the
-    /// worker, [`None`] when the worker should retry, or [`Err`] when the
-    /// failure cannot be handled and must be propagated.
-    ///
-    /// Any errors encountered while persisting error state or preparing a retry
-    /// are propagated immediately.
-    async fn handle_table_sync_worker_error(
-        table_id: TableId,
-        config: &PipelineConfig,
-        state: &TableSyncWorkerState,
-        store: &S,
-        shutdown_token: &CancellationToken,
-        err: EtlError,
-    ) -> EtlResult<Option<TableSyncWorkerResult>> {
-        error!(table_id = table_id.0, error = %err, "table sync worker failed");
-
-        // Build a retry policy from the shared classifier. The concrete retry
-        // timestamp is computed in the worker from config so both table sync
-        // and apply worker use the same retry timing settings.
-        let policy = build_error_handling_policy(&err);
-        let mut retry_policy = match policy.retry_directive() {
-            RetryDirective::Timed => timed_retry_policy(
-                Duration::from_millis(config.table_error_retry_delay_ms),
-                Utc::now(),
-            )?,
-            RetryDirective::Manual => TableRetryPolicy::ManualRetry,
-            RetryDirective::NoRetry => TableRetryPolicy::NoRetry,
-        };
-        let mut table_error = TableError::from_error_policy(&err, &policy, retry_policy.clone());
-
-        let mut state_guard = state.lock().await;
-
-        // If we should retry this error, we want to see if we reached the
-        // maximum number of attempts before trying again. If we did, we switch
-        // to a manual retry policy.
-        if policy.should_retry()
-            && state_guard.retry_attempts() >= config.table_error_retry_max_attempts.get()
-        {
-            warn!(
-                table_id = table_id.0,
-                max_attempts = config.table_error_retry_max_attempts.get(),
-                "max automatic retry attempts reached, switching to manual retry"
-            );
-
-            table_error = table_error.with_retry_policy(TableRetryPolicy::ManualRetry);
-            retry_policy = table_error.retry_policy().clone();
-        }
-
-        let error_type = match retry_policy {
-            TableRetryPolicy::TimedRetry { .. } => "timed",
-            TableRetryPolicy::ManualRetry => "manual",
-            TableRetryPolicy::NoRetry => "no_retry",
-        };
-        counter!(
-            ETL_WORKER_ERRORS_TOTAL,
-            WORKER_TYPE_LABEL => "table_sync",
-            ERROR_TYPE_LABEL => error_type,
-        )
-        .increment(1);
-
-        // Update the state and store with the error. This way the user is
-        // notified about the current error state.
-        //
-        // Errors from persisting this state must still propagate: a table sync
-        // error is only considered handled once it has been durably reflected
-        // in the state store.
-        state_guard.set_and_store(table_error.into(), store).await?;
-
-        match retry_policy {
-            TableRetryPolicy::TimedRetry { next_retry } => {
-                let now = Utc::now();
-                let mut should_shutdown = false;
-
-                if now < next_retry {
-                    let sleep_duration =
-                        (next_retry - now).to_std().unwrap_or(Duration::from_secs(0));
-
-                    info!(
-                        table_id = table_id.0,
-                        sleep_duration_ms = sleep_duration.as_millis(),
-                        "retrying table sync worker",
-                    );
-
-                    // We drop the state guard lock before sleeping to avoid
-                    // stalling the apply worker while the worker is waiting to
-                    // retry.
-                    drop(state_guard);
-
-                    // Stop retrying immediately on shutdown instead of sleeping
-                    // through it.
-                    should_shutdown =
-                        with_shutdown!(tokio::time::sleep(sleep_duration), shutdown_token)
-                            .should_shutdown();
-                    if should_shutdown {
-                        info!(
-                            table_id = table_id.0,
-                            "shutting down table sync worker while waiting to retry"
-                        );
-                    }
-
-                    // We lock the state again after sleeping.
-                    state_guard = state.lock().await;
-                } else {
-                    info!(table_id = table_id.0, "retrying table sync worker");
-                }
-
-                // If we should shutdown because we got a shutdown request
-                // during retry we just want to immediately return.
-                if should_shutdown {
-                    state_guard.reset_retry_attempts();
-
-                    return Ok(Some(TableSyncWorkerResult::Shutdown));
-                }
-
-                // We mark that we attempted a retry.
-                state_guard.increment_retry_attempts();
-
-                // After sleeping, we rollback to the previous state and retry.
-                // Rollback failures must propagate because they leave retry
-                // state inconsistent.
-                //
-                // Note that this rollback is one state before which works only
-                // if we are in a table sync worker, this is why it's not in the
-                // apply worker:
-                // - Errored -> Init: okay since it will restart from scratch.
-                // - Errored -> DataSync: okay since it will restart the copy
-                //   from a new slot.
-                // - Errored -> FinishedCopy: okay since table sync startup
-                //   treats it as a clean copy restart.
-                // - Errored -> SyncDone: okay since the table sync will
-                //   immediately stop.
-                // - Errored -> Ready: same as SyncDone.
-                //
-                // The in-memory states like SyncWait and Catchup won't ever be
-                // in a rollback since they are just states used for
-                // synchronization and never saved in the state store.
-                state_guard.rollback(store).await?;
-
-                Ok(None)
-            }
-            TableRetryPolicy::NoRetry | TableRetryPolicy::ManualRetry => {
-                state_guard.reset_retry_attempts();
-
-                info!(
-                    table_id = table_id.0,
-                    "table sync worker stopped after persisting terminal error state"
-                );
-
-                Ok(Some(TableSyncWorkerResult::Errored))
-            }
-        }
-    }
-
-    /// Spawns the table sync worker into the pool.
-    ///
-    /// This method initializes the worker by loading its table state from
-    /// storage, creating the state management structure, and spawning the
-    /// synchronization process into the pool.
+    /// Loads the table's initial state and spawns its sync task.
     pub(crate) async fn spawn_into_pool(self, pool: &TableSyncWorkerPool) -> EtlResult<()> {
         debug!(table_id = self.table_id.0, "starting table sync worker");
 
@@ -707,87 +413,188 @@ where
             table_id = self.table_id.0,
         );
 
-        let fut = self.run_table_sync_worker_task(state.clone(), table_sync_worker_span);
+        let task_state = state.clone();
+        let future = async move {
+            let result = self.run_table_sync_worker_task(task_state).await;
 
-        pool.spawn(table_id, state, fut).await;
+            // Preserve the task error if Apply reports the interrupted handoff
+            // first.
+            if let Err(error) = &result {
+                error!(error = %error, "table sync worker exited with error");
+            }
+
+            result
+        }
+        .instrument(table_sync_worker_span);
+
+        pool.spawn(table_id, state, future).await;
 
         Ok(())
+    }
+
+    /// Records a table failure and prepares a retry when the policy permits.
+    ///
+    /// Returns `Ok(None)` once the next attempt is ready, or the worker's exit
+    /// result if it should stop. Store failures propagate to the caller.
+    async fn handle_table_sync_worker_error(
+        &self,
+        state: &TableSyncWorkerState,
+        retry_attempts: u16,
+        error: EtlError,
+    ) -> EtlResult<Option<TableSyncWorkerResult>> {
+        let table_id = self.table_id;
+        error!(table_id = table_id.0, error = %error, "table sync worker failed");
+
+        let mut state_guard = state.lock().await;
+        let table_state_type = state_guard.table_state.as_type();
+
+        // Preserve a completed handoff, including a SyncDone write that
+        // committed before the store returned an error to this worker.
+        if !table_state_type.would_perform_table_sync()
+            || (table_state_type == TableStateType::Catchup
+                && self
+                    .store
+                    .get_table_state(table_id)
+                    .await?
+                    .is_some_and(|state| state.as_type().has_completed_table_sync()))
+        {
+            return Err(error);
+        }
+
+        let policy = build_error_handling_policy(&error);
+        let retry_delay = Duration::from_millis(self.config.table_error_retry_delay_ms);
+        let retry_scheduled_at = Instant::now();
+        let max_attempts = self.config.table_error_retry_max_attempts.get();
+        let retry_policy = match policy.retry_directive() {
+            RetryDirective::Timed if retry_attempts < max_attempts => {
+                timed_retry_policy(retry_delay, Utc::now())?
+            }
+            RetryDirective::Timed => {
+                warn!(
+                    table_id = table_id.0,
+                    max_attempts, "max automatic retry attempts reached, switching to manual retry"
+                );
+
+                TableRetryPolicy::ManualRetry
+            }
+            RetryDirective::Manual => TableRetryPolicy::ManualRetry,
+            RetryDirective::NoRetry => TableRetryPolicy::NoRetry,
+        };
+        let errored = TableState::Errored {
+            reason: error.to_string(),
+            solution: policy.solution().map(str::to_owned),
+            retry_policy: retry_policy.clone(),
+            source_err: error,
+        };
+        let error_type = match retry_policy {
+            TableRetryPolicy::TimedRetry { .. } => "timed",
+            TableRetryPolicy::ManualRetry => "manual",
+            TableRetryPolicy::NoRetry => "no_retry",
+        };
+
+        counter!(
+            ETL_WORKER_ERRORS_TOTAL,
+            WORKER_TYPE_LABEL => "table_sync",
+            ERROR_TYPE_LABEL => error_type,
+        )
+        .increment(1);
+
+        // Keep the failure and next retry time visible during backoff.
+        state_guard.set_and_store(errored, &self.store).await?;
+        drop(state_guard);
+
+        let TableRetryPolicy::TimedRetry { .. } = retry_policy else {
+            info!(
+                table_id = table_id.0,
+                "table sync worker stopped after persisting terminal error state"
+            );
+
+            return Ok(Some(TableSyncWorkerResult::Errored));
+        };
+
+        let remaining = retry_delay.saturating_sub(retry_scheduled_at.elapsed());
+        info!(
+            table_id = table_id.0,
+            sleep_duration_ms = remaining.as_millis(),
+            "retrying table sync worker",
+        );
+
+        let ShutdownResult::Ok(mut state_guard) = with_shutdown!(
+            async {
+                if !remaining.is_zero() {
+                    tokio::time::sleep(remaining).await;
+                }
+
+                state.lock().await
+            },
+            self.shutdown_token,
+        ) else {
+            info!(table_id = table_id.0, "shutting down table sync worker while waiting to retry");
+
+            return Ok(Some(TableSyncWorkerResult::Shutdown));
+        };
+
+        if self.shutdown_token.is_cancelled() {
+            return Ok(Some(TableSyncWorkerResult::Shutdown));
+        }
+
+        // Init starts a fresh snapshot. The copy path needs the saved schema
+        // and destination metadata until it has dropped the previous table.
+        state_guard.set_and_store(TableState::Init, &self.store).await?;
+
+        Ok(None)
     }
 
     /// Runs the table sync worker task and converts panics to table errors.
     async fn run_table_sync_worker_task(
         self,
         state: TableSyncWorkerState,
-        table_sync_worker_span: tracing::Span,
     ) -> EtlResult<TableSyncWorkerResult> {
-        let result = AssertUnwindSafe(
-            self.guarded_run_table_sync_worker(state.clone()).instrument(table_sync_worker_span),
-        )
-        .catch_unwind()
-        .await;
+        let mut retry_attempts = 0;
+        let result =
+            AssertUnwindSafe(self.guarded_run_table_sync_worker(&state, &mut retry_attempts))
+                .catch_unwind()
+                .await;
 
         match result {
             Ok(result) => result,
             Err(payload) => {
-                let err = table_sync_worker_panic_error(payload);
-                Self::handle_table_sync_worker_error(
-                    self.table_id,
-                    self.config.as_ref(),
-                    &state,
-                    &self.store,
-                    &self.shutdown_token,
-                    err,
-                )
-                .await?
-                .ok_or_else(|| {
-                    etl_error!(
-                        ErrorKind::InvalidState,
-                        "Table sync worker panic requested retry after unwinding"
-                    )
-                })
+                let error = table_sync_worker_panic_error(payload);
+                self.handle_table_sync_worker_error(&state, retry_attempts, error)
+                    .await?
+                    .ok_or_else(|| {
+                        etl_error!(
+                            ErrorKind::InvalidState,
+                            "Table sync worker panic requested retry after unwinding"
+                        )
+                    })
             }
         }
     }
 
-    /// Runs the table sync worker with retry logic and error handling.
-    ///
-    /// This method implements the retry loop for table synchronization,
-    /// handling different error scenarios according to their retry policies. It
-    /// manages worker lifecycle, state transitions, and cleanup operations
-    /// while providing robust error recovery capabilities.
+    /// Runs table synchronization with a retry budget owned by this task.
     async fn guarded_run_table_sync_worker(
         &self,
-        state: TableSyncWorkerState,
+        state: &TableSyncWorkerState,
+        retry_attempts: &mut u16,
     ) -> EtlResult<TableSyncWorkerResult> {
         loop {
-            let result = self.run_table_sync_worker(state.clone()).await;
+            let error = match self.run_table_sync_worker(state.clone()).await {
+                Ok(result) => return Ok(result),
+                Err(error) => error,
+            };
 
-            match result {
-                Ok(result) => {
-                    let mut state_guard = state.lock().await;
-                    state_guard.reset_retry_attempts();
-
-                    return Ok(result);
-                }
-                Err(err) => {
-                    if err.is_postgres_dial_failure() {
-                        let _ = self.source_network_failures.send(());
-                    }
-                    let result = Self::handle_table_sync_worker_error(
-                        self.table_id,
-                        self.config.as_ref(),
-                        &state,
-                        &self.store,
-                        &self.shutdown_token,
-                        err,
-                    )
-                    .await?;
-
-                    if let Some(result) = result {
-                        return Ok(result);
-                    }
-                }
+            if error.is_postgres_dial_failure() {
+                let _ = self.source_network_failures.send(());
             }
+
+            if let Some(result) =
+                self.handle_table_sync_worker_error(state, *retry_attempts, error).await?
+            {
+                return Ok(result);
+            }
+
+            *retry_attempts += 1;
         }
     }
 
@@ -926,8 +733,8 @@ where
                 // The apply worker may already have observed the durable
                 // handover and moved the shared state to `Ready` before this
                 // worker reaches cleanup.
-                let table_state = state.lock().await.table_state().as_type();
-                if !matches!(table_state, TableStateType::SyncDone | TableStateType::Ready) {
+                let table_state = state.lock().await.table_state.as_type();
+                if !table_state.has_completed_table_sync() {
                     bail!(
                         ErrorKind::InvalidState,
                         "Table sync apply loop completed before reaching the expected state",
@@ -994,128 +801,112 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{pin::pin, time::Duration};
+    use std::{
+        pin::pin,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll},
+        time::Duration,
+    };
 
     use chrono::{DateTime, Utc};
-    use futures::FutureExt;
+    use futures::{
+        FutureExt,
+        task::{ArcWake, waker_ref},
+    };
     use tokio_postgres::types::PgLsn;
     use tokio_util::sync::CancellationToken;
 
+    use super::timed_retry_policy;
     use crate::{
         error::ErrorKind,
-        replication::state::{TableRetryPolicy, TableState, TableStateType},
-        runtime::{
-            concurrency::ShutdownResult,
-            table_sync::{TableSyncWorkerState, WorkerStateWait, worker::timed_retry_policy},
-        },
+        replication::state::{TableRetryPolicy, TableState},
+        runtime::{concurrency::ShutdownResult, table_sync::TableSyncWorkerState},
         schema::TableId,
     };
 
-    /// States the apply worker waits for during catchup.
-    const TARGET_STATE_TYPES: [TableStateType; 2] =
-        [TableStateType::SyncDone, TableStateType::Errored];
+    /// Records whether the waiter's registered waker was called.
+    #[derive(Default)]
+    struct WaiterWake(AtomicBool);
 
-    /// Creates worker state for a table waiting in `Catchup`.
-    fn catchup_state() -> TableSyncWorkerState {
-        TableSyncWorkerState::new(TableId::new(1), TableState::Catchup { lsn: PgLsn::from(10) })
+    impl ArcWake for WaiterWake {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.0.store(true, Ordering::Relaxed);
+        }
     }
 
-    /// Returns the `SyncDone` state a worker stores after catchup.
-    fn sync_done() -> TableState {
-        TableState::SyncDone { lsn: PgLsn::from(10), table_decoding_state: None }
-    }
-
-    /// A waiter blocked on the state wakes when the worker task exits.
     #[tokio::test]
-    async fn exit_wait_returns_worker_exited_when_exit_guard_drops() {
-        let state = catchup_state();
-        let exit_guard = state.exit_guard();
-        let mut wait = pin!(
-            state
-                .lock()
-                .await
-                .wait_for_state_type_or_worker_exit(&TARGET_STATE_TYPES, CancellationToken::new())
-        );
+    async fn state_change_before_first_poll_reaches_waiter() {
+        let lsn = PgLsn::from(10);
+        let state = TableSyncWorkerState::new(TableId::new(1), TableState::SyncWait { lsn });
 
-        assert!(wait.as_mut().now_or_never().is_none());
+        let (_, changed) = state.lock().await.subscribe_and_unlock();
 
-        drop(exit_guard);
+        let mut apply = state.lock().now_or_never().expect("subscription retained the lock");
+        apply.set(TableState::Catchup { lsn });
+        drop(apply);
 
-        assert!(matches!(wait.await, WorkerStateWait::WorkerExited));
+        assert_eq!(changed.now_or_never(), Some(()));
     }
 
-    /// Exit is level-triggered, so a waiter that subscribes after the worker
-    /// has exited returns immediately.
     #[tokio::test]
-    async fn exit_wait_returns_worker_exited_after_exit() {
-        let state = catchup_state();
-        drop(state.exit_guard());
-
-        let wait = state
-            .lock()
-            .await
-            .wait_for_state_type_or_worker_exit(&TARGET_STATE_TYPES, CancellationToken::new())
-            .now_or_never();
-
-        assert!(matches!(wait, Some(WorkerStateWait::WorkerExited)));
-    }
-
-    /// A worker that stores a requested state and then exits has reached it.
-    #[tokio::test]
-    async fn exit_wait_reports_state_stored_before_exit() {
-        let state = catchup_state();
-        let exit_guard = state.exit_guard();
-        let mut wait = pin!(
-            state
-                .lock()
-                .await
-                .wait_for_state_type_or_worker_exit(&TARGET_STATE_TYPES, CancellationToken::new())
-        );
-
-        assert!(wait.as_mut().now_or_never().is_none());
-
-        state.lock().await.set(sync_done());
-        drop(exit_guard);
-
-        let WorkerStateWait::Reached(guard) = wait.await else {
-            panic!("a stored requested state must take precedence over exit");
-        };
-        assert_eq!(guard.table_state(), sync_done());
-    }
-
-    /// A worker that exits because shutdown was requested ends the wait as
-    /// shutdown, not as an unexpected exit.
-    #[tokio::test]
-    async fn exit_wait_reports_shutdown_when_worker_exits_for_shutdown() {
-        let state = catchup_state();
+    async fn catchup_start_shutdown_interrupts_lock_reacquisition() {
+        let lsn = PgLsn::from(10);
+        let state = TableSyncWorkerState::new(TableId::new(1), TableState::SyncWait { lsn });
         let shutdown_token = CancellationToken::new();
-        shutdown_token.cancel();
-        drop(state.exit_guard());
 
-        let wait = state
-            .lock()
-            .await
-            .wait_for_state_type_or_worker_exit(&TARGET_STATE_TYPES, shutdown_token)
-            .now_or_never();
+        let mut wait = pin!(state.lock().await.wait_for_catchup_start(&shutdown_token));
+        assert!(wait.as_mut().now_or_never().is_none());
 
-        assert!(matches!(wait, Some(WorkerStateWait::Shutdown)));
-    }
-
-    /// The worker-side wait does not observe exit, so its behavior is
-    /// unchanged.
-    #[tokio::test]
-    async fn state_wait_ignores_worker_exit() {
-        let state = catchup_state();
-        drop(state.exit_guard());
-        let mut wait = pin!(
-            state.lock().await.wait_for_state_type(&TARGET_STATE_TYPES, CancellationToken::new())
-        );
+        let mut apply = state.lock().now_or_never().expect("waiter retained the lock");
+        apply.set(TableState::Catchup { lsn });
 
         assert!(wait.as_mut().now_or_never().is_none());
 
-        state.lock().await.set(sync_done());
+        shutdown_token.cancel();
 
-        assert!(matches!(wait.await, ShutdownResult::Ok(_)));
+        assert!(matches!(wait.as_mut().now_or_never(), Some(ShutdownResult::Shutdown(()))));
+        drop(apply);
+    }
+
+    #[tokio::test]
+    async fn catchup_worker_exit_wakes_parked_and_late_waiters() {
+        let state = TableSyncWorkerState::new(
+            TableId::new(1),
+            TableState::Catchup { lsn: PgLsn::from(10) },
+        );
+        let shutdown_token = CancellationToken::new();
+        let exit_guard = state.exit_guard();
+
+        let guard = state.lock().await;
+        let mut wait = pin!(guard.wait_for_catchup_end(&shutdown_token));
+
+        let wake = Arc::new(WaiterWake::default());
+        let waker = waker_ref(&wake);
+        let mut context = Context::from_waker(&waker);
+
+        assert!(wait.as_mut().poll(&mut context).is_pending());
+        assert!(!wake.0.load(Ordering::Relaxed));
+
+        let guard = state.lock().now_or_never().expect("parked waiter retained the lock");
+        drop(exit_guard);
+
+        assert!(wake.0.load(Ordering::Relaxed));
+        drop(guard);
+
+        let Poll::Ready(Err(error)) = wait.as_mut().poll(&mut context) else {
+            panic!("Expected an interrupted handoff error");
+        };
+        assert_eq!(error.kind(), ErrorKind::InvalidState);
+
+        shutdown_token.cancel();
+
+        assert!(matches!(
+            state.lock().await.wait_for_catchup_end(&shutdown_token).now_or_never(),
+            Some(Ok(ShutdownResult::Shutdown(()))),
+        ));
     }
 
     /// Checked retry construction preserves the requested delay at both bounds.
