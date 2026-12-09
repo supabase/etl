@@ -1,15 +1,20 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    panic::{AssertUnwindSafe, resume_unwind},
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio_util::sync::CancellationToken;
 
 mod copy;
 mod monitor;
 
-pub(crate) use copy::{TableCopyResult, table_copy};
+use copy::{TableCopyAttempt, TableCopyResult, table_copy};
 use etl_config::shared::PipelineConfig;
 use etl_postgres::slots::EtlReplicationSlot;
 #[cfg(feature = "failpoints")]
 use fail::fail_point;
+use futures::FutureExt;
 use tokio_postgres::types::PgLsn;
 use tracing::{debug, info, warn};
 
@@ -22,8 +27,8 @@ use crate::{
     activity::{ActivityKind, ActivityRegistration},
     bail,
     destination::{
-        DestinationTableMetadata, DestinationWriteStatus, DropTableForCopyResult,
-        PipelineDestination, WriteTableRowsResult,
+        Destination, DestinationTableMetadata, DestinationWriteStatus, DropTableForCopyResult,
+        PipelineDestination, TableCopyAttemptId, UpdateRowRequirement, WriteTableRowsResult,
     },
     error::{ErrorKind, EtlResult},
     etl_error,
@@ -94,6 +99,39 @@ where
     Ok(Some((current_metadata, existing_replicated_table_schema)))
 }
 
+/// Warns when `D` rejects partial update rows and the table can emit them.
+///
+/// Warning before the copy lets operators change the replica identity before
+/// the first such update stops replication. Once that update is in the WAL,
+/// recovering requires resynchronizing the table.
+fn warn_if_partial_updates_rejected<D>(replicated_table_schema: &ReplicatedTableSchema)
+where
+    D: Destination,
+{
+    match D::update_row_requirement() {
+        UpdateRowRequirement::AcceptsPartialRows => return,
+        UpdateRowRequirement::RequiresFullRows => {}
+    }
+
+    let column_names: Vec<&str> = replicated_table_schema
+        .partial_update_column_schemas()
+        .map(|column_schema| column_schema.name.as_str())
+        .collect();
+    if column_names.is_empty() {
+        return;
+    }
+
+    warn!(
+        table_id = replicated_table_schema.id().0,
+        table_name = %replicated_table_schema.name(),
+        column_names = %column_names.join(", "),
+        remediation_sql = %replicated_table_schema.name().replica_identity_full_sql(),
+        "destination rejects updates that omit unchanged toasted values; run remediation_sql on \
+         the source database, and on each partition of a partitioned table, before such an \
+         update stops replication"
+    );
+}
+
 /// Starts table synchronization for a specific table.
 ///
 /// This function performs the initial data copy for a table from the source
@@ -120,57 +158,7 @@ where
 {
     info!(table_id = table_id.0, "starting initial table sync");
 
-    // We are safe to keep the lock only for this section, since we know that
-    // the state will be changed by the apply worker only if `SyncWait` is set,
-    // which is not the case if we arrive here, so we are good to reduce the
-    // length of the critical section.
-    let state_type = {
-        let inner = table_sync_worker_state.lock().await;
-        let state_type = inner.table_state().as_type();
-
-        // In case the work for this table has been already done, we don't want
-        // to continue and we successfully return.
-        if matches!(
-            state_type,
-            TableStateType::SyncDone | TableStateType::Ready | TableStateType::Errored
-        ) {
-            warn!(
-                table_id = table_id.0,
-                table_state_type = %state_type,
-                "initial table sync not required"
-            );
-
-            return Ok(TableSyncResult::NotRequired);
-        }
-
-        // In case the state is different from the standard states in which a
-        // table sync worker can perform table syncing, we want to return an
-        // error.
-        if !matches!(
-            state_type,
-            TableStateType::Init | TableStateType::DataSync | TableStateType::FinishedCopy
-        ) {
-            warn!(
-                table_id = table_id.0,
-                table_state_type = %state_type,
-                "invalid table state for table sync"
-            );
-
-            bail!(
-                ErrorKind::InvalidState,
-                "Invalid table state",
-                format!(
-                    "Invalid table state '{:?}': expected 'Init', 'DataSync', or 'FinishedCopy'",
-                    state_type
-                )
-            );
-        }
-
-        state_type
-    };
-
-    let slot_name: String =
-        EtlReplicationSlot::for_table_sync_worker(pipeline_id, table_id).try_into()?;
+    let state_type = table_sync_worker_state.lock().await.table_state().as_type();
 
     // There are three states from which table sync can start:
     // - `Init` -> the table sync was never done or the table was reset, so we
@@ -183,10 +171,11 @@ where
     //   Resuming soundly would require persisting the exact runtime relation
     //   decoding state, including identity masks, and making handoff safe when
     //   no further `RELATION` message arrives.
-    //
-    // In case the state is any other state, we will return an error.
     let (start_lsn, replicated_table_schema, _copy_lag) = match state_type {
         TableStateType::Init | TableStateType::DataSync | TableStateType::FinishedCopy => {
+            let slot_name: String =
+                EtlReplicationSlot::for_table_sync_worker(pipeline_id, table_id).try_into()?;
+
             // We must drop the destination table before starting a copy to
             // avoid data inconsistencies when there is a previous table.
             //
@@ -325,93 +314,114 @@ where
             // restarts.
             let replicated_table_schema =
                 ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask);
+            warn_if_partial_updates_rejected::<D>(&replicated_table_schema);
 
-            let mut total_table_copy_rows = 0_u64;
-            let mut total_table_copy_duration_secs = 0.0;
-            let mut table_copy_barrier_required = false;
+            let copy_attempt = Arc::new(TableCopyAttempt::new(TableCopyAttemptId::generate()));
+            let copy_result = AssertUnwindSafe(async {
+                let mut total_table_copy_rows = 0_u64;
+                let mut total_table_copy_duration_secs = 0.0;
+                let mut table_copy_barrier_required = false;
 
-            // We check if the table should be copied, or we can skip it.
-            if config.table_sync_copy.should_copy_table(table_id.into_inner()) {
-                let result = table_copy(
-                    &activity_handle,
-                    &replication_transaction,
-                    table_id,
-                    replicated_table_schema.clone(),
-                    Some(&config.publication_name),
-                    slot_name.clone(),
-                    config.max_copy_connections_per_table,
-                    replication_lag_monitor.clone(),
-                    Duration::from_millis(config.table_sync_monitor_refresh_interval_ms),
-                    config.batch.clone(),
-                    shutdown_token.clone(),
-                    destination.clone(),
-                    memory_monitor.clone(),
-                    batch_memory_governor.clone(),
-                )
-                .await?;
+                // We check if the table should be copied, or we can skip it.
+                if config.table_sync_copy.should_copy_table(table_id.into_inner()) {
+                    let result = table_copy(
+                        &activity_handle,
+                        &replication_transaction,
+                        table_id,
+                        replicated_table_schema.clone(),
+                        Some(&config.publication_name),
+                        slot_name.clone(),
+                        config.max_copy_connections_per_table,
+                        replication_lag_monitor.clone(),
+                        Duration::from_millis(config.table_sync_monitor_refresh_interval_ms.get()),
+                        config.batch.clone(),
+                        shutdown_token.clone(),
+                        destination.clone(),
+                        memory_monitor.clone(),
+                        batch_memory_governor.clone(),
+                        Arc::clone(&copy_attempt),
+                        config.emit_egress_metrics,
+                    )
+                    .await?;
 
-                match result {
-                    TableCopyResult::Completed {
-                        total_rows,
-                        total_duration_secs,
-                        barrier_required,
-                    } => {
-                        total_table_copy_rows = total_rows;
-                        total_table_copy_duration_secs = total_duration_secs;
-                        table_copy_barrier_required = barrier_required;
+                    match result {
+                        TableCopyResult::Completed {
+                            total_rows,
+                            total_duration_secs,
+                            barrier_required,
+                        } => {
+                            total_table_copy_rows = total_rows;
+                            total_table_copy_duration_secs = total_duration_secs;
+                            table_copy_barrier_required = barrier_required;
+                        }
+                        TableCopyResult::Shutdown => {
+                            info!(
+                                table_id = table_id.0,
+                                "table copy interrupted by shutdown, terminating table sync"
+                            );
+
+                            return Ok(None);
+                        }
                     }
-                    TableCopyResult::Shutdown => {
-                        info!(
-                            table_id = table_id.0,
-                            "table copy interrupted by shutdown, terminating table sync"
-                        );
+                } else {
+                    info!(table_id = table_id.0, "skipping table copy");
+                }
 
-                        return Ok(TableSyncResult::Stopped);
+                // We commit the transaction before starting the apply loop,
+                // otherwise it will fail since no transactions can be running
+                // while replication is started.
+                replication_transaction.commit().await?;
+
+                // If no table rows were written, call the method nonetheless to
+                // kickstart table creation. Additionally, if any copy write was
+                // only accepted (and not durably committed), the empty write is
+                // also the terminal table-wide durability barrier.
+                if total_table_copy_rows == 0 || table_copy_barrier_required {
+                    let (flush_result, pending_flush_result) = WriteTableRowsResult::new(());
+                    // The copy is still incomplete, so both the method call and
+                    // its result wait can be interrupted. Restart drops the
+                    // partial destination table and copies
+                    // it again from a fresh snapshot.
+                    let ShutdownResult::Ok(write_status) = with_shutdown!(
+                        async {
+                            destination
+                                .write_table_rows(
+                                    &replicated_table_schema,
+                                    None,
+                                    Vec::new(),
+                                    flush_result,
+                                )
+                                .await?;
+                            pending_flush_result.await.into_result()
+                        },
+                        shutdown_token,
+                    ) else {
+                        return Ok(None);
+                    };
+
+                    match write_status? {
+                        DestinationWriteStatus::Durable => activity_handle.ping(),
+                        DestinationWriteStatus::Accepted => bail!(
+                            ErrorKind::DestinationError,
+                            "Table copy durability barrier did not confirm durability"
+                        ),
                     }
                 }
-            } else {
-                info!(table_id = table_id.0, "skipping table copy");
+
+                Ok(Some((total_table_copy_rows, total_table_copy_duration_secs)))
+            })
+            .catch_unwind()
+            .await;
+
+            if !matches!(copy_result, Ok(Ok(Some(_)))) {
+                copy_attempt.abort(&destination, table_id).await;
             }
 
-            // We commit the transaction before starting the apply loop,
-            // otherwise it will fail since no transactions can be running while
-            // replication is started.
-            replication_transaction.commit().await?;
-
-            // If no table rows were written, call the method nonetheless to
-            // kickstart table creation. Additionally, if any copy write was
-            // only accepted (and not durably committed), the empty write is
-            // also the terminal table-wide durability barrier.
-            if total_table_copy_rows == 0 || table_copy_barrier_required {
-                let (flush_result, pending_flush_result) = WriteTableRowsResult::new(());
-                // The copy is still incomplete, so both the method call and
-                // its result wait can be interrupted. Restart drops the partial
-                // destination table and copies it again from a fresh snapshot.
-                let ShutdownResult::Ok(write_status) = with_shutdown!(
-                    async {
-                        destination
-                            .write_table_rows(
-                                &replicated_table_schema,
-                                None,
-                                Vec::new(),
-                                flush_result,
-                            )
-                            .await?;
-                        pending_flush_result.await.into_result()
-                    },
-                    shutdown_token,
-                ) else {
-                    return Ok(TableSyncResult::Stopped);
-                };
-
-                match write_status? {
-                    DestinationWriteStatus::Durable => activity_handle.ping(),
-                    DestinationWriteStatus::Accepted => bail!(
-                        ErrorKind::DestinationError,
-                        "Table copy durability barrier did not confirm durability"
-                    ),
-                }
-            }
+            let Some((total_table_copy_rows, total_table_copy_duration_secs)) =
+                copy_result.unwrap_or_else(|payload| resume_unwind(payload))?
+            else {
+                return Ok(TableSyncResult::Stopped);
+            };
 
             info!(
                 table_id = table_id.0,
@@ -429,23 +439,44 @@ where
 
             (slot.consistent_point, replicated_table_schema, _copy_lag)
         }
-        _ => unreachable!("state type already validated above"),
+        TableStateType::SyncDone | TableStateType::Ready | TableStateType::Errored => {
+            warn!(
+                table_id = table_id.0,
+                table_state_type = %state_type,
+                "initial table sync not required"
+            );
+
+            return Ok(TableSyncResult::NotRequired);
+        }
+        TableStateType::SyncWait | TableStateType::Catchup => {
+            warn!(
+                table_id = table_id.0,
+                table_state_type = %state_type,
+                "invalid table state for table sync"
+            );
+
+            bail!(
+                ErrorKind::InvalidState,
+                "Invalid table state",
+                format!(
+                    "Invalid table state '{:?}': expected 'Init', 'DataSync', or 'FinishedCopy'",
+                    state_type
+                )
+            );
+        }
     };
 
     // We mark this worker as `SyncWait` (in memory only) to signal the apply
     // worker that we are ready to start catchup. We pass the snapshot LSN so
     // the apply worker can use max(snapshot_lsn, current_lsn) when setting the
-    // Catchup LSN.
-    {
-        let mut inner = table_sync_worker_state.lock().await;
-        inner.set_and_store(TableState::SyncWait { lsn: start_lsn }, &store).await?;
-    }
+    // Catchup LSN. Then we wait to be signaled to catch up with the main apply
+    // worker up to a specific lsn; the wait releases the state lock so the
+    // apply worker can make that transition.
+    let mut inner = table_sync_worker_state.lock().await;
+    inner.set_and_store(TableState::SyncWait { lsn: start_lsn }, &store).await?;
 
-    // We also wait to be signaled to catch up with the main apply worker up to
-    // a specific lsn.
-    let result = table_sync_worker_state
-        .wait_for_state_type(&[TableStateType::Catchup], shutdown_token.clone())
-        .await;
+    let result =
+        inner.wait_for_state_type(&[TableStateType::Catchup], shutdown_token.clone()).await;
 
     // If we are told to shut down while waiting for a state change, we will
     // signal this to the caller.

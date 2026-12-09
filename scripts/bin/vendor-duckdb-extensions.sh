@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DUCKDB_VERSION="2.0.0"
+DUCKDB_VERSION="2.0.1"
 DUCKDB_EXTENSION_REPOSITORY_VERSION="v${DUCKDB_VERSION}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUTPUT_ROOT="${REPO_ROOT}/vendor/duckdb/extensions"
 
 platforms=()
-extensions=("ducklake" "httpfs" "postgres_scanner")
+extensions=("ducklake" "httpfs" "postgres_scanner" "icu")
 
 usage() {
   cat <<'EOF'

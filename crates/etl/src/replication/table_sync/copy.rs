@@ -1,9 +1,10 @@
 use std::{
     cmp::Reverse,
     collections::VecDeque,
+    num::NonZeroU16,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -14,7 +15,7 @@ use futures::{Stream, StreamExt};
 use metrics::{counter, histogram};
 use tokio::{
     pin,
-    sync::{Mutex, watch},
+    sync::{RwLock, watch},
 };
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -52,7 +53,7 @@ use crate::{
         },
     },
     schema::{ReplicatedTableSchema, TableId},
-    source_payload_metadata::TableCopyPayloadMetadata,
+    source_payload_metadata::{TableCopyIngestionMetrics, TableCopyPayloadMetadata},
     task::TaskGroup,
 };
 
@@ -88,7 +89,7 @@ impl TableCopyProgress {
 
 /// Result of a table copy operation.
 #[derive(Debug)]
-pub(crate) enum TableCopyResult {
+pub(super) enum TableCopyResult {
     /// All rows copied successfully.
     Completed {
         /// Total number of rows copied.
@@ -115,19 +116,29 @@ struct TableCopyPartition {
     planned_blocks: u64,
 }
 
-/// Allocates unique batch IDs across the workers in one table-copy attempt.
+/// Assigns batch IDs and controls write admission for one table-copy attempt.
 #[derive(Debug)]
-struct TableCopyBatchIdGenerator {
+pub(super) struct TableCopyAttempt {
     /// The table-copy execution shared by every generated batch ID.
     attempt_id: TableCopyAttemptId,
     /// The next attempt-local sequence to allocate.
     next_sequence: AtomicU64,
+    /// Closes submissions before the destination discards the failed copy.
+    writes_closed: RwLock<bool>,
 }
 
-impl TableCopyBatchIdGenerator {
-    /// Creates a batch ID generator for one table-copy attempt.
-    fn new(attempt_id: TableCopyAttemptId) -> Self {
-        Self { attempt_id, next_sequence: AtomicU64::new(0) }
+impl TableCopyAttempt {
+    /// Starts a table-copy attempt with write admission open.
+    pub(super) fn new(attempt_id: TableCopyAttemptId) -> Self {
+        Self { attempt_id, next_sequence: AtomicU64::new(0), writes_closed: RwLock::new(false) }
+    }
+
+    /// Waits for cancelled dispatch futures to release admission and fences
+    /// late submissions.
+    pub(super) async fn abort<D: Destination>(&self, destination: &D, table_id: TableId) {
+        *self.writes_closed.write().await = true;
+
+        destination.abort_table_copy(table_id).await;
     }
 
     /// Allocates the next batch ID without imposing ordering across workers.
@@ -155,17 +166,18 @@ fn div_ceil_u128(numerator: u128, denominator: u128) -> u128 {
 
 /// Returns how many ctid ranges to target for a table copy.
 fn target_ctid_partition_count(
-    max_copy_connections: u16,
+    max_copy_connections: NonZeroU16,
     total_estimated_rows: Option<u128>,
 ) -> u16 {
     // If we have just one copy connection, we just load everything as one
     // partition.
-    if max_copy_connections == 1 {
+    if max_copy_connections == NonZeroU16::MIN {
         return 1;
     }
 
     // We try to estimate the number of partitions given the worker count.
-    let worker_target = max_copy_connections.saturating_mul(CTID_PARTITIONS_PER_COPY_WORKER).max(1);
+    let worker_target =
+        max_copy_connections.get().saturating_mul(CTID_PARTITIONS_PER_COPY_WORKER).max(1);
 
     // We try to estimate the number of partitions also using the total number
     // of estimated rows for the table(s).
@@ -222,14 +234,14 @@ async fn stop_table_copy_tasks(
 /// Copies a table by assigning physical ctid ranges to child-connection
 /// workers.
 #[expect(clippy::too_many_arguments)]
-pub(crate) async fn table_copy<D: Destination + Clone + Send + 'static>(
+pub(super) async fn table_copy<D: Destination + Clone + Send + 'static>(
     activity_handle: &ActivityHandle,
     replication_transaction: &PgReplicationTransaction<'_>,
     table_id: TableId,
     replicated_table_schema: ReplicatedTableSchema,
     publication_name: Option<&str>,
     slot_name: String,
-    max_copy_connections: u16,
+    max_copy_connections: NonZeroU16,
     replication_lag_monitor: ReplicationLagMonitor,
     table_sync_monitor_interval: Duration,
     batch_config: BatchConfig,
@@ -237,8 +249,9 @@ pub(crate) async fn table_copy<D: Destination + Clone + Send + 'static>(
     destination: D,
     memory_monitor: MemoryMonitor,
     batch_memory_governor: BatchMemoryGovernor,
+    copy_attempt: Arc<TableCopyAttempt>,
+    emit_egress_metrics: bool,
 ) -> EtlResult<TableCopyResult> {
-    let max_copy_connections = max_copy_connections.max(1);
     let start_time = Instant::now();
     let ShutdownResult::Ok(copy_partitions) = with_shutdown!(
         plan_table_copy_partitions(replication_transaction, table_id, max_copy_connections),
@@ -247,7 +260,7 @@ pub(crate) async fn table_copy<D: Destination + Clone + Send + 'static>(
         return Ok(TableCopyResult::Shutdown);
     };
     let copy_partitions = copy_partitions?;
-    let worker_count = usize::from(max_copy_connections).min(copy_partitions.len());
+    let worker_count = usize::from(max_copy_connections.get()).min(copy_partitions.len());
 
     if copy_partitions.is_empty() {
         info!(table_id = table_id.0, "table is empty, skipping table copy");
@@ -278,8 +291,6 @@ pub(crate) async fn table_copy<D: Destination + Clone + Send + 'static>(
         return Ok(TableCopyResult::Shutdown);
     };
     let snapshot_id = snapshot_id?;
-    let batch_id_generator =
-        Arc::new(TableCopyBatchIdGenerator::new(TableCopyAttemptId::generate()));
     let work_queue = Arc::new(Mutex::new(VecDeque::from(copy_partitions)));
     let publication_name = publication_name.map(str::to_owned);
     let mut tasks = TaskGroup::new();
@@ -307,7 +318,7 @@ pub(crate) async fn table_copy<D: Destination + Clone + Send + 'static>(
         // Keep these values owned by each worker. They are small, and cloning
         // them avoids extra shared ownership machinery in the hot path.
         let snapshot_id = snapshot_id.clone();
-        let batch_id_generator = Arc::clone(&batch_id_generator);
+        let copy_attempt = Arc::clone(&copy_attempt);
         let work_queue = Arc::clone(&work_queue);
         let replicated_table_schema = replicated_table_schema.clone();
         let publication_name = publication_name.clone();
@@ -322,7 +333,7 @@ pub(crate) async fn table_copy<D: Destination + Clone + Send + 'static>(
             child_replication_client,
             snapshot_id,
             work_queue,
-            batch_id_generator,
+            copy_attempt,
             table_id,
             replicated_table_schema,
             publication_name,
@@ -330,6 +341,7 @@ pub(crate) async fn table_copy<D: Destination + Clone + Send + 'static>(
             destination,
             memory_monitor,
             batch_memory_governor,
+            emit_egress_metrics,
         ));
     }
 
@@ -399,7 +411,7 @@ pub(crate) async fn table_copy<D: Destination + Clone + Send + 'static>(
 async fn plan_table_copy_partitions(
     replication_transaction: &PgReplicationTransaction<'_>,
     table_id: TableId,
-    max_copy_connections: u16,
+    max_copy_connections: NonZeroU16,
 ) -> EtlResult<Vec<TableCopyPartition>> {
     let source_tables = if replication_transaction.is_partitioned_table(table_id).await? {
         replication_transaction.get_leaf_partitions(table_id).await?
@@ -425,18 +437,17 @@ async fn plan_table_copy_partitions(
     // non-empty table with stale stats is not weighted as zero.
     let use_estimated_rows = table_estimates.values().all(|estimate| estimate.estimated_rows() > 0);
 
-    let total_estimated_rows = use_estimated_rows.then(|| {
-        table_estimates.values().map(|estimate| u128::from(estimate.partition_weight(true))).sum()
-    });
-
-    let target_partitions = target_ctid_partition_count(max_copy_connections, total_estimated_rows);
-
     // Estimate values fit in u64, but totals and weighted multiplication use
     // u128 so large physical-table groups cannot overflow during planning.
     let total_weight: u128 = table_estimates
         .values()
         .map(|estimate| u128::from(estimate.partition_weight(use_estimated_rows)))
         .sum();
+
+    let target_partitions = target_ctid_partition_count(
+        max_copy_connections,
+        use_estimated_rows.then_some(total_weight),
+    );
 
     let mut copy_partitions = Vec::with_capacity(usize::from(target_partitions));
     for (source_table_id, estimate) in table_estimates {
@@ -482,7 +493,7 @@ async fn table_copy_worker<D>(
     mut child_replication_client: ChildPgReplicationClient,
     snapshot_id: String,
     work_queue: Arc<Mutex<VecDeque<TableCopyPartition>>>,
-    batch_id_generator: Arc<TableCopyBatchIdGenerator>,
+    copy_attempt: Arc<TableCopyAttempt>,
     table_id: TableId,
     replicated_table_schema: ReplicatedTableSchema,
     publication_name: Option<String>,
@@ -490,6 +501,7 @@ async fn table_copy_worker<D>(
     destination: D,
     memory_monitor: MemoryMonitor,
     batch_memory_governor: BatchMemoryGovernor,
+    emit_egress_metrics: bool,
 ) -> EtlResult<TableCopyProgress>
 where
     D: Destination + Clone,
@@ -499,7 +511,7 @@ where
     let mut total_progress = TableCopyProgress::default();
 
     loop {
-        let copy_partition = work_queue.lock().await.pop_front();
+        let copy_partition = work_queue.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
         let Some(copy_partition) = copy_partition else {
             // The queue is fully populated before workers start; an empty queue
             // means all CTID work has been claimed.
@@ -511,7 +523,7 @@ where
         let partition_progress = table_copy_partition_rows(
             &activity_handle,
             &mut child_replication_transaction,
-            &batch_id_generator,
+            &copy_attempt,
             table_id,
             replicated_table_schema.clone(),
             publication_name.clone(),
@@ -520,6 +532,7 @@ where
             destination.clone(),
             memory_monitor.clone(),
             batch_memory_governor.clone(),
+            emit_egress_metrics,
         )
         .await?;
         total_progress.merge(partition_progress);
@@ -531,7 +544,7 @@ where
 async fn table_copy_partition_rows<D>(
     activity_handle: &ActivityHandle,
     child_replication_transaction: &mut PgChildReplicationTransaction<'_>,
-    batch_id_generator: &TableCopyBatchIdGenerator,
+    copy_attempt: &TableCopyAttempt,
     table_id: TableId,
     replicated_table_schema: ReplicatedTableSchema,
     publication_name: Option<String>,
@@ -540,6 +553,7 @@ async fn table_copy_partition_rows<D>(
     destination: D,
     memory_monitor: MemoryMonitor,
     batch_memory_governor: BatchMemoryGovernor,
+    emit_egress_metrics: bool,
 ) -> EtlResult<TableCopyProgress>
 where
     D: Destination,
@@ -584,8 +598,9 @@ where
         table_copy_stream.as_mut(),
         connection_updates_rx,
         replicated_table_schema,
-        batch_id_generator,
+        copy_attempt,
         destination,
+        emit_egress_metrics,
     )
     .await?;
 
@@ -614,14 +629,16 @@ async fn table_copy_rows_from_stream<D, S>(
     mut table_copy_stream: Pin<&mut S>,
     mut connection_updates_rx: watch::Receiver<PostgresConnectionUpdate>,
     replicated_table_schema: ReplicatedTableSchema,
-    batch_id_generator: &TableCopyBatchIdGenerator,
+    copy_attempt: &TableCopyAttempt,
     destination: D,
+    emit_egress_metrics: bool,
 ) -> EtlResult<TableCopyProgress>
 where
     D: Destination,
     S: Stream<Item = EtlResult<Vec<TableCopyRow>>>,
 {
     let mut progress = TableCopyProgress::default();
+    let mut ingestion_metrics = TableCopyIngestionMetrics::new();
 
     loop {
         tokio::select! {
@@ -666,7 +683,7 @@ where
                     .into_iter()
                     .map(|table_copy_row| {
                         let (row, metadata) = table_copy_row.into_parts();
-                        metadata.record_row_size();
+                        ingestion_metrics.record_row_size(metadata);
                         table_copy_batch_metadata.merge(metadata);
                         row
                     })
@@ -682,20 +699,29 @@ where
 
                 let dispatched_at = Instant::now();
                 let (flush_result, pending_flush_result) = WriteTableRowsResult::new(());
-                let batch_id = batch_id_generator.next_batch_id()?;
+                let batch_id = copy_attempt.next_batch_id()?;
 
                 // Inline writes are fine here: each partition has its own task
                 // and awaits both the method and its result before reading
                 // another batch. The copy owner can cancel this child during
                 // either await.
-                destination
-                    .write_table_rows(
-                        &replicated_table_schema,
-                        Some(batch_id),
-                        table_rows,
-                        flush_result,
-                    )
-                    .await?;
+                {
+                    // Aborting the tasks can race a sibling currently inside
+                    // dispatch. Fence that call before discarding the buffer.
+                    let writes_closed = copy_attempt.writes_closed.read().await;
+                    if *writes_closed {
+                        return Ok(progress);
+                    }
+
+                    destination
+                        .write_table_rows(
+                            &replicated_table_schema,
+                            Some(batch_id),
+                            table_rows,
+                            flush_result,
+                        )
+                        .await?;
+                }
                 let completed_flush_result = pending_flush_result.await;
                 let (_, completed_at, result) =
                     completed_flush_result.into_parts_with_completion();
@@ -705,7 +731,7 @@ where
                 // batches whose durability is confirmed by the final barrier.
                 activity_handle.ping();
 
-                table_copy_batch_metadata.record_processed(D::name());
+                table_copy_batch_metadata.record_processed(D::name(), emit_egress_metrics);
                 counter!(
                     ETL_EVENTS_PROCESSED_TOTAL,
                     WORKER_TYPE_LABEL => "table_sync",
@@ -734,8 +760,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU16;
+
     use super::{
-        MAX_CTID_COPY_PARTITIONS, TableCopyBatchIdGenerator, partitions_for_table_weight,
+        MAX_CTID_COPY_PARTITIONS, TableCopyAttempt, partitions_for_table_weight,
         target_ctid_partition_count,
     };
     use crate::destination::{TableCopyAttemptId, TableCopyBatchId};
@@ -743,7 +771,7 @@ mod tests {
     #[test]
     fn table_copy_batch_ids_distinguish_sequences_and_attempts() {
         let first_attempt = TableCopyAttemptId::from_u128(1);
-        let first_generator = TableCopyBatchIdGenerator::new(first_attempt);
+        let first_generator = TableCopyAttempt::new(first_attempt);
 
         assert_eq!(
             first_generator.next_batch_id().unwrap(),
@@ -755,7 +783,7 @@ mod tests {
         );
 
         let second_attempt = TableCopyAttemptId::from_u128(2);
-        let second_generator = TableCopyBatchIdGenerator::new(second_attempt);
+        let second_generator = TableCopyAttempt::new(second_attempt);
         assert_ne!(
             second_generator.next_batch_id().unwrap(),
             TableCopyBatchId::new(first_attempt, 0)
@@ -764,16 +792,16 @@ mod tests {
 
     #[test]
     fn target_ctid_partition_count_matches_workers() {
-        assert_eq!(target_ctid_partition_count(1, Some(10_000_000)), 1);
-        assert_eq!(target_ctid_partition_count(8, None), 32);
-        assert_eq!(target_ctid_partition_count(8, Some(2_000_000)), 32);
-        assert_eq!(target_ctid_partition_count(8, Some(20_000_000)), 80);
+        assert_eq!(target_ctid_partition_count(NonZeroU16::MIN, Some(10_000_000)), 1);
+        assert_eq!(target_ctid_partition_count(NonZeroU16::new(8).unwrap(), None), 32);
+        assert_eq!(target_ctid_partition_count(NonZeroU16::new(8).unwrap(), Some(2_000_000)), 32);
+        assert_eq!(target_ctid_partition_count(NonZeroU16::new(8).unwrap(), Some(20_000_000)), 80);
     }
 
     #[test]
     fn target_ctid_partition_count_caps_large_values() {
         assert_eq!(
-            target_ctid_partition_count(u16::MAX, Some(i64::MAX as u128)),
+            target_ctid_partition_count(NonZeroU16::MAX, Some(i64::MAX as u128)),
             MAX_CTID_COPY_PARTITIONS
         );
     }
@@ -781,7 +809,7 @@ mod tests {
     #[test]
     fn target_ctid_partition_count_uses_wide_row_estimates() {
         assert_eq!(
-            target_ctid_partition_count(8, Some((i64::MAX as u128) * 2)),
+            target_ctid_partition_count(NonZeroU16::new(8).unwrap(), Some((i64::MAX as u128) * 2)),
             MAX_CTID_COPY_PARTITIONS
         );
     }

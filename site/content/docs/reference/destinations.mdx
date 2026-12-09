@@ -115,7 +115,12 @@ Query submission, completion polling, result pages, and retries share a
 ten-minute deadline. A pending response keeps the original job ID and location.
 Each poll requests a ten-second server wait; another incomplete response is
 followed by a one-second pause. The server wait is a hint: HTTP latency can
-exceed it, and it does not limit the remote job's lifetime.
+exceed it, and it does not limit the remote job's lifetime. Each REST request,
+including table and dataset lookups, has a ten-second connect timeout and a
+30-second overall timeout. A query request that exceeds either is retried
+under the policy below; a lookup that exceeds either fails with a retryable
+error. Authentication token requests and Storage Write appends are not covered
+by these limits.
 
 Transient HTTP failures allow up to 20 retries of the same request. Backoff
 starts at one second, doubles to a 32-second cap, and adds up to one second of
@@ -243,6 +248,14 @@ or table resynchronization; deploying a new replicator alone does not rewrite it
   table during its initial copy. A schema change that makes an existing key
   deferrable fails instead, and replication of every table stops until you
   resynchronize this one.
+- Updates must carry every column. With `REPLICA IDENTITY DEFAULT` or `USING
+  INDEX`, PostgreSQL omits unchanged large (TOASTed) values, such as long
+  `text` or `jsonb`, from update rows, and replication stops with a
+  `SourceReplicaIdentityError` instead of losing those values. Before copying
+  a table that can emit such updates, ETL logs a warning with the columns and
+  the `alter table ... replica identity full;` statement to run; on a
+  partitioned table, also run it on each partition. If replication already
+  stopped, run the statement from the error, then resynchronize the table.
 - PostgreSQL arrays containing `NULL` elements are not supported.
 - BigQuery stores a top-level PostgreSQL `NULL` array as an empty array, so the
   two source values are indistinguishable in the destination.
@@ -260,12 +273,13 @@ or table resynchronization; deploying a new replicator alone does not rewrite it
 - Supported schema changes are applied automatically, but PostgreSQL default
   expressions and backfill behavior are only supported where they map safely
   to BigQuery. See [Schema Changes](/explanation/schema-changes/).
-- Source type changes log a warning and skip destination type DDL. Subsequent
-  writes use the new source schema, so BigQuery may reject them or interpret
-  their values differently if the destination column is incompatible.
-  PostgreSQL data rewrites from casts or `USING` expressions are not replicated.
-  Resynchronize when a type change needs a different destination column type
-  or transforms existing values.
+- A source type change that changes the mapped BigQuery type, such as
+  `timestamp` to `timestamptz` or `integer` to `numeric`, fails the schema
+  change before ETL alters anything. Replication stops until you resynchronize
+  the table. Changes that keep the BigQuery type, such as `integer` to
+  `bigint` or `varchar(50)` to `text`, continue without DDL. PostgreSQL data
+  rewrites from casts or `USING` expressions are not replicated, so
+  resynchronize after a kept-type change that transforms existing values.
 - BigQuery column renames are subject to BigQuery's row-access-policy and
   metadata limitations. Review [BigQuery schema change
   behavior](https://cloud.google.com/bigquery/docs/managing-table-schemas)
@@ -318,6 +332,14 @@ destination. Drop the conflicting object or use another database.
   rejects published updates and deletes before they reach ETL. A
   primary-key-changing update writes a tombstone for the old key followed by
   the new row.
+- Updates must carry every column. With `REPLICA IDENTITY DEFAULT` or `USING
+  INDEX`, PostgreSQL omits unchanged large (TOASTed) values, such as long
+  `text` or `jsonb`, from update rows, and replication stops with a
+  `SourceReplicaIdentityError` instead of writing `NULL`. Before copying a
+  table that can emit such updates, ETL logs a warning with the columns and
+  the `alter table ... replica identity full;` statement to run; on a
+  partitioned table, also run it on each partition. If replication already
+  stopped, run the statement from the error, then resynchronize the table.
 - `MergeTree` keeps an append-only event log; current state needs a `limit 1 by`
   query over `cdc_lsn` and `cdc_tx_ordinal`.
 - A replicated `TRUNCATE` clears the destination table in either engine,
@@ -461,6 +483,17 @@ inserts, updates and deletes as CDC records. For tables meeting the requirements
 below, ETL creates a companion view exposing current state. The raw table remains
 available as event history.
 
+### Rotate a Snowflake key pair
+
+Generate a new RSA-3072 key pair in a separate directory. On the same Snowflake
+user, register the new public key in the unused slot and keep the old key active.
+Update the private key and optional passphrase in each replicator configuration
+that uses the old key, then restart those replicators. Confirm a new source row
+arrives in Snowflake after the restart. Once every consumer has switched, remove
+the old public key and verify that it can no longer authenticate in a fresh session.
+See [Snowflake key-pair rotation](https://docs.snowflake.com/en/user-guide/key-pair-auth#configuring-key-pair-rotation)
+for the commands to check and update the two slots.
+
 ### Partial updates and materialization
 
 Snowflake supports complete rows and partial updates. With a supported primary
@@ -501,8 +534,9 @@ in this array. These IDs remain stable across renames; dropping a column does
 not make its ID available for reuse within the same table. They are not row
 indexes or Snowflake column positions. An explicitly supplied
 SQL NULL has no entry; it replaces the previous value. Complete records have an
-empty array. Changed large values and initial copy rows must fit the compressed
-request limit.
+empty array. A NULL mask in historical insert or update records also means the
+row was complete for its replicated schema at the time. Changed large values
+and initial copy rows must fit the compressed request limit.
 
 Query the automatically created `<physical_table>_CURRENT` view:
 
@@ -679,21 +713,6 @@ that another replicated table still uses.
   source data or a fresh copy.
 - Validate channel recovery, committed offsets, and account-specific resource
   limits before production use.
-
-### Existing destination tables
-
-For ETL-owned tables using the supported previous CDC format, ETL validates the
-column set and CDC metadata, adds the nullable `_cdc_missing_columns` ARRAY
-column, and validates the result before opening the write channel. Existing
-insert/update records have NULL metadata, interpreted as complete within their
-replicated schema at event time. Historical deletes remain deletion boundaries.
-The upgrade preserves stored history and replication offsets and requires no
-backfill.
-
-The configured Snowflake role must allow the ALTER. Unexpected schemas and
-metadata types remain errors. Customer-owned queries must support partial
-records before consuming them; automatic table upgrades do not update those
-queries. The materialization query requires `_cdc_missing_columns` to exist.
 
 ## Custom destinations and upstream support
 

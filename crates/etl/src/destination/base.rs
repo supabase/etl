@@ -8,8 +8,22 @@ use crate::{
     },
     error::EtlResult,
     event::Event,
-    schema::ReplicatedTableSchema,
+    schema::{ReplicatedTableSchema, TableId},
 };
+
+/// Whether a destination can apply updates whose new row omits values.
+///
+/// PostgreSQL leaves unchanged TOAST values out of an update's new row unless
+/// the old row image supplies them. ETL emits such updates as
+/// [`crate::data::UpdatedTableRow::Partial`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateRowRequirement {
+    /// The destination applies partial update rows.
+    AcceptsPartialRows,
+    /// The destination rejects partial update rows, so tables that can emit
+    /// them need `REPLICA IDENTITY FULL`.
+    RequiresFullRows,
+}
 
 /// Trait for systems that can receive replicated data from ETL pipelines.
 ///
@@ -28,6 +42,16 @@ use crate::{
 pub trait Destination {
     /// Returns the name of the destination.
     fn name() -> &'static str;
+
+    /// Returns whether this destination can apply partial update rows.
+    ///
+    /// ETL uses this before copying a table to warn when the table's replica
+    /// identity lets PostgreSQL emit updates the destination will reject.
+    /// Callers that configure pipelines can use it to warn earlier. The default
+    /// accepts partial rows.
+    fn update_row_requirement() -> UpdateRowRequirement {
+        UpdateRowRequirement::AcceptsPartialRows
+    }
 
     /// Finishes destination-owned work and releases resources during shutdown.
     ///
@@ -75,6 +99,18 @@ pub trait Destination {
         replicated_table_schema: &ReplicatedTableSchema,
         async_result: DropTableForCopyResult<()>,
     ) -> impl Future<Output = EtlResult<()>> + Send;
+
+    /// Releases resources retained by an abandoned initial table copy.
+    ///
+    /// ETL closes the attempt to further copy submissions before calling this
+    /// hook. Discard volatile staging and preserve already committed data and
+    /// replay markers for [`Destination::drop_table_for_copy`] to reset.
+    /// Work still running after cancellation must retain its ordering and
+    /// maintenance guards until it exits. This hook does not wait for that
+    /// work. The default implementation is a no-op.
+    fn abort_table_copy(&self, _table_id: TableId) -> impl Future<Output = ()> + Send {
+        async {}
+    }
 
     /// Writes a batch of table rows to the destination.
     ///

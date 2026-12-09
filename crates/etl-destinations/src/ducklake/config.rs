@@ -9,8 +9,11 @@ use etl::{
     error::{ErrorKind, EtlResult},
     etl_error,
 };
-use etl_config::{libpq_tcp_host, shared::DuckLakeWriterConfig};
-use etl_maintenance::ducklake::duckdb_version_check_sql;
+use etl_config::{
+    libpq_ssl_cert_path, libpq_ssl_key_path, libpq_ssl_root_cert_path, libpq_tcp_host,
+    shared::DuckLakeWriterConfig, validate_libpq_ssl_key_permissions,
+};
+use etl_maintenance::ducklake::{configure_parquet_settings_sql, duckdb_version_check_sql};
 use pg_escape::{quote_identifier, quote_literal};
 use tokio_postgres::{
     Config as PgConfig,
@@ -18,11 +21,15 @@ use tokio_postgres::{
 };
 use url::Url;
 
-use crate::{ducklake::LAKE_CATALOG, retry::classified_error};
+use crate::{
+    ducklake::LAKE_CATALOG,
+    retry::{classified_error, classified_error_with_detail},
+};
 
 const DUCKDB_EXTENSION_ROOT_ENV_VAR: &str = "ETL_DUCKDB_EXTENSION_ROOT";
 const CONTAINER_DUCKDB_EXTENSION_ROOT: &str = "/app/duckdb_extensions";
-const DUCKDB_EXTENSION_VERSION: &str = "2.0.0";
+const DUCKDB_EXTENSION_VERSION: &str = "2.0.1";
+const ICU_EXTENSION_FILE: &str = "icu.duckdb_extension";
 const DUCKLAKE_EXTENSION_FILE: &str = "ducklake.duckdb_extension";
 const HTTPFS_EXTENSION_FILE: &str = "httpfs.duckdb_extension";
 const POSTGRES_SCANNER_EXTENSION_FILE: &str = "postgres_scanner.duckdb_extension";
@@ -30,33 +37,14 @@ pub(super) const TARGET_FILE_SIZE_OPTION_NAME: &str = "target_file_size";
 pub(super) const EXPIRE_SNAPSHOTS_OLDER_THAN: &str = "7 days";
 /// Minimum snapshot-retention interval accepted for DuckLake maintenance.
 pub(super) const MIN_EXPIRE_SNAPSHOTS_OLDER_THAN: &str = "1 day";
-const PARQUET_COMPRESSION_OPTION_NAME: &str = "parquet_compression";
-const PARQUET_COMPRESSION_OPTION_VALUE: &str = "zstd";
-const PARQUET_ROW_GROUP_SIZE_BYTES_OPTION_NAME: &str = "parquet_row_group_size_bytes";
-const PARQUET_ROW_GROUP_SIZE_OPTION_NAME: &str = "parquet_row_group_size";
-const PARQUET_VERSION_OPTION_NAME: &str = "parquet_version";
-const PARQUET_VERSION_OPTION_VALUE: u8 = 2;
 const PRESERVE_INSERTION_ORDER_OPTION_NAME: &str = "preserve_insertion_order";
 
-/// Builds the SQL that configures DuckDB's session-level write ordering.
+/// Builds the SQL that configures deterministic session-level writes.
 fn configure_writer_session_sql() -> String {
-    format!("SET {PRESERVE_INSERTION_ORDER_OPTION_NAME} = false;")
-}
-
-/// Builds the SQL that configures DuckLake's global Parquet writer settings.
-fn configure_parquet_settings_sql(writer_config: &DuckLakeWriterConfig) -> String {
-    format!(
-        "CALL {LAKE_CATALOG}.set_option({}, {}); CALL {LAKE_CATALOG}.set_option({}, {}); CALL \
-         {LAKE_CATALOG}.set_option({}, {}); CALL {LAKE_CATALOG}.set_option({}, {});",
-        quote_literal(PARQUET_COMPRESSION_OPTION_NAME),
-        quote_literal(PARQUET_COMPRESSION_OPTION_VALUE),
-        quote_literal(PARQUET_ROW_GROUP_SIZE_BYTES_OPTION_NAME),
-        quote_literal(writer_config.parquet_row_group_size_bytes()),
-        quote_literal(PARQUET_ROW_GROUP_SIZE_OPTION_NAME),
-        quote_literal(writer_config.parquet_row_group_size()),
-        quote_literal(PARQUET_VERSION_OPTION_NAME),
-        PARQUET_VERSION_OPTION_VALUE,
-    )
+    // Calendar transforms of timestamptz must use the same timezone across
+    // writers and maintenance, regardless of the host timezone selected
+    // when ICU loads.
+    format!("SET {PRESERVE_INSERTION_ORDER_OPTION_NAME} = false; SET TimeZone = 'UTC';")
 }
 
 /// Builds the SQL that sets DuckLake's maintenance target file size.
@@ -77,14 +65,15 @@ pub(super) fn resolve_expire_snapshots_older_than(
     expire_snapshots_older_than.unwrap_or(EXPIRE_SNAPSHOTS_OLDER_THAN)
 }
 
-/// Builds the SQL used to validate the configured snapshot-retention window.
+/// Builds the SQL that checks the configured snapshot-retention window against
+/// the minimum and returns it as a DuckDB interval.
 pub(super) fn validate_expire_snapshots_older_than_sql(
     expire_snapshots_older_than: &str,
 ) -> String {
     // Interval ordering treats months as 30 days, unlike timestamp arithmetic.
     format!(
-        "select cast(now() as timestamp) - cast({} as interval) <= cast(now() as timestamp) - \
-         cast({} as interval);",
+        "select cast(now() as timestamp) - cast({0} as interval) <= cast(now() as timestamp) - \
+         cast({1} as interval), cast({0} as interval);",
         quote_literal(expire_snapshots_older_than),
         quote_literal(MIN_EXPIRE_SNAPSHOTS_OLDER_THAN),
     )
@@ -284,7 +273,7 @@ fn require_vendored_extension_dir(
 }
 
 fn ensure_vendored_extension_dir(directory: &Path) -> EtlResult<()> {
-    let missing = [DUCKLAKE_EXTENSION_FILE]
+    let missing = [DUCKLAKE_EXTENSION_FILE, ICU_EXTENSION_FILE]
         .into_iter()
         .filter(|filename| !directory.join(filename).is_file())
         .collect::<Vec<_>>();
@@ -414,35 +403,35 @@ pub(super) fn catalog_conninfo_from_url(catalog_url: &Url) -> EtlResult<String> 
     if let Some(application_name) = config.get_application_name() {
         push_conninfo_pair(&mut parts, "application_name", application_name);
     }
-    if let Some(ssl_cert) = config.get_ssl_cert() {
-        let ssl_cert = std::str::from_utf8(ssl_cert).map_err(|e| {
-            classified_error(
+
+    let has_tls_client_cert =
+        config.get_ssl_mode() != SslMode::Disable && config.get_ssl_cert().is_some();
+    // PgConfig holds the file contents, but libpq expects filenames here.
+    for (parameter, path) in [
+        ("sslcert", libpq_ssl_cert_path(catalog_url)),
+        ("sslkey", libpq_ssl_key_path(catalog_url)),
+        ("sslrootcert", libpq_ssl_root_cert_path(catalog_url)),
+    ] {
+        if let Some(path) = path.map_err(|source| {
+            classified_error_with_detail(
                 ErrorKind::ConfigError,
-                "DuckLake PostgreSQL catalog URL contains non-utf8 sslcert",
-                e,
+                "Invalid DuckLake PostgreSQL catalog TLS filename",
+                format!("parameter={parameter}"),
+                source,
             )
-        })?;
-        push_conninfo_pair(&mut parts, "sslcert", ssl_cert);
-    }
-    if let Some(ssl_key) = config.get_ssl_key() {
-        let ssl_key = std::str::from_utf8(ssl_key).map_err(|e| {
-            classified_error(
-                ErrorKind::ConfigError,
-                "DuckLake PostgreSQL catalog URL contains non-utf8 sslkey",
-                e,
-            )
-        })?;
-        push_conninfo_pair(&mut parts, "sslkey", ssl_key);
-    }
-    if let Some(ssl_root_cert) = config.get_ssl_root_cert() {
-        let ssl_root_cert = std::str::from_utf8(ssl_root_cert).map_err(|e| {
-            classified_error(
-                ErrorKind::ConfigError,
-                "DuckLake PostgreSQL catalog URL contains non-utf8 sslrootcert",
-                e,
-            )
-        })?;
-        push_conninfo_pair(&mut parts, "sslrootcert", ssl_root_cert);
+        })? {
+            if parameter == "sslkey" && has_tls_client_cert {
+                validate_libpq_ssl_key_permissions(Path::new(path.as_ref())).map_err(|source| {
+                    classified_error(
+                        ErrorKind::ConfigError,
+                        "Invalid DuckLake PostgreSQL catalog client key permissions",
+                        source,
+                    )
+                })?;
+            }
+
+            push_conninfo_pair(&mut parts, parameter, &path);
+        }
     }
 
     if explicit_query_options.contains("sslmode") {
@@ -485,11 +474,18 @@ fn explicit_query_options(catalog_url: &Url) -> BTreeSet<String> {
 }
 
 fn reject_unsupported_query_options(explicit_query_options: &BTreeSet<String>) -> EtlResult<()> {
-    let unsupported =
-        ["channel_binding", "load_balance_hosts", "replication", "target_session_attrs"]
-            .into_iter()
-            .filter(|key| explicit_query_options.contains(*key))
-            .collect::<Vec<_>>();
+    let unsupported = [
+        "channel_binding",
+        "load_balance_hosts",
+        "replication",
+        "sslcert_inline",
+        "sslkey_inline",
+        "sslrootcert_inline",
+        "target_session_attrs",
+    ]
+    .into_iter()
+    .filter(|key| explicit_query_options.contains(*key))
+    .collect::<Vec<_>>();
 
     if unsupported.is_empty() {
         Ok(())
@@ -678,16 +674,10 @@ fn build_setup_plan_with_strategy(
     let needs_postgres = matches!(catalog_url.scheme(), "postgres" | "postgresql");
     let needs_httpfs = matches!(data_path.split(':').next(), Some("s3" | "gs"));
     let lake_catalog = quote_identifier(LAKE_CATALOG);
-    let mut steps = vec![
-        DuckLakeSetupStep {
-            label: "validate_duckdb_version",
-            sql: duckdb_version_check_sql(DUCKDB_EXTENSION_VERSION),
-        },
-        DuckLakeSetupStep {
-            label: "configure_writer_session",
-            sql: configure_writer_session_sql(),
-        },
-    ];
+    let mut steps = vec![DuckLakeSetupStep {
+        label: "validate_duckdb_version",
+        sql: duckdb_version_check_sql(DUCKDB_EXTENSION_VERSION),
+    }];
     let mut secret_options = BTreeMap::from([
         ("KEY_ID", quote_literal(s3.map(|s| s.access_key_id.as_str()).unwrap_or_default())),
         ("REGION", quote_literal(s3.map(|s| s.region.as_str()).unwrap_or_default())),
@@ -708,7 +698,12 @@ fn build_setup_plan_with_strategy(
             })?;
             let ducklake_extension =
                 vendored_extension_path(extension_root, DUCKLAKE_EXTENSION_FILE)?;
-            let mut sql = format!("LOAD {};", quote_literal(&ducklake_extension));
+            let icu_extension = vendored_extension_path(extension_root, ICU_EXTENSION_FILE)?;
+            let mut sql = format!(
+                "LOAD {}; LOAD {};",
+                quote_literal(&ducklake_extension),
+                quote_literal(&icu_extension),
+            );
             if needs_postgres {
                 let postgres_extension =
                     vendored_extension_path(extension_root, POSTGRES_SCANNER_EXTENSION_FILE)?;
@@ -722,7 +717,7 @@ fn build_setup_plan_with_strategy(
             sql
         }
         DuckDbExtensionStrategy::InstallFromRepository => {
-            let mut sql = String::from("INSTALL ducklake; LOAD ducklake;");
+            let mut sql = String::from("INSTALL ducklake; LOAD ducklake; INSTALL icu; LOAD icu;");
             if needs_postgres {
                 sql.push_str(" INSTALL postgres; LOAD postgres;");
             }
@@ -733,6 +728,12 @@ fn build_setup_plan_with_strategy(
         }
     };
     steps.push(DuckLakeSetupStep { label: "load_extensions", sql: extension_sql });
+    // TimeZone is registered by ICU, so session settings must follow extension
+    // loading.
+    steps.push(DuckLakeSetupStep {
+        label: "configure_writer_session",
+        sql: configure_writer_session_sql(),
+    });
 
     if needs_httpfs && let Some(s3) = s3 {
         let secret_name = quote_identifier("ducklake_s3");
@@ -775,7 +776,7 @@ fn build_setup_plan_with_strategy(
     });
     steps.push(DuckLakeSetupStep {
         label: "configure_parquet",
-        sql: configure_parquet_settings_sql(writer_config),
+        sql: configure_parquet_settings_sql(LAKE_CATALOG, writer_config),
     });
 
     Ok(DuckLakeSetupPlan { steps })
@@ -784,6 +785,8 @@ fn build_setup_plan_with_strategy(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     use duckdb::Connection;
     use tempfile::TempDir;
@@ -794,9 +797,12 @@ mod tests {
         let tempdir = TempDir::new().unwrap();
         let extension_dir = tempdir.path().join(DUCKDB_EXTENSION_VERSION).join(platform_dir);
         fs::create_dir_all(&extension_dir).unwrap();
-        for filename in
-            [DUCKLAKE_EXTENSION_FILE, HTTPFS_EXTENSION_FILE, POSTGRES_SCANNER_EXTENSION_FILE]
-        {
+        for filename in [
+            DUCKLAKE_EXTENSION_FILE,
+            ICU_EXTENSION_FILE,
+            HTTPFS_EXTENSION_FILE,
+            POSTGRES_SCANNER_EXTENSION_FILE,
+        ] {
             fs::write(extension_dir.join(filename), []).unwrap();
         }
 
@@ -815,7 +821,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(version, format!("v{DUCKDB_EXTENSION_VERSION}"));
-        assert_eq!(source_id, "d54cbbe3df");
+        assert_eq!(source_id, "8d78114e90");
     }
 
     /// Setup creates the current format but preserves existing catalog versions
@@ -944,6 +950,64 @@ mod tests {
         assert_eq!(catalog_attach_target(&catalog_url).unwrap(), catalog_url.as_str());
     }
 
+    /// libpq loads client TLS files from paths in the attachment.
+    #[test]
+    fn catalog_conninfo_preserves_client_tls_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut url = Url::parse("postgres://localhost/catalog").unwrap();
+        for (parameter, filename) in [("sslcert", "client cert.pem"), ("sslkey", "client key.pem")]
+        {
+            let path = dir.path().join(filename);
+            fs::write(&path, "test TLS file contents").unwrap();
+            #[cfg(unix)]
+            if parameter == "sslkey" {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+
+            url.query_pairs_mut().append_pair(parameter, path.to_str().unwrap());
+        }
+        let query = url.query().unwrap().replace('+', "%20");
+        url.set_query(Some(&query));
+
+        let conninfo = catalog_conninfo_from_url(&url).unwrap();
+        let parsed = PgConfig::from_str(conninfo.strip_prefix("postgres:").unwrap()).unwrap();
+
+        assert_eq!(parsed.get_ssl_cert(), Some(b"test TLS file contents".as_slice()));
+        assert_eq!(parsed.get_ssl_key(), Some(b"test TLS file contents".as_slice()));
+        assert!(!conninfo.contains("test TLS file contents"));
+    }
+
+    /// Validates the mounted key when libpq is configured to use a client cert.
+    #[cfg(unix)]
+    #[test]
+    fn catalog_conninfo_rejects_an_insecure_client_key() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("client-cert.pem");
+        let key = dir.path().join("client-key.pem");
+        let mount = dir.path().join("mounted-key.pem");
+        fs::write(&cert, "test certificate").unwrap();
+        fs::write(&key, "test key").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&key, &mount).unwrap();
+        let mut url = Url::parse("postgres://localhost/catalog").unwrap();
+        url.query_pairs_mut()
+            .append_pair("sslcert", cert.to_str().unwrap())
+            .append_pair("sslkey", mount.to_str().unwrap());
+
+        let error = catalog_conninfo_from_url(&url).unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::ConfigError);
+        assert!(error.to_string().contains("0600 or tighter (0640 or tighter if root-owned)"));
+        assert!(!format!("{error:?}").contains(mount.to_str().unwrap()));
+        assert!(!error.to_string().contains(key.to_str().unwrap()));
+
+        url.query_pairs_mut().append_pair("sslmode", "disable");
+
+        assert!(catalog_conninfo_from_url(&url).is_ok());
+    }
+
     #[test]
     fn quote_libpq_conninfo_value_test() {
         assert_eq!(quote_libpq_conninfo_value("pa'ss\\word"), "'pa\\'ss\\\\word'");
@@ -1043,6 +1107,9 @@ mod tests {
             "channel_binding=require",
             "load_balance_hosts=random",
             "replication=database",
+            "sslcert_inline=unsupported",
+            "sslkey_inline=unsupported",
+            "sslrootcert_inline=unsupported",
             "target_session_attrs=read-write",
         ] {
             let url = Url::parse(&format!("postgres://user@localhost/mydb?{parameter}")).unwrap();
@@ -1251,21 +1318,6 @@ mod tests {
         assert!(!sql.contains("postgres"));
         assert!(!sql.contains("httpfs"));
         assert!(!sql.contains("json"));
-        assert!(sql.contains(&format!(
-            "CALL {LAKE_CATALOG}.set_option({}, {});",
-            quote_literal(PARQUET_COMPRESSION_OPTION_NAME),
-            quote_literal(PARQUET_COMPRESSION_OPTION_VALUE),
-        )));
-        assert!(sql.contains(&format!(
-            "CALL {LAKE_CATALOG}.set_option({}, {});",
-            quote_literal(PARQUET_ROW_GROUP_SIZE_BYTES_OPTION_NAME),
-            quote_literal(DuckLakeWriterConfig::default().parquet_row_group_size_bytes()),
-        )));
-        assert!(sql.contains(&format!(
-            "CALL {LAKE_CATALOG}.set_option({}, {});",
-            quote_literal(PARQUET_VERSION_OPTION_NAME),
-            PARQUET_VERSION_OPTION_VALUE,
-        )));
         assert!(sql.contains(&quote_literal(&format!("ducklake:{}", catalog_url.as_str()))));
         assert!(sql.contains(&format!("DATA_PATH {}", quote_literal(data_url.as_str()))));
         assert!(sql.contains(&format!(
@@ -1298,21 +1350,6 @@ mod tests {
         assert!(!sql.contains("postgres"));
         assert!(!sql.contains("httpfs"));
         assert!(!sql.contains("json"));
-        assert!(sql.contains(&format!(
-            "CALL {LAKE_CATALOG}.set_option({}, {});",
-            quote_literal(PARQUET_COMPRESSION_OPTION_NAME),
-            quote_literal(PARQUET_COMPRESSION_OPTION_VALUE),
-        )));
-        assert!(sql.contains(&format!(
-            "CALL {LAKE_CATALOG}.set_option({}, {});",
-            quote_literal(PARQUET_ROW_GROUP_SIZE_BYTES_OPTION_NAME),
-            quote_literal(DuckLakeWriterConfig::default().parquet_row_group_size_bytes()),
-        )));
-        assert!(sql.contains(&format!(
-            "CALL {LAKE_CATALOG}.set_option({}, {});",
-            quote_literal(PARQUET_VERSION_OPTION_NAME),
-            PARQUET_VERSION_OPTION_VALUE,
-        )));
     }
 
     #[test]
@@ -1335,21 +1372,6 @@ mod tests {
         assert!(sql.contains("LOAD postgres"));
         assert!(!sql.contains("httpfs"));
         assert!(!sql.contains("json"));
-        assert!(sql.contains(&format!(
-            "CALL {LAKE_CATALOG}.set_option({}, {});",
-            quote_literal(PARQUET_COMPRESSION_OPTION_NAME),
-            quote_literal(PARQUET_COMPRESSION_OPTION_VALUE),
-        )));
-        assert!(sql.contains(&format!(
-            "CALL {LAKE_CATALOG}.set_option({}, {});",
-            quote_literal(PARQUET_ROW_GROUP_SIZE_BYTES_OPTION_NAME),
-            quote_literal(DuckLakeWriterConfig::default().parquet_row_group_size_bytes()),
-        )));
-        assert!(sql.contains(&format!(
-            "CALL {LAKE_CATALOG}.set_option({}, {});",
-            quote_literal(PARQUET_VERSION_OPTION_NAME),
-            PARQUET_VERSION_OPTION_VALUE,
-        )));
         assert!(!sql.contains("ducklake:postgres://"));
         assert!(sql.contains("ducklake:postgres:"));
         assert!(sql.contains(&format!("DATA_PATH {}", quote_literal(data_url.as_str()))));
@@ -1382,21 +1404,6 @@ mod tests {
         assert!(sql.contains(POSTGRES_SCANNER_EXTENSION_FILE));
         assert!(sql.contains(HTTPFS_EXTENSION_FILE));
         assert!(!sql.contains("json"));
-        assert!(sql.contains(&format!(
-            "CALL {LAKE_CATALOG}.set_option({}, {});",
-            quote_literal(PARQUET_COMPRESSION_OPTION_NAME),
-            quote_literal(PARQUET_COMPRESSION_OPTION_VALUE),
-        )));
-        assert!(sql.contains(&format!(
-            "CALL {LAKE_CATALOG}.set_option({}, {});",
-            quote_literal(PARQUET_ROW_GROUP_SIZE_BYTES_OPTION_NAME),
-            quote_literal(DuckLakeWriterConfig::default().parquet_row_group_size_bytes()),
-        )));
-        assert!(sql.contains(&format!(
-            "CALL {LAKE_CATALOG}.set_option({}, {});",
-            quote_literal(PARQUET_VERSION_OPTION_NAME),
-            PARQUET_VERSION_OPTION_VALUE,
-        )));
         assert!(!sql.contains("ducklake:postgres://"));
         assert!(sql.contains(&format!("DATA_PATH {}", quote_literal(data_url.as_str()))));
         assert!(sql.contains(&format!(
@@ -1438,15 +1445,21 @@ mod tests {
         assert_eq!(plan.steps()[0].label, "validate_duckdb_version");
         duckdb::Connection::open_in_memory().unwrap().execute_batch(&plan.steps()[0].sql).unwrap();
         assert_eq!(plan.steps().len(), 6);
-        assert_eq!(plan.steps()[1].label, "configure_writer_session");
-        assert_eq!(plan.steps()[2].label, "load_extensions");
+        assert_eq!(plan.steps()[1].label, "load_extensions");
+        assert_eq!(plan.steps()[2].label, "configure_writer_session");
         assert_eq!(plan.steps()[3].label, "configure_object_store");
         assert_eq!(plan.steps()[4].label, "attach_catalog");
         assert_eq!(plan.steps()[5].label, "configure_parquet");
         assert!(plan.steps()[4].sql.contains("DATA_INLINING_ROW_LIMIT 0"));
-        assert_eq!(plan.steps()[1].sql, configure_writer_session_sql());
-        assert!(plan.steps()[2].sql.contains(HTTPFS_EXTENSION_FILE));
-        assert!(!plan.steps()[2].sql.contains("json"));
+        assert_eq!(
+            plan.steps()[2].sql,
+            "SET preserve_insertion_order = false; SET TimeZone = 'UTC';"
+        );
+        assert_eq!(plan.connection_steps().count(), 1);
+        assert_eq!(plan.connection_steps().next().unwrap().sql, plan.steps()[2].sql);
+        assert!(plan.steps()[1].sql.contains(ICU_EXTENSION_FILE));
+        assert!(plan.steps()[1].sql.contains(HTTPFS_EXTENSION_FILE));
+        assert!(!plan.steps()[1].sql.contains("json"));
         assert!(plan.steps()[3].sql.contains("CREATE OR REPLACE SECRET"));
         assert!(plan.steps()[3].sql.contains("PROVIDER config"));
         assert!(
@@ -1458,17 +1471,14 @@ mod tests {
         assert!(plan.steps()[4].sql.contains("METADATA_CATALOG '__ducklake_metadata_lake'"));
         assert_eq!(
             plan.steps()[5].sql,
-            configure_parquet_settings_sql(&DuckLakeWriterConfig::default())
+            configure_parquet_settings_sql(LAKE_CATALOG, &DuckLakeWriterConfig::default())
         );
     }
 
     #[test]
-    fn ducklake_writer_settings_use_recommended_defaults() {
+    fn maintenance_target_file_size_uses_recommended_default() {
         let writer_config = DuckLakeWriterConfig::default();
-        let parquet_sql = configure_parquet_settings_sql(&writer_config);
 
-        assert!(parquet_sql.contains("'parquet_row_group_size_bytes', '128MiB'"));
-        assert!(parquet_sql.contains("'parquet_row_group_size', '2500000'"));
         assert_eq!(
             maintenance_target_file_size_sql(writer_config.target_file_size()),
             "CALL ducklake_set_option('lake', 'target_file_size', '256MiB');"
@@ -1476,16 +1486,13 @@ mod tests {
     }
 
     #[test]
-    fn ducklake_writer_settings_use_configured_overrides() {
+    fn maintenance_target_file_size_uses_configured_override() {
         let writer_config = DuckLakeWriterConfig::new(
             Some("64MB".to_owned()),
             Some("32MB".to_owned()),
             Some("500000".to_owned()),
         );
-        let parquet_sql = configure_parquet_settings_sql(&writer_config);
 
-        assert!(parquet_sql.contains("'parquet_row_group_size_bytes', '32MB'"));
-        assert!(parquet_sql.contains("'parquet_row_group_size', '500000'"));
         assert_eq!(
             maintenance_target_file_size_sql(writer_config.target_file_size()),
             "CALL ducklake_set_option('lake', 'target_file_size', '64MB');"

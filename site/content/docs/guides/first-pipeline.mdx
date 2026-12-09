@@ -7,33 +7,18 @@ icon: Rocket
 Build a pipeline that performs an initial sync of a Postgres table, then
 replicates row changes through a small custom `Destination`.
 
-<Callout className="etl-callout" type="info" title="Want a real destination immediately?">
-  For a built-in destination, start with local ClickHouse. After cloning this
-  repository and completing the toolchain prerequisites in
-  [DEVELOPMENT.md](https://github.com/supabase/etl/blob/main/DEVELOPMENT.md),
-  run these commands from the repository root:
-
-  ```bash
-  cargo x init
-  cargo x setup replicator
-  cargo x seed
-  cargo x run replicator
-  ```
-
-  No cloud account is required. See
-  [Standalone Replicator](/guides/standalone-replicator/) for that path. This
-  tutorial embeds the `etl` crate with a tiny custom destination instead.
-</Callout>
+To try a built-in destination with local ClickHouse, see
+[Standalone Replicator](/guides/standalone-replicator/#fastest-local-start).
 
 <Callout className="etl-callout" type="info" title="Active development">
-  Supabase ETL is under active development. APIs and setup steps may change
-  before the first stable release.
+  Supabase ETL is under active development. We are holding the first versioned
+  release while breaking changes to APIs and setup are still frequent.
 </Callout>
 
 ## Prerequisites
 
 - Rust toolchain 1.95.0, matching `rust-toolchain.toml`
-- PostgreSQL 14 through 18 with `wal_level = logical`
+- PostgreSQL 14 through 19 with `wal_level = logical`
 - A Postgres user with `LOGIN` and `REPLICATION`. A local superuser such as
   `postgres` is enough for this tutorial.
 - Basic familiarity with Rust and SQL
@@ -58,6 +43,11 @@ Add dependencies to `Cargo.toml`:
 etl = { git = "https://github.com/supabase/etl" }
 tokio = { version = "1", features = ["full"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Cargo applies driver patches from the application workspace root.
+[patch.crates-io]
+sqlx-core = { git = "https://github.com/supabase/sqlx", rev = "ed1c63355ad7430f9bfba0f3ea5064d5f03ce2c9" }
+sqlx-postgres = { git = "https://github.com/supabase/sqlx", rev = "ed1c63355ad7430f9bfba0f3ea5064d5f03ce2c9" }
 ```
 
 **Check:** Run `cargo check` and confirm it compiles without errors.
@@ -183,18 +173,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
         run_source_migrations: true,
         drain_on_shutdown: true,
         shutdown_drain_timeout_ms: PipelineConfig::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
+        emit_egress_metrics: PipelineConfig::DEFAULT_EMIT_EGRESS_METRICS,
         batch: BatchConfig {
             max_fill_ms: 5000,
             memory_budget_ratio: 0.2,
-            max_bytes: 32 * 1024 * 1024,
+            max_bytes: BatchConfig::DEFAULT_MAX_BYTES,
         },
         table_error_retry_delay_ms: 10_000,
-        table_error_retry_max_attempts: 5,
-        max_table_sync_workers: 4,
+        table_error_retry_max_attempts: PipelineConfig::DEFAULT_TABLE_ERROR_RETRY_MAX_ATTEMPTS,
+        max_table_sync_workers: PipelineConfig::DEFAULT_MAX_TABLE_SYNC_WORKERS,
         max_copy_connections_per_table: PipelineConfig::DEFAULT_MAX_COPY_CONNECTIONS_PER_TABLE,
-        memory_refresh_interval_ms: 100,
-        table_sync_monitor_refresh_interval_ms: 10_000,
-        replication_lag_refresh_interval_ms: 10_000,
+        memory_refresh_interval_ms: PipelineConfig::DEFAULT_MEMORY_REFRESH_INTERVAL_MS,
+        table_sync_monitor_refresh_interval_ms:
+            PipelineConfig::DEFAULT_TABLE_SYNC_MONITOR_REFRESH_INTERVAL_MS,
+        replication_lag_refresh_interval_ms:
+            PipelineConfig::DEFAULT_REPLICATION_LAG_REFRESH_INTERVAL_MS,
         settle_durable_interval_ms: None,
         memory_backpressure: None,
         table_sync_copy: TableSyncCopyConfig::default(),

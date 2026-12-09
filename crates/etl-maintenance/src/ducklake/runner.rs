@@ -10,7 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use etl::{
@@ -18,11 +18,13 @@ use etl::{
     etl_error,
 };
 use etl_config::{
-    ducklake_catalog_metadata_connect_options, libpq_tcp_host,
+    DUCKLAKE_CATALOG_ACQUIRE_TIMEOUT, ducklake_catalog_metadata_connect_options,
+    libpq_ssl_cert_path, libpq_ssl_key_path, libpq_ssl_root_cert_path, libpq_tcp_host,
     shared::{
         DuckLakeTableName as DuckLakeMaintenanceTableName, DuckLakeWriterConfig,
         validate_ducklake_table_namespace,
     },
+    validate_libpq_ssl_key_permissions,
 };
 use metrics::{gauge, histogram};
 use pg_escape::{quote_identifier, quote_literal};
@@ -39,9 +41,13 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, info, trace, warn};
 use url::Url;
 
-use crate::ducklake::{
-    DataFileRewriteReason, DuckLakeMetadataPool, RedactedDuckDbError, duckdb_version_check_sql,
-    namespace_version_check_sql, namespaced_tables_query, table_namespace_filter,
+use crate::{
+    coordination::report::{InlineFlushSummaries, InlineFlushSummary},
+    ducklake::{
+        DataFileRewriteReason, DuckLakeMetadataPool, RedactedDuckDbError,
+        configure_parquet_settings_sql, duckdb_version_check_sql, namespace_version_check_sql,
+        namespaced_tables_query, table_namespace_filter,
+    },
 };
 
 const LAKE_CATALOG: &str = "lake";
@@ -59,7 +65,8 @@ const LEGACY_REPLAY_EPOCH: &str = "__legacy__";
 const ATTACH_DATA_INLINING_ROW_LIMIT: u64 = 10_000;
 const DUCKDB_EXTENSION_ROOT_ENV_VAR: &str = "ETL_DUCKDB_EXTENSION_ROOT";
 const CONTAINER_DUCKDB_EXTENSION_ROOT: &str = "/app/duckdb_extensions";
-const DUCKDB_EXTENSION_VERSION: &str = "2.0.0";
+const DUCKDB_EXTENSION_VERSION: &str = "2.0.1";
+const ICU_EXTENSION_FILE: &str = "icu.duckdb_extension";
 const DUCKLAKE_EXTENSION_FILE: &str = "ducklake.duckdb_extension";
 const HTTPFS_EXTENSION_FILE: &str = "httpfs.duckdb_extension";
 const POSTGRES_SCANNER_EXTENSION_FILE: &str = "postgres_scanner.duckdb_extension";
@@ -68,12 +75,6 @@ const TARGET_FILE_SIZE_OPTION_NAME: &str = "target_file_size";
 const MIN_EXPIRE_SNAPSHOTS_OLDER_THAN: &str = "1 day";
 /// Minimum old-file cleanup grace window used by DuckLake cleanup.
 const CLEANUP_OLD_FILES_OLDER_THAN: &str = "1 hour";
-const PARQUET_COMPRESSION_OPTION_NAME: &str = "parquet_compression";
-const PARQUET_COMPRESSION_OPTION_VALUE: &str = "zstd";
-const PARQUET_ROW_GROUP_SIZE_BYTES_OPTION_NAME: &str = "parquet_row_group_size_bytes";
-const PARQUET_ROW_GROUP_SIZE_OPTION_NAME: &str = "parquet_row_group_size";
-const PARQUET_VERSION_OPTION_NAME: &str = "parquet_version";
-const PARQUET_VERSION_OPTION_VALUE: u8 = 2;
 const PRESERVE_INSERTION_ORDER_OPTION_NAME: &str = "preserve_insertion_order";
 const MAINTENANCE_QUERY_TIMEOUT: Duration = Duration::from_secs(6 * 60);
 /// Helper-table repair timeout, leaving five minutes inside the default
@@ -203,22 +204,10 @@ impl DuckDbExtensionStrategy {
 }
 
 fn configure_writer_session_sql() -> String {
-    format!("SET {PRESERVE_INSERTION_ORDER_OPTION_NAME} = false;")
-}
-
-fn configure_parquet_settings_sql(writer_config: &DuckLakeWriterConfig) -> String {
-    format!(
-        "CALL {LAKE_CATALOG}.set_option({}, {}); CALL {LAKE_CATALOG}.set_option({}, {}); CALL \
-         {LAKE_CATALOG}.set_option({}, {}); CALL {LAKE_CATALOG}.set_option({}, {});",
-        quote_literal(PARQUET_COMPRESSION_OPTION_NAME),
-        quote_literal(PARQUET_COMPRESSION_OPTION_VALUE),
-        quote_literal(PARQUET_ROW_GROUP_SIZE_BYTES_OPTION_NAME),
-        quote_literal(writer_config.parquet_row_group_size_bytes()),
-        quote_literal(PARQUET_ROW_GROUP_SIZE_OPTION_NAME),
-        quote_literal(writer_config.parquet_row_group_size()),
-        quote_literal(PARQUET_VERSION_OPTION_NAME),
-        PARQUET_VERSION_OPTION_VALUE,
-    )
+    // Calendar transforms of timestamptz must use the same timezone across
+    // writers and maintenance, regardless of the host timezone selected
+    // when ICU loads.
+    format!("SET {PRESERVE_INSERTION_ORDER_OPTION_NAME} = false; SET TimeZone = 'UTC';")
 }
 
 fn maintenance_target_file_size_sql(target_file_size: &str) -> String {
@@ -358,7 +347,7 @@ fn require_vendored_extension_dir(
 }
 
 fn ensure_vendored_extension_dir(directory: &Path) -> EtlResult<()> {
-    let missing = [DUCKLAKE_EXTENSION_FILE]
+    let missing = [DUCKLAKE_EXTENSION_FILE, ICU_EXTENSION_FILE]
         .into_iter()
         .filter(|filename| !directory.join(filename).is_file())
         .collect::<Vec<_>>();
@@ -455,35 +444,35 @@ fn catalog_conninfo_from_url(catalog_url: &Url) -> EtlResult<String> {
     if let Some(application_name) = config.get_application_name() {
         push_conninfo_pair(&mut parts, "application_name", application_name);
     }
-    if let Some(ssl_cert) = config.get_ssl_cert() {
-        let ssl_cert = std::str::from_utf8(ssl_cert).map_err(|source| {
+
+    let has_tls_client_cert =
+        config.get_ssl_mode() != SslMode::Disable && config.get_ssl_cert().is_some();
+    // PgConfig holds the file contents, but libpq expects filenames here.
+    for (parameter, path) in [
+        ("sslcert", libpq_ssl_cert_path(catalog_url)),
+        ("sslkey", libpq_ssl_key_path(catalog_url)),
+        ("sslrootcert", libpq_ssl_root_cert_path(catalog_url)),
+    ] {
+        if let Some(path) = path.map_err(|source| {
             etl_error!(
                 ErrorKind::ConfigError,
-                "DuckLake PostgreSQL catalog URL contains non-utf8 sslcert",
+                "Invalid DuckLake PostgreSQL catalog TLS filename",
+                format!("parameter={parameter}"),
                 source: source
             )
-        })?;
-        push_conninfo_pair(&mut parts, "sslcert", ssl_cert);
-    }
-    if let Some(ssl_key) = config.get_ssl_key() {
-        let ssl_key = std::str::from_utf8(ssl_key).map_err(|source| {
-            etl_error!(
-                ErrorKind::ConfigError,
-                "DuckLake PostgreSQL catalog URL contains non-utf8 sslkey",
-                source: source
-            )
-        })?;
-        push_conninfo_pair(&mut parts, "sslkey", ssl_key);
-    }
-    if let Some(ssl_root_cert) = config.get_ssl_root_cert() {
-        let ssl_root_cert = std::str::from_utf8(ssl_root_cert).map_err(|source| {
-            etl_error!(
-                ErrorKind::ConfigError,
-                "DuckLake PostgreSQL catalog URL contains non-utf8 sslrootcert",
-                source: source
-            )
-        })?;
-        push_conninfo_pair(&mut parts, "sslrootcert", ssl_root_cert);
+        })? {
+            if parameter == "sslkey" && has_tls_client_cert {
+                validate_libpq_ssl_key_permissions(Path::new(path.as_ref())).map_err(|source| {
+                    etl_error!(
+                        ErrorKind::ConfigError,
+                        "Invalid DuckLake PostgreSQL catalog client key permissions",
+                        source: source
+                    )
+                })?;
+            }
+
+            push_conninfo_pair(&mut parts, parameter, &path);
+        }
     }
 
     if explicit_query_options.contains("sslmode") {
@@ -526,11 +515,18 @@ fn explicit_query_options(catalog_url: &Url) -> BTreeSet<String> {
 }
 
 fn reject_unsupported_query_options(explicit_query_options: &BTreeSet<String>) -> EtlResult<()> {
-    let unsupported =
-        ["channel_binding", "load_balance_hosts", "replication", "target_session_attrs"]
-            .into_iter()
-            .filter(|key| explicit_query_options.contains(*key))
-            .collect::<Vec<_>>();
+    let unsupported = [
+        "channel_binding",
+        "load_balance_hosts",
+        "replication",
+        "sslcert_inline",
+        "sslkey_inline",
+        "sslrootcert_inline",
+        "target_session_attrs",
+    ]
+    .into_iter()
+    .filter(|key| explicit_query_options.contains(*key))
+    .collect::<Vec<_>>();
 
     if unsupported.is_empty() {
         Ok(())
@@ -662,16 +658,10 @@ fn build_setup_plan_with_strategy(
     let needs_postgres = matches!(catalog_url.scheme(), "postgres" | "postgresql");
     let needs_httpfs = matches!(data_path.split(':').next(), Some("s3" | "gs"));
     let lake_catalog = quote_identifier(LAKE_CATALOG);
-    let mut steps = vec![
-        DuckLakeSetupStep {
-            label: "validate_duckdb_version",
-            sql: duckdb_version_check_sql(DUCKDB_EXTENSION_VERSION),
-        },
-        DuckLakeSetupStep {
-            label: "configure_writer_session",
-            sql: configure_writer_session_sql(),
-        },
-    ];
+    let mut steps = vec![DuckLakeSetupStep {
+        label: "validate_duckdb_version",
+        sql: duckdb_version_check_sql(DUCKDB_EXTENSION_VERSION),
+    }];
     let mut secret_options = BTreeMap::from([
         ("KEY_ID", quote_literal(s3.map(|s| s.access_key_id.as_str()).unwrap_or_default())),
         ("REGION", quote_literal(s3.map(|s| s.region.as_str()).unwrap_or_default())),
@@ -692,7 +682,12 @@ fn build_setup_plan_with_strategy(
             })?;
             let ducklake_extension =
                 vendored_extension_path(extension_root, DUCKLAKE_EXTENSION_FILE)?;
-            let mut sql = format!("LOAD {};", quote_literal(&ducklake_extension));
+            let icu_extension = vendored_extension_path(extension_root, ICU_EXTENSION_FILE)?;
+            let mut sql = format!(
+                "LOAD {}; LOAD {};",
+                quote_literal(&ducklake_extension),
+                quote_literal(&icu_extension),
+            );
             if needs_postgres {
                 let postgres_extension =
                     vendored_extension_path(extension_root, POSTGRES_SCANNER_EXTENSION_FILE)?;
@@ -706,7 +701,7 @@ fn build_setup_plan_with_strategy(
             sql
         }
         DuckDbExtensionStrategy::InstallFromRepository => {
-            let mut sql = String::from("INSTALL ducklake; LOAD ducklake;");
+            let mut sql = String::from("INSTALL ducklake; LOAD ducklake; INSTALL icu; LOAD icu;");
             if needs_postgres {
                 sql.push_str(" INSTALL postgres; LOAD postgres;");
             }
@@ -717,6 +712,12 @@ fn build_setup_plan_with_strategy(
         }
     };
     steps.push(DuckLakeSetupStep { label: "load_extensions", sql: extension_sql });
+    // TimeZone is registered by ICU, so session settings must follow extension
+    // loading.
+    steps.push(DuckLakeSetupStep {
+        label: "configure_writer_session",
+        sql: configure_writer_session_sql(),
+    });
 
     if needs_httpfs && let Some(s3) = s3 {
         let secret_name = quote_identifier("ducklake_s3");
@@ -759,7 +760,7 @@ fn build_setup_plan_with_strategy(
     });
     steps.push(DuckLakeSetupStep {
         label: "configure_parquet",
-        sql: configure_parquet_settings_sql(writer_config),
+        sql: configure_parquet_settings_sql(LAKE_CATALOG, writer_config),
     });
 
     Ok(DuckLakeSetupPlan { steps })
@@ -1528,9 +1529,9 @@ pub struct MergeAdjacentFilesMaintenanceConfig {
     /// Whether merge-adjacent-files is enabled.
     pub enabled: bool,
     /// Maximum compacted output files per table.
-    pub max_compacted_files: u32,
+    pub max_compacted_files: u16,
     /// Maximum tables selected in one run.
-    pub max_tables_per_run: u32,
+    pub max_tables_per_run: u16,
     /// Target file size used during compaction.
     pub target_file_size: String,
 }
@@ -1544,7 +1545,7 @@ pub struct RewriteDataFilesMaintenanceConfig {
     /// table.
     pub min_active_data_files: i64,
     /// Maximum tables selected in one run.
-    pub max_tables_per_run: u32,
+    pub max_tables_per_run: u16,
 }
 
 /// Snapshot-expiration operation config.
@@ -1566,6 +1567,8 @@ pub struct CleanupOldFilesMaintenanceConfig {
 /// Structured outcome for one external maintenance run.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DuckLakeMaintenanceOutcome {
+    /// Bounded successful inline-flush observations for durable job reporting.
+    pub inline_flush_summaries: InlineFlushSummaries,
     /// Obsolete rows deleted from ETL replay helper tables.
     pub replay_helper_rows_deleted: u64,
     /// Files created while compacting ETL replay helper tables.
@@ -1668,7 +1671,7 @@ pub async fn run_maintenance_once(
         })?;
     let direct_pg_pool = PgPoolOptions::new()
         .max_connections(1)
-        .acquire_timeout(Duration::from_secs(5))
+        .acquire_timeout(DUCKLAKE_CATALOG_ACQUIRE_TIMEOUT)
         .connect_lazy_with(metadata_options);
     let metadata_pg_pool =
         DuckLakeMetadataPool::new(direct_pg_pool, config.catalog_pooler_url.as_ref()).map_err(
@@ -1868,18 +1871,13 @@ async fn list_ducklake_tables(
 ) -> EtlResult<Vec<DuckLakeMaintenanceTableName>> {
     let sql = namespaced_tables_query(metadata_schema);
     let rows: Vec<(Option<String>, String, String)> = metadata_pg_pool
-        .read("list_tables", |pool| {
-            let sql = &sql;
-            async move {
-                let mut transaction = pool.begin().await?;
-                let result = sqlx::query_as(AssertSqlSafe(sql.as_str()))
+        .read("list_tables", (sql, table_namespace), |connection, (sql, table_namespace)| {
+            Box::pin(
+                sqlx::query_as(AssertSqlSafe(sql.as_str()))
                     .persistent(false)
-                    .bind(table_namespace)
-                    .fetch_all(&mut *transaction)
-                    .await?;
-                transaction.commit().await?;
-                Ok::<_, sqlx::Error>(result)
-            }
+                    .bind(*table_namespace)
+                    .fetch_all(connection),
+            )
         })
         .await
         .map_err(|source| {
@@ -1933,17 +1931,10 @@ async fn load_replay_epoch_state(
         quote_identifier(REPLAY_EPOCHS_TABLE)
     );
     let rows: Vec<(String, String, Option<String>)> = metadata_pg_pool
-        .read("replay_epochs", |pool| {
-            let sql = &sql;
-            async move {
-                let mut transaction = pool.begin().await?;
-                let result = sqlx::query_as(AssertSqlSafe(sql.as_str()))
-                    .persistent(false)
-                    .fetch_all(&mut *transaction)
-                    .await?;
-                transaction.commit().await?;
-                Ok::<_, sqlx::Error>(result)
-            }
+        .read("replay_epochs", sql, |connection, sql| {
+            Box::pin(
+                sqlx::query_as(AssertSqlSafe(sql.as_str())).persistent(false).fetch_all(connection),
+            )
         })
         .await
         .map_err(|source| {
@@ -1974,23 +1965,25 @@ async fn postgres_metadata_table_exists(
     table_name: &str,
 ) -> EtlResult<bool> {
     let exists: bool = metadata_pg_pool
-        .read("table_exists", |pool| async move {
-            let mut transaction = pool.begin().await?;
-            let result = sqlx::query_scalar(
-                "SELECT EXISTS (
-             SELECT 1
-             FROM information_schema.tables
-             WHERE table_schema = $1 AND table_name = $2
-         );",
-            )
-            .persistent(false)
-            .bind(metadata_schema)
-            .bind(table_name)
-            .fetch_one(&mut *transaction)
-            .await?;
-            transaction.commit().await?;
-            Ok::<_, sqlx::Error>(result)
-        })
+        .read(
+            "table_exists",
+            (metadata_schema, table_name),
+            |connection, (metadata_schema, table_name)| {
+                Box::pin(
+                    sqlx::query_scalar(
+                        "select exists (
+                             select 1
+                             from information_schema.tables
+                             where table_schema = $1 and table_name = $2
+                         );",
+                    )
+                    .persistent(false)
+                    .bind(*metadata_schema)
+                    .bind(*table_name)
+                    .fetch_one(connection),
+                )
+            },
+        )
         .await
         .map_err(|source| {
             etl_error!(
@@ -2011,35 +2004,35 @@ async fn postgres_metadata_column_exists(
     table_name: &str,
     column_name: &str,
 ) -> EtlResult<bool> {
-    let exists: bool = metadata_pg_pool.read("column_exists", |pool| async move {
-        let mut transaction = pool.begin().await?;
-        let result = sqlx::query_scalar(
-            "select exists (
-                 select 1
-                 from information_schema.columns
-                 where table_schema = $1 and table_name = $2 and column_name = $3
-             )",
-        )
-        .persistent(false)
-        .bind(metadata_schema)
-        .bind(table_name)
-        .bind(column_name)
-        .fetch_one(&mut *transaction)
-        .await?;
-        transaction.commit().await?;
-        Ok::<_, sqlx::Error>(result)
-    })
-    .await
-    .map_err(|source| {
-        etl_error!(
-            ErrorKind::DestinationQueryFailed,
-            "DuckLake metadata column lookup failed",
-            format!(
-                "metadata_schema={metadata_schema}, table_name={table_name}, column_name={column_name}"
-            ),
-            source: source
-        )
-    })?;
+    let column = (metadata_schema, table_name, column_name);
+    let exists: bool = metadata_pg_pool
+        .read("column_exists", column, |connection, &(metadata_schema, table_name, column_name)| {
+            Box::pin(
+                sqlx::query_scalar(
+                    "select exists (
+                         select 1
+                         from information_schema.columns
+                         where table_schema = $1 and table_name = $2 and column_name = $3
+                     )",
+                )
+                .persistent(false)
+                .bind(metadata_schema)
+                .bind(table_name)
+                .bind(column_name)
+                .fetch_one(connection),
+            )
+        })
+        .await
+        .map_err(|source| {
+            etl_error!(
+                ErrorKind::DestinationQueryFailed,
+                "DuckLake metadata column lookup failed",
+                format!(
+                    "metadata_schema={metadata_schema}, table_name={table_name}, column_name={column_name}"
+                ),
+                source: source
+            )
+        })?;
 
     Ok(exists)
 }
@@ -2078,15 +2071,24 @@ async fn run_inline_flush(
             "ducklake inline flush executing"
         );
         let table_name_for_query = table_name.clone();
-        let rows = duckdb
+        let observation = duckdb
             .run(move |conn| {
-                flush_table_inlined_data(
+                flush_table_inlined_data_summary(
                     conn,
                     &table_name_for_query.schema_path(),
                     table_name_for_query.table(),
                 )
             })
             .await?;
+        let rows = observation.rows;
+        let summary = if rows > 0 {
+            &mut outcome.inline_flush_summaries.flushed
+        } else {
+            &mut outcome.inline_flush_summaries.noop
+        };
+        summary.count = summary.count.saturating_add(observation.count);
+        summary.rows = summary.rows.saturating_add(rows);
+        summary.duration_seconds += observation.duration_seconds;
         outcome.inline_flush_tables = outcome.inline_flush_tables.saturating_add(1);
         outcome.inline_flush_rows = outcome.inline_flush_rows.saturating_add(rows);
         info!(
@@ -2277,7 +2279,7 @@ async fn run_replay_helper_cleanup(
     metadata_pg_pool: &DuckLakeMetadataPool,
     metadata_schema: &str,
     table_names: &[DuckLakeMaintenanceTableName],
-    max_compacted_files: u32,
+    max_compacted_files: u16,
     table_namespace: Option<&str>,
 ) -> EtlResult<ReplayHelperCleanupOutcome> {
     let mut replay_epoch_state = load_replay_epoch_state(metadata_pg_pool, metadata_schema).await?;
@@ -2366,8 +2368,9 @@ async fn select_merge_tables(
     metadata_schema: &str,
     table_names: &[DuckLakeMaintenanceTableName],
     target_file_size_bytes: Option<i64>,
-    max_tables_per_run: u32,
+    max_tables_per_run: u16,
 ) -> EtlResult<Vec<DuckLakeMaintenanceTableName>> {
+    let max_tables_per_run = usize::from(max_tables_per_run);
     let mut selected = Vec::new();
     for table_name in table_names {
         if table_name.is_internal_helper() {
@@ -2400,7 +2403,7 @@ async fn select_merge_tables(
                 "ducklake merge-adjacent-files table skipped"
             );
         }
-        if selected.len() >= max_tables_per_run as usize {
+        if selected.len() >= max_tables_per_run {
             break;
         }
     }
@@ -2430,8 +2433,9 @@ async fn select_rewrite_tables(
     metadata_schema: &str,
     table_names: &[DuckLakeMaintenanceTableName],
     min_active_data_files: i64,
-    max_tables_per_run: u32,
+    max_tables_per_run: u16,
 ) -> EtlResult<Vec<DuckLakeMaintenanceTableName>> {
+    let max_tables_per_run = usize::from(max_tables_per_run);
     let mut selected = Vec::new();
     for table_name in table_names {
         if table_name.is_internal_helper() {
@@ -2464,7 +2468,7 @@ async fn select_rewrite_tables(
                 "ducklake rewrite-data-files table skipped"
             );
         }
-        if selected.len() >= max_tables_per_run as usize {
+        if selected.len() >= max_tables_per_run {
             break;
         }
     }
@@ -2481,14 +2485,13 @@ fn should_rewrite(metrics: &DuckLakeTableStorageMetrics, min_active_data_files: 
     .is_some()
 }
 
-/// Flushes inlined user data for one table.
-#[doc(hidden)]
-pub fn flush_table_inlined_data(
+/// Returns the same observation used by the existing inline-flush metrics.
+fn flush_table_inlined_data_summary(
     conn: &duckdb::Connection,
     schema_name: &str,
     table_name: &str,
-) -> EtlResult<u64> {
-    let flush_started = std::time::Instant::now();
+) -> EtlResult<InlineFlushSummary> {
+    let flush_started = StdInstant::now();
     let sql = format!(
         r#"SELECT COALESCE(SUM(rows_flushed), 0)
          FROM ducklake_flush_inlined_data({}, schema_name => {}, table_name => {});"#,
@@ -2511,11 +2514,12 @@ pub fn flush_table_inlined_data(
         RESULT_LABEL => flush_result,
     )
     .record(rows_flushed as f64);
+    let duration_seconds = flush_started.elapsed().as_secs_f64();
     histogram!(
         ETL_DUCKLAKE_INLINE_FLUSH_DURATION_SECONDS,
         RESULT_LABEL => flush_result,
     )
-    .record(flush_started.elapsed().as_secs_f64());
+    .record(duration_seconds);
 
     if rows_flushed > 0 {
         debug!(
@@ -2529,14 +2533,24 @@ pub fn flush_table_inlined_data(
             "ducklake inlined data already flushed"
         );
     }
-    Ok(rows_flushed)
+    Ok(InlineFlushSummary { count: 1, rows: rows_flushed, duration_seconds })
+}
+
+/// Flushes inlined user data for one table.
+#[doc(hidden)]
+pub fn flush_table_inlined_data(
+    conn: &duckdb::Connection,
+    schema_name: &str,
+    table_name: &str,
+) -> EtlResult<u64> {
+    flush_table_inlined_data_summary(conn, schema_name, table_name).map(|summary| summary.rows)
 }
 
 /// Calls DuckLake merge-adjacent-files for one table.
 fn merge_adjacent_files(
     conn: &duckdb::Connection,
     table_name: &DuckLakeMaintenanceTableName,
-    max_compacted_files: u32,
+    max_compacted_files: u16,
 ) -> EtlResult<u64> {
     let sql = format!(
         "SELECT COALESCE(SUM(files_created), 0) FROM ducklake_merge_adjacent_files({}, {}, schema \
@@ -3155,20 +3169,15 @@ impl DuckLakePendingInlineSizeSampler {
         let sql = pending_inline_data_bytes_query(&self.metadata_schema);
         let inlined_bytes: i64 = self
             .pool
-            .read("inline_size", |pool| {
-                let sql = &sql;
-                async move {
-                    let mut transaction = pool.begin().await?;
-                    let result = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
+            .read("inline_size", (sql, table_name), |connection, (sql, table_name)| {
+                Box::pin(
+                    sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
                         .persistent(false)
                         .bind(table_name.schema())
                         .bind(table_name.table())
                         .bind(table_name.namespace())
-                        .fetch_one(&mut *transaction)
-                        .await?;
-                    transaction.commit().await?;
-                    Ok::<_, sqlx::Error>(result)
-                }
+                        .fetch_one(connection),
+                )
             })
             .await
             .map_err(|source| {
@@ -3178,7 +3187,7 @@ impl DuckLakePendingInlineSizeSampler {
                     source: source
                 )
             })?;
-        Ok(record_pending_inline_data_sizes(inlined_bytes, &table_name.id()))
+        Ok(record_pending_inline_data_sizes(inlined_bytes, &table_name.metric_label()))
     }
 }
 
@@ -3314,20 +3323,15 @@ async fn query_table_storage_metrics(
         _active_delete_bytes,
         deleted_rows,
     ): (i64, i64, i64, i64, i64, i64, i64) = metadata_pg_pool
-        .read("table_storage_metrics", |pool| {
-            let sql = &sql;
-            async move {
-                let mut transaction = pool.begin().await?;
-                let result = sqlx::query_as(AssertSqlSafe(sql.as_str()))
+        .read("table_storage_metrics", (sql, table_name), |connection, (sql, table_name)| {
+            Box::pin(
+                sqlx::query_as(AssertSqlSafe(sql.as_str()))
                     .persistent(false)
                     .bind(table_name.schema())
                     .bind(table_name.table())
                     .bind(table_name.namespace())
-                    .fetch_one(&mut *transaction)
-                    .await?;
-                transaction.commit().await?;
-                Ok::<_, sqlx::Error>(result)
-            }
+                    .fetch_one(connection),
+            )
         })
         .await
         .map_err(|source| {
@@ -3433,6 +3437,8 @@ fn resolve_ducklake_metadata_schema_blocking(conn: &duckdb::Connection) -> EtlRe
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
     use tokio::sync::Semaphore;
@@ -3918,6 +3924,13 @@ mod tests {
 
         assert_eq!(plan.steps()[0].label, "validate_duckdb_version");
         duckdb::Connection::open_in_memory().unwrap().execute_batch(&plan.steps()[0].sql).unwrap();
+        assert_eq!(plan.steps()[1].label, "load_extensions");
+        assert!(plan.steps()[1].sql.contains("LOAD icu"));
+        assert_eq!(plan.steps()[2].label, "configure_writer_session");
+        assert_eq!(
+            plan.steps()[2].sql,
+            "SET preserve_insertion_order = false; SET TimeZone = 'UTC';"
+        );
         assert_eq!(plan.steps()[3].label, "configure_object_store");
         assert!(plan.steps()[3].sql.contains("CREATE OR REPLACE SECRET"));
         assert!(plan.steps()[3].sql.contains("PROVIDER config"));
@@ -4118,6 +4131,46 @@ mod tests {
             "CALL ducklake_cleanup_old_files('lake', older_than => CAST(now() AS TIMESTAMP) - \
              CAST('1 hour' AS INTERVAL));"
         );
+    }
+
+    #[test]
+    fn catalog_conninfo_preserves_tls_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut url = Url::parse("postgres://localhost/catalog?sslmode=verify-full").unwrap();
+        let root = dir.path().join("catalog + 'root'.pem");
+        let cert = dir.path().join("catalog + 'client'.pem");
+        let key = dir.path().join("catalog + 'key'.pem");
+        for (parameter, path) in [("sslrootcert", &root), ("sslcert", &cert), ("sslkey", &key)] {
+            std::fs::write(path, "test TLS file contents").unwrap();
+            url.query_pairs_mut().append_pair(parameter, path.to_str().unwrap());
+        }
+        #[cfg(unix)]
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Exercise a literal plus alongside a percent-encoded space in a
+        // PostgreSQL URI.
+        let query = url.query().unwrap().replace('+', "%20").replace("%2B", "+");
+        url.set_query(Some(&query));
+
+        let conninfo = catalog_conninfo_from_url(&url).unwrap();
+        let parsed = PgConfig::from_str(conninfo.strip_prefix("postgres:").unwrap()).unwrap();
+
+        assert_eq!(parsed.get_ssl_root_cert(), Some(b"test TLS file contents".as_slice()));
+        assert_eq!(parsed.get_ssl_cert(), Some(b"test TLS file contents".as_slice()));
+        assert_eq!(parsed.get_ssl_key(), Some(b"test TLS file contents".as_slice()));
+        assert_eq!(parsed.get_ssl_mode(), SslMode::VerifyFull);
+        assert!(!conninfo.contains("test TLS file contents"));
+
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+            let error = catalog_conninfo_from_url(&url).unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::ConfigError);
+            assert!(error.to_string().contains("0600 or tighter (0640 or tighter if root-owned)"));
+            assert!(!error.to_string().contains(key.to_str().unwrap()));
+        }
     }
 
     #[test]

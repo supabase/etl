@@ -66,9 +66,53 @@ case "${1:-test}" in
     "${compose[@]}" logs --no-color database > "$NETWORK_LAB_DIR/database-$mode.log"
     exit "$status"
     ;;
+  sqlx-tls)
+    # An interrupted hostname test can leave the pinned address blocked.
+    "${compose[@]}" exec -T database python3 - <<'PYTHON'
+import json
+import socket
+
+with socket.create_connection(("127.0.0.1", 8000), timeout=5) as controller:
+    controller.sendall(b'{"mode":"a"}\n')
+    reply = json.loads(controller.makefile("rb").readline())
+    if reply.get("mode") != "a":
+        raise SystemExit(f"Could not reset the network fixture: {reply}")
+PYTHON
+
+    # This database is private to the lab. Only new sessions see a changed TLS policy.
+    admin=("${compose[@]}" exec -T -u postgres database psql -XAt -v ON_ERROR_STOP=1 -d postgres)
+    trap '
+      "${admin[@]}" -c "alter system reset ssl_groups" \
+        -c "alter system reset ssl_prefer_server_ciphers" -c "select pg_reload_conf()" >/dev/null
+    ' EXIT
+    # In the mixed case PostgreSQL should honor the client's preferred key share.
+    "${admin[@]}" -c "alter system set ssl_prefer_server_ciphers = off" >/dev/null
+    for group in X25519MLKEM768 X25519 X25519MLKEM768:X25519; do
+      "${admin[@]}" -c "alter system set ssl_groups = '$group'" -c "select pg_reload_conf()" >/dev/null
+      for ((i = 0; i < 50; i++)); do
+        [[ $("${admin[@]}" -c 'show ssl_groups') == "$group" ]] && break
+        sleep 0.1
+      done
+      [[ $("${admin[@]}" -c 'show ssl_groups') == "$group" ]]
+      [[ $("${admin[@]}" -c 'show ssl_prefer_server_ciphers') == off ]]
+      for workspace in etl api; do
+        [[ $suite == both || $suite == "$workspace" ]] || continue
+        "${compose[@]}" exec -T -w "/work/$workspace" -e CARGO_TARGET_DIR="/targets/$workspace" \
+          -e NETWORK_TLS_GROUP="$group" -e NETWORK_TLS_PIN=fd42:6574:6c::11 \
+          -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc \
+          -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc -e CARGO_ENCODED_RUSTFLAGS= \
+          tester bash /work/etl/scripts/network-tests/sqlx-tls.sh "$workspace" \
+          2>&1 | tee "$NETWORK_LAB_DIR/$workspace-sqlx-${group//:/-}.log"
+      done
+    done
+    ;;
+  wal-tls)
+    python3 -B -m unittest discover -s "$script_dir" -p test_wal_tls.py
+    python3 "$script_dir/wal_tls.py" "${compose[@]}"
+    ;;
   down)
     # Keep only reusable compiler/dependency caches; PostgreSQL data is tmpfs.
     "${compose[@]}" down
     ;;
-  *) echo 'Usage: bash run.sh start|test|ipv4-first|down' >&2; exit 1 ;;
+  *) echo 'Usage: bash run.sh start|test|ipv4-first|sqlx-tls|wal-tls|down' >&2; exit 1 ;;
 esac

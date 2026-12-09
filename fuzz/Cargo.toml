@@ -13,6 +13,11 @@ cargo-fuzz = true
 etl = { path = "../crates/etl", default-features = false, features = ["fuzzing", "tls-rustls-ring"] }
 libfuzzer-sys = "0.4.0"
 
+# This independent workspace uses the same PostgreSQL driver as the replicator.
+[patch.crates-io]
+sqlx-core = { git = "https://github.com/supabase/sqlx", rev = "ed1c63355ad7430f9bfba0f3ea5064d5f03ce2c9" }
+sqlx-postgres = { git = "https://github.com/supabase/sqlx", rev = "ed1c63355ad7430f9bfba0f3ea5064d5f03ce2c9" }
+
 [[bin]]
 name = "parse_bytea_hex_string"
 path = "fuzz_targets/parse_bytea_hex_string.rs"

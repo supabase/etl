@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
+    num::NonZeroU16,
     str::FromStr,
     sync::Arc,
 };
@@ -10,7 +11,8 @@ use etl::{
     data::{Cell, OldTableRow, TableRow, UpdatedTableRow},
     destination::{
         Destination, DestinationTableMetadata, DestinationWriteStatus, DropTableForCopyResult,
-        TableCopyBatchId, WriteEventsDurability, WriteEventsResult, WriteTableRowsResult,
+        TableCopyBatchId, UpdateRowRequirement, WriteEventsDurability, WriteEventsResult,
+        WriteTableRowsResult,
     },
     error::{ErrorKind, EtlError, EtlResult},
     etl_error,
@@ -19,7 +21,7 @@ use etl::{
     schema::{
         ColumnAlterationKind, ColumnPresenceChangeReason, IdentityType, ReplicatedTableSchema,
         ReplicationMask, SchemaOperation, SchemaPlan, SnapshotId, TableId, TableName,
-        is_array_type,
+        is_array_type, partial_update_remediation,
     },
     store::DestinationStore,
     task::TaskRegistry,
@@ -38,12 +40,11 @@ use crate::{
         client::{BigQueryClient, BigQueryOperationType},
         encoding::BigQueryTableRow,
         metrics::{ETL_BQ_APPEND_BATCHES_BATCH_SIZE, register_metrics},
-        schema::{column_default_sql, column_schemas_to_table_descriptor},
+        schema::{
+            column_default_sql, column_schemas_to_table_descriptor, postgres_to_bigquery_type,
+        },
     },
-    recovery::{
-        ensure_destination_schema_matches_metadata, ensure_relation_schema_transition,
-        warn_unsupported_column_type_change,
-    },
+    recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
     table_name::try_stringify_table_name,
 };
 
@@ -440,7 +441,7 @@ where
         dataset_id: BigQueryDatasetId,
         sa_key: &str,
         max_staleness_mins: Option<u16>,
-        connection_pool_size: usize,
+        connection_pool_size: NonZeroU16,
         pipeline_id: PipelineId,
         state_store: S,
     ) -> EtlResult<Self> {
@@ -473,7 +474,7 @@ where
         dataset_id: BigQueryDatasetId,
         sa_key: &str,
         max_staleness_mins: Option<u16>,
-        connection_pool_size: usize,
+        connection_pool_size: NonZeroU16,
         pipeline_id: PipelineId,
         state_store: S,
     ) -> EtlResult<Self> {
@@ -505,7 +506,7 @@ where
         project_id: String,
         dataset_id: BigQueryDatasetId,
         max_staleness_mins: Option<u16>,
-        connection_pool_size: usize,
+        connection_pool_size: NonZeroU16,
         pipeline_id: PipelineId,
         state_store: S,
     ) -> EtlResult<Self> {
@@ -540,7 +541,7 @@ where
         secret: Secret,
         persistent_file_path: Path,
         max_staleness_mins: Option<u16>,
-        connection_pool_size: usize,
+        connection_pool_size: NonZeroU16,
         pipeline_id: PipelineId,
         store: S,
     ) -> EtlResult<Self>
@@ -976,10 +977,8 @@ where
             )?;
 
         // Build a ReplicatedTableSchema using the stored replication mask.
-        let current_schema = ReplicatedTableSchema::from_mask(
-            current_table_schema,
-            current_replication_mask.clone(),
-        );
+        let current_schema =
+            ReplicatedTableSchema::from_mask(current_table_schema, current_replication_mask);
         ensure_bigquery_primary_key_unchanged(&current_schema, new_replicated_table_schema)?;
 
         let plan = current_schema
@@ -992,20 +991,20 @@ where
         let versioned_table_id =
             metadata_versioned_table_id_for_base(&metadata, &bigquery_table_id)?;
 
-        // Mark as applying before making changes (with the NEW snapshot_id and
-        // mask).
-        //
-        // NOTE: BigQuery does not support transactional DDL, so if the system
-        // crashes while in 'Applying' state, the destination table may be in an
-        // inconsistent state and manual intervention may be required. The
-        // previous endpoint is stored for debugging purposes but automatic
-        // recovery is not possible.
-        let updated_metadata = DestinationTableMetadata::new_applied(
-            metadata.table_id().to_owned(),
-            current_snapshot_id,
-            current_replication_mask.clone(),
-        )
-        .with_schema_change(new_snapshot_id, new_replication_mask.clone())?;
+        let updated_metadata =
+            metadata.with_schema_change(new_snapshot_id, new_replication_mask)?;
+        if plan.is_empty() {
+            // Advance the source endpoint without an in-progress DDL marker.
+            debug!(%table_id, "no schema changes to apply for table");
+            return self
+                .state_store
+                .store_destination_table_metadata(table_id, updated_metadata.to_applied())
+                .await;
+        }
+
+        // Persist Applying before DDL. BigQuery DDL is not transactional, so
+        // an interruption can leave the table partially altered. Retain the
+        // previous endpoint for manual recovery.
         self.state_store
             .store_destination_table_metadata(table_id, updated_metadata.clone())
             .await?;
@@ -1050,20 +1049,16 @@ where
     /// Translates a validated schema plan into BigQuery DDL.
     ///
     /// Operations execute in the supplied order. Shared planning already owns
-    /// name-equivalence validation; this layer only applies BigQuery behavior
-    /// for structural, nullability, and default operations and warns when
-    /// skipping an unsupported type alteration.
+    /// name-equivalence validation, and [`validate_bigquery_schema_plan`]
+    /// already rejected type changes BigQuery cannot apply; this layer only
+    /// applies BigQuery behavior for structural, nullability, and default
+    /// operations.
     async fn apply_schema_plan(
         &self,
         table_id: &TableId,
         versioned_table_id: &VersionedBigQueryTableId,
         plan: &SchemaPlan,
     ) -> EtlResult<()> {
-        if plan.is_empty() {
-            debug!(%table_id, "no schema changes to apply for table");
-            return Ok(());
-        }
-
         debug!(
             source_table_id = %table_id,
             destination_table_id = %versioned_table_id,
@@ -1128,11 +1123,9 @@ where
                                 .await?;
                         }
                         ColumnAlterationKind::Type => {
-                            warn_unsupported_column_type_change(
-                                "bigquery",
-                                versioned_table_id,
-                                alteration,
-                            );
+                            // Validation rejected every change of the mapped
+                            // BigQuery type, so the column already has the
+                            // target type.
                         }
                         ColumnAlterationKind::Nullability => {
                             // Unsupported metadata changes can leave BigQuery
@@ -1601,30 +1594,62 @@ fn validate_bigquery_table_shape(replicated_table_schema: &ReplicatedTableSchema
 /// `NULL`. BigQuery initializes existing rows to an empty array when such a
 /// field is added. That would turn an unknown value from publication filtering
 /// into invented data, so this transition requires a table resynchronization.
+///
+/// ETL does not alter BigQuery column types. Postgres rewrites existing rows
+/// with its own cast or `USING` expression and emits no row events for that
+/// rewrite, and BigQuery allows only a few in-place widenings. Writing new
+/// rows into the old column would instead make BigQuery reject every append
+/// or store different values, such as epoch microseconds read as a packed
+/// civil time after `timestamp` becomes `timestamptz`. Changes that keep the
+/// mapped type, such as `int4` to `int8` or `varchar(50)` to `text`, need no
+/// DDL and are accepted.
 fn validate_bigquery_schema_plan(
     new_schema: &ReplicatedTableSchema,
     plan: &SchemaPlan,
 ) -> EtlResult<()> {
     for operation in plan.ordered_operations() {
-        let SchemaOperation::AddColumn { after_column_schema, reason } = operation else {
-            continue;
-        };
-
-        if *reason == ColumnPresenceChangeReason::ReplicationMask
-            && is_array_type(&after_column_schema.typ)
-        {
-            bail!(
-                ErrorKind::SourceSchemaError,
-                "BigQuery cannot add a source array through publication filtering",
-                format!(
-                    "Table '{}' column '{}' is an array newly included by the publication. \
-                     BigQuery repeated fields cannot be NULL and initialize existing rows to an \
-                     empty array, so ETL cannot preserve unknown historical values. Resynchronize \
-                     the table to replicate this column.",
-                    new_schema.name(),
-                    after_column_schema.name
-                )
-            );
+        match operation {
+            SchemaOperation::AddColumn { after_column_schema, reason }
+                if *reason == ColumnPresenceChangeReason::ReplicationMask
+                    && is_array_type(&after_column_schema.typ) =>
+            {
+                bail!(
+                    ErrorKind::SourceSchemaError,
+                    "BigQuery cannot add a source array through publication filtering",
+                    format!(
+                        "Table '{}' column '{}' is an array newly included by the publication. \
+                         BigQuery repeated fields cannot be NULL and initialize existing rows to \
+                         an empty array, so ETL cannot preserve unknown historical values. \
+                         Resynchronize the table to replicate this column.",
+                        new_schema.name(),
+                        after_column_schema.name
+                    )
+                );
+            }
+            SchemaOperation::AlterColumn { alteration }
+                if alteration.kind() == ColumnAlterationKind::Type =>
+            {
+                let before = alteration.before_column_schema();
+                let after = alteration.after_column_schema();
+                let before_type = postgres_to_bigquery_type(&before.typ);
+                let after_type = postgres_to_bigquery_type(&after.typ);
+                if before_type != after_type {
+                    bail!(
+                        ErrorKind::SourceSchemaError,
+                        "BigQuery cannot apply a source column type change",
+                        format!(
+                            "Table '{}' changes column '{}' from {} to {}, which changes its \
+                             BigQuery type from '{before_type}' to '{after_type}'. ETL does not \
+                             convert existing BigQuery rows. Resynchronize the table.",
+                            new_schema.name(),
+                            after.name,
+                            before.typ.name(),
+                            after.typ.name(),
+                        )
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1672,6 +1697,12 @@ where
 {
     fn name() -> &'static str {
         etl_config::shared::DestinationKind::BigQuery.as_str()
+    }
+
+    fn update_row_requirement() -> UpdateRowRequirement {
+        // CDC UPSERT replaces the whole row, so an update must carry every
+        // column.
+        UpdateRowRequirement::RequiresFullRows
     }
 
     async fn shutdown(&self) -> EtlResult<()> {
@@ -1771,15 +1802,21 @@ fn ensure_bigquery_full_row_matches_schema(
 /// Builds a BigQuery CDC upsert row after checking the source row width.
 fn bigquery_upsert_row(
     replicated_table_schema: &ReplicatedTableSchema,
-    mut table_row: TableRow,
+    table_row: TableRow,
     sequence_number: String,
 ) -> EtlResult<BigQueryTableRow> {
     ensure_bigquery_full_row_matches_schema(replicated_table_schema, &table_row)?;
 
-    table_row.values_mut().push(BigQueryOperationType::Upsert.into_cell());
-    table_row.values_mut().push(Cell::String(sequence_number));
+    let source_column_count = table_row.values().len();
+    let tagged_cells =
+        table_row.into_values().into_iter().enumerate().map(|(index, cell)| (index + 1, cell));
 
-    BigQueryTableRow::try_from(table_row)
+    BigQueryTableRow::try_from_cdc_cells(
+        tagged_cells,
+        source_column_count,
+        BigQueryOperationType::Upsert.as_str(),
+        sequence_number,
+    )
 }
 
 /// Builds one or two BigQuery CDC rows for an update.
@@ -1851,8 +1888,9 @@ fn bigquery_update_new_row(
             "BigQuery update requires a full new row image",
             format!(
                 "Table '{}' emitted a partial update row. BigQuery CDC UPSERT does not preserve \
-                 omitted columns.",
-                replicated_table_schema.name()
+                 omitted columns. {}",
+                replicated_table_schema.name(),
+                partial_update_remediation(replicated_table_schema.name())
             )
         )),
     }
@@ -2087,12 +2125,15 @@ fn bigquery_delete_row(
     sequence_number: String,
 ) -> EtlResult<BigQueryTableRow> {
     let source_column_count = replicated_table_schema.column_schemas().len();
-    let mut tagged_cells =
+    let tagged_cells =
         bigquery_primary_key_tagged_cells_from_old_row(replicated_table_schema, old_table_row)?;
-    tagged_cells.push((source_column_count + 1, BigQueryOperationType::Delete.into_cell()));
-    tagged_cells.push((source_column_count + 2, Cell::String(sequence_number)));
 
-    BigQueryTableRow::try_from_tagged_cells(tagged_cells)
+    BigQueryTableRow::try_from_cdc_cells(
+        tagged_cells,
+        source_column_count,
+        BigQueryOperationType::Delete.as_str(),
+        sequence_number,
+    )
 }
 
 /// Calculates the optimal number of batches for table copy operations.
@@ -2176,9 +2217,10 @@ mod tests {
 
     use etl::{
         data::Cell,
+        event::{InsertEvent, RelationEvent},
         schema::{ColumnSchema, IdentityMask, PgLsn, SnapshotId, TableId, TableSchema, Type},
-        store::{MemoryStore, StateStore},
-        test_utils::destination::write_table_rows,
+        store::{MemoryStore, SchemaStore, StateStore},
+        test_utils::destination::{write_events, write_table_rows},
     };
     use futures::FutureExt;
     use gcp_bigquery_client::{
@@ -2627,6 +2669,74 @@ mod tests {
         assert!(table.prepared_schema.is_none());
     }
 
+    /// Source DDL can advance the snapshot without changing the BigQuery
+    /// schema.
+    #[tokio::test]
+    async fn empty_schema_plan_advances_metadata_without_ddl() {
+        let (progress, mut requests) = mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        release.close();
+        let destination =
+            destination_with_authenticator(Arc::new(PausedAuthenticator { progress, release }))
+                .await;
+        let schema = replicated_schema(IdentityType::PrimaryKey);
+        seed_table(&destination, &schema).await;
+        destination.state_store.store_table_schema(schema.inner().clone()).await.unwrap();
+        let (target, descriptor) =
+            destination.prepare_table_for_writes(&schema, true).await.unwrap();
+
+        // Dropping NOT NULL from an already-nullable column only changes the
+        // snapshot ID.
+        let mut next_schema = schema.inner().clone();
+        let snapshot_id = SnapshotId::new(PgLsn::from(1), PgLsn::from(1));
+        next_schema.snapshot_id = snapshot_id;
+        let next_schema = destination.state_store.store_table_schema(next_schema).await.unwrap();
+        let next_schema = ReplicatedTableSchema::all(next_schema);
+        let relation =
+            Event::Relation(RelationEvent { replicated_table_schema: next_schema.clone() });
+
+        let status =
+            write_events(&destination, WriteEventsDurability::RequireDurable, vec![relation])
+                .await
+                .expect("an empty schema plan should succeed without contacting BigQuery");
+
+        assert_eq!(status, DestinationWriteStatus::Durable);
+        assert!(matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        let metadata =
+            destination.state_store.get_destination_table_metadata(schema.id()).await.unwrap();
+        assert_eq!(
+            metadata,
+            Some(DestinationTableMetadata::new_applied(
+                target.physical_id.clone(),
+                snapshot_id,
+                next_schema.replication_mask().clone(),
+            ))
+        );
+
+        // The next insert reaches Storage Write authentication using the
+        // existing target and a descriptor prepared for the new
+        // snapshot.
+        let insert = Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(2),
+            tx_ordinal: 0,
+            replicated_table_schema: next_schema,
+            table_row: TableRow::new(vec![Cell::I32(1), Cell::Null]),
+        });
+        assert!(
+            write_events(&destination, WriteEventsDurability::RequireDurable, vec![insert])
+                .await
+                .is_err()
+        );
+        requests.try_recv().expect("the insert should reach Storage Write authentication");
+        destination.shutdown().await.unwrap();
+
+        let table = destination.lock_table(schema.id()).await;
+        assert!(Arc::ptr_eq(&target, table.view_target.as_ref().unwrap()));
+        let prepared = table.prepared_schema.as_ref().unwrap();
+        assert_eq!(prepared.snapshot_id, snapshot_id);
+        assert!(!Arc::ptr_eq(&descriptor, &prepared.descriptor));
+    }
+
     /// Even a same-target schema refresh must discard cached state on failure.
     #[tokio::test]
     async fn failed_view_refresh_invalidates_cache() {
@@ -2928,6 +3038,7 @@ mod tests {
 
         assert_eq!(error.kind(), ErrorKind::SourceReplicaIdentityError);
         assert!(error.to_string().contains("emitted a partial update row"));
+        assert!(error.to_string().contains("`alter table public.users replica identity full;`"));
     }
 
     #[test]
@@ -3248,48 +3359,47 @@ mod tests {
         assert_eq!(calculate_target_batches_for_table_copy(&rows), 3);
     }
 
-    #[test]
-    fn bigquery_delete_key_row_encodes_identity_and_cdc_tags_against_descriptor_numbers() {
+    /// A projected table with a composite key at replicated tags 1 and 3.
+    fn replicated_schema_with_nonadjacent_primary_key() -> ReplicatedTableSchema {
         let table_schema = Arc::new(TableSchema::new(
             TableId::new(1),
             TableName::new("public".to_owned(), "users".to_owned()),
             vec![
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 2, false),
-                ColumnSchema::new("age".to_owned(), Type::INT4, -1, 3, false),
+                ColumnSchema::new("tenant_id".to_owned(), Type::INT4, -1, 1, false)
+                    .with_primary_key(1),
+                ColumnSchema::new("hidden".to_owned(), Type::TEXT, -1, 2, true),
+                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 3, false),
+                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 4, false).with_primary_key(2),
+                ColumnSchema::new("age".to_owned(), Type::INT4, -1, 5, true),
             ],
         ));
-        let replicated_table_schema = ReplicatedTableSchema::from_masks(
+
+        ReplicatedTableSchema::from_mask(
             table_schema,
-            etl::schema::ReplicationMask::from_bytes(vec![1, 1, 1]),
-            IdentityMask::from_bytes(vec![1, 0, 0]),
-        );
+            ReplicationMask::from_bytes(vec![1, 0, 1, 1, 1]),
+        )
+    }
+
+    #[test]
+    fn bigquery_delete_key_row_encodes_identity_and_cdc_tags_against_descriptor_numbers() {
+        let replicated_table_schema = replicated_schema_with_nonadjacent_primary_key();
 
         let row = bigquery_delete_row(
             &replicated_table_schema,
-            OldTableRow::Key(TableRow::new(vec![Cell::I32(42)])),
+            OldTableRow::Key(TableRow::new(vec![Cell::I32(42), Cell::I32(7)])),
             "lsn:1".to_owned(),
         )
         .unwrap();
 
-        let encoded = row.encode_to_vec();
-
-        // Field tags must line up with the descriptor numbering: 1 => id, 4 =>
-        // _CHANGE_TYPE, 5 => _CHANGE_SEQUENCE_NUMBER.
-        assert!(encoded.windows(2).any(|window| window == [0x08, 0x2a]));
-        assert!(
-            encoded
-                .windows(8)
-                .any(|window| window == [0x22, 0x06, b'D', b'E', b'L', b'E', b'T', b'E'])
+        assert_eq!(
+            row.encode_to_vec(),
+            expected_row_bytes(vec![
+                (1, Cell::I32(42)),
+                (3, Cell::I32(7)),
+                (5, Cell::String("DELETE".to_owned())),
+                (6, Cell::String("lsn:1".to_owned())),
+            ])
         );
-        assert!(
-            encoded.windows(7).any(|window| window == [0x2a, 0x05, b'l', b's', b'n', b':', b'1'])
-        );
-
-        // Non-identity source columns are intentionally omitted from sparse
-        // delete rows.
-        assert!(!encoded.contains(&0x12));
-        assert!(!encoded.contains(&0x18));
     }
 
     #[test]
@@ -3342,13 +3452,18 @@ mod tests {
 
     #[test]
     fn bigquery_update_rows_emits_delete_before_upsert_when_primary_key_changes() {
-        let replicated_table_schema = replicated_schema(IdentityType::PrimaryKey);
+        let replicated_table_schema = replicated_schema_with_nonadjacent_primary_key();
         let event_position = EventPosition::new(PgLsn::from(1), 0);
 
         let rows = bigquery_update_rows(
             &replicated_table_schema,
-            TableRow::new(vec![Cell::I32(2), Cell::String("updated".to_owned())]),
-            Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(1)]))),
+            TableRow::new(vec![
+                Cell::I32(42),
+                Cell::String("updated".to_owned()),
+                Cell::I32(2),
+                Cell::Null,
+            ]),
+            Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(42), Cell::I32(1)]))),
             event_position,
         )
         .unwrap();
@@ -3357,18 +3472,20 @@ mod tests {
         assert_eq!(
             rows[0].encode_to_vec(),
             expected_row_bytes(vec![
-                (1, Cell::I32(1)),
-                (3, Cell::String("DELETE".to_owned())),
-                (4, Cell::String("0000000000000001/0000000000000000/0000000000000000".to_owned(),),),
+                (1, Cell::I32(42)),
+                (3, Cell::I32(1)),
+                (5, Cell::String("DELETE".to_owned())),
+                (6, Cell::String("0000000000000001/0000000000000000/0000000000000000".to_owned(),),),
             ])
         );
         assert_eq!(
             rows[1].encode_to_vec(),
             expected_row_bytes(vec![
-                (1, Cell::I32(2)),
+                (1, Cell::I32(42)),
                 (2, Cell::String("updated".to_owned())),
-                (3, Cell::String("UPSERT".to_owned())),
-                (4, Cell::String("0000000000000001/0000000000000000/0000000000000001".to_owned(),),),
+                (3, Cell::I32(2)),
+                (5, Cell::String("UPSERT".to_owned())),
+                (6, Cell::String("0000000000000001/0000000000000000/0000000000000001".to_owned(),),),
             ])
         );
     }
@@ -3924,10 +4041,10 @@ mod tests {
 
     /// Type changes that BigQuery keeps must not change what new values mean.
     ///
-    /// ETL logs and skips source type changes, so the BigQuery column keeps the
-    /// type created for the old source type while later rows are written with
-    /// the new type's writer descriptor. The compatibility oracle follows the
-    /// BigQuery Storage Write API protobuf conversion table
+    /// ETL does not alter BigQuery column types. An accepted type change keeps
+    /// the column created for the old source type while later rows are written
+    /// with the new type's writer descriptor. The compatibility oracle follows
+    /// the BigQuery Storage Write API protobuf conversion table
     /// (<https://cloud.google.com/bigquery/docs/supported-data-types>).
     mod type_change_tables {
         use gcp_bigquery_client::storage::{ColumnMode, ColumnType};
@@ -4200,11 +4317,10 @@ mod tests {
             }
         }
 
-        /// `timestamp -> timestamptz` keeps the BigQuery DATETIME column but
-        /// sends epoch microseconds as `int64`, which BigQuery decodes as a
-        /// packed civil time instead of an instant.
-        #[ignore = "known defect: BigQuery accepts timestamp -> timestamptz and writes epoch \
-                    micros into a DATETIME column"]
+        /// Keeping the BigQuery DATETIME column after `timestamp ->
+        /// timestamptz` would send epoch microseconds as `int64`, which
+        /// BigQuery decodes as a packed civil time instead of an
+        /// instant.
         #[test]
         fn timestamp_to_timestamptz_change_is_rejected_before_ddl() {
             assert_eq!(
@@ -4216,8 +4332,6 @@ mod tests {
 
         /// No accepted type change may make BigQuery store a different value
         /// without an error.
-        #[ignore = "known defect: BigQuery accepts type changes whose new wire values the kept \
-                    column reinterprets"]
         #[test]
         fn type_changes_bigquery_would_reinterpret_are_rejected_before_ddl() {
             let changes = accepted_changes_read_as(Reading::Reinterpreted);
@@ -4225,8 +4339,6 @@ mod tests {
         }
 
         /// No accepted type change may make every later append fail.
-        #[ignore = "known defect: BigQuery accepts type changes whose new wire values the kept \
-                    column rejects"]
         #[test]
         fn type_changes_bigquery_cannot_read_are_rejected_before_ddl() {
             let changes = accepted_changes_read_as(Reading::Rejected);

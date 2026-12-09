@@ -49,9 +49,6 @@ impl Validate for ReplicatorConfig {
     fn validate(&self) -> Result<(), ValidationError> {
         self.destination.validate()?;
         self.pipeline.validate()?;
-        if let Some(health) = &self.health {
-            health.validate()?;
-        }
 
         if let Some(sentry) = &self.sentry {
             sentry.validate()?;
@@ -94,9 +91,6 @@ impl Validate for ReplicatorConfigWithoutSecrets {
     fn validate(&self) -> Result<(), ValidationError> {
         self.destination.validate()?;
         self.pipeline.validate()?;
-        if let Some(health) = &self.health {
-            health.validate()?;
-        }
 
         if let Some(supabase) = &self.supabase {
             supabase.validate()?;
@@ -159,6 +153,7 @@ mod tests {
             run_source_migrations: true,
             drain_on_shutdown: true,
             shutdown_drain_timeout_ms: PipelineConfig::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
+            emit_egress_metrics: PipelineConfig::DEFAULT_EMIT_EGRESS_METRICS,
         }
     }
 

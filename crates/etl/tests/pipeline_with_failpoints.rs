@@ -1,6 +1,7 @@
 #![cfg(all(feature = "test-utils", feature = "failpoints"))]
 
 use std::{
+    num::NonZeroU64,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -25,8 +26,9 @@ use etl::{
     schema::{ReplicatedTableSchema, SnapshotId, TableId, TableName, TableSchema},
     store::{StateStore, TableRetryPolicy, TableState, TableStateType, WorkerType},
     test_utils::{
+        cdc_workload::notify_on_commit,
         database::{
-            replication_slot_state, spawn_source_database, test_table_name,
+            current_xid, replication_slot_state, spawn_source_database, test_table_name,
             wait_for_replication_slot_flush_lsn,
         },
         event::{EventCondition, group_events_by_type_and_table_id},
@@ -713,27 +715,34 @@ async fn table_sync_handover_preserves_decoder_across_post_handoff_noop_ddl() {
 
     finished_copy_notify.notified().await;
 
-    let apply_commits_notify = destination
-        .wait_for_events(vec![EventCondition::AnyCount(
-            EventType::Commit,
-            u64::try_from(catchup_rows).unwrap(),
-        )])
-        .await;
-
     // Rows inserted while the worker is paused after copy must be replayed by
     // table-sync streaming. Both replication connections receive these WAL
     // records: table sync processes its Relation and rows, while apply skips
     // the table-owned messages but still writes each transaction's commit.
     // Acknowledging the apply commits proves that its pgoutput connection has
-    // already sent and cached the table's Relation before handoff.
-    insert_users_data(
-        &mut database,
-        &users_schema.name,
-        copied_rows + 1..=copied_rows + catchup_rows,
-    )
-    .await;
+    // already sent and cached the table's Relation before handoff. Wait for
+    // these transactions by xid: PostgreSQL 14 also streams empty transactions
+    // such as autovacuum's catalog ANALYZE, so a global commit count can skip
+    // past its target within one batch.
+    let mut catchup_commit_notifies = Vec::with_capacity(catchup_rows);
+    for i in copied_rows + 1..=copied_rows + catchup_rows {
+        let transaction = database.begin_transaction().await;
+        transaction
+            .insert_values(
+                users_schema.name.clone(),
+                &["name", "age"],
+                &[&format!("user_{i}"), &i32::try_from(i).unwrap()],
+            )
+            .await
+            .unwrap();
+        let xid = current_xid(transaction.client.as_ref().unwrap()).await.unwrap();
+        catchup_commit_notifies.push(notify_on_commit(&destination, xid).await);
+        transaction.commit_transaction().await;
+    }
 
-    apply_commits_notify.notified().await;
+    for catchup_commit_notify in catchup_commit_notifies {
+        catchup_commit_notify.notified().await;
+    }
 
     let all_rows_notify = destination
         .wait_for_all_events(vec![EventCondition::TableCount(
@@ -1188,6 +1197,82 @@ async fn table_sync_quiescent_handover_does_not_persist_received_progress() {
         store.get_table_state(table_id).await.unwrap(),
         Some(TableState::SyncDone { .. })
     ));
+
+    pipeline.shutdown_and_wait().await.unwrap();
+}
+
+/// `Ready` waits for a persisted apply checkpoint that covers `SyncDone`.
+///
+/// Apply checkpoint writes are dropped across the handover. The apply
+/// connection still crosses `SyncDone` and materializes the table decoder
+/// from a post-handover row, so only the missing durable checkpoint can keep
+/// the table in `SyncDone`. Restoring checkpoint writes lets a later
+/// evaluation store `Ready`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ready_waits_for_persisted_apply_checkpoint() {
+    let _scenario = FailScenario::setup();
+    fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return(apply)").unwrap();
+
+    init_test_tracing();
+
+    let mut database = spawn_source_database().await;
+    let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
+    let users_schema = database_schema.users_schema();
+    let table_id = users_schema.id;
+
+    let store = NotifyingStore::new();
+    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
+
+    let pipeline_id = random_pipeline_id();
+    let mut pipeline = create_pipeline(
+        &database.config,
+        pipeline_id.as_str(),
+        database_schema.publication_name(),
+        store.clone(),
+        destination.clone(),
+    );
+
+    let sync_done_notify =
+        store.notify_on_table_state_type(table_id, TableStateType::SyncDone).await;
+
+    pipeline.start().await.unwrap();
+
+    sync_done_notify.notified().await;
+
+    // An apply-owned row materializes the decoder on the apply connection.
+    // Confirmed WAL past the row proves its flush and the readiness
+    // evaluation that follows the flush completed.
+    let apply_row_notify = destination
+        .wait_for_all_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
+        .await;
+
+    insert_users_data(&mut database, &users_schema.name, 1..=1).await;
+
+    apply_row_notify.notified().await;
+    let target_lsn = database.current_wal_flush_lsn().await.unwrap();
+    wait_for_apply_worker_to_reach(&database, pipeline_id.as_str().into(), target_lsn).await;
+
+    let Some(TableState::SyncDone { lsn: sync_done_lsn, .. }) =
+        store.get_table_state(table_id).await.unwrap()
+    else {
+        panic!("table must stay in SyncDone without a durable checkpoint at its boundary");
+    };
+    let persisted_checkpoint_lsn =
+        store.get_replication_checkpoint(WorkerType::Apply).await.unwrap();
+    assert!(persisted_checkpoint_lsn.is_none_or(|checkpoint| checkpoint < sync_done_lsn));
+
+    // Once checkpoint writes resume, a flush persists a checkpoint past
+    // `SyncDone`, and a later evaluation stores `Ready`.
+    let ready_notify = store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
+
+    fail::remove(STORE_REPLICATION_CHECKPOINT_FP);
+
+    insert_users_data(&mut database, &users_schema.name, 2..=2).await;
+    let target_lsn = database.current_wal_flush_lsn().await.unwrap();
+    wait_for_apply_worker_to_reach(&database, pipeline_id.as_str().into(), target_lsn).await;
+    insert_users_data(&mut database, &users_schema.name, 3..=3).await;
+
+    ready_notify.notified().await;
 
     pipeline.shutdown_and_wait().await.unwrap();
 }
@@ -3192,7 +3277,11 @@ async fn durability_deadline_during_split_transaction_keeps_commit_boundary() {
     let _scenario = FailScenario::setup();
     let mut test = IdleDurabilityTest::start_with_batch(
         Some(600_000),
-        Some(BatchConfig { max_fill_ms: 100, max_bytes: 16_384, memory_budget_ratio: 0.2 }),
+        Some(BatchConfig {
+            max_fill_ms: 100,
+            max_bytes: NonZeroU64::new(16_384).unwrap(),
+            memory_budget_ratio: 0.2,
+        }),
     )
     .await;
     test.insert(1).await;

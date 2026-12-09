@@ -20,12 +20,22 @@
 //! "
 //! ```
 
-#[cfg(feature = "test-utils")]
-use std::sync::{
-    LazyLock,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    f64::consts::PI,
+    num::{NonZeroU16, NonZeroU32, NonZeroU64},
+    path::Path,
+    sync::Arc,
+    time::Duration,
 };
-use std::{f64::consts::PI, path::Path, sync::Arc, time::Duration};
+#[cfg(feature = "test-utils")]
+use std::{
+    future::poll_fn,
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Poll,
+};
 
 use chrono::NaiveDate;
 #[cfg(feature = "test-utils")]
@@ -90,7 +100,7 @@ use pg_escape::{quote_identifier, quote_literal};
 #[cfg(feature = "test-utils")]
 use sqlx::{postgres::PgPoolOptions, types::Json};
 #[cfg(feature = "test-utils")]
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use url::Url;
 
 use crate::support::ducklake::{
@@ -164,7 +174,8 @@ impl ExternalMaintenanceStore for LoadBlockingExternalMaintenanceStore {
     }
 }
 
-/// Serves a fixed maintenance snapshot and records every status without I/O.
+/// Serves controlled maintenance snapshots and records every status without
+/// I/O.
 ///
 /// Watcher timer tests use this store while Tokio time is paused so database
 /// latency and polling cannot hide intermediate status transitions.
@@ -172,7 +183,7 @@ impl ExternalMaintenanceStore for LoadBlockingExternalMaintenanceStore {
 #[derive(Clone)]
 struct RecordingExternalMaintenanceStore {
     /// The active maintenance run and its pause request.
-    state: ExternalMaintenanceState,
+    state: watch::Receiver<ExternalMaintenanceState>,
     /// Captures reports in order, including transient states.
     reports: mpsc::UnboundedSender<ExternalMaintenanceReplicatorStatus>,
 }
@@ -181,14 +192,14 @@ struct RecordingExternalMaintenanceStore {
 #[async_trait::async_trait]
 impl ExternalMaintenanceStore for RecordingExternalMaintenanceStore {
     async fn load_state(&self) -> EtlResult<ExternalMaintenanceState> {
-        Ok(self.state.clone())
+        Ok(self.state.borrow().clone())
     }
 
     async fn request_operations(
         &self,
         _request: ExternalMaintenanceOperationRequest,
     ) -> EtlResult<ExternalMaintenanceRequestOutcome> {
-        unreachable!("The fixed active run prevents operation requests")
+        unreachable!("The active run prevents operation requests")
     }
 
     async fn report_replicator_status(
@@ -200,7 +211,7 @@ impl ExternalMaintenanceStore for RecordingExternalMaintenanceStore {
     }
 
     async fn clear_replicator_status(&self) -> EtlResult<()> {
-        unreachable!("The fixed maintenance state always exists")
+        unreachable!("The maintenance state always exists")
     }
 }
 
@@ -429,7 +440,7 @@ async fn new_test_destination(
 async fn new_unbuffered_destination<S>(
     catalog_url: Url,
     data_url: Url,
-    pool_size: u32,
+    pool_size: u16,
     s3: Option<S3Config>,
     metadata_schema: Option<String>,
     maintenance_target_file_size: Option<String>,
@@ -439,7 +450,7 @@ async fn new_unbuffered_destination<S>(
 where
     S: DestinationStore,
 {
-    DuckLakeDestination::builder(catalog_url, data_url, pool_size, store)
+    DuckLakeDestination::builder(catalog_url, data_url, NonZeroU16::new(pool_size).unwrap(), store)
         .s3(s3)
         .metadata_schema(metadata_schema)
         .maintenance_target_file_size(maintenance_target_file_size)
@@ -507,7 +518,7 @@ async fn assert_pending_layout_failure_does_not_block_writes(sorting: bool) {
     let mut builder = DuckLakeDestination::builder(
         lake.catalog_url.clone(),
         lake.data_url.clone(),
-        1,
+        NonZeroU16::MIN,
         store.clone(),
     )
     .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() });
@@ -543,7 +554,7 @@ async fn assert_pending_layout_failure_does_not_block_writes(sorting: bool) {
                 "events".to_owned(),
                 vec![DuckLakePartitionColumn::new(
                     "id".to_owned(),
-                    DuckLakePartitionTransform::Bucket { count: 8 },
+                    DuckLakePartitionTransform::Bucket { count: NonZeroU32::new(8).unwrap() },
                 )],
             ),
         ]));
@@ -777,6 +788,55 @@ fn checkpoint_lake(catalog: &Url, data: &Url) {
 
 // ── tests ─────────────────────────────────────────────────────────────────────
 
+/// Connection setup stores the Parquet writer options in the catalog, so files
+/// written by the destination use them.
+#[tokio::test(flavor = "multi_thread")]
+async fn connection_setup_stores_parquet_writer_options() {
+    let lake = create_test_lake("parquet_writer_options").await;
+
+    let destination = new_unbuffered_destination(
+        lake.catalog_url.clone(),
+        lake.data_url.clone(),
+        1,
+        None,
+        None,
+        None,
+        None,
+        MemoryStore::new(),
+    )
+    .await
+    .unwrap();
+    destination.shutdown().await.unwrap();
+
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    let options: Vec<(String, String)> = conn
+        .prepare(
+            "select key, value from __ducklake_metadata_lake.ducklake_metadata
+             where key in ('parquet_compression', 'parquet_row_group_size_bytes',
+                 'parquet_row_group_size', 'parquet_version')
+             order by key",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    // DuckLake normalizes some values (`128MiB` is stored as bytes), so only
+    // values it stores verbatim are compared.
+    let keys: Vec<&str> = options.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "parquet_compression",
+            "parquet_row_group_size",
+            "parquet_row_group_size_bytes",
+            "parquet_version"
+        ]
+    );
+    assert_eq!(options[0].1, "zstd");
+    assert_eq!(options[1].1, DuckLakeWriterConfig::default().parquet_row_group_size());
+}
+
 /// `write_table_rows` inserts rows that can be queried back through the
 /// DuckLake catalog using a separate DuckDB connection, retaining format 1.1
 /// when creating and reopening the catalog.
@@ -861,7 +921,7 @@ async fn namespaced_projects_isolate_copy_cdc_replay_and_truncate() {
         let destination = DuckLakeDestination::builder(
             lake.catalog_url.clone(),
             lake.data_url.clone(),
-            1,
+            NonZeroU16::MIN,
             store.clone(),
         )
         .table_namespace(Some(namespace.to_owned()))
@@ -922,7 +982,7 @@ async fn namespaced_projects_isolate_copy_cdc_replay_and_truncate() {
     let redirected = DuckLakeDestination::builder(
         lake.catalog_url.clone(),
         lake.data_url.clone(),
-        1,
+        NonZeroU16::MIN,
         stores[1].clone(),
     )
     .table_namespace(Some("project_a".to_owned()))
@@ -943,7 +1003,7 @@ async fn namespaced_projects_isolate_copy_cdc_replay_and_truncate() {
     let restarted = DuckLakeDestination::builder(
         lake.catalog_url.clone(),
         lake.data_url.clone(),
-        1,
+        NonZeroU16::MIN,
         stores[1].clone(),
     )
     .table_namespace(Some("project_b".to_owned()))
@@ -976,30 +1036,34 @@ async fn namespaced_projects_reconcile_partitioning_and_sorting_independently() 
     for namespace in ["project_a", "project_b"] {
         let store = MemoryStore::new();
         store.store_table_schema(schema.clone()).await.unwrap();
-        let destination =
-            DuckLakeDestination::builder(lake.catalog_url.clone(), lake.data_url.clone(), 1, store)
-                .table_namespace(Some(namespace.to_owned()))
-                .external_maintenance(DuckLakeExternalMaintenanceConfig::postgres("namespace-test"))
-                .table_sorting(DuckLakeTableSortingConfig {
-                    tables: vec![DuckLakeTableSortConfig {
-                        schema: "public".to_owned(),
-                        table: "orders".to_owned(),
-                        sort_by: DuckLakeSortBy::PrimaryKey,
-                    }],
-                })
-                .table_partitioning(DuckLakeTablePartitioningConfig::new(vec![
-                    DuckLakeTablePartitionConfig::new(
-                        "public".to_owned(),
-                        "orders".to_owned(),
-                        vec![DuckLakePartitionColumn::new(
-                            "id".to_owned(),
-                            DuckLakePartitionTransform::Identity {},
-                        )],
-                    ),
-                ]))
-                .build()
-                .await
-                .unwrap();
+        let destination = DuckLakeDestination::builder(
+            lake.catalog_url.clone(),
+            lake.data_url.clone(),
+            NonZeroU16::MIN,
+            store,
+        )
+        .table_namespace(Some(namespace.to_owned()))
+        .external_maintenance(DuckLakeExternalMaintenanceConfig::postgres("namespace-test"))
+        .table_sorting(DuckLakeTableSortingConfig {
+            tables: vec![DuckLakeTableSortConfig {
+                schema: "public".to_owned(),
+                table: "orders".to_owned(),
+                sort_by: DuckLakeSortBy::PrimaryKey,
+            }],
+        })
+        .table_partitioning(DuckLakeTablePartitioningConfig::new(vec![
+            DuckLakeTablePartitionConfig::new(
+                "public".to_owned(),
+                "orders".to_owned(),
+                vec![DuckLakePartitionColumn::new(
+                    "id".to_owned(),
+                    DuckLakePartitionTransform::Identity {},
+                )],
+            ),
+        ]))
+        .build()
+        .await
+        .unwrap();
         destination
             .write_table_rows_for_tests(
                 &replicated,
@@ -1046,7 +1110,7 @@ async fn namespaced_tables_preserve_identifier_components() {
     let destination = DuckLakeDestination::builder(
         lake.catalog_url.clone(),
         lake.data_url.clone(),
-        1,
+        NonZeroU16::MIN,
         store.clone(),
     )
     .table_namespace(Some(namespace.to_owned()))
@@ -1074,6 +1138,85 @@ async fn namespaced_tables_preserve_identifier_components() {
     destination.shutdown().await.unwrap();
 }
 
+async fn active_partition_values(catalog_url: &Url) -> Vec<String> {
+    let metadata = sqlx::PgPool::connect(catalog_url.as_str()).await.unwrap();
+    let metadata_schema: String = sqlx::query_scalar(
+        "select table_schema from information_schema.tables where table_name = \
+         'ducklake_file_partition_value'",
+    )
+    .fetch_one(&metadata)
+    .await
+    .unwrap();
+    let prefix = quote_identifier(&metadata_schema);
+    let values: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "select distinct p.partition_key_index, p.partition_value from \
+         {prefix}.ducklake_file_partition_value p join {prefix}.ducklake_data_file f using \
+         (data_file_id, table_id) where f.end_snapshot is null order by p.partition_key_index, \
+         p.partition_value"
+    )))
+    .fetch_all(&metadata)
+    .await
+    .unwrap();
+    metadata.close().await;
+    values.into_iter().map(|(_, value)| value).collect()
+}
+
+/// External maintenance can flush inlined timestamptz calendar partitions
+/// using its own DuckDB instance with extension autoload disabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn maintenance_flushes_timestamptz_day_partitions() {
+    let lake = create_test_lake("maintenance_timestamptz_partitions").await;
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    conn.execute_batch(
+        "call ducklake_set_option('lake', 'data_inlining_row_limit', 1000);          create table \
+         lake.main.events (id bigint, event_at timestamptz);          alter table \
+         lake.main.events set partitioned by (day(event_at));          insert into \
+         lake.main.events values (1, '2026-11-04 23:30:00+00'),          (2, '2026-11-05 \
+         23:30:00+00');",
+    )
+    .map_err(RedactedDuckDbError::from)
+    .unwrap();
+    drop(conn);
+    let writer_config = DuckLakeWriterConfig::default();
+    let target_file_size = writer_config.target_file_size().to_owned();
+    let outcome = run_maintenance_once(DuckLakeMaintenanceConfig {
+        catalog_url: lake.catalog_url.clone(),
+        catalog_pooler_url: None,
+        data_path: lake.data_url.clone(),
+        s3: None,
+        metadata_schema: None,
+        table_namespace: None,
+        writer_config,
+        inline_flush: InlineFlushMaintenanceConfig { enabled: true, min_inlined_bytes: 0 },
+        merge_adjacent_files: MergeAdjacentFilesMaintenanceConfig {
+            enabled: false,
+            max_compacted_files: 40,
+            max_tables_per_run: 1,
+            target_file_size,
+        },
+        rewrite_data_files: RewriteDataFilesMaintenanceConfig {
+            enabled: false,
+            min_active_data_files: 0,
+            max_tables_per_run: 1,
+        },
+        expire_snapshots: ExpireSnapshotsMaintenanceConfig {
+            enabled: false,
+            older_than: "7 days".to_owned(),
+        },
+        cleanup_old_files: CleanupOldFilesMaintenanceConfig { enabled: false },
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.inline_flush_tables, 1);
+    assert_eq!(outcome.inline_flush_rows, 2);
+    assert_eq!(active_partition_values(&lake.catalog_url).await, vec!["4", "5"]);
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    assert_eq!(
+        count_rows(&conn, &DuckLakeTableName::new("main".to_owned(), "events".to_owned())),
+        2
+    );
+}
+
 /// Maintenance discovers the PostgreSQL metadata schema through its named
 /// DuckDB catalog and flushes inline rows without upgrading an existing 1.0
 /// catalog.
@@ -1096,7 +1239,7 @@ async fn maintenance_discovers_metadata_schema_and_flushes_rows() {
     let result = DuckLakeDestination::builder(
         lake.catalog_url.clone(),
         lake.data_url.clone(),
-        1,
+        NonZeroU16::MIN,
         MemoryStore::new(),
     )
     .table_namespace(Some("project_a".to_owned()))
@@ -1213,11 +1356,15 @@ async fn copy_writes_parquet_and_reuses_attached_catalog() {
     let table_name = table_name_to_ducklake_table_name(&schema.name).unwrap();
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
-    let destination =
-        DuckLakeDestination::builder(lake.catalog_url.clone(), lake.data_url.clone(), 2, store)
-            .build()
-            .await
-            .unwrap();
+    let destination = DuckLakeDestination::builder(
+        lake.catalog_url.clone(),
+        lake.data_url.clone(),
+        NonZeroU16::new(2).unwrap(),
+        store,
+    )
+    .build()
+    .await
+    .unwrap();
 
     let status = write_table_rows_with_status(
         &destination,
@@ -1308,15 +1455,16 @@ async fn buffered_copy_combines_batches_at_terminal_barrier() {
     let table_name = table_name_to_ducklake_table_name(&schema.name).unwrap();
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
-    let destination = DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 1, store)
-        .copy_buffer(DuckLakeCopyBufferConfig {
-            enabled: true,
-            target_bytes: 1024 * 1024,
-            max_total_bytes: 2 * 1024 * 1024,
-        })
-        .build()
-        .await
-        .unwrap();
+    let destination =
+        DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), NonZeroU16::MIN, store)
+            .copy_buffer(DuckLakeCopyBufferConfig {
+                enabled: true,
+                target_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+                max_total_bytes: 2 * 1024 * 1024,
+            })
+            .build()
+            .await
+            .unwrap();
 
     for id in 1..=3 {
         let status = write_table_rows_with_status(
@@ -1373,15 +1521,16 @@ async fn buffered_copy_sessions_do_not_self_starve_with_single_connection() {
     let store = MemoryStore::new();
     store.store_table_schema(schema_a).await.unwrap();
     store.store_table_schema(schema_b).await.unwrap();
-    let destination = DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 1, store)
-        .copy_buffer(DuckLakeCopyBufferConfig {
-            enabled: true,
-            target_bytes: 1024 * 1024,
-            max_total_bytes: 2 * 1024 * 1024,
-        })
-        .build()
-        .await
-        .unwrap();
+    let destination =
+        DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), NonZeroU16::MIN, store)
+            .copy_buffer(DuckLakeCopyBufferConfig {
+                enabled: true,
+                target_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+                max_total_bytes: 2 * 1024 * 1024,
+            })
+            .build()
+            .await
+            .unwrap();
 
     write_table_rows_with_status(
         &destination,
@@ -1435,15 +1584,16 @@ async fn buffered_copy_rejects_batch_larger_than_global_bound() {
     store.store_table_schema(schema).await.unwrap();
     let small_row = TableRow::new(vec![Cell::I32(1), Cell::String("ok".to_owned())]);
     let max_total_bytes = u64::try_from(small_row.size_hint()).unwrap();
-    let destination = DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 1, store)
-        .copy_buffer(DuckLakeCopyBufferConfig {
-            enabled: true,
-            target_bytes: max_total_bytes,
-            max_total_bytes,
-        })
-        .build()
-        .await
-        .unwrap();
+    let destination =
+        DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), NonZeroU16::MIN, store)
+            .copy_buffer(DuckLakeCopyBufferConfig {
+                enabled: true,
+                target_bytes: NonZeroU64::new(max_total_bytes).unwrap(),
+                max_total_bytes,
+            })
+            .build()
+            .await
+            .unwrap();
 
     let error = write_table_rows_with_status(
         &destination,
@@ -1464,8 +1614,8 @@ async fn buffered_copy_rejects_batch_larger_than_global_bound() {
     assert_eq!(row_count, 1);
 }
 
-/// Reset must wait for a cancelled async caller's detached blocking append so
-/// the old session cannot publish after its replay epoch is replaced.
+/// Abandoning a cancelled append retains its maintenance fence until native
+/// work exits. Reset must also wait before replacing the replay epoch.
 #[cfg(feature = "test-utils")]
 #[tokio::test(flavor = "multi_thread")]
 async fn buffered_copy_reset_waits_for_cancelled_blocking_append() {
@@ -1482,16 +1632,20 @@ async fn buffered_copy_reset_waits_for_cancelled_blocking_append() {
     store.store_table_schema(schema.clone()).await.unwrap();
     let old_row = TableRow::new(vec![Cell::I32(1), Cell::String("old".to_owned())]);
     let target_bytes = u64::try_from(old_row.size_hint()).unwrap() * 2;
-    let destination =
-        DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 2, store.clone())
-            .copy_buffer(DuckLakeCopyBufferConfig {
-                enabled: true,
-                target_bytes,
-                max_total_bytes: target_bytes * 2,
-            })
-            .build()
-            .await
-            .unwrap();
+    let destination = DuckLakeDestination::builder(
+        catalog_url.clone(),
+        data_url.clone(),
+        NonZeroU16::new(2).unwrap(),
+        store.clone(),
+    )
+    .copy_buffer(DuckLakeCopyBufferConfig {
+        enabled: true,
+        target_bytes: NonZeroU64::new(target_bytes).unwrap(),
+        max_total_bytes: target_bytes * 2,
+    })
+    .build()
+    .await
+    .unwrap();
 
     write_table_rows_with_status(&destination, &replicated_table_schema, vec![old_row.clone()])
         .await
@@ -1508,6 +1662,11 @@ async fn buffered_copy_reset_waits_for_cancelled_blocking_append() {
     write_task.abort();
     assert!(write_task.await.unwrap_err().is_cancelled());
 
+    destination.abort_table_copy(schema.id).await;
+    let mut maintenance = Box::pin(destination.acquire_external_maintenance_pause());
+    let maintenance_waited = maintenance.as_mut().now_or_never().is_none();
+    drop(maintenance);
+
     let mut reset_task = tokio::spawn({
         let destination = destination.clone();
         let replicated_table_schema = replicated_table_schema.clone();
@@ -1516,6 +1675,7 @@ async fn buffered_copy_reset_waits_for_cancelled_blocking_append() {
     let reset_waited =
         tokio::time::timeout(Duration::from_millis(100), &mut reset_task).await.is_err();
     release_paused_copy_append_for_tests();
+    assert!(maintenance_waited);
     assert!(reset_waited);
     tokio::time::timeout(Duration::from_secs(5), reset_task).await.unwrap().unwrap().unwrap();
 
@@ -1558,12 +1718,16 @@ async fn shutdown_waits_for_cancelled_copy_and_rejects_new_work() {
     let replicated_schema = make_replicated_table_schema(&schema);
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
-    let destination =
-        DuckLakeDestination::builder(lake.catalog_url.clone(), lake.data_url.clone(), 2, store)
-            .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() })
-            .build()
-            .await
-            .unwrap();
+    let destination = DuckLakeDestination::builder(
+        lake.catalog_url.clone(),
+        lake.data_url.clone(),
+        NonZeroU16::new(2).unwrap(),
+        store,
+    )
+    .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() })
+    .build()
+    .await
+    .unwrap();
     let reached = arm_pause_next_copy_append_for_tests();
     let task = tokio::spawn({
         let destination = destination.clone();
@@ -1618,15 +1782,16 @@ async fn buffered_copy_capacity_pressure_waits_for_cancelled_blocking_append() {
     store.store_table_schema(schema).await.unwrap();
     let first_row = TableRow::new(vec![Cell::I32(1), Cell::String("first".to_owned())]);
     let max_total_bytes = u64::try_from(first_row.size_hint()).unwrap();
-    let destination = DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 1, store)
-        .copy_buffer(DuckLakeCopyBufferConfig {
-            enabled: true,
-            target_bytes: max_total_bytes,
-            max_total_bytes,
-        })
-        .build()
-        .await
-        .unwrap();
+    let destination =
+        DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), NonZeroU16::MIN, store)
+            .copy_buffer(DuckLakeCopyBufferConfig {
+                enabled: true,
+                target_bytes: NonZeroU64::new(max_total_bytes).unwrap(),
+                max_total_bytes,
+            })
+            .build()
+            .await
+            .unwrap();
 
     let append_reached = arm_pause_next_copy_append_for_tests();
     let first_write = tokio::spawn({
@@ -1681,15 +1846,16 @@ async fn buffered_copy_continues_while_maintenance_waits_for_session() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
     store.store_table_schema(unrelated_schema).await.unwrap();
-    let destination = DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 1, store)
-        .copy_buffer(DuckLakeCopyBufferConfig {
-            enabled: true,
-            target_bytes: 1024 * 1024,
-            max_total_bytes: 2 * 1024 * 1024,
-        })
-        .build()
-        .await
-        .unwrap();
+    let destination =
+        DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), NonZeroU16::MIN, store)
+            .copy_buffer(DuckLakeCopyBufferConfig {
+                enabled: true,
+                target_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+                max_total_bytes: 2 * 1024 * 1024,
+            })
+            .build()
+            .await
+            .unwrap();
 
     write_table_rows_with_status(
         &destination,
@@ -1774,15 +1940,16 @@ async fn buffered_copy_expired_maintenance_pause_resumes_watcher() {
     let table_name = table_name_to_ducklake_table_name(&schema.name).unwrap();
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
-    let destination = DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 1, store)
-        .copy_buffer(DuckLakeCopyBufferConfig {
-            enabled: true,
-            target_bytes: 1024 * 1024,
-            max_total_bytes: 2 * 1024 * 1024,
-        })
-        .build()
-        .await
-        .unwrap();
+    let destination =
+        DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), NonZeroU16::MIN, store)
+            .copy_buffer(DuckLakeCopyBufferConfig {
+                enabled: true,
+                target_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
+                max_total_bytes: 2 * 1024 * 1024,
+            })
+            .build()
+            .await
+            .unwrap();
 
     let status = write_table_rows_with_status(
         &destination,
@@ -1803,22 +1970,20 @@ async fn buffered_copy_expired_maintenance_pause_resumes_watcher() {
         ..ExternalMaintenanceOperations::default()
     };
     let (reports, mut reported_statuses) = mpsc::unbounded_channel();
-    let watcher_store = RecordingExternalMaintenanceStore {
-        state: ExternalMaintenanceState {
-            active_run: Some(ExternalMaintenanceRun {
-                run_id: run_id.to_owned(),
-                started_at: Some(requested_at),
-                operations,
-            }),
-            pause_request: Some(ExternalMaintenancePause {
-                run_id: run_id.to_owned(),
-                requested_at: Some(requested_at),
-                expires_at: requested_at + TimeDelta::from_std(pause_duration).unwrap(),
-            }),
-            ..ExternalMaintenanceState::present()
-        },
-        reports,
-    };
+    let (_, state) = watch::channel(ExternalMaintenanceState {
+        active_run: Some(ExternalMaintenanceRun {
+            run_id: run_id.to_owned(),
+            started_at: Some(requested_at),
+            operations,
+        }),
+        pause_request: Some(ExternalMaintenancePause {
+            run_id: run_id.to_owned(),
+            requested_at: Some(requested_at),
+            expires_at: requested_at + TimeDelta::from_std(pause_duration).unwrap(),
+        }),
+        ..ExternalMaintenanceState::present()
+    });
+    let watcher_store = RecordingExternalMaintenanceStore { state, reports };
     let mut watcher = Box::pin(run_external_maintenance_watcher(
         destination.clone(),
         watcher_store,
@@ -1891,15 +2056,16 @@ async fn buffered_copy_flushes_when_target_bytes_are_reached() {
     store.store_table_schema(schema).await.unwrap();
     let sample_row = TableRow::new(vec![Cell::I32(1), Cell::String("x".repeat(256))]);
     let target_bytes = u64::try_from(sample_row.size_hint().saturating_mul(2)).unwrap();
-    let destination = DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 1, store)
-        .copy_buffer(DuckLakeCopyBufferConfig {
-            enabled: true,
-            target_bytes,
-            max_total_bytes: target_bytes * 2,
-        })
-        .build()
-        .await
-        .unwrap();
+    let destination =
+        DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), NonZeroU16::MIN, store)
+            .copy_buffer(DuckLakeCopyBufferConfig {
+                enabled: true,
+                target_bytes: NonZeroU64::new(target_bytes).unwrap(),
+                max_total_bytes: target_bytes * 2,
+            })
+            .build()
+            .await
+            .unwrap();
 
     assert_eq!(
         write_table_rows_with_status(&destination, &replicated_table_schema, vec![sample_row],)
@@ -1950,15 +2116,19 @@ async fn buffered_copy_restart_recopies_without_loss_or_duplicates() {
     store.store_table_schema(schema.clone()).await.unwrap();
     let copy_buffer = DuckLakeCopyBufferConfig {
         enabled: true,
-        target_bytes: 1024 * 1024,
+        target_bytes: NonZeroU64::new(1024 * 1024).unwrap(),
         max_total_bytes: 2 * 1024 * 1024,
     };
-    let destination =
-        DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 1, store.clone())
-            .copy_buffer(copy_buffer)
-            .build()
-            .await
-            .unwrap();
+    let destination = DuckLakeDestination::builder(
+        catalog_url.clone(),
+        data_url.clone(),
+        NonZeroU16::MIN,
+        store.clone(),
+    )
+    .copy_buffer(copy_buffer)
+    .build()
+    .await
+    .unwrap();
 
     write_table_rows_with_status(
         &destination,
@@ -1969,12 +2139,16 @@ async fn buffered_copy_restart_recopies_without_loss_or_duplicates() {
     .unwrap();
     drop(destination);
 
-    let restarted =
-        DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 1, store.clone())
-            .copy_buffer(copy_buffer)
-            .build()
-            .await
-            .unwrap();
+    let restarted = DuckLakeDestination::builder(
+        catalog_url.clone(),
+        data_url.clone(),
+        NonZeroU16::MIN,
+        store.clone(),
+    )
+    .copy_buffer(copy_buffer)
+    .build()
+    .await
+    .unwrap();
     drop_table_for_copy_with_result(&restarted, &replicated_table_schema).await.unwrap();
     store.prepare_table_state_for_copy(schema.id).await.unwrap();
     store.store_table_schema(schema).await.unwrap();
@@ -2034,16 +2208,20 @@ async fn buffered_copy_ambiguous_commit_requires_full_recopy() {
     store.store_table_schema(schema.clone()).await.unwrap();
     let row = TableRow::new(vec![Cell::I32(1), Cell::String("committed-once".to_owned())]);
     let target_bytes = u64::try_from(row.size_hint()).unwrap();
-    let destination =
-        DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 1, store.clone())
-            .copy_buffer(DuckLakeCopyBufferConfig {
-                enabled: true,
-                target_bytes,
-                max_total_bytes: target_bytes * 2,
-            })
-            .build()
-            .await
-            .unwrap();
+    let destination = DuckLakeDestination::builder(
+        catalog_url.clone(),
+        data_url.clone(),
+        NonZeroU16::MIN,
+        store.clone(),
+    )
+    .copy_buffer(DuckLakeCopyBufferConfig {
+        enabled: true,
+        target_bytes: NonZeroU64::new(target_bytes).unwrap(),
+        max_total_bytes: target_bytes * 2,
+    })
+    .build()
+    .await
+    .unwrap();
 
     arm_fail_after_copy_batch_commit_once_for_tests(&table_name.id());
     let error =
@@ -2093,34 +2271,6 @@ async fn buffered_copy_ambiguous_commit_requires_full_recopy() {
     assert_eq!(copy_batch_count, 2);
     reset_ducklake_test_hooks();
     reset_drop_table_for_copy_failure_for_tests();
-}
-
-/// `pool_size = 0` should fail fast with a configuration error.
-#[tokio::test(flavor = "multi_thread")]
-async fn ducklake_rejects_zero_pool_size() {
-    let data_dir = tempfile::Builder::new()
-        .prefix("etl_ducklake_zero_pool_size_")
-        .tempdir()
-        .unwrap()
-        .keep()
-        .join("data");
-    std::fs::create_dir_all(&data_dir).unwrap();
-
-    let err = new_unbuffered_destination(
-        Url::parse("postgres://ducklake@localhost/test_catalog").unwrap(),
-        path_to_file_url(&data_dir),
-        0,
-        None,
-        None,
-        None,
-        None,
-        MemoryStore::new(),
-    )
-    .await
-    .err()
-    .unwrap();
-
-    assert_eq!(err.kind(), ErrorKind::ConfigError);
 }
 
 /// Non-Postgres DuckLake catalogs should be rejected up front.
@@ -2753,10 +2903,15 @@ async fn write_events() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 4, store)
-        .build()
-        .await
-        .unwrap();
+    let destination = DuckLakeDestination::builder(
+        catalog_url.clone(),
+        data_url.clone(),
+        NonZeroU16::new(4).unwrap(),
+        store,
+    )
+    .build()
+    .await
+    .unwrap();
 
     let lsn = PgLsn::from(100u64);
     destination
@@ -3438,8 +3593,9 @@ async fn write_events_reveals_publication_column_nullable_without_default() {
         .map_err(RedactedDuckDbError::from)
         .unwrap();
     assert_eq!(is_nullable, "YES");
-    // DuckLake exposes an omitted default as the implicit SQL default `NULL`.
-    assert_eq!(column_default.as_deref(), Some("NULL"));
+    // DuckDB 2.0.1 reports a column without a default as SQL NULL, not the
+    // string "NULL".
+    assert_eq!(column_default, None);
 }
 
 /// Applied metadata does not repair an externally modified DuckLake table, and
@@ -4026,7 +4182,9 @@ async fn startup_after_restart_recovers_publication_mask_expansion() {
         .map_err(RedactedDuckDbError::from)
         .unwrap();
     assert_eq!(is_nullable, "YES");
-    assert_eq!(column_default.as_deref(), Some("NULL"));
+    // DuckDB 2.0.1 reports a column without a default as SQL NULL, not the
+    // string "NULL".
+    assert_eq!(column_default, None);
 }
 
 /// Startup should recover when the target rename column already exists and a
@@ -4841,6 +4999,120 @@ async fn write_events_restart_overlap_rebatches_only_pending_suffix() {
     assert_eq!(names[15], "name-16");
 }
 
+/// A replacement pause must refresh both pools before admitting another gate
+/// holder.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn external_maintenance_replacement_refreshes_pools_before_releasing_pause() {
+    let _test_hook_guard = acquire_ducklake_test_hook_guard().await;
+    let lake = create_test_lake("external_maintenance_replacement_refreshes_pools").await;
+    let destination = DuckLakeDestination::builder(
+        lake.catalog_url.clone(),
+        lake.data_url.clone(),
+        NonZeroU16::MIN,
+        MemoryStore::new(),
+    )
+    .build()
+    .await
+    .unwrap();
+
+    let requested_at = Utc::now();
+    let mut state = ExternalMaintenanceState {
+        active_run: Some(ExternalMaintenanceRun {
+            run_id: "first".to_owned(),
+            started_at: Some(requested_at),
+            operations: ExternalMaintenanceOperations {
+                inline_flush: true,
+                ..ExternalMaintenanceOperations::default()
+            },
+        }),
+        pause_request: Some(ExternalMaintenancePause {
+            run_id: "first".to_owned(),
+            requested_at: Some(requested_at),
+            expires_at: requested_at + TimeDelta::minutes(5),
+        }),
+        ..ExternalMaintenanceState::present()
+    };
+    let (state_tx, state_rx) = watch::channel(state.clone());
+    let (reports, mut statuses) = mpsc::unbounded_channel();
+    let config = ExternalMaintenanceWatcherConfig {
+        poll_interval: Duration::from_millis(10),
+        ..ExternalMaintenanceWatcherConfig::default()
+    };
+    let mut watcher = Box::pin(run_external_maintenance_watcher(
+        destination.clone(),
+        RecordingExternalMaintenanceStore { state: state_rx, reports },
+        config,
+    ));
+
+    assert!(watcher.as_mut().now_or_never().is_none());
+    assert_eq!(statuses.try_recv().unwrap().state, ExternalMaintenanceReplicatorState::Pausing);
+    let quiesced = statuses.try_recv().unwrap();
+    assert_eq!(quiesced.state, ExternalMaintenanceReplicatorState::Quiesced);
+    assert_eq!(quiesced.observed_run_id.as_deref(), Some("first"));
+
+    // Publish the previous success and replacement together, as seen by a
+    // watcher that missed the intermediate clear.
+    state.last_successful_operations.inline_flush = Some(ExternalMaintenanceOperationRun {
+        run_id: Some("first".to_owned()),
+        completed_at: Utc::now(),
+    });
+    state.active_run.as_mut().unwrap().run_id = "replacement".to_owned();
+    state.pause_request.as_mut().unwrap().run_id = "replacement".to_owned();
+    arm_fail_pool_refresh_once_for_tests();
+    state_tx.send(state).unwrap();
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        poll_fn(|cx| {
+            assert!(watcher.as_mut().poll(cx).is_pending());
+
+            if pool_refresh_failure_armed_for_tests() && statuses.is_empty() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    assert!(!pool_refresh_failure_armed_for_tests());
+    assert!(statuses.try_recv().is_err());
+
+    // Queue a competing gate holder before retrying. It can acquire both gates
+    // only once the old pause releases them, and before the replacement does.
+    let mut intervening_pause = Box::pin(destination.acquire_external_maintenance_pause());
+    assert!(intervening_pause.as_mut().now_or_never().is_none());
+
+    let watcher = tokio::spawn(watcher);
+    let intervening_pause =
+        tokio::time::timeout(Duration::from_secs(10), intervening_pause).await.unwrap();
+
+    assert_eq!(destination.streaming_connection_open_count_for_tests(), 2);
+    assert_eq!(destination.copy_connection_open_count_for_tests(), 2);
+
+    drop(intervening_pause);
+
+    let [running, pausing, quiesced] = tokio::time::timeout(Duration::from_secs(10), async {
+        [
+            statuses.recv().await.unwrap(),
+            statuses.recv().await.unwrap(),
+            statuses.recv().await.unwrap(),
+        ]
+    })
+    .await
+    .unwrap();
+    assert_eq!(running.state, ExternalMaintenanceReplicatorState::Running);
+    assert_eq!(pausing.state, ExternalMaintenanceReplicatorState::Pausing);
+    assert_eq!(quiesced.state, ExternalMaintenanceReplicatorState::Quiesced);
+    assert_eq!(quiesced.observed_run_id.as_deref(), Some("replacement"));
+
+    watcher.abort();
+    assert!(watcher.await.unwrap_err().is_cancelled());
+    destination.shutdown().await.unwrap();
+}
+
 /// Pool refresh must survive a transient failure and an unreadable maintenance
 /// store without resuming streaming on stale connections.
 #[cfg(feature = "test-utils")]
@@ -4863,10 +5135,11 @@ async fn external_inline_flush_retries_pool_refresh_before_replication_resumes()
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), 1, store)
-        .build()
-        .await
-        .unwrap();
+    let destination =
+        DuckLakeDestination::builder(catalog_url.clone(), data_url.clone(), NonZeroU16::MIN, store)
+            .build()
+            .await
+            .unwrap();
 
     destination
         .write_events(
@@ -5183,6 +5456,118 @@ async fn copy_writes_table_parquet_and_inlines_applied_batch() {
     assert_eq!(count_applied_batches(&conn, &table_name, "copy_complete"), 1);
     assert_eq!(count_table_files(&data, &table_name), 1);
     assert_eq!(count_internal_table_files(&data, "__etl_applied_table_batches"), 0);
+}
+
+/// Primitive array COPY preserves values across DuckDB vector boundaries and
+/// Parquet readback.
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_persists_primitive_arrays_across_arrow_chunks() {
+    use duckdb::types::Value;
+    use etl::data::ArrayCell;
+
+    // Exceed two vectors of the pinned DuckDB build (2048 rows each).
+    const ROW_COUNT: i32 = 4_105;
+
+    let lake = create_test_lake("copy_primitive_arrays").await;
+    let schema = TableSchema::new(
+        TableId::new(10_621),
+        TableName::new("public".to_owned(), "primitive_arrays".to_owned()),
+        vec![
+            ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("flags".to_owned(), PgType::BOOL_ARRAY, -1, 2, false),
+            ColumnSchema::new("small".to_owned(), PgType::INT2_ARRAY, -1, 3, false),
+            ColumnSchema::new("regular".to_owned(), PgType::INT4_ARRAY, -1, 4, false),
+            ColumnSchema::new("large".to_owned(), PgType::INT8_ARRAY, -1, 5, false),
+            ColumnSchema::new("oids".to_owned(), PgType::OID_ARRAY, -1, 6, false),
+            ColumnSchema::new("singles".to_owned(), PgType::FLOAT4_ARRAY, -1, 7, false),
+            ColumnSchema::new("doubles".to_owned(), PgType::FLOAT8_ARRAY, -1, 8, true),
+        ],
+    );
+    let replicated = make_replicated_table_schema(&schema);
+    let table = table_name_to_ducklake_table_name(&schema.name).unwrap();
+    let store = MemoryStore::new();
+    store.store_table_schema(schema).await.unwrap();
+    let destination = new_unbuffered_destination(
+        lake.catalog_url.clone(),
+        lake.data_url.clone(),
+        1,
+        None,
+        None,
+        None,
+        None,
+        store,
+    )
+    .await
+    .unwrap();
+
+    let rows = (0..ROW_COUNT)
+        .map(|id| {
+            let flags = match id % 3 {
+                0 => vec![],
+                1 => vec![None],
+                _ => vec![Some(true), None, Some(false)],
+            };
+            let doubles = if id % 2 == 0 {
+                Cell::Null
+            } else {
+                Cell::Array(ArrayCell::F64(vec![Some(f64::from(id)), None]))
+            };
+            TableRow::new(vec![
+                Cell::I32(id),
+                Cell::Array(ArrayCell::Bool(flags)),
+                Cell::Array(ArrayCell::I16(vec![Some(i16::MIN), Some(i16::MAX)])),
+                Cell::Array(ArrayCell::I32(vec![Some(i32::MIN), Some(id), Some(i32::MAX)])),
+                Cell::Array(ArrayCell::I64(vec![Some(i64::MIN), Some(i64::MAX)])),
+                Cell::Array(ArrayCell::U32(vec![Some(0), None, Some(u32::MAX)])),
+                Cell::Array(ArrayCell::F32(vec![Some(1.5), None, Some(-0.5)])),
+                doubles,
+            ])
+        })
+        .collect();
+
+    destination.write_table_rows_for_tests(&replicated, rows).await.unwrap();
+    destination.shutdown().await.unwrap();
+
+    let conn =
+        open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table]).await;
+    let target = qualified_lake_table_name(&table);
+    let mut statement = conn
+        .prepare(&format!(
+            "select id, flags, small, regular, large, oids, singles, doubles, typeof(oids) from \
+             {target} order by id"
+        ))
+        .unwrap();
+    let mut rows = statement.query([]).unwrap();
+
+    assert!(count_table_files(&lake.data_dir, &table) > 0);
+    for id in 0..ROW_COUNT {
+        let row = rows.next().unwrap().unwrap();
+        let flags = match id % 3 {
+            0 => vec![],
+            1 => vec![Value::Null],
+            _ => vec![Value::Boolean(true), Value::Null, Value::Boolean(false)],
+        };
+        let doubles = if id % 2 == 0 {
+            Value::Null
+        } else {
+            Value::List(vec![Value::Double(f64::from(id)), Value::Null])
+        };
+        let expected = [
+            Value::Int(id),
+            Value::List(flags),
+            Value::List(vec![Value::SmallInt(i16::MIN), Value::SmallInt(i16::MAX)]),
+            Value::List(vec![Value::Int(i32::MIN), Value::Int(id), Value::Int(i32::MAX)]),
+            Value::List(vec![Value::BigInt(i64::MIN), Value::BigInt(i64::MAX)]),
+            Value::List(vec![Value::UBigInt(0), Value::Null, Value::UBigInt(u64::from(u32::MAX))]),
+            Value::List(vec![Value::Float(1.5), Value::Null, Value::Float(-0.5)]),
+            doubles,
+        ];
+        for (column, expected) in expected.into_iter().enumerate() {
+            assert_eq!(row.get::<_, Value>(column).unwrap(), expected, "row {id}, column {column}");
+        }
+        assert_eq!(row.get::<_, String>(8).unwrap(), "UBIGINT[]");
+    }
+    assert!(rows.next().unwrap().is_none());
 }
 
 /// Mixed table batches remain correct when multiple tables are written
@@ -5916,9 +6301,9 @@ fn numeric_typmod(precision: i32, scale: i32) -> i32 {
 
 /// FULL-identity deletes compare every column with a SQL literal, while rows
 /// are stored by Arrow (copy), the DuckDB appender (streaming), or SQL
-/// literals (arrays, infinities, `24:00`). DuckLake does not check affected
-/// rows, so a literal that does not equal its stored value would leave the
-/// row behind silently.
+/// literals (fallback cases such as infinities and `24:00`). DuckLake does not
+/// check affected rows, so a literal that does not equal its stored value would
+/// leave the row behind silently.
 #[tokio::test(flavor = "multi_thread")]
 async fn full_identity_delete_matches_stored_value_on_every_write_path() {
     use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, Utc};
@@ -5994,7 +6379,14 @@ async fn full_identity_delete_matches_stored_value_on_every_write_path() {
         ("json_key_order", PgType::JSONB, -1, json(r#"{"b":1,"a":2}"#)),
         ("json_unicode", PgType::JSONB, -1, json(r#"{"s":"é😀"}"#)),
     ];
-    // Any of these values sends its whole batch through SQL literals.
+    let float8_array_case = (
+        "float8_array",
+        PgType::FLOAT8_ARRAY,
+        -1,
+        Cell::Array(ArrayCell::F64(vec![Some(f64::NAN), None, Some(-0.0), Some(1e-30)])),
+    );
+
+    // Infinities and 24:00 force SQL literals for the entire COPY batch.
     let sql_literal_cases: Vec<DeleteCase> = vec![
         ("date_infinity", PgType::DATE, -1, Cell::Date(Date::PosInfinity)),
         ("timestamp_infinity", PgType::TIMESTAMP, -1, Cell::Timestamp(Timestamp::PosInfinity)),
@@ -6005,33 +6397,30 @@ async fn full_identity_delete_matches_stored_value_on_every_write_path() {
             Cell::TimestampTz(Timestamp::NegInfinity),
         ),
         ("time_end_of_day", PgType::TIME, -1, Cell::Time(PgTime::EndOfDay)),
-        (
-            "float8_array",
-            PgType::FLOAT8_ARRAY,
-            -1,
-            Cell::Array(ArrayCell::F64(vec![Some(f64::NAN), None, Some(-0.0), Some(1e-30)])),
-        ),
+        float8_array_case.clone(),
     ];
+    // COPY uses Arrow for this group, while the CDC inserts use SQL literals.
+    let arrow_array_cases = [float8_array_case];
 
     let mut surviving = Vec::new();
     for (table_id, table, cases) in [
-        (900, "full_identity_arrow", &arrow_cases),
-        (901, "full_identity_json", &json_cases),
-        (902, "full_identity_sql_literal", &sql_literal_cases),
+        (900, "full_identity_arrow", arrow_cases.as_slice()),
+        (901, "full_identity_json", json_cases.as_slice()),
+        (902, "full_identity_sql_literal", sql_literal_cases.as_slice()),
+        (903, "full_identity_arrow_array", &arrow_array_cases),
     ] {
-        surviving.extend(
-            surviving_full_identity_deletes(
-                &lake.catalog_url,
-                &lake.data_url,
-                table_id,
-                table,
-                cases,
-            )
-            .await,
-        );
+        let table_survivors = surviving_full_identity_deletes(
+            &lake.catalog_url,
+            &lake.data_url,
+            table_id,
+            table,
+            cases,
+        )
+        .await;
+        surviving.extend(table_survivors.into_iter().map(|(path, case)| (table, path, case)));
     }
 
-    assert!(surviving.is_empty(), "deletes left rows behind (path, case): {surviving:?}");
+    assert!(surviving.is_empty(), "deletes left rows behind (table, path, case): {surviving:?}");
 }
 
 /// Partition changes survive restart and preserve rows and historical files.
@@ -6051,7 +6440,7 @@ async fn partition_layout_reconciles_without_rewriting_historical_files() {
         )]),
         Some(vec![DuckLakePartitionColumn::new(
             "id".to_owned(),
-            DuckLakePartitionTransform::Bucket { count: 8 },
+            DuckLakePartitionTransform::Bucket { count: NonZeroU32::new(8).unwrap() },
         )]),
         None,
         None,
@@ -6074,7 +6463,7 @@ async fn partition_layout_reconciles_without_rewriting_historical_files() {
         let destination = DuckLakeDestination::builder(
             lake.catalog_url.clone(),
             lake.data_url.clone(),
-            1,
+            NonZeroU16::MIN,
             store.clone(),
         )
         .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() })
@@ -6207,7 +6596,7 @@ async fn partition_layout_rejects_unreplicated_and_incompatible_columns() {
         let destination = DuckLakeDestination::builder(
             lake.catalog_url.clone(),
             lake.data_url.clone(),
-            1,
+            NonZeroU16::MIN,
             store.clone(),
         )
         .table_partitioning(config.clone())
@@ -6227,7 +6616,7 @@ async fn partition_layout_rejects_unreplicated_and_incompatible_columns() {
         let pending = DuckLakeDestination::builder(
             lake.catalog_url.clone(),
             lake.data_url.clone(),
-            1,
+            NonZeroU16::MIN,
             store.clone(),
         )
         .table_partitioning(config)
@@ -6237,21 +6626,25 @@ async fn partition_layout_rejects_unreplicated_and_incompatible_columns() {
         assert_eq!(pending.startup().await.unwrap_err().kind(), ErrorKind::ConfigError);
         pending.shutdown().await.unwrap();
         drop(pending);
-        let corrected =
-            DuckLakeDestination::builder(lake.catalog_url.clone(), lake.data_url.clone(), 1, store)
-                .table_partitioning(DuckLakeTablePartitioningConfig::new(vec![
-                    DuckLakeTablePartitionConfig::new(
-                        "public".to_owned(),
-                        "events".to_owned(),
-                        vec![DuckLakePartitionColumn::new(
-                            "id".to_owned(),
-                            DuckLakePartitionTransform::Identity {},
-                        )],
-                    ),
-                ]))
-                .build()
-                .await
-                .unwrap();
+        let corrected = DuckLakeDestination::builder(
+            lake.catalog_url.clone(),
+            lake.data_url.clone(),
+            NonZeroU16::MIN,
+            store,
+        )
+        .table_partitioning(DuckLakeTablePartitioningConfig::new(vec![
+            DuckLakeTablePartitionConfig::new(
+                "public".to_owned(),
+                "events".to_owned(),
+                vec![DuckLakePartitionColumn::new(
+                    "id".to_owned(),
+                    DuckLakePartitionTransform::Identity {},
+                )],
+            ),
+        ]))
+        .build()
+        .await
+        .unwrap();
         corrected.startup().await.unwrap();
         corrected
             .write_table_rows_for_tests(
@@ -6273,46 +6666,169 @@ async fn partition_layout_rejects_unreplicated_and_incompatible_columns() {
 /// extension, including columns that need SQL identifier escaping.
 #[tokio::test(flavor = "multi_thread")]
 async fn partition_layout_applies_calendar_transforms_with_quoted_columns() {
-    let lake = create_test_lake("partition_layout_calendar").await;
-    let column = "occurred \"at\"".to_owned();
+    for pg_type in [PgType::TIMESTAMP, PgType::TIMESTAMPTZ] {
+        let lake = create_test_lake("partition_layout_calendar").await;
+        let column = "occurred \"at\"".to_owned();
+        let schema = TableSchema::new(
+            TableId::new(1),
+            TableName::new("public".to_owned(), "events".to_owned()),
+            vec![ColumnSchema::new(column.clone(), pg_type.clone(), -1, 1, false)],
+        );
+        let replicated = make_replicated_table_schema(&schema);
+        let table_name = table_name_to_ducklake_table_name(&schema.name).unwrap();
+        let store = MemoryStore::new();
+        store.store_table_schema(schema).await.unwrap();
+        let keys = [
+            DuckLakePartitionTransform::Year {},
+            DuckLakePartitionTransform::Month {},
+            DuckLakePartitionTransform::Day {},
+            DuckLakePartitionTransform::Hour {},
+        ]
+        .into_iter()
+        .map(|transform| DuckLakePartitionColumn::new(column.clone(), transform))
+        .collect();
+        let destination = DuckLakeDestination::builder(
+            lake.catalog_url.clone(),
+            lake.data_url.clone(),
+            NonZeroU16::MIN,
+            store,
+        )
+        .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() })
+        .table_partitioning(DuckLakeTablePartitioningConfig::new(vec![
+            DuckLakeTablePartitionConfig::new("public".to_owned(), "events".to_owned(), keys),
+        ]))
+        .build()
+        .await
+        .unwrap();
+        let timestamp =
+            NaiveDate::from_ymd_opt(2026, 11, 4).unwrap().and_hms_opt(23, 30, 0).unwrap();
+        destination
+            .write_table_rows_for_tests(
+                &replicated,
+                vec![TableRow::new(vec![if pg_type == PgType::TIMESTAMPTZ {
+                    Cell::TimestampTz(etl::data::Timestamp::Value(timestamp.and_utc()))
+                } else {
+                    Cell::Timestamp(etl::data::Timestamp::Value(timestamp))
+                }])],
+            )
+            .await
+            .unwrap();
+        destination.shutdown().await.unwrap();
+        let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+        assert_eq!(count_rows(&conn, &table_name), 1);
+        assert_eq!(active_partition_values(&lake.catalog_url).await, vec!["2026", "11", "4", "23"]);
+    }
+}
+
+/// Calendar partitioning of timestamptz preserves CDC against files copied
+/// before the layout change, including updates that move between partitions.
+#[tokio::test(flavor = "multi_thread")]
+async fn partition_layout_timestamptz_preserves_copied_rows_during_cdc() {
+    use etl::{
+        data::Timestamp,
+        event::{InsertEvent, UpdateEvent},
+        schema::PgLsn,
+    };
+
+    let lake = create_test_lake("partition_layout_timestamptz_cdc").await;
     let schema = TableSchema::new(
         TableId::new(1),
         TableName::new("public".to_owned(), "events".to_owned()),
-        vec![ColumnSchema::new(column.clone(), PgType::TIMESTAMP, -1, 1, false)],
+        vec![
+            ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("event_at".to_owned(), PgType::TIMESTAMPTZ, -1, 2, false),
+        ],
     );
     let replicated = make_replicated_table_schema(&schema);
     let table_name = table_name_to_ducklake_table_name(&schema.name).unwrap();
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
-    let keys = [
-        DuckLakePartitionTransform::Year {},
-        DuckLakePartitionTransform::Month {},
-        DuckLakePartitionTransform::Day {},
-        DuckLakePartitionTransform::Hour {},
-    ]
-    .into_iter()
-    .map(|transform| DuckLakePartitionColumn::new(column.clone(), transform))
-    .collect();
-    let destination =
-        DuckLakeDestination::builder(lake.catalog_url.clone(), lake.data_url.clone(), 1, store)
-            .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() })
-            .table_partitioning(DuckLakeTablePartitioningConfig::new(vec![
-                DuckLakeTablePartitionConfig::new("public".to_owned(), "events".to_owned(), keys),
-            ]))
-            .build()
-            .await
-            .unwrap();
-    let timestamp = NaiveDate::from_ymd_opt(2026, 11, 4).unwrap().and_hms_opt(15, 30, 0).unwrap();
-    destination
-        .write_table_rows_for_tests(
-            &replicated,
-            vec![TableRow::new(vec![Cell::Timestamp(etl::data::Timestamp::Value(timestamp))])],
+    let row = |id, day| {
+        let timestamp = NaiveDate::from_ymd_opt(2026, 11, day)
+            .unwrap()
+            .and_hms_opt(23, 30, 0)
+            .unwrap()
+            .and_utc();
+        TableRow::new(vec![Cell::I32(id), Cell::TimestampTz(Timestamp::Value(timestamp))])
+    };
+    let build = || {
+        DuckLakeDestination::builder(
+            lake.catalog_url.clone(),
+            lake.data_url.clone(),
+            NonZeroU16::MIN,
+            store.clone(),
         )
+        .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() })
+    };
+    let original = build().build().await.unwrap();
+    original
+        .write_table_rows_for_tests(&replicated, vec![row(1, 4), row(2, 4), row(3, 4)])
+        .await
+        .unwrap();
+    original.shutdown().await.unwrap();
+    drop(original);
+
+    let destination = build()
+        .table_partitioning(DuckLakeTablePartitioningConfig::new(vec![
+            DuckLakeTablePartitionConfig::new(
+                "public".to_owned(),
+                "events".to_owned(),
+                vec![DuckLakePartitionColumn::new(
+                    "event_at".to_owned(),
+                    DuckLakePartitionTransform::Day {},
+                )],
+            ),
+        ]))
+        .build()
+        .await
+        .unwrap();
+    destination.startup().await.unwrap();
+    let lsn = PgLsn::from(100_u64);
+    destination
+        .write_events(vec![
+            Event::Update(UpdateEvent {
+                commit_lsn: lsn,
+                tx_ordinal: 0,
+                replicated_table_schema: replicated.clone(),
+                updated_table_row: UpdatedTableRow::Full(row(1, 5)),
+                old_table_row: None,
+            }),
+            Event::Delete(DeleteEvent {
+                commit_lsn: lsn,
+                tx_ordinal: 1,
+                replicated_table_schema: replicated.clone(),
+                old_table_row: Some(OldTableRow::Full(row(2, 4))),
+            }),
+            Event::Insert(InsertEvent {
+                commit_lsn: lsn,
+                tx_ordinal: 2,
+                replicated_table_schema: replicated.clone(),
+                table_row: row(4, 6),
+            }),
+        ])
         .await
         .unwrap();
     destination.shutdown().await.unwrap();
+    drop(destination);
     let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
-    assert_eq!(count_rows(&conn, &table_name), 1);
+    let rows: Vec<(i32, String)> = conn
+        .prepare(&format!(
+            "select id, cast(event_at at time zone 'UTC' as varchar) from {} order by id",
+            qualified_lake_table_name(&table_name)
+        ))
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (1, "2026-11-05 23:30:00".to_owned()),
+            (3, "2026-11-04 23:30:00".to_owned()),
+            (4, "2026-11-06 23:30:00".to_owned()),
+        ]
+    );
 }
 
 /// Stale rules preserve active partitions after renames and type changes,
@@ -6374,7 +6890,7 @@ async fn partition_layout_handles_source_schema_changes() {
             DuckLakeDestination::builder(
                 lake.catalog_url.clone(),
                 lake.data_url.clone(),
-                1,
+                NonZeroU16::MIN,
                 store.clone(),
             )
             .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() })
@@ -6530,9 +7046,13 @@ async fn startup_layout_failure_is_isolated_and_retried() {
             conn.execute_batch("alter table lake.public.broken rename name to other").unwrap();
         }
 
-        let mut builder =
-            DuckLakeDestination::builder(lake.catalog_url.clone(), lake.data_url.clone(), 1, store)
-                .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() });
+        let mut builder = DuckLakeDestination::builder(
+            lake.catalog_url.clone(),
+            lake.data_url.clone(),
+            NonZeroU16::MIN,
+            store,
+        )
+        .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() });
         if sorting {
             builder = builder
                 .external_maintenance(DuckLakeExternalMaintenanceConfig::postgres("layout-test"))
@@ -6650,7 +7170,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
     let destination = DuckLakeDestination::builder(
         lake.catalog_url.clone(),
         lake.data_url.clone(),
-        1,
+        NonZeroU16::MIN,
         store.clone(),
     )
     .external_maintenance(DuckLakeExternalMaintenanceConfig::postgres("layout-test"))
@@ -6670,7 +7190,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
                     table.to_owned(),
                     vec![DuckLakePartitionColumn::new(
                         "id".to_owned(),
-                        DuckLakePartitionTransform::Bucket { count: 8 },
+                        DuckLakePartitionTransform::Bucket { count: NonZeroU32::new(8).unwrap() },
                     )],
                 )
             })
@@ -6885,15 +7405,20 @@ async fn catalog_pooler_roundtrip(direct: Url, writer: Url, pooler: Url, test_co
         conn
     };
 
-    let builder = DuckLakeDestination::builder(writer.clone(), data.clone(), 2, store.clone())
-        .catalog_pooler_url(Some(pooler.clone()))
-        .metadata_schema(Some(metadata_schema.clone()))
-        .external_maintenance(if test_coordination {
-            DuckLakeExternalMaintenanceConfig::postgres(pipeline_id)
-        } else {
-            DuckLakeExternalMaintenanceConfig::disabled()
-        })
-        .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() });
+    let builder = DuckLakeDestination::builder(
+        writer.clone(),
+        data.clone(),
+        NonZeroU16::new(2).unwrap(),
+        store.clone(),
+    )
+    .catalog_pooler_url(Some(pooler.clone()))
+    .metadata_schema(Some(metadata_schema.clone()))
+    .external_maintenance(if test_coordination {
+        DuckLakeExternalMaintenanceConfig::postgres(pipeline_id)
+    } else {
+        DuckLakeExternalMaintenanceConfig::disabled()
+    })
+    .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() });
 
     // Configured layouts require external maintenance. Exercise their direct
     // routing in coordination mode without changing the metrics-only mode.
@@ -6912,7 +7437,7 @@ async fn catalog_pooler_roundtrip(direct: Url, writer: Url, pooler: Url, test_co
                     "pooler_rows".to_owned(),
                     vec![DuckLakePartitionColumn::new(
                         "id".to_owned(),
-                        DuckLakePartitionTransform::Bucket { count: 8 },
+                        DuckLakePartitionTransform::Bucket { count: NonZeroU32::new(8).unwrap() },
                     )],
                 ),
             ]))
@@ -7010,7 +7535,7 @@ async fn catalog_pooler_roundtrip(direct: Url, writer: Url, pooler: Url, test_co
         "maintenance discovery must use the pooler"
     );
 
-    let restarted = DuckLakeDestination::builder(writer, data.clone(), 1, store)
+    let restarted = DuckLakeDestination::builder(writer, data.clone(), NonZeroU16::MIN, store)
         .catalog_pooler_url(Some(pooler))
         .metadata_schema(Some(metadata_schema.clone()))
         .build()

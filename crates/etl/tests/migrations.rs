@@ -1,15 +1,26 @@
-use std::{collections::BTreeSet, sync::LazyLock, time::Duration};
+use std::{
+    collections::BTreeSet,
+    num::{NonZeroU16, NonZeroU64},
+    sync::LazyLock,
+    time::Duration,
+};
 
 use etl::{
     config::{
         BatchConfig, IntoConnectOptions, InvalidatedSlotBehavior, MemoryBackpressureConfig,
         PgConnectionConfig, PgConnectionOptions, PipelineConfig, TableSyncCopyConfig,
     },
+    error::ErrorKind,
     migrations::run_migrations,
     pipeline::Pipeline,
-    postgres::migrations::{ETL_SCHEMA_LOCK_ID, run_source_migrations},
+    postgres::{
+        client::PgReplicationClient,
+        migrations::{
+            ETL_SCHEMA_LOCK_ID, postgres_store_migrations_applied, run_source_migrations,
+        },
+    },
     store::{MemoryStore, PostgresStore, StateStore, WorkerType},
-    test_utils::memory_destination::MemoryDestination,
+    test_utils::{memory_destination::MemoryDestination, pipeline::test_slot_name},
 };
 use etl_postgres::{
     test_utils::{
@@ -18,8 +29,12 @@ use etl_postgres::{
     tokio::test_utils::PgDatabase,
 };
 use etl_telemetry::tracing::init_test_tracing;
-use sqlx::{Connection, Executor, PgConnection, migrate::Migrator, postgres::PgConnectOptions};
-use tokio::try_join;
+use futures::StreamExt;
+use postgres_replication::protocol::{LogicalReplicationMessage, ReplicationMessage};
+use sqlx::{
+    Connection, Executor, PgConnection, migrate::Migrator, postgres::PgConnectOptions, query,
+};
+use tokio::{time::timeout, try_join};
 use tokio_postgres::{Client, types::PgLsn};
 use uuid::Uuid;
 
@@ -30,8 +45,10 @@ const POSTGRES_STORE_BASE_VERSION: i64 = 20250827000000;
 const POSTGRES_STORE_PRE_COMPOSITE_SNAPSHOT_VERSION: i64 = 20260610120000;
 const POSTGRES_STORE_PRE_CREATING_STATUS_VERSION: i64 = 20260810120000;
 const POSTGRES_STORE_PRE_PIPELINE_ID_V2_VERSION: i64 = 20261002120100;
+const POSTGRES_STORE_PRE_MISSING_VALUE_VERSION: i64 = 20261104120000;
 const SOURCE_PRE_PUBLICATION_SCHEMA_CHANGE_VERSION: i64 = 20260415100000;
 const SOURCE_PRE_PRIMARY_KEY_DEFERRABILITY_VERSION: i64 = 20260724120000;
+const SOURCE_PRE_ORDERED_DDL_MESSAGES_VERSION: i64 = 20261109120000;
 const APP_NAME_TEST_MIGRATIONS: &str = "supabase_etl_test_migrations";
 
 static TEST_MIGRATION_OPTIONS: LazyLock<PgConnectionOptions> =
@@ -171,14 +188,15 @@ fn pipeline_config(pg_connection: PgConnectionConfig) -> PipelineConfig {
         batch: BatchConfig {
             max_fill_ms: 5000,
             memory_budget_ratio: 0.2,
-            max_bytes: 8 * 1024 * 1024,
+            max_bytes: NonZeroU64::new(8 * 1024 * 1024).unwrap(),
         },
         table_error_retry_delay_ms: 10000,
-        table_error_retry_max_attempts: 5,
-        max_table_sync_workers: 4,
-        max_copy_connections_per_table: 2,
-        memory_refresh_interval_ms: 100,
-        table_sync_monitor_refresh_interval_ms: 10000,
+        table_error_retry_max_attempts: PipelineConfig::DEFAULT_TABLE_ERROR_RETRY_MAX_ATTEMPTS,
+        max_table_sync_workers: PipelineConfig::DEFAULT_MAX_TABLE_SYNC_WORKERS,
+        max_copy_connections_per_table: NonZeroU16::new(2).unwrap(),
+        memory_refresh_interval_ms: PipelineConfig::DEFAULT_MEMORY_REFRESH_INTERVAL_MS,
+        table_sync_monitor_refresh_interval_ms:
+            PipelineConfig::DEFAULT_TABLE_SYNC_MONITOR_REFRESH_INTERVAL_MS,
         replication_lag_refresh_interval_ms:
             PipelineConfig::DEFAULT_REPLICATION_LAG_REFRESH_INTERVAL_MS,
         settle_durable_interval_ms: None,
@@ -188,6 +206,7 @@ fn pipeline_config(pg_connection: PgConnectionConfig) -> PipelineConfig {
         run_source_migrations: true,
         drain_on_shutdown: true,
         shutdown_drain_timeout_ms: PipelineConfig::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
+        emit_egress_metrics: PipelineConfig::DEFAULT_EMIT_EGRESS_METRICS,
     }
 }
 
@@ -225,12 +244,37 @@ async fn pipeline_start_runs_source_migrations_without_postgres_store_tables() {
     let destination = MemoryDestination::new(store.clone());
     let mut pipeline = Pipeline::new(pipeline_config(database.config.clone()), store, destination);
 
-    let result = pipeline.start().await;
-    assert!(result.is_err());
+    let error = pipeline.start().await.unwrap_err();
+    assert!(!error.is_postgres_dial_failure());
 
     assert!(source_helper_exists(&database).await);
     assert!(!postgres_store_table_exists(&database).await);
     assert_eq!(applied_migration_versions(&database).await, source_migration_versions());
+}
+
+/// A reachable server rejecting startup credentials must keep its ordinary
+/// authentication error.
+#[tokio::test]
+async fn source_network_failure_excludes_rejected_credentials() {
+    let database = spawn_unmigrated_database().await;
+    let mut config = database.config.clone();
+    config.username = "nonexistent_source_test_role".to_owned();
+    config.password = Some("placeholder".into());
+
+    let migration = run_source_migrations(&config).await.unwrap_err();
+    assert_eq!(migration.kind(), ErrorKind::SourceConnectionFailed);
+    assert!(!migration.is_postgres_dial_failure());
+    let store = PostgresStore::new("1", config.clone()).await.unwrap_err();
+    assert_eq!(store.kind(), ErrorKind::SourceError);
+    assert!(!store.is_postgres_dial_failure());
+
+    let mut pipeline_config = pipeline_config(config);
+    pipeline_config.run_source_migrations = false;
+    let store = MemoryStore::new();
+    let mut pipeline = Pipeline::new(pipeline_config, store.clone(), MemoryDestination::new(store));
+    let error = pipeline.start().await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::SourceAuthenticationError);
+    assert!(!error.is_postgres_dial_failure());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -246,6 +290,107 @@ async fn postgres_store_startup_runs_only_postgres_store_migrations() {
     assert!(!source_helper_exists(&database).await);
     assert!(postgres_store_table_exists(&database).await);
     assert_eq!(applied_migration_versions(&database).await, postgres_store_migration_versions());
+}
+
+/// Readiness checks leave an uninitialized database unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn store_migration_readiness_without_history_is_read_only() {
+    let database = spawn_unmigrated_database().await;
+    let options: PgConnectOptions = database.config.with_db(Some(&TEST_MIGRATION_OPTIONS));
+    let mut conn = PgConnection::connect_with(&options).await.unwrap();
+
+    let mut tx = conn.begin().await.unwrap();
+    tx.execute("set transaction read only").await.unwrap();
+    assert!(!postgres_store_migrations_applied(&mut tx).await.unwrap());
+    assert!(query_bool(&database, "select to_regnamespace('etl') is null").await);
+    tx.commit().await.unwrap();
+
+    conn.execute("create schema etl").await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    tx.execute("set transaction read only").await.unwrap();
+    assert!(!postgres_store_migrations_applied(&mut tx).await.unwrap());
+    assert!(query_bool(&database, "select to_regclass('etl._sqlx_migrations') is null").await);
+    tx.commit().await.unwrap();
+}
+
+/// Store readiness waits for actual schema migrations to commit, independently
+/// of newer source migration versions in the shared history.
+#[tokio::test(flavor = "multi_thread")]
+async fn store_migration_readiness_waits_for_commit() {
+    let database = spawn_unmigrated_database().await;
+    let mut conn = migration_connection(&database.config).await;
+    source_migrator().run_direct(None, &mut conn, false).await.unwrap();
+    postgres_store_migrator()
+        .run_direct(Some(POSTGRES_STORE_PRE_PIPELINE_ID_V2_VERSION), &mut conn, false)
+        .await
+        .unwrap();
+    assert!(postgres_store_table_exists(&database).await);
+
+    let mut reader = migration_connection(&database.config).await;
+    let mut read_tx = reader.begin().await.unwrap();
+    read_tx.execute("set transaction read only").await.unwrap();
+    assert!(!postgres_store_migrations_applied(&mut read_tx).await.unwrap());
+
+    // Hold the real migrations and their history rows in an outer transaction.
+    let mut migration = conn.begin().await.unwrap();
+    postgres_store_migrator().run_direct(None, &mut *migration, false).await.unwrap();
+    assert!(postgres_store_migrations_applied(&mut migration).await.unwrap());
+    assert!(
+        !timeout(Duration::from_secs(5), postgres_store_migrations_applied(&mut read_tx))
+            .await
+            .unwrap()
+            .unwrap()
+    );
+
+    migration.commit().await.unwrap();
+
+    assert!(postgres_store_migrations_applied(&mut read_tx).await.unwrap());
+    read_tx.commit().await.unwrap();
+}
+
+/// Every bundled store version must be successful, even when later versions
+/// are recorded; unrelated versions do not make the store unready.
+#[tokio::test(flavor = "multi_thread")]
+async fn store_migration_readiness_requires_each_successful_version() {
+    let database = spawn_unmigrated_database().await;
+    let mut conn = migration_connection(&database.config).await;
+    postgres_store_migrator().run_direct(None, &mut conn, false).await.unwrap();
+    assert!(postgres_store_migrations_applied(&mut conn).await.unwrap());
+
+    conn.execute(
+        "insert into etl._sqlx_migrations
+             (version, description, success, checksum, execution_time)
+         values (99999999999999, 'future migration', true, ''::bytea, 0)",
+    )
+    .await
+    .unwrap();
+    assert!(postgres_store_migrations_applied(&mut conn).await.unwrap());
+
+    query("update etl._sqlx_migrations set success = false where version = $1")
+        .bind(POSTGRES_STORE_BASE_VERSION)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(!postgres_store_migrations_applied(&mut conn).await.unwrap());
+
+    query("delete from etl._sqlx_migrations where version = $1")
+        .bind(POSTGRES_STORE_BASE_VERSION)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    assert!(!postgres_store_migrations_applied(&mut conn).await.unwrap());
+}
+
+/// Invalid history is a database error, not an initialization state.
+#[tokio::test(flavor = "multi_thread")]
+async fn store_migration_readiness_preserves_database_errors() {
+    let database = spawn_unmigrated_database().await;
+    let mut conn = migration_connection(&database.config).await;
+    postgres_store_migrator().run_direct(None, &mut conn, false).await.unwrap();
+    conn.execute("alter table etl._sqlx_migrations drop column success").await.unwrap();
+
+    let error = postgres_store_migrations_applied(&mut conn).await.unwrap_err();
+    assert_eq!(error.as_database_error().unwrap().code().as_deref(), Some("42703"));
 }
 
 /// Backfilled string keys preserve shared checkpoints and reject legacy-only
@@ -712,9 +857,10 @@ async fn composite_snapshot_migration_preserves_legacy_message_lsn_ordering() {
         .unwrap();
     drop(conn);
 
-    let restored_snapshot_id: String = client
+    // Compare LSN values independently of server text formatting.
+    let restored_snapshot_id: PgLsn = client
         .query_one(
-            "select snapshot_id::pg_catalog.text
+            "select snapshot_id
             from etl.table_schemas
             where pipeline_id = $1 and table_id = $2",
             &[&1_i64, &table_id],
@@ -722,11 +868,11 @@ async fn composite_snapshot_migration_preserves_legacy_message_lsn_ordering() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(restored_snapshot_id, "0/2");
+    assert_eq!(restored_snapshot_id, PgLsn::from(2));
 
-    let restored_initial_snapshot_id: String = client
+    let restored_initial_snapshot_id: PgLsn = client
         .query_one(
-            "select snapshot_id::pg_catalog.text
+            "select snapshot_id
             from etl.table_schemas
             where pipeline_id = $1 and table_id = $2",
             &[&1_i64, &initial_table_id],
@@ -734,11 +880,11 @@ async fn composite_snapshot_migration_preserves_legacy_message_lsn_ordering() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(restored_initial_snapshot_id, "0/0");
+    assert_eq!(restored_initial_snapshot_id, PgLsn::from(0));
 
-    let restored_max_snapshot_id: String = client
+    let restored_max_snapshot_id: PgLsn = client
         .query_one(
-            "select snapshot_id::pg_catalog.text
+            "select snapshot_id
             from etl.table_schemas
             where pipeline_id = $1 and table_id = $2",
             &[&1_i64, &max_table_id],
@@ -746,10 +892,12 @@ async fn composite_snapshot_migration_preserves_legacy_message_lsn_ordering() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(restored_max_snapshot_id, "FFFFFFFF/FFFFFFFF");
-    let restored_above_i64_snapshot_id: String = client
+    assert_eq!(restored_max_snapshot_id, PgLsn::from(u64::MAX));
+
+    let above_i64_lsn = PgLsn::from(1 << 63);
+    let restored_above_i64_snapshot_id: PgLsn = client
         .query_one(
-            "select snapshot_id::pg_catalog.text
+            "select snapshot_id
             from etl.table_schemas
             where pipeline_id = $1 and table_id = $2",
             &[&1_i64, &above_i64_table_id],
@@ -757,48 +905,46 @@ async fn composite_snapshot_migration_preserves_legacy_message_lsn_ordering() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(restored_above_i64_snapshot_id, "80000000/0");
+    assert_eq!(restored_above_i64_snapshot_id, above_i64_lsn);
 
     let restored_metadata_row = client
         .query_one(
-            "select snapshot_id::pg_catalog.text, previous_snapshot_id::pg_catalog.text
+            "select snapshot_id, previous_snapshot_id
             from etl.destination_tables_metadata
             where pipeline_id = $1 and table_id = $2",
             &[&1_i64, &table_id],
         )
         .await
         .unwrap();
-    let restored_metadata_snapshot_ids: (String, Option<String>) =
+    let restored_metadata_snapshot_ids: (PgLsn, Option<PgLsn>) =
         (restored_metadata_row.get(0), restored_metadata_row.get(1));
-    assert_eq!(restored_metadata_snapshot_ids, ("0/2".to_owned(), Some("0/1".to_owned())));
+    assert_eq!(restored_metadata_snapshot_ids, (PgLsn::from(2), Some(PgLsn::from(1))));
 
     let restored_initial_metadata_row = client
         .query_one(
-            "select snapshot_id::pg_catalog.text, previous_snapshot_id::pg_catalog.text
+            "select snapshot_id, previous_snapshot_id
             from etl.destination_tables_metadata
             where pipeline_id = $1 and table_id = $2",
             &[&1_i64, &initial_table_id],
         )
         .await
         .unwrap();
-    let restored_initial_metadata_snapshot_ids: (String, Option<String>) =
+    let restored_initial_metadata_snapshot_ids: (PgLsn, Option<PgLsn>) =
         (restored_initial_metadata_row.get(0), restored_initial_metadata_row.get(1));
-    assert_eq!(restored_initial_metadata_snapshot_ids, ("0/0".to_owned(), None));
+    assert_eq!(restored_initial_metadata_snapshot_ids, (PgLsn::from(0), None));
+
     let restored_max_metadata_row = client
         .query_one(
-            "select snapshot_id::pg_catalog.text, previous_snapshot_id::pg_catalog.text
+            "select snapshot_id, previous_snapshot_id
             from etl.destination_tables_metadata
             where pipeline_id = $1 and table_id = $2",
             &[&1_i64, &max_table_id],
         )
         .await
         .unwrap();
-    let restored_max_metadata_snapshot_ids: (String, Option<String>) =
+    let restored_max_metadata_snapshot_ids: (PgLsn, Option<PgLsn>) =
         (restored_max_metadata_row.get(0), restored_max_metadata_row.get(1));
-    assert_eq!(
-        restored_max_metadata_snapshot_ids,
-        ("FFFFFFFF/FFFFFFFF".to_owned(), Some("80000000/0".to_owned()),)
-    );
+    assert_eq!(restored_max_metadata_snapshot_ids, (PgLsn::from(u64::MAX), Some(above_i64_lsn)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1167,6 +1313,229 @@ async fn postgres_store_schema_storage_down_migration_keeps_destination_snapshot
     assert_eq!(restored_mapping, "destination_snapshot_items");
 }
 
+/// Fresh installations of the previous source migration set can retain WAL
+/// through an upgrade, including payloads readable by the previous decoder.
+#[tokio::test(flavor = "multi_thread")]
+async fn source_upgrade_from_main_preserves_queued_identity_messages() {
+    /// The required identity fields read by the previous decoder.
+    #[derive(serde::Deserialize)]
+    struct LegacyIdentity {
+        /// Destination primary-key metadata.
+        primary_key_attnums: Vec<i32>,
+        /// Whether the source primary key is deferrable.
+        #[serde(default)]
+        primary_key_condeferrable: bool,
+        /// The source replica-identity mode.
+        relreplident: String,
+        /// The explicit-index field required by the previous decoder.
+        replica_identity_index_attnums: Vec<i32>,
+    }
+
+    // GIVEN: a database on the previous source migration with a published table
+    // and slot.
+    let database = spawn_unmigrated_database().await;
+    let mut connection = migration_connection(&database.config).await;
+    source_migrator()
+        .run_to(SOURCE_PRE_ORDERED_DDL_MESSAGES_VERSION, &mut connection)
+        .await
+        .unwrap();
+    drop(connection);
+    assert_eq!(
+        applied_migration_versions(&database).await,
+        source_migration_versions()
+            .into_iter()
+            .filter(|version| *version <= SOURCE_PRE_ORDERED_DDL_MESSAGES_VERSION)
+            .collect::<Vec<_>>()
+    );
+    let client = database.client.as_ref().unwrap();
+    client
+        .batch_execute(
+            "create table public.upgrade_identity (id integer primary key, value integer not \
+             null);
+             create unique index upgrade_identity_value on public.upgrade_identity (value);
+             create publication upgrade_pub for table public.upgrade_identity",
+        )
+        .await
+        .unwrap();
+    let mut replication_client =
+        PgReplicationClient::connect(database.config.clone()).await.unwrap();
+    let slot_name = test_slot_name("identity_upgrade");
+    let slot = replication_client.create_slot(&slot_name, &Default::default()).await.unwrap();
+
+    // WHEN: DDL runs before and after upgrading the source migrations.
+    client
+        .batch_execute(
+            "alter table public.upgrade_identity replica identity using index \
+             upgrade_identity_value",
+        )
+        .await
+        .unwrap();
+
+    run_source_migrations(&database.config).await.unwrap();
+
+    client
+        .batch_execute(
+            "alter table public.upgrade_identity owner to current_user;
+             alter table public.upgrade_identity replica identity default",
+        )
+        .await
+        .unwrap();
+
+    // THEN: queued legacy and upgraded payloads both decode cleanly, including
+    // legacy identity fields.
+    let (stream, _) = replication_client
+        .start_logical_replication("upgrade_pub", &slot_name, slot.consistent_point, None)
+        .await
+        .unwrap();
+    tokio::pin!(stream);
+
+    let mut messages = Vec::<serde_json::Value>::new();
+    while messages.len() < 3 {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let ReplicationMessage::XLogData(event) = event
+            && let LogicalReplicationMessage::Message(message) = event.data()
+            && message.prefix().unwrap() == "supabase_etl_ddl"
+        {
+            messages.push(serde_json::from_slice(message.content()).unwrap());
+        }
+    }
+
+    assert!(messages[0].get("publication_column_attnums").is_none());
+    assert!(messages[0]["identity"].get("replica_identity_attnums").is_none());
+    assert_eq!(messages[1]["identity"]["replica_identity_attnums"], serde_json::json!([2]));
+    assert_eq!(messages[2]["identity"]["replica_identity_attnums"], serde_json::json!([1]));
+
+    for (message, mode, legacy_keys) in
+        [(&messages[0], "i", vec![2]), (&messages[1], "i", vec![2]), (&messages[2], "d", vec![])]
+    {
+        let legacy: LegacyIdentity = serde_json::from_value(message["identity"].clone()).unwrap();
+        assert_eq!(legacy.primary_key_attnums, vec![1]);
+        assert!(!legacy.primary_key_condeferrable);
+        assert_eq!(legacy.relreplident, mode);
+        assert_eq!(legacy.replica_identity_index_attnums, legacy_keys);
+    }
+}
+
+/// Upgrades replace the trigger function in place, so an operator-disabled
+/// event trigger stays disabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn source_upgrade_preserves_disabled_ddl_trigger() {
+    // GIVEN: a pre-upgrade source installation whose DDL event trigger is
+    // disabled.
+    let database = spawn_unmigrated_database().await;
+    let mut conn = migration_connection(&database.config).await;
+    source_migrator().run_to(SOURCE_PRE_ORDERED_DDL_MESSAGES_VERSION, &mut conn).await.unwrap();
+    drop(conn);
+    let client = database.client.as_ref().unwrap();
+    client
+        .batch_execute("alter event trigger supabase_etl_ddl_message_trigger disable")
+        .await
+        .unwrap();
+
+    // WHEN: the latest source migrations are applied.
+    run_source_migrations(&database.config).await.unwrap();
+
+    // THEN: the event trigger remains disabled and still points to the replaced
+    // function.
+    assert!(
+        query_bool(
+            &database,
+            "select evtenabled = 'D' and evtfoid = \
+             'etl.emit_schema_change_messages()'::pg_catalog.regprocedure
+             from pg_catalog.pg_event_trigger where evtname = 'supabase_etl_ddl_message_trigger'",
+        )
+        .await
+    );
+}
+
+/// An upgrade run by a different role keeps capture working: the replaced
+/// trigger function keeps its original owner, who must be able to call the
+/// helpers the upgrade adds.
+#[tokio::test(flavor = "multi_thread")]
+async fn source_upgrade_by_another_role_keeps_capture_working() {
+    // GIVEN: a pre-upgrade ETL schema and trigger owned by a mixed-case
+    // non-superuser role.
+    let database = spawn_unmigrated_database().await;
+    let mut conn = migration_connection(&database.config).await;
+    source_migrator().run_to(SOURCE_PRE_ORDERED_DDL_MESSAGES_VERSION, &mut conn).await.unwrap();
+    drop(conn);
+
+    let installer = format!(
+        "Etl_Installer_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock should be after unix epoch")
+            .as_nanos()
+    );
+    let client = database.client.as_ref().unwrap();
+    client
+        .batch_execute(&format!(
+            "create role \"{installer}\" nologin nosuperuser;
+             alter schema etl owner to \"{installer}\";
+             do $do$
+             declare v_function pg_catalog.regprocedure;
+             begin
+                 for v_function in
+                     select p.oid::pg_catalog.regprocedure from pg_catalog.pg_proc p
+                     where p.pronamespace = 'etl'::pg_catalog.regnamespace
+                 loop
+                     execute pg_catalog.format('alter function %s owner to \"{installer}\"', \
+             v_function);
+                 end loop;
+             end
+             $do$;
+             create table public.upgrade_owner (id integer primary key);
+             create publication upgrade_owner_pub for table public.upgrade_owner"
+        ))
+        .await
+        .unwrap();
+
+    // WHEN: a different role runs the source upgrade and table plus publication
+    // DDL execute.
+    run_source_migrations(&database.config).await.unwrap();
+
+    let mut replication_client =
+        PgReplicationClient::connect(database.config.clone()).await.unwrap();
+    let slot_name = test_slot_name("owner_upgrade");
+    let slot = replication_client.create_slot(&slot_name, &Default::default()).await.unwrap();
+    client
+        .batch_execute(
+            "alter table public.upgrade_owner add column value integer;
+             alter publication upgrade_owner_pub set (publish = 'insert')",
+        )
+        .await
+        .unwrap();
+
+    // THEN: the original trigger owner can call the new helpers and both
+    // snapshots are emitted.
+    let (stream, _) = replication_client
+        .start_logical_replication("upgrade_owner_pub", &slot_name, slot.consistent_point, None)
+        .await
+        .unwrap();
+    tokio::pin!(stream);
+    let mut messages = Vec::<serde_json::Value>::new();
+    while messages.len() < 2 {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let ReplicationMessage::XLogData(event) = event
+            && let LogicalReplicationMessage::Message(message) = event.data()
+            && message.prefix().unwrap() == "supabase_etl_ddl"
+        {
+            messages.push(serde_json::from_slice(message.content()).unwrap());
+        }
+    }
+    assert_eq!(messages[0]["command_tag"], "ALTER TABLE");
+    assert_eq!(messages[1]["command_tag"], "ALTER PUBLICATION");
+    assert_eq!(messages[1]["publication_name"], "upgrade_owner_pub");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn split_migrations_can_be_reverted_independently() {
     init_test_tracing();
@@ -1185,6 +1554,49 @@ async fn split_migrations_can_be_reverted_independently() {
             'etl.replication_state'::pg_catalog.regclass
         ) ? 'primary_key_condeferrable'";
     assert!(query_bool(&database, identity_reports_deferrability).await);
+
+    let protocol_identity = "select etl.describe_table_identity(
+        'etl.replication_state'::pg_catalog.regclass
+    ) ? 'replica_identity_attnums'";
+    let publication_helper = "select to_regprocedure(
+        'etl.describe_table_publication_columns(oid,text)'
+    ) is not null";
+    let publication_candidates = "select to_regprocedure(
+        'etl.publication_table_candidates(oid)'
+    ) is not null";
+    let decoder_columns = "select to_regprocedure(
+        'etl.describe_table_columns(oid)'
+    ) is not null";
+    assert!(query_bool(&database, protocol_identity).await);
+    assert!(query_bool(&database, publication_helper).await);
+    assert!(query_bool(&database, publication_candidates).await);
+    assert!(query_bool(&database, decoder_columns).await);
+
+    let stored_missing_value = "select exists (
+        select 1 from pg_catalog.pg_attribute
+        where attrelid = 'etl.table_columns'::pg_catalog.regclass
+          and attname = 'missing_value_expression'
+          and not attnotnull and not attisdropped
+    )";
+    assert!(query_bool(&database, stored_missing_value).await);
+    let mut conn = migration_connection(&database.config).await;
+    postgres_store_migrator()
+        .undo(&mut conn, POSTGRES_STORE_PRE_MISSING_VALUE_VERSION)
+        .await
+        .unwrap();
+    drop(conn);
+    assert!(!query_bool(&database, stored_missing_value).await);
+    assert!(query_bool(&database, decoder_columns).await);
+    let _upgraded_store = PostgresStore::new("1", database.config.clone()).await.unwrap();
+    assert!(query_bool(&database, stored_missing_value).await);
+
+    let mut conn = migration_connection(&database.config).await;
+    source_migrator().undo(&mut conn, SOURCE_PRE_ORDERED_DDL_MESSAGES_VERSION).await.unwrap();
+    drop(conn);
+    assert!(!query_bool(&database, protocol_identity).await);
+    assert!(!query_bool(&database, publication_helper).await);
+    assert!(!query_bool(&database, publication_candidates).await);
+    assert!(!query_bool(&database, decoder_columns).await);
 
     let mut conn = migration_connection(&database.config).await;
     source_migrator().undo(&mut conn, SOURCE_PRE_PRIMARY_KEY_DEFERRABILITY_VERSION).await.unwrap();

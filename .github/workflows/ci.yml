@@ -238,6 +238,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - name: PostgreSQL 18
+            version: '18'
+            image: postgres:18
           - name: PostgreSQL 17
             version: '17'
             image: postgres:17
@@ -262,7 +265,7 @@ jobs:
       TESTS_BIGQUERY_SA_KEY_JSON: ${{ secrets.TESTS_BIGQUERY_SA_KEY_JSON }}
 
   coverage:
-    name: Tests (PostgreSQL 18, coverage)
+    name: Tests (PostgreSQL 19, coverage)
     uses: ./.github/workflows/reusable-tests.yml
     with:
       coverage: true
@@ -383,8 +386,12 @@ jobs:
         run: bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" start
       - name: Test hostname connections and endpoint changes
         run: bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" test
+      - name: Test WAL TLS negotiation and classical reconnect
+        run: bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" wal-tls
       - name: Test fallback with IPv4 ordered first
         run: bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" ipv4-first
+      - name: Exercise SQLx hybrid and classical TLS
+        run: bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" sqlx-tls
       - name: Stop the isolated network fixture
         if: always()
         run: bash "$ETL_WORKSPACE/scripts/network-tests/run.sh" down

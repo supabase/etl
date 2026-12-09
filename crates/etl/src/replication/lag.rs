@@ -8,7 +8,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::Duration,
 };
 
@@ -21,8 +21,7 @@ use tracing::warn;
 
 use crate::{
     config::PgConnectionConfig,
-    error::{ErrorKind, EtlResult},
-    etl_error,
+    error::EtlResult,
     observability::{
         CDC_REPLICATION_PATH, COPY_REPLICATION_PATH, ETL_REPLICATION_RECEIVE_WAL_LAG_BYTES,
         ETL_REPLICATION_WAL_LAG_BYTES, PIPELINE_ID_LABEL, REPLICATION_PATH_LABEL,
@@ -35,8 +34,6 @@ use crate::{
     task::spawn_best_effort_task,
 };
 
-/// Upper bound on a best-effort metrics query, including pool acquisition.
-const SAMPLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Worker paths refreshed even when their last registration has stopped.
 const WORKER_PATHS: [(&str, &str); 3] = [
     ("apply", CDC_REPLICATION_PATH),
@@ -122,7 +119,7 @@ impl ReplicationLagMetrics {
     /// apply loop. Its high-water mark matches monotonic PostgreSQL feedback,
     /// rather than dropping back to an older flush when new work starts.
     pub(crate) fn update_progress(&self, received: PgLsn, safe: PgLsn) {
-        let mut progress = self.inner.lock().unwrap();
+        let mut progress = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
 
         progress.received = progress.received.max(u64::from(received));
         progress.safe = progress.safe.max(u64::from(safe));
@@ -241,20 +238,10 @@ impl ReplicationLagMonitor {
             loop {
                 interval.tick().await;
 
-                let workers = monitor.snapshot();
-                let sample = match tokio::time::timeout(
-                    SAMPLE_TIMEOUT,
-                    monitor.source_pool.sample_pipeline_lag(&monitor.pipeline_id),
-                )
-                .await
-                {
-                    Ok(sample) => sample,
-                    Err(error) => Err(etl_error!(
-                        ErrorKind::SourceConnectionFailed,
-                        "Source lag sample timed out",
-                        source: error
-                    )),
-                };
+                let (workers, sample) = monitor
+                    .source_pool
+                    .sample_pipeline_lag(&monitor.pipeline_id, || monitor.snapshot())
+                    .await;
 
                 match sample {
                     Ok(source) => monitor.emit(&workers, Some(&source)),
@@ -277,7 +264,10 @@ impl ReplicationLagMonitor {
         worker: WorkerType,
         progress: ReplicationLagMetrics,
     ) -> ReplicationLagMetrics {
-        self.workers.lock().unwrap().insert(worker, Arc::downgrade(&progress.inner));
+        self.workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(worker, Arc::downgrade(&progress.inner));
 
         progress
     }
@@ -285,13 +275,14 @@ impl ReplicationLagMonitor {
     /// Captures progress before the source query to avoid mixing future local
     /// frontiers with an earlier source head.
     fn snapshot(&self) -> Vec<WorkerSample> {
-        let mut workers = self.workers.lock().unwrap();
+        let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         workers.retain(|_, registration| registration.strong_count() > 0);
 
         workers
             .iter()
             .filter_map(|(&worker, registration)| {
-                let progress = *registration.upgrade()?.lock().unwrap();
+                let progress =
+                    *registration.upgrade()?.lock().unwrap_or_else(PoisonError::into_inner);
                 Some(WorkerSample { worker, progress })
             })
             .collect()
@@ -594,8 +585,9 @@ mod tests {
         let copy = monitor.register_copy(TableId::new(1), points[0]);
         let cdc =
             monitor.register_cdc(WorkerType::TableSync { table_id: TableId::new(2) }, points[1]);
-        let workers = monitor.snapshot();
-        let source = monitor.source_pool.sample_pipeline_lag(&pipeline_id).await.unwrap();
+        let (workers, source) =
+            monitor.source_pool.sample_pipeline_lag(&pipeline_id, || monitor.snapshot()).await;
+        let source = source.unwrap();
         let head = source.source_wal.decoding_lsn().unwrap();
         let read = |name: &str, path: &str| {
             handle.render().lines().find_map(|line| {
@@ -645,6 +637,61 @@ mod tests {
         for name in slots {
             client.query_one("select pg_drop_replication_slot($1)", &[&name]).await.unwrap();
         }
+    }
+
+    /// A source connect slower than the query budget still produces known lag:
+    /// the sampler must not cancel a connect that is still in progress.
+    #[cfg(feature = "test-utils")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exclusive_sampler_reports_lag_after_slow_connect() {
+        let database = crate::test_utils::database::spawn_source_database().await;
+        let client = database.client.as_ref().unwrap();
+        let handle = etl_telemetry::metrics::init_metrics_handle().unwrap();
+        let pipeline_id: crate::pipeline::PipelineId =
+            crate::test_utils::pipeline::random_pipeline_id().into();
+        let slot = String::try_from(etl_postgres::slots::EtlReplicationSlot::for_apply_worker(
+            &pipeline_id,
+        ))
+        .unwrap();
+        let point: tokio_postgres::types::PgLsn = client
+            .query_one(
+                "select lsn from pg_create_logical_replication_slot($1, 'pgoutput')",
+                &[&slot],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let connect_delay = crate::postgres::OUT_OF_BAND_QUERY_TIMEOUT + Duration::from_secs(2);
+        let relay =
+            crate::test_utils::source_relay::SourceRelay::start(&database.config, connect_delay)
+                .await;
+        let monitor = ReplicationLagMonitor::new(
+            pipeline_id.clone(),
+            &relay.config(&database.config),
+            Duration::from_secs(1),
+        );
+        let _registration = monitor.register_cdc(WorkerType::Apply, point);
+        let known_lag = || {
+            handle.render().lines().find_map(|line| {
+                let (series, value) = line.split_once(' ')?;
+                (series.starts_with("etl_replication_wal_lag_bytes{")
+                    && series.contains(&format!("pipeline_id=\"{pipeline_id}\""))
+                    && series.contains("worker_type=\"apply\"")
+                    && series.contains("replication_path=\"cdc\""))
+                .then(|| value.parse::<f64>().unwrap())
+                .filter(|value| *value >= 0.0)
+            })
+        };
+
+        let sampler = monitor.spawn_replication_lag_metrics_task();
+
+        let deadline = tokio::time::Instant::now() + connect_delay + Duration::from_secs(10);
+        while known_lag().is_none() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        drop(sampler);
+        client.query_one("select pg_drop_replication_slot($1)", &[&slot]).await.unwrap();
     }
 
     /// A changed source reference is unknown rather than a false zero.

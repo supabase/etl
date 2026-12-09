@@ -5,7 +5,7 @@
 //!   2. Sign a short-lived JWT (1 h) identifying the account and user
 //!   3. Exchange the JWT at `POST {account_url}/oauth/token` for a bearer token
 //!      (~10 min TTL)
-//!   4. Cache the bearer token; refresh proactively when < 60 s remain
+//!   4. Cache the bearer token; refresh proactively when < 2 min remain
 //!
 //! The `scope` parameter is intentionally omitted from the token exchange so
 //! the resulting token is accepted by both the SQL REST API and the Snowpipe
@@ -35,8 +35,10 @@ use crate::snowflake::{
 const TOKEN_LIFETIME_SECS: u64 = 3600;
 
 /// Refresh the scoped token this far before it expires to avoid mid-request
-/// expiry.
-const TOKEN_REFRESH_BUFFER: Duration = Duration::from_secs(60);
+/// expiry. One request can run for [`HTTP_REQUEST_TIMEOUT`], so the buffer
+/// must cover it.
+const TOKEN_REFRESH_BUFFER: Duration = Duration::from_secs(120);
+const _: () = assert!(TOKEN_REFRESH_BUFFER.as_secs() > HTTP_REQUEST_TIMEOUT.as_secs());
 
 /// Token produced by Snowflake's `/oauth/token` endpoint.
 ///
@@ -158,6 +160,7 @@ impl AuthManager<HttpExchanger> {
             config,
             HttpExchanger::new(
                 reqwest::Client::builder()
+                    .https_only(true)
                     .connect_timeout(HTTP_CONNECT_TIMEOUT)
                     .timeout(HTTP_REQUEST_TIMEOUT)
                     .build()
@@ -303,7 +306,17 @@ fn decode_and_load_rsa_key(
     Ok((der_bytes, key_pair))
 }
 
-/// Extract `exp` from a raw JWT (RFC 7519) and convert to monotonic Instant.
+/// Converts a Unix timestamp to a monotonic deadline for token refresh.
+fn token_expiry_deadline(exp: u64) -> Result<Instant> {
+    let remaining = exp.saturating_sub(jsonwebtoken::get_current_timestamp());
+
+    Instant::now()
+        .checked_add(Duration::from_secs(remaining))
+        .ok_or_else(|| Error::Auth("Scoped token expiry is out of range".into()))
+}
+
+/// Extracts `exp` from a raw JWT (RFC 7519) and converts it to a monotonic
+/// deadline.
 ///
 /// Returned value is adjusted accordingly to how much time remains for original
 /// expiry to happen.
@@ -324,14 +337,21 @@ fn decode_token_expiry(token: &str) -> Result<Instant> {
         .as_u64()
         .ok_or_else(|| Error::Auth("scoped token is missing the `exp` claim".into()))?;
 
-    let remaining = exp.saturating_sub(jsonwebtoken::get_current_timestamp());
-
-    Ok(Instant::now() + Duration::from_secs(remaining))
+    token_expiry_deadline(exp)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Token refresh deadlines must fit on the monotonic clock.
+    #[test]
+    fn token_expiry_deadline_must_be_representable() {
+        let now = jsonwebtoken::get_current_timestamp();
+
+        assert!(token_expiry_deadline(now + TOKEN_LIFETIME_SECS).is_ok());
+        assert!(matches!(token_expiry_deadline(u64::MAX), Err(Error::Auth(_))));
+    }
 
     /// Failed OAuth exchanges must not retain a provider's echoed token.
     #[tokio::test]
@@ -495,7 +515,10 @@ P23pIjtEtEPNpGkXj0aB1RDq
     #[tokio::test]
     async fn token_cache_hit() {
         let manager = make_test_manager();
-        manager.inject_token_for_test("cached-token-123".to_owned(), Duration::from_secs(120));
+        manager.inject_token_for_test(
+            "cached-token-123".to_owned(),
+            TOKEN_REFRESH_BUFFER + Duration::from_secs(60),
+        );
 
         // A non-expired token should be returned directly from cache.
         let token = manager.get_token().await.expect("get_token");
@@ -506,8 +529,11 @@ P23pIjtEtEPNpGkXj0aB1RDq
     async fn token_cache_expired_triggers_refresh() {
         let manager = make_test_manager();
 
-        // Inject a token with 30s TTL, which is below the 60s refresh buffer.
-        manager.inject_token_for_test("stale-token".to_owned(), Duration::from_secs(30));
+        // Inject a token whose TTL is inside the refresh buffer.
+        manager.inject_token_for_test(
+            "stale-token".to_owned(),
+            TOKEN_REFRESH_BUFFER - Duration::from_secs(30),
+        );
 
         // get_token should detect the stale cache and call the exchanger.
         let token = manager.get_token().await.expect("get_token");

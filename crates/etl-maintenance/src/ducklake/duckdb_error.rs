@@ -11,14 +11,17 @@ use std::{borrow::Cow, sync::LazyLock};
 
 use regex::Regex;
 
-/// Replaces a redacted libpq `password` field.
-const PASSWORD_FIELD_REPLACEMENT: &str = "password='[redacted]'";
+/// Replaces a redacted libpq connection field, keeping the field name.
+const CONNINFO_FIELD_REPLACEMENT: &str = "$1='[redacted]'";
+/// Replaces a libpq TLS filename, keeping its diagnostic prefix and any known
+/// reason.
+const TLS_FILE_ERROR_REPLACEMENT: &str = r#"$1"[redacted]"$2"#;
 /// Replaces the password in URL userinfo, keeping the scheme and user.
 const URL_PASSWORD_REPLACEMENT: &str = "$1:[redacted]@";
 /// Replaces a redacted DuckDB secret option value, keeping the option name.
 const SECRET_OPTION_REPLACEMENT: &str = "$1 '[redacted]'";
 
-/// Matches one libpq `password` field and its value.
+/// Matches one sensitive libpq connection field and its value.
 ///
 /// Values may be single-quoted with backslash escapes (libpq conninfo), or
 /// conninfo quoted again inside a SQL string literal, where libpq's `\'` and
@@ -26,11 +29,23 @@ const SECRET_OPTION_REPLACEMENT: &str = "$1 '[redacted]'";
 /// value that does not close cleanly redacts the rest of the line, so an
 /// unknown escape over-redacts instead of leaking. Unquoted values end at
 /// whitespace or punctuation.
-static PASSWORD_FIELD_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+static CONNINFO_FIELD_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)\bpassword\s*=\s*(?:''(?:\\\\''|\\\\\\\\|[^'\\])*(?:''|[^\r\n]*)|'(?:[^'\\]|\\.)*(?:'|[^\r\n]*)|[^\s'",);]+)"#,
+        r#"(?i)\b(password|sslcert|sslkey|sslrootcert)\s*=\s*(?:''(?:\\\\''|\\\\\\\\|[^'\\])*(?:''|[^\r\n]*)|'(?:[^'\\]|\\.)*(?:'|[^\r\n]*)|[^\s'",);]+)"#,
     )
-    .expect("password field redaction regex should compile")
+    .expect("connection field redaction regex should compile")
+});
+
+/// Matches libpq diagnostics such as `could not load private key file "..."`.
+///
+/// libpq does not escape these filenames. Discard the rest of the diagnostic
+/// and retain only recognized reasons so embedded quotes, line breaks and
+/// truncated filenames cannot leave fragments of the path in the error.
+static TLS_FILE_ERROR_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?is)\b((?:root certificate|certificate|private key) file )"(?:[^"\r\n]*"(: (?:no such file or directory|permission denied)| (?:does not exist|has group or world access|is not a regular file))\b)?.*"#,
+    )
+    .expect("TLS filename redaction regex should compile")
 });
 
 /// Matches the password in the userinfo of a URL such as
@@ -56,12 +71,14 @@ static SECRET_OPTION_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Returns `message` with every credential replaced by `[redacted]`.
 ///
-/// Covers libpq conninfo passwords, including conninfo embedded in a SQL string
-/// literal, URL userinfo, and DuckDB secret options.
+/// Covers libpq conninfo passwords and TLS paths, including conninfo embedded
+/// in a SQL string literal, TLS filename diagnostics, URL userinfo, and DuckDB
+/// secret options.
 pub fn redact_credentials(message: &str) -> Cow<'_, str> {
     let mut redacted = Cow::Borrowed(message);
     for (regex, replacement) in [
-        (&*PASSWORD_FIELD_REGEX, PASSWORD_FIELD_REPLACEMENT),
+        (&*TLS_FILE_ERROR_REGEX, TLS_FILE_ERROR_REPLACEMENT),
+        (&*CONNINFO_FIELD_REGEX, CONNINFO_FIELD_REPLACEMENT),
         (&*URL_PASSWORD_REGEX, URL_PASSWORD_REPLACEMENT),
         (&*SECRET_OPTION_REGEX, SECRET_OPTION_REPLACEMENT),
     ] {
@@ -135,7 +152,7 @@ mod tests {
                 r"ATTACH E'ducklake:postgres:password=''pla\x\\''unknown escape'' dbname=''lake'''",
                 r"ATTACH E'ducklake:postgres:password='[redacted]'",
             ),
-            (r"host=h PASSWORD = 'placeholder'", r"host=h password='[redacted]'"),
+            (r"host=h PASSWORD = 'placeholder'", r"host=h PASSWORD='[redacted]'"),
             (r"password='unterminated secret", r"password='[redacted]'"),
             ("password='pässwörd' dbname=lake", "password='[redacted]' dbname=lake"),
             (
@@ -144,6 +161,46 @@ mod tests {
             ),
         ] {
             assert_eq!(redact_credentials(message), expected, "{message}");
+        }
+    }
+
+    /// Connection errors should omit the configured TLS filenames.
+    #[test]
+    fn redact_credentials_removes_tls_paths() {
+        let message = "sslcert='client cert.pem' sslkey='client key.pem' sslrootcert=root.pem";
+
+        assert_eq!(
+            redact_credentials(message),
+            "sslcert='[redacted]' sslkey='[redacted]' sslrootcert='[redacted]'"
+        );
+    }
+
+    /// libpq prints TLS filenames independently of any connection options.
+    #[test]
+    fn redact_credentials_removes_tls_filenames_from_libpq_errors() {
+        for (message, expected) in [
+            (
+                r#"IO Error: could not open certificate file "/test/client.pem": Permission denied"#,
+                r#"IO Error: could not open certificate file "[redacted]": Permission denied"#,
+            ),
+            (
+                r#"IO Error: could not load private key file "/test/client-key.pem": No such file or directory"#,
+                r#"IO Error: could not load private key file "[redacted]": No such file or directory"#,
+            ),
+            (
+                r#"IO Error: root certificate file "/test/root.pem" does not exist"#,
+                r#"IO Error: root certificate file "[redacted]" does not exist"#,
+            ),
+            (
+                "IO Error: could not load private key file \"/test/a\"b\nc.pem\": system lib",
+                r#"IO Error: could not load private key file "[redacted]""#,
+            ),
+            (
+                r#"IO Error: root certificate file "/test/incomplete filename"#,
+                r#"IO Error: root certificate file "[redacted]""#,
+            ),
+        ] {
+            assert_eq!(redact_credentials(message), expected);
         }
     }
 

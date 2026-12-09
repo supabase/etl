@@ -14,7 +14,7 @@ partial updates use the same destination and table format. With a supported
 primary key and `REPLICA IDENTITY DEFAULT`, Postgres can omit unchanged large
 TOAST values from updates. `REPLICA IDENTITY FULL` supplies complete update rows.
 
-Each record includes `_cdc_operation`, `_cdc_sequence_number`, and `_cdc_missing_columns ARRAY`. An omitted value is stored as a NULL placeholder with its PostgreSQL attribute number (`pg_attribute.attnum`) in the array. These IDs survive column renames and are not reused after a drop within the same source table. They are not row indexes or Snowflake column positions. An explicitly supplied SQL NULL has no entry and replaces the previous value. Complete records have an empty array. Deletes end a row's lifetime; their values are not carried forward into a later insert.
+Each record includes `_cdc_operation`, `_cdc_sequence_number`, and `_cdc_missing_columns ARRAY`. An omitted value is stored as a NULL placeholder with its PostgreSQL attribute number (`pg_attribute.attnum`) in the array. These IDs survive column renames and are not reused after a drop within the same source table. They are not row indexes or Snowflake column positions. An explicitly supplied SQL NULL has no entry and replaces the previous value. Complete records have an empty array. A NULL mask in historical insert or update records also means the row was complete for its replicated schema at the time. Deletes end a row's lifetime; their values are not carried forward into a later insert.
 
 ### Querying current state
 
@@ -106,20 +106,6 @@ warning. A table that loses eligibility after having a view fails reconciliation
 and leaves that view unavailable. Recreating a pipeline with fresh ETL state
 requires an unused destination namespace or deliberate removal of the old raw
 tables and both reserved view names.
-
-### Existing destination tables
-
-For ETL-owned tables using the supported previous CDC format, ETL adds the
-nullable `_cdc_missing_columns` column before opening the write channel.
-Existing insert/update records have NULL metadata, interpreted as complete
-records within their replicated schema at event time. The upgrade preserves
-stored history and replication offsets and requires no backfill.
-
-The configured Snowflake role must allow the ALTER. Unrelated schema mismatches
-remain errors. ETL updates the table format; customer-owned queries must support
-partial records before consuming them. Existing deployments also need the
-`CREATE VIEW` grant before upgrading; ETL creates views for applied tables at
-startup.
 
 ## Request Packing and Large Rows
 
@@ -229,16 +215,26 @@ through the environment; Snowflake secrets are not expanded into command-line ar
 
 ### Key-Pair Authentication Setup
 
-Snowflake tests use key-pair authentication (not password). To generate a key:
+Run this from a directory outside the repository. Each run saves a new 3072-bit RSA private key in its own directory and prints the public key as a single line.
 
 ```bash
-openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -out rsa_key.p8
+(
+  set -e -o pipefail
+  umask 077
+  key_dir=$(mktemp -d ./snowflake-key.XXXXXXXX)
+  key_file="$key_dir/rsa_key.p8"
+
+  openssl genrsa 3072 | openssl pkcs8 -topk8 -nocrypt -out "$key_file"
+  printf 'Private key saved to %s\n' "$key_file" >&2
+  openssl pkey -in "$key_file" -pubout -outform DER | openssl base64 -A
+  printf '\n'
+)
 ```
 
-Then register the public key with your Snowflake user:
+For a new test user, register the public key in Snowflake:
 
 ```sql
-ALTER USER ETL_USER SET RSA_PUBLIC_KEY='<paste public key without header/footer>';
+alter user ETL_USER set rsa_public_key = 'YOUR_PUBLIC_KEY';
 ```
 
 The user or selected role needs a default warehouse and privileges on the target database/schema:
@@ -268,3 +264,10 @@ GRANT CREATE PIPE ON SCHEMA ETL_BENCH.PUBLIC TO ROLE etl_test_role;
 
 GRANT ROLE etl_test_role TO USER ETL_USER;
 ```
+
+### Rotate the test key
+
+1. Run `desc user ETL_USER` in Snowflake. Check `RSA_PUBLIC_KEY_FP` and `RSA_PUBLIC_KEY_2_FP` to identify the occupied slot. If both slots are occupied, free a slot only after confirming its key is no longer in use.
+2. Generate the replacement using the commands above. If the second slot is free, run `alter user ETL_USER set rsa_public_key_2 = 'YOUR_NEW_PUBLIC_KEY'`.
+3. Replace `private_key` in each connection JSON that uses the old key. For the unencrypted key generated above, omit `private_key_passphrase` or set it to `null`. For an encrypted replacement, set it to the new key's passphrase. Check both local profiles and their corresponding GitHub Actions secrets. Start a fresh run for each affected consumer and confirm that it writes to Snowflake. If a run fails, restore its previous credential while the old key is still active.
+4. Once all consumers have switched, remove the old key. If it was in the first slot, run `alter user ETL_USER unset rsa_public_key`. Reverse the slot names when rotating in the other direction. Verify that a fresh login with the old key fails and a fresh run with the new key succeeds.

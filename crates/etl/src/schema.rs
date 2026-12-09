@@ -264,6 +264,51 @@ impl IdentityMask {
     }
 }
 
+/// Returns whether PostgreSQL may store values of `typ` out of line (TOAST).
+///
+/// Only fixed-width built-in types are never TOASTed. Every other type counts
+/// as TOASTable, including enums and domains, which arrive here as `text`
+/// because ETL maps unrecognized OIDs to it. A false warning is acceptable; a
+/// missed one is not.
+fn may_be_toasted(typ: &Type) -> bool {
+    !matches!(
+        *typ,
+        Type::BOOL
+            | Type::CHAR
+            | Type::INT2
+            | Type::INT4
+            | Type::INT8
+            | Type::OID
+            | Type::FLOAT4
+            | Type::FLOAT8
+            | Type::MONEY
+            | Type::DATE
+            | Type::TIME
+            | Type::TIMETZ
+            | Type::TIMESTAMP
+            | Type::TIMESTAMPTZ
+            | Type::INTERVAL
+            | Type::UUID
+            | Type::MACADDR
+            | Type::MACADDR8
+            | Type::PG_LSN
+    )
+}
+
+/// Returns customer-facing remediation for a table that emitted an update whose
+/// new row omits unchanged TOAST values.
+///
+/// Changing the replica identity only affects later WAL, so the table must be
+/// resynchronized to get past updates already in the replication stream.
+pub fn partial_update_remediation(table_name: &TableName) -> String {
+    format!(
+        "This can be fixed by running `{}` on the source database (and on each partition if the \
+         table is partitioned, because PostgreSQL does not cascade it), then resynchronizing the \
+         table, because changes already in the replication stream still omit these values.",
+        table_name.replica_identity_full_sql()
+    )
+}
+
 /// Semantic classification of the replica identity used for row events.
 ///
 /// This captures the meaning of the runtime identity, not just the raw
@@ -375,9 +420,13 @@ pub enum ColumnNameMapping {
 }
 
 impl ColumnNameMapping {
-    /// Returns whether two names identify the same destination column.
+    /// Returns whether two names map to the same physical destination name.
     pub fn equivalent(self, left: &str, right: &str) -> bool {
-        self.map_name(left) == self.map_name(right)
+        match self {
+            Self::Identity => left == right,
+            Self::UnicodeLowercase => self.map_name(left) == self.map_name(right),
+            Self::AsciiLowercase => left.eq_ignore_ascii_case(right),
+        }
     }
 
     /// Maps an exact PostgreSQL name to its physical destination name.
@@ -608,6 +657,25 @@ impl ReplicatedTableSchema {
             );
 
         SizedIterator::new(inner, self.identity_column_count)
+    }
+
+    /// Returns replicated columns that updates may omit under the current
+    /// replica identity, preserving replicated table-column order.
+    ///
+    /// PostgreSQL leaves unchanged TOAST values out of an update's new row.
+    /// ETL can restore them only from the old row image, which carries every
+    /// replicated column with `REPLICA IDENTITY FULL` and only identity columns
+    /// otherwise. Updates that omit a returned column become
+    /// [`crate::data::UpdatedTableRow::Partial`].
+    pub fn partial_update_column_schemas(&self) -> impl Iterator<Item = &ColumnSchema> + '_ {
+        self.table_schema
+            .column_schemas
+            .iter()
+            .zip(self.replication_mask.as_slice().iter().zip(self.identity_mask.as_slice().iter()))
+            .filter_map(|(column_schema, (&replicated, &identity))| {
+                (replicated == 1 && identity == 0 && may_be_toasted(&column_schema.typ))
+                    .then_some(column_schema)
+            })
     }
 
     /// Returns an iterator over only the replicated primary-key columns,
@@ -1137,7 +1205,8 @@ pub enum SchemaOperation {
     },
     /// Add a new logical column.
     AddColumn {
-        /// The state expected immediately after the column is added.
+        /// The target logical state, including the current source default and
+        /// captured add-time value. Destinations render their own DDL steps.
         after_column_schema: ColumnSchema,
         /// Why the column entered the replicated endpoint.
         reason: ColumnPresenceChangeReason,
@@ -1655,7 +1724,8 @@ impl SchemaOperationPlanner {
         Ok(())
     }
 
-    /// Phase 3: emits additions after every reusable name is available.
+    /// Phase 3: emits additions with their final schema and captured add-time
+    /// values for destinations to interpret according to their capabilities.
     fn plan_additions(&mut self, added_columns: &[ColumnAddition]) {
         for change in added_columns {
             self.operations.push(SchemaOperation::AddColumn {
@@ -2053,6 +2123,36 @@ mod tests {
             ReplicatedTableSchema::from_masks(schema, replication_mask, identity_mask);
 
         assert_eq!(replicated_table_schema.identity_type(), IdentityType::Missing);
+    }
+
+    #[test]
+    fn partial_update_columns_are_replicated_toastable_non_identity_columns() {
+        let schema = Arc::new(create_test_table_schema());
+        let column_names = |replicated_table_schema: &ReplicatedTableSchema| {
+            replicated_table_schema
+                .partial_update_column_schemas()
+                .map(|column_schema| column_schema.name.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // The primary key is the identity, so only the TOASTable `name`
+        // column can be omitted; fixed-width `age` never can.
+        let primary_key =
+            ReplicatedTableSchema::from_mask(Arc::clone(&schema), ReplicationMask::all(&schema));
+        assert_eq!(column_names(&primary_key), ["name"]);
+
+        let full = ReplicatedTableSchema::from_masks(
+            Arc::clone(&schema),
+            ReplicationMask::all(&schema),
+            IdentityMask::from_bytes(vec![1, 1, 1]),
+        );
+        assert!(column_names(&full).is_empty());
+
+        let without_name = ReplicatedTableSchema::from_mask(
+            Arc::clone(&schema),
+            ReplicationMask::from_bytes(vec![1, 0, 1]),
+        );
+        assert!(column_names(&without_name).is_empty());
     }
 
     #[test]
@@ -2539,6 +2639,41 @@ mod tests {
         assert!(diff.altered_columns.is_empty());
     }
 
+    /// Logical additions retain both source values without synthesizing a
+    /// destination-specific default change in the shared plan.
+    #[test]
+    fn schema_plan_retains_missing_values_and_future_defaults() {
+        for (future_default, missing_value, initial_default) in [
+            (Some("2"), Some("1"), Some("1")),
+            (Some("2"), None, Some("2")),
+            (None, Some("1"), Some("1")),
+        ] {
+            // GIVEN: a schema diff adding a column with separate future and
+            // add-time defaults.
+            let id = ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false);
+            let before = create_replicated_schema(vec![id.clone()]);
+            let column = ColumnSchema::new("score".to_owned(), Type::INT4, -1, 2, true)
+                .with_default_expression_option(future_default.map(ToOwned::to_owned))
+                .with_missing_value_expression(missing_value.map(ToOwned::to_owned));
+            let after = create_replicated_schema(vec![id, column]);
+
+            // WHEN: the shared schema change plan is computed.
+            let plan = plan_schema_change(&before, &after, ColumnNameMapping::Identity);
+
+            // THEN: one AddColumn operation preserves both defaults and
+            // converges to the target.
+            let [SchemaOperation::AddColumn { after_column_schema, reason }] =
+                plan.ordered_operations()
+            else {
+                panic!("a logical addition must retain its metadata in one operation");
+            };
+            assert_eq!(*reason, ColumnPresenceChangeReason::TableSchema);
+            assert_eq!(after_column_schema.default_expression.as_deref(), future_default);
+            assert_eq!(after_column_schema.initial_default_expression(), initial_default);
+            assert_operations_converge(&before, &after);
+        }
+    }
+
     #[test]
     fn schema_diff_multiple_drops() {
         let before_schema = create_replicated_schema(vec![
@@ -2692,6 +2827,38 @@ mod tests {
                 "rename:supabase_etl_ddl_tmp_column_1_1->b",
             ]
         );
+    }
+
+    #[test]
+    fn column_name_equivalence_matches_physical_names() {
+        let pairs = [
+            ("Display_Name", "Display_Name"),
+            ("Display_Name", "display_NAME"),
+            ("display_name", "display_type"),
+            ("", ""),
+            ("", "a"),
+            ("é", "ø"),
+            ("AÉ", "aÉ"),
+            ("É", "é"),
+            ("İ", "i\u{307}"),
+            ("ΟΣ", "ος"),
+            ("ΟΣ", "οσ"),
+            ("ΟΣΑ", "οσα"),
+        ];
+
+        for mapping in [
+            ColumnNameMapping::Identity,
+            ColumnNameMapping::UnicodeLowercase,
+            ColumnNameMapping::AsciiLowercase,
+        ] {
+            for (left, right) in pairs {
+                assert_eq!(
+                    mapping.equivalent(left, right),
+                    mapping.map_name(left) == mapping.map_name(right),
+                    "{mapping:?}: {left:?} and {right:?}"
+                );
+            }
+        }
     }
 
     #[test]

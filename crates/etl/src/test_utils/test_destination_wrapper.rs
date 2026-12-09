@@ -14,7 +14,8 @@ use crate::{
     data::TableRow,
     destination::{
         ApplyLoopAsyncResultMetadata, Destination, DropTableForCopyResult, PipelineDestination,
-        TableCopyBatchId, WriteEventsDurability, WriteEventsResult, WriteTableRowsResult,
+        TableCopyBatchId, UpdateRowRequirement, WriteEventsDurability, WriteEventsResult,
+        WriteTableRowsResult,
     },
     error::EtlResult,
     event::Event,
@@ -262,6 +263,10 @@ where
         "wrapper"
     }
 
+    fn update_row_requirement() -> UpdateRowRequirement {
+        D::update_row_requirement()
+    }
+
     async fn startup(&self) -> EtlResult<()> {
         let fault = self.take_fault(FaultyOp::Startup).await?;
 
@@ -272,6 +277,11 @@ where
         let result = destination.startup().await;
 
         apply_response_fault(fault, result).await
+    }
+
+    async fn abort_table_copy(&self, table_id: TableId) {
+        let destination = self.inner.read().await.wrapped_destination.clone();
+        destination.abort_table_copy(table_id).await;
     }
 
     async fn drop_table_for_copy(

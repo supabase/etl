@@ -1,23 +1,29 @@
 use std::{
     future::Future,
+    iter::Peekable,
+    mem,
     sync::Arc,
     time::{Duration, Instant},
+    vec,
 };
 
-use clickhouse::Client;
+use bytes::Bytes;
+use clickhouse::{Client, insert_formatted::InsertFormatted};
 use etl::{
     destination::TableCopyBatchId,
     error::{ErrorKind, EtlError, EtlResult, Retryability},
     etl_error,
 };
 use futures::TryFutureExt;
-use tracing::debug;
+use tokio::time::{Instant as TokioInstant, timeout_at};
+use tracing::{debug, warn};
 use url::Url;
+use uuid::Uuid;
 
 use crate::{
     clickhouse::{
         core::{ClickHouseClientConfig, ClickHouseOperationKind},
-        encoding::{ClickHouseValue, ColumnEncoding, encode_to_row_binary, rb_varint},
+        encoding::{ClickHouseRow, ColumnEncoding, encode_row, rb_varint},
         metrics::{
             ETL_CLICKHOUSE_CONNECTIVITY_CHECK_DURATION_SECONDS,
             ETL_CLICKHOUSE_DDL_DURATION_SECONDS, ETL_CLICKHOUSE_DDL_ERRORS_TOTAL,
@@ -123,6 +129,22 @@ async fn timeout_call<T, F>(
 where
     F: Future<Output = Result<T, clickhouse::error::Error>>,
 {
+    let deadline = TokioInstant::now() + config.client_timeout_for(op);
+    timeout_call_until(op, config, deadline, context, fut).await
+}
+
+/// Like [`timeout_call`], but stops at `deadline`, so several calls can share
+/// one client-side budget.
+async fn timeout_call_until<T, F>(
+    op: ClickHouseOperationKind,
+    config: &ClickHouseClientConfig,
+    deadline: TokioInstant,
+    context: Option<&str>,
+    fut: F,
+) -> EtlResult<T>
+where
+    F: Future<Output = Result<T, clickhouse::error::Error>>,
+{
     fn detail(op: ClickHouseOperationKind, what: &str, context: Option<&str>) -> String {
         match context {
             Some(c) => format!("{op} {what}; {c}"),
@@ -130,8 +152,7 @@ where
         }
     }
 
-    let client_timeout = config.client_timeout_for(op);
-    match tokio::time::timeout(client_timeout, fut).await {
+    match timeout_at(deadline, fut).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(err)) => Err(classified_error_with_detail(
             op.failed_kind(),
@@ -139,11 +160,14 @@ where
             detail(op, "failed", context),
             redact_clickhouse_error(err),
         )),
-        Err(_) => Err(etl_error!(
-            ErrorKind::DestinationTimeout,
-            "ClickHouse call timed out",
-            detail(op, &format!("timed out after {client_timeout:?}"), context)
-        )),
+        Err(_) => {
+            let client_timeout = config.client_timeout_for(op);
+            Err(etl_error!(
+                ErrorKind::DestinationTimeout,
+                "ClickHouse call timed out",
+                detail(op, &format!("timed out after {client_timeout:?}"), context)
+            ))
+        }
     }
 }
 
@@ -299,12 +323,45 @@ impl From<EtlError> for InsertRowsError {
     }
 }
 
-/// Capacity of the internal write buffer used per INSERT statement.
+/// Size at which the body of an INSERT statement is sent as one chunk.
 ///
-/// When this many bytes have been written to the buffer it is flushed to the
-/// network (but the INSERT statement itself is not closed — that only happens
-/// when `end()` is called or the `max_bytes_per_insert` limit is reached).
-const BUFFERED_CAPACITY: usize = 256 * 1024;
+/// Chunks are sent while later rows are still being encoded, so a statement
+/// holds about this much encoded data in memory, not `max_bytes_per_insert`.
+/// With LZ4 enabled, each chunk is compressed on its own.
+const INSERT_CHUNK_CAPACITY: usize = 256 * 1024;
+
+/// Rows and row bytes written by one INSERT statement.
+struct InsertStatementSummary {
+    /// Rows encoded into the statement.
+    rows: u64,
+    /// Encoded row bytes, excluding the layout header.
+    bytes: u64,
+}
+
+/// Sends one chunk of an INSERT body.
+///
+/// A failed send only reports that the request closed, so the statement is
+/// ended to read ClickHouse's own error, such as a rejected layout.
+async fn send_insert_chunk(
+    mut insert: InsertFormatted,
+    chunk: Vec<u8>,
+) -> Result<InsertFormatted, clickhouse::error::Error> {
+    match insert.send(Bytes::from(chunk)).await {
+        Ok(()) => Ok(insert),
+        Err(send_error) => Err(insert.end().await.err().unwrap_or(send_error)),
+    }
+}
+
+/// Sends the last chunk of an INSERT body, if any, and waits for ClickHouse
+/// to commit the statement.
+async fn end_insert(
+    insert: InsertFormatted,
+    chunk: Vec<u8>,
+) -> Result<(), clickhouse::error::Error> {
+    let insert = if chunk.is_empty() { insert } else { send_insert_chunk(insert, chunk).await? };
+
+    insert.end().await
+}
 
 /// A ClickHouse table column returned from `system.columns`.
 #[derive(Debug, Clone, PartialEq, Eq, clickhouse::Row, serde::Deserialize)]
@@ -313,6 +370,16 @@ pub(crate) struct ClickHouseTableColumn {
     pub(crate) name: String,
     /// ClickHouse type string, for example `Int32` or `Nullable(String)`.
     pub(crate) type_name: String,
+}
+
+/// Server facts returned by [`ClickHouseClient::server_status`].
+pub(crate) struct ClickHouseServerStatus {
+    /// Full `version()` string, for example `25.8.1.8909`.
+    pub(crate) version: String,
+    /// Time since the server process started.
+    pub(crate) uptime: Duration,
+    /// Wall time of the request, including any connection setup.
+    pub(crate) round_trip: Duration,
 }
 
 /// Column layout sent with every `RowBinaryWithNamesAndTypes` insert into one
@@ -670,6 +737,55 @@ impl ClickHouseClient {
         }
     }
 
+    /// Returns the server version, uptime, and request round trip from one
+    /// `select version(), uptime()` request.
+    ///
+    /// Both functions need no grants. Diagnostics only: the version gate uses
+    /// [`Self::server_version`].
+    pub(crate) async fn server_status(&self) -> EtlResult<ClickHouseServerStatus> {
+        let query = self
+            .inner
+            .query("select version(), uptime()")
+            .with_option("max_execution_time", floor_secs(self.config.connectivity_check_timeout));
+        let start = Instant::now();
+        let result = timeout_call(
+            ClickHouseOperationKind::ConnectivityCheck,
+            &self.config,
+            Some("server status"),
+            query.fetch_one::<(String, u32)>(),
+        )
+        .await;
+        let round_trip = start.elapsed();
+        metrics::histogram!(ETL_CLICKHOUSE_CONNECTIVITY_CHECK_DURATION_SECONDS)
+            .record(round_trip.as_secs_f64());
+        let (version, uptime_secs) = result?;
+
+        Ok(ClickHouseServerStatus {
+            version,
+            uptime: Duration::from_secs(u64::from(uptime_secs)),
+            round_trip,
+        })
+    }
+
+    /// Returns the server's `cloud_mode` setting, or [`None`] when the server
+    /// does not have that setting.
+    ///
+    /// Reading `system.settings` can need a grant the pipeline user lacks, so
+    /// callers must treat an error as an unknown answer, not a failure.
+    pub(crate) async fn cloud_mode(&self) -> EtlResult<Option<String>> {
+        let query = self
+            .inner
+            .query("select value from system.settings where name = 'cloud_mode'")
+            .with_option("max_execution_time", floor_secs(self.config.connectivity_check_timeout));
+        timeout_call(
+            ClickHouseOperationKind::ConnectivityCheck,
+            &self.config,
+            Some("cloud mode"),
+            query.fetch_optional::<String>(),
+        )
+        .await
+    }
+
     /// Executes a DDL statement (e.g. `CREATE TABLE IF NOT EXISTS …`) and
     /// records its duration in the `etl_clickhouse_ddl_duration_seconds`
     /// histogram labelled with the DDL `kind` and `table_name`.
@@ -829,16 +945,18 @@ impl ClickHouseClient {
     /// Inserts `rows` into `table_name` using the `RowBinaryWithNamesAndTypes`
     /// format.
     ///
-    /// Each element of `rows` is a complete, already-encoded row of
-    /// [`ClickHouseValue`]s in `layout` column order (user columns + CDC
-    /// columns). Every INSERT statement starts with the layout header, so
+    /// Each element of `rows` is a complete row in `layout` column order (user
+    /// columns + CDC columns), encoded as it is written. Every INSERT
+    /// statement starts with the layout header, so
     /// ClickHouse checks column names and types before reading any row. The
     /// error reports whether ClickHouse rejected that layout.
     ///
     /// When the accumulated uncompressed byte count reaches
     /// `max_bytes_per_insert` the current INSERT statement is committed and a
-    /// new one is opened, keeping peak memory usage bounded for large initial
-    /// copies.
+    /// new one is opened. Within a statement, rows are sent in chunks of
+    /// [`INSERT_CHUNK_CAPACITY`] as they are encoded. If a row fails to encode
+    /// or a chunk fails to send, the statement is aborted and ClickHouse
+    /// commits none of its rows; earlier statements stay committed.
     ///
     /// With `copy_batch_id`, statement `n` sends
     /// `insert_deduplication_token = "<batch id>-<n>"`. Without a token,
@@ -849,13 +967,17 @@ impl ClickHouseClient {
     /// send no token and ClickHouse deduplicates by content, which only drops
     /// exact replays of change-stream blocks.
     ///
+    /// Each statement sends a fresh random `query_id`. A failed statement logs
+    /// it, so the statement can be found in the server's `system.query_log`,
+    /// which shows whether a timed-out insert committed.
+    ///
     /// The `replication_path` label (`"copy"` or `"cdc"`) is attached to the
     /// `etl_clickhouse_insert_duration_seconds` histogram recorded after each
     /// committed INSERT statement.
     pub(crate) async fn insert_rows(
         &self,
         table_name: &str,
-        rows: Vec<Vec<ClickHouseValue>>,
+        rows: Vec<ClickHouseRow>,
         layout: &RowBinaryLayout,
         max_bytes_per_insert: u64,
         copy_batch_id: Option<TableCopyBatchId>,
@@ -863,7 +985,8 @@ impl ClickHouseClient {
     ) -> Result<(), InsertRowsError> {
         let sql = build_insert_rows_sql(table_name, layout);
         let mut rows = rows.into_iter().peekable();
-        let mut row_buf = Vec::new();
+        // Formatted text of the current cell, reused for every row.
+        let mut scratch = String::new();
         let mut statements = 0u64;
 
         while rows.peek().is_some() {
@@ -880,69 +1003,38 @@ impl ClickHouseClient {
                 insert = insert
                     .with_option("insert_deduplication_token", format!("{batch_id}-{statements}"));
             }
-            let mut insert = insert.buffered_with_capacity(BUFFERED_CAPACITY);
-            insert.write_buffered(&layout.header);
-            // Only row bytes count toward the budget, so every statement
-            // carries at least one row even when the budget is tiny.
-            let mut bytes = 0u64;
-            let mut rows_in_statement = 0u64;
+            let query_id = Uuid::new_v4();
+            let insert = insert.with_option("query_id", query_id.to_string());
             let insert_start = Instant::now();
 
-            while bytes < max_bytes_per_insert {
-                let Some(row) = rows.next() else { break };
-                row_buf.clear();
-                encode_to_row_binary(row, &layout.column_encodings, &mut row_buf).inspect_err(
-                    |_| {
-                        metrics::counter!(
-                            ETL_CLICKHOUSE_INSERT_ENCODING_ERRORS_TOTAL,
-                            REPLICATION_PATH_LABEL => replication_path,
-                        )
-                        .increment(1);
-                    },
-                )?;
-                insert.write_buffered(&row_buf);
-                bytes += row_buf.len() as u64;
-                rows_in_statement += 1;
-            }
+            let summary = self
+                .write_insert_statement(
+                    insert,
+                    &mut rows,
+                    layout,
+                    max_bytes_per_insert,
+                    &mut scratch,
+                    table_name,
+                    replication_path,
+                    query_id,
+                )
+                .await?;
 
-            let mut layout_rejected = false;
-            let result = timeout_call(
-                ClickHouseOperationKind::Insert,
-                &self.config,
-                Some(&format!("table: {table_name}")),
-                insert.end().inspect_err(|error| {
-                    layout_rejected = is_insert_layout_rejection(error);
-                }),
+            metrics::histogram!(
+                ETL_CLICKHOUSE_INSERT_DURATION_SECONDS,
+                REPLICATION_PATH_LABEL => replication_path,
             )
-            .await;
-            match result.as_ref() {
-                Ok(_) => {
-                    metrics::histogram!(
-                        ETL_CLICKHOUSE_INSERT_DURATION_SECONDS,
-                        REPLICATION_PATH_LABEL => replication_path,
-                    )
-                    .record(insert_start.elapsed().as_secs_f64());
-                    metrics::histogram!(
-                        ETL_CLICKHOUSE_INSERT_ROWS,
-                        REPLICATION_PATH_LABEL => replication_path,
-                    )
-                    .record(rows_in_statement as f64);
-                    metrics::histogram!(
-                        ETL_CLICKHOUSE_INSERT_BYTES,
-                        REPLICATION_PATH_LABEL => replication_path,
-                    )
-                    .record(bytes as f64);
-                }
-                Err(err) => {
-                    metrics::counter!(
-                        ETL_CLICKHOUSE_INSERT_ERRORS_TOTAL,
-                        REPLICATION_PATH_LABEL => replication_path,
-                        "outcome" => outcome_label(err),
-                    )
-                    .increment(1);
-                }
-            }
-            result.map_err(|error| InsertRowsError { error, layout_rejected })?;
+            .record(insert_start.elapsed().as_secs_f64());
+            metrics::histogram!(
+                ETL_CLICKHOUSE_INSERT_ROWS,
+                REPLICATION_PATH_LABEL => replication_path,
+            )
+            .record(summary.rows as f64);
+            metrics::histogram!(
+                ETL_CLICKHOUSE_INSERT_BYTES,
+                REPLICATION_PATH_LABEL => replication_path,
+            )
+            .record(summary.bytes as f64);
             statements += 1;
         }
 
@@ -955,6 +1047,118 @@ impl ClickHouseClient {
         }
 
         Ok(())
+    }
+
+    /// Encodes rows into one INSERT statement until its byte budget is spent,
+    /// sending each full chunk as it fills, then commits the statement.
+    ///
+    /// The whole statement, from its first chunk through the commit, shares
+    /// one client-side insert timeout. A timeout per network step would let a
+    /// statement that keeps making slow progress run far past it.
+    ///
+    /// Only row bytes count toward the budget, so every statement carries at
+    /// least one row even when the budget is tiny.
+    #[expect(clippy::too_many_arguments, reason = "one statement of insert_rows")]
+    async fn write_insert_statement(
+        &self,
+        mut insert: InsertFormatted,
+        rows: &mut Peekable<vec::IntoIter<ClickHouseRow>>,
+        layout: &RowBinaryLayout,
+        max_bytes_per_insert: u64,
+        scratch: &mut String,
+        table_name: &str,
+        replication_path: &'static str,
+        query_id: Uuid,
+    ) -> Result<InsertStatementSummary, InsertRowsError> {
+        let deadline =
+            TokioInstant::now() + self.config.client_timeout_for(ClickHouseOperationKind::Insert);
+        let mut chunk = Vec::with_capacity(INSERT_CHUNK_CAPACITY);
+        chunk.extend_from_slice(&layout.header);
+        let mut summary = InsertStatementSummary { rows: 0, bytes: 0 };
+
+        while summary.bytes < max_bytes_per_insert {
+            let Some(row) = rows.next() else { break };
+            let row_start = chunk.len();
+            encode_row(&row, &layout.column_encodings, scratch, &mut chunk).inspect_err(|_| {
+                metrics::counter!(
+                    ETL_CLICKHOUSE_INSERT_ENCODING_ERRORS_TOTAL,
+                    REPLICATION_PATH_LABEL => replication_path,
+                )
+                .increment(1);
+            })?;
+            summary.bytes += (chunk.len() - row_start) as u64;
+            summary.rows += 1;
+
+            if chunk.len() >= INSERT_CHUNK_CAPACITY {
+                let full = mem::replace(&mut chunk, Vec::with_capacity(INSERT_CHUNK_CAPACITY));
+                insert = self
+                    .insert_network_step(
+                        table_name,
+                        replication_path,
+                        query_id,
+                        deadline,
+                        send_insert_chunk(insert, full),
+                    )
+                    .await?;
+            }
+        }
+
+        self.insert_network_step(
+            table_name,
+            replication_path,
+            query_id,
+            deadline,
+            end_insert(insert, chunk),
+        )
+        .await?;
+
+        Ok(summary)
+    }
+
+    /// Runs one network step of an INSERT statement until the statement's
+    /// `deadline`.
+    ///
+    /// A failure increments the insert error counter, logs the statement's
+    /// `query_id`, and records whether ClickHouse rejected the statement's
+    /// layout.
+    async fn insert_network_step<T>(
+        &self,
+        table_name: &str,
+        replication_path: &'static str,
+        query_id: Uuid,
+        deadline: TokioInstant,
+        step: impl Future<Output = Result<T, clickhouse::error::Error>>,
+    ) -> Result<T, InsertRowsError> {
+        let mut layout_rejected = false;
+        let result = timeout_call_until(
+            ClickHouseOperationKind::Insert,
+            &self.config,
+            deadline,
+            Some(&format!("table: {table_name}")),
+            step.inspect_err(|error| {
+                layout_rejected = is_insert_layout_rejection(error);
+            }),
+        )
+        .await;
+
+        result.map_err(|error| {
+            let outcome = outcome_label(&error);
+            metrics::counter!(
+                ETL_CLICKHOUSE_INSERT_ERRORS_TOTAL,
+                REPLICATION_PATH_LABEL => replication_path,
+                "outcome" => outcome,
+            )
+            .increment(1);
+            warn!(
+                table_name,
+                replication_path,
+                outcome,
+                query_id = %query_id,
+                "clickhouse insert statement failed"
+            );
+
+            InsertRowsError { error, layout_rejected }
+        })
     }
 }
 
@@ -1025,9 +1229,105 @@ async fn pause_before_insert_statement_for_tests(statement_index: u64) {
 
 #[cfg(test)]
 mod tests {
-    use etl::schema::{ColumnSchema, Type};
+    use etl::{
+        data::Cell,
+        schema::{ColumnSchema, Type},
+    };
+    use rand::Rng;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::Instant as TokioInstant,
+    };
 
     use super::*;
+    use crate::clickhouse::encoding::CdcColumns;
+
+    /// Bytes a slow fake server reads per read call.
+    const SLOW_SERVER_READ_BYTES: usize = 64 * 1024;
+
+    /// Pause after each read, so the fake server takes in about 8 MiB/s.
+    const SLOW_SERVER_READ_PAUSE: Duration = Duration::from_millis(8);
+
+    /// Accepts one INSERT, reads its body slowly, and answers 200 once the
+    /// chunked body ends.
+    async fn serve_slow_insert(listener: TcpListener) {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut received = Vec::new();
+        let mut buf = vec![0; SLOW_SERVER_READ_BYTES];
+        loop {
+            let read = socket.read(&mut buf).await.unwrap();
+            if read == 0 {
+                return;
+            }
+            received.extend_from_slice(&buf[..read]);
+            if received.ends_with(b"0\r\n\r\n") {
+                break;
+            }
+            tokio::time::sleep(SLOW_SERVER_READ_PAUSE).await;
+        }
+        socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await.unwrap();
+    }
+
+    /// The insert timeout bounds a whole statement, not each chunk: a server
+    /// that keeps reading slowly cannot hold one statement past the budget.
+    #[tokio::test]
+    async fn insert_timeout_bounds_whole_statement_with_slow_body() {
+        // GIVEN: a server that reads about 8 MiB/s, so no single network
+        // step waits long, and a 16 MiB statement that takes ~2 s to upload.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(serve_slow_insert(listener));
+        let config = ClickHouseClientConfig {
+            insert_timeout: Duration::from_secs(1),
+            client_timeout_epsilon: Duration::ZERO,
+            ..Default::default()
+        };
+        let client = ClickHouseClient::new(url, "default", None, "default", config);
+        let layout = RowBinaryLayout::new(&[
+            ClickHouseTableColumn { name: "payload".to_owned(), type_name: "String".to_owned() },
+            ClickHouseTableColumn {
+                name: "cdc_operation".to_owned(),
+                type_name: "String".to_owned(),
+            },
+            ClickHouseTableColumn { name: "cdc_lsn".to_owned(), type_name: "UInt64".to_owned() },
+            ClickHouseTableColumn {
+                name: "cdc_tx_ordinal".to_owned(),
+                type_name: "UInt64".to_owned(),
+            },
+        ]);
+        // Random text keeps LZ4 from shrinking the body below the chunk size.
+        let mut rng = rand::rng();
+        let rows = (0..4096)
+            .map(|_| {
+                let mut bytes = vec![0u8; 4096];
+                rng.fill(&mut bytes[..]);
+                let text = bytes.iter().map(|byte| char::from(b'0' + byte % 64)).collect();
+                ClickHouseRow {
+                    cells: vec![Cell::String(text)],
+                    cdc: CdcColumns::MergeTree {
+                        operation: "INSERT",
+                        commit_lsn: 1,
+                        tx_ordinal: 1,
+                    },
+                }
+            })
+            .collect();
+
+        // WHEN: the rows are inserted as one statement.
+        let started = Instant::now();
+        let error = client
+            .insert_rows("events", rows, &layout, u64::MAX, None, "cdc")
+            .await
+            .unwrap_err()
+            .error;
+
+        // THEN: the statement times out near the budget instead of finishing
+        // the ~2 s upload.
+        assert_eq!(error.kind(), ErrorKind::DestinationTimeout);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        server.abort();
+    }
 
     /// Redaction preserves retry and layout classification without retaining
     /// row values.
@@ -1081,6 +1381,7 @@ mod tests {
 
     fn column_schema(name: &str) -> ColumnSchema {
         ColumnSchema {
+            missing_value_expression: None,
             name: name.to_owned(),
             typ: Type::INT4,
             modifier: -1,
@@ -1271,15 +1572,21 @@ mod tests {
         // GIVEN: a future that never resolves. Tokio's paused clock advances
         // virtual time when all tasks are stalled, so the timeout fires
         // immediately in wall-clock terms.
-        let config = ClickHouseClientConfig::default();
+        let config = ClickHouseClientConfig {
+            connectivity_check_timeout: Duration::from_millis(10),
+            client_timeout_epsilon: Duration::from_millis(3),
+            ..Default::default()
+        };
         let never = std::future::pending::<Result<(), clickhouse::error::Error>>();
 
         // WHEN: the call is awaited.
+        let started = TokioInstant::now();
         let err = timeout_call(ClickHouseOperationKind::ConnectivityCheck, &config, None, never)
             .await
             .unwrap_err();
 
-        // THEN: the error is a timeout that names the operation.
+        // THEN: the configured timeout fires and names the operation.
+        assert_eq!(started.elapsed(), Duration::from_millis(13));
         assert_eq!(err.kind(), ErrorKind::DestinationTimeout);
         assert!(
             err.detail()

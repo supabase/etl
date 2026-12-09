@@ -1,7 +1,6 @@
-use std::{error::Error as _, fmt, io};
+use std::{error::Error as _, fmt, io, num::NonZeroU16};
 
 use etl::{
-    data::Cell,
     error::{ErrorKind, EtlError, EtlResult, Retryability},
     etl_error,
     pipeline::PipelineId,
@@ -30,7 +29,8 @@ use gcp_bigquery_client::{
 };
 use metrics::counter;
 use prost::Message;
-use rand::random;
+use rand::{random, random_range};
+use reqwest::Client as HttpClient;
 use serde::{
     Deserialize, Deserializer,
     de::{self, MapAccess, Visitor},
@@ -79,6 +79,21 @@ const STORAGE_WRITE_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Maximum backoff when retrying locally retryable Storage Write errors.
 const STORAGE_WRITE_MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Bounds TCP and TLS setup for each BigQuery REST connection.
+///
+/// Fails an unreachable endpoint sooner than [`REST_REQUEST_TIMEOUT`], leaving
+/// more of the query deadline for retries.
+const REST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bounds each BigQuery REST request, from connect until the body is read.
+///
+/// Must exceed the server-side wait that `jobs.query` and `getQueryResults`
+/// request, so a healthy long poll is never cut off. A stalled connection then
+/// fails as a retryable request error instead of hanging until the query
+/// deadline, or forever for calls without one.
+pub(super) const REST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// BigQuery response reasons that are transient even when surfaced with a 4xx
 /// status code.
 const TRANSIENT_BIGQUERY_RESPONSE_REASONS: &[&str] = &[
@@ -292,16 +307,11 @@ pub(super) enum BigQueryOperationType {
 
 impl BigQueryOperationType {
     /// Returns the BigQuery CDC operation string.
-    fn as_str(&self) -> &'static str {
+    pub(super) fn as_str(&self) -> &'static str {
         match self {
             Self::Upsert => "UPSERT",
             Self::Delete => "DELETE",
         }
-    }
-
-    /// Converts the operation type into a [`Cell`] for streaming.
-    pub(super) fn into_cell(self) -> Cell {
-        Cell::String(self.as_str().to_owned())
     }
 }
 
@@ -384,34 +394,43 @@ fn create_append_trace_id(pipeline_id: PipelineId, table_id: &str, request_index
 /// Computes the maximum number of inflight requests for the BigQuery Storage
 /// Write API.
 ///
-/// Uses checked arithmetic to safely multiply the connection pool size by the
+/// Uses saturating arithmetic to multiply the connection pool size by the
 /// per-connection limit, clamping the result to [`MAX_SAFE_INFLIGHT_REQUESTS`]
 /// to prevent overflow and resource exhaustion.
-fn compute_max_inflight_requests(connection_pool_size: usize) -> usize {
-    connection_pool_size
-        .checked_mul(MAX_INFLIGHT_REQUESTS_PER_CONNECTION)
-        .unwrap_or(MAX_SAFE_INFLIGHT_REQUESTS)
+fn compute_max_inflight_requests(connection_pool_size: NonZeroU16) -> usize {
+    usize::from(connection_pool_size.get())
+        .saturating_mul(MAX_INFLIGHT_REQUESTS_PER_CONNECTION)
         .min(MAX_SAFE_INFLIGHT_REQUESTS)
+}
+
+/// Builds an SDK client builder with bounded REST requests and the Storage
+/// Write API configuration for a connection pool size.
+///
+/// Token fetches use the authenticator's own HTTP client and are not bounded
+/// by these timeouts.
+fn client_builder(connection_pool_size: NonZeroU16) -> EtlResult<ClientBuilder> {
+    let http_client = HttpClient::builder()
+        .connect_timeout(REST_CONNECT_TIMEOUT)
+        .timeout(REST_REQUEST_TIMEOUT)
+        .build()
+        .map_err(|error| bq_error_to_etl_error(BQError::RequestError(error)))?;
+    let storage_config = StorageApiConfig {
+        connection_pool_size: usize::from(connection_pool_size.get()),
+        max_inflight_requests: compute_max_inflight_requests(connection_pool_size),
+        // Gzip is CPU-bound on every append with no compression-level control,
+        // and rows can carry large text/JSON payloads.
+        compression: false,
+    };
+
+    let mut builder = ClientBuilder::new();
+    builder.with_client(http_client).with_storage_config(storage_config);
+
+    Ok(builder)
 }
 
 /// Adds equal jitter to a retry delay.
 fn retry_delay_with_jitter(delay: Duration) -> Duration {
-    if delay.is_zero() {
-        return delay;
-    }
-
-    let half_delay = delay / 2;
-    let jitter_range = delay.saturating_sub(half_delay);
-    let jitter_range_nanos = jitter_range.as_nanos();
-
-    if jitter_range_nanos == 0 {
-        return delay;
-    }
-
-    let jitter_nanos = u128::from(random::<u64>()) % (jitter_range_nanos + 1);
-    let jitter = Duration::from_nanos(jitter_nanos as u64);
-
-    half_delay + jitter
+    random_range((delay / 2)..=delay)
 }
 
 /// Processes one append result and determines its success or failure mode.
@@ -856,17 +875,10 @@ impl BigQueryClient {
     pub async fn new_with_key_path(
         project_id: BigQueryProjectId,
         sa_key_file: &str,
-        connection_pool_size: usize,
+        connection_pool_size: NonZeroU16,
     ) -> EtlResult<BigQueryClient> {
-        let max_inflight_requests = compute_max_inflight_requests(connection_pool_size);
-        // Gzip is CPU-bound on every append with no compression-level control,
-        // and rows can carry large text/JSON payloads.
-        let storage_config =
-            StorageApiConfig { connection_pool_size, max_inflight_requests, compression: false };
-
         let sa_key = read_service_account_key(sa_key_file).await.map_err(bq_error_to_etl_error)?;
-        let client = ClientBuilder::new()
-            .with_storage_config(storage_config)
+        let client = client_builder(connection_pool_size)?
             .build_from_service_account_key(sa_key, false)
             .await
             .map_err(bq_error_to_etl_error)?;
@@ -881,17 +893,10 @@ impl BigQueryClient {
     pub async fn new_with_key(
         project_id: BigQueryProjectId,
         sa_key: &str,
-        connection_pool_size: usize,
+        connection_pool_size: NonZeroU16,
     ) -> EtlResult<BigQueryClient> {
-        let max_inflight_requests = compute_max_inflight_requests(connection_pool_size);
-        // Gzip is CPU-bound on every append with no compression-level control,
-        // and rows can carry large text/JSON payloads.
-        let storage_config =
-            StorageApiConfig { connection_pool_size, max_inflight_requests, compression: false };
-
         let sa_key = parse_service_account_key(sa_key.as_bytes()).map_err(bq_error_to_etl_error)?;
-        let client = ClientBuilder::new()
-            .with_storage_config(storage_config)
+        let client = client_builder(connection_pool_size)?
             .build_from_service_account_key(sa_key, false)
             .await
             .map_err(bq_error_to_etl_error)?;
@@ -906,16 +911,9 @@ impl BigQueryClient {
     /// error if credentials are missing or invalid.
     pub async fn new_with_adc(
         project_id: BigQueryProjectId,
-        connection_pool_size: usize,
+        connection_pool_size: NonZeroU16,
     ) -> EtlResult<BigQueryClient> {
-        let max_inflight_requests = compute_max_inflight_requests(connection_pool_size);
-        // Gzip is CPU-bound on every append with no compression-level control,
-        // and rows can carry large text/JSON payloads.
-        let storage_config =
-            StorageApiConfig { connection_pool_size, max_inflight_requests, compression: false };
-
-        let client = ClientBuilder::new()
-            .with_storage_config(storage_config)
+        let client = client_builder(connection_pool_size)?
             .build_from_application_default_credentials()
             .await
             .map_err(bq_error_to_etl_error)?;
@@ -932,16 +930,9 @@ impl BigQueryClient {
         project_id: BigQueryProjectId,
         secret: S,
         persistent_file_path: P,
-        connection_pool_size: usize,
+        connection_pool_size: NonZeroU16,
     ) -> EtlResult<BigQueryClient> {
-        let max_inflight_requests = compute_max_inflight_requests(connection_pool_size);
-        // Gzip is CPU-bound on every append with no compression-level control,
-        // and rows can carry large text/JSON payloads.
-        let storage_config =
-            StorageApiConfig { connection_pool_size, max_inflight_requests, compression: false };
-
-        let client = ClientBuilder::new()
-            .with_storage_config(storage_config)
+        let client = client_builder(connection_pool_size)?
             .build_from_installed_flow_authenticator(secret, persistent_file_path)
             .await
             .map_err(bq_error_to_etl_error)?;
@@ -1740,13 +1731,17 @@ mod tests {
         let document = serde_json::to_string(SERVICE_ACCOUNT_DOCUMENT).unwrap();
         let file = tempfile::NamedTempFile::new().unwrap();
         tokio::fs::write(file.path(), &document).await.unwrap();
-        let inline = BigQueryClient::new_with_key("placeholder-project".to_owned(), &document, 1)
-            .await
-            .unwrap_err();
+        let inline = BigQueryClient::new_with_key(
+            "placeholder-project".to_owned(),
+            &document,
+            NonZeroU16::MIN,
+        )
+        .await
+        .unwrap_err();
         let from_file = BigQueryClient::new_with_key_path(
             "placeholder-project".to_owned(),
             file.path().to_str().unwrap(),
-            1,
+            NonZeroU16::MIN,
         )
         .await
         .unwrap_err();
@@ -1781,7 +1776,7 @@ mod tests {
         let error = BigQueryClient::new_with_key_path(
             "placeholder-project".to_owned(),
             path.to_str().unwrap(),
-            1,
+            NonZeroU16::MIN,
         )
         .await
         .unwrap_err();
@@ -2253,15 +2248,28 @@ mod tests {
         assert!(retryable_storage_write_schema_update_detail(&error).is_none());
     }
 
+    /// Keeps equal jitter within bounds for zero, fractional, and capped
+    /// delays.
     #[test]
     fn retry_jitter_stays_within_delay_bounds() {
-        let delay = Duration::from_secs(10);
+        for delay in [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_nanos(2),
+            Duration::from_nanos(3),
+            Duration::from_nanos(999_999_999),
+            STORAGE_WRITE_RETRY_DELAY,
+            Duration::new(1, 1),
+            Duration::from_secs(10),
+            STORAGE_WRITE_MAX_RETRY_DELAY - Duration::from_nanos(1),
+            STORAGE_WRITE_MAX_RETRY_DELAY,
+        ] {
+            for _ in 0..100 {
+                let jittered_delay = retry_delay_with_jitter(delay);
 
-        for _ in 0..100 {
-            let jittered_delay = retry_delay_with_jitter(delay);
-
-            assert!(jittered_delay >= Duration::from_secs(5));
-            assert!(jittered_delay <= delay);
+                assert!(jittered_delay >= delay / 2);
+                assert!(jittered_delay <= delay);
+            }
         }
     }
 

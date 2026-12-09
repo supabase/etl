@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    num::NonZeroU16,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -7,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use duckdb::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use etl::{
     data::{OldTableRow, PartialTableRow, TableRow, UpdatedTableRow},
     destination::{
@@ -26,7 +28,7 @@ use etl::{
     task::{TaskGroup, TaskRegistry, abort_and_join},
 };
 use etl_config::{
-    ducklake_catalog_metadata_connect_options,
+    DUCKLAKE_CATALOG_ACQUIRE_TIMEOUT, ducklake_catalog_metadata_connect_options,
     shared::{
         DuckLakeCopyBufferConfig, DuckLakePartitionColumn, DuckLakeSortBy, DuckLakeSortColumn,
         DuckLakeSortDirection, DuckLakeSortNulls, DuckLakeTablePartitioningConfig,
@@ -41,6 +43,7 @@ use etl_maintenance::{
         namespace_version_check_sql, namespaced_tables_query, table_namespace_filter,
     },
 };
+use jiff::{SignedDuration, Span, Timestamp, civil::DateTime, tz::TimeZone};
 use metrics::{counter, gauge};
 use parking_lot::{Mutex, RwLock as ParkingLotRwLock};
 use pg_escape::{quote_identifier as quote_postgres_identifier, quote_literal};
@@ -88,9 +91,8 @@ use crate::{
         inline_size::DuckLakePendingInlineSizeSampler,
         metrics::{
             DuckLakeMetricsSampler, ETL_DUCKLAKE_CATALOG_POOLER_FALLBACKS_TOTAL,
-            ETL_DUCKLAKE_POOL_SIZE, query_catalog_maintenance_metrics, query_table_storage_metrics,
-            register_metrics, resolve_ducklake_metadata_schema_blocking,
-            spawn_ducklake_metrics_sampler,
+            ETL_DUCKLAKE_POOL_SIZE, query_table_storage_metrics, register_metrics,
+            resolve_ducklake_metadata_schema_blocking, spawn_ducklake_metrics_sampler,
         },
         replay_epoch::{
             begin_table_replay_epoch_transition, complete_table_replay_epoch_transition,
@@ -102,7 +104,7 @@ use crate::{
             build_drop_default_sql_ducklake, build_drop_not_null_sql_ducklake,
             build_partition_by_sql_ducklake, build_rename_column_sql_ducklake,
             build_reset_sorted_by_sql_ducklake, build_set_default_sql_ducklake,
-            build_set_sorted_by_sql_ducklake,
+            build_set_sorted_by_sql_ducklake, ducklake_default_expression,
         },
         sql::{qualified_lake_table_name, quote_identifier},
     },
@@ -215,7 +217,7 @@ fn build_ducklake_catalog_pg_pool(catalog_url: &Url) -> EtlResult<PgPool> {
     Ok(PgPoolOptions::new()
         .max_connections(DUCKLAKE_CATALOG_PG_POOL_SIZE)
         .min_connections(0)
-        .acquire_timeout(std::time::Duration::from_secs(5))
+        .acquire_timeout(DUCKLAKE_CATALOG_ACQUIRE_TIMEOUT)
         .idle_timeout(Some(std::time::Duration::from_secs(30)))
         .connect_lazy_with(options))
 }
@@ -245,12 +247,43 @@ pub(super) fn is_create_table_conflict(error: &duckdb::Error, table_name: &str) 
         && message.contains(table_name)
 }
 
-/// Parses `expire_snapshots_older_than` into seconds for cheap metadata-only
-/// trigger sampling.
-fn expire_snapshots_retention_seconds(value: &str) -> Option<i64> {
-    humantime::parse_duration(value)
-        .ok()
-        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+/// Snapshot-retention interval as parsed by DuckDB's interval cast.
+///
+/// DuckDB accepts units in any order, repeated units, and mixed signs, so
+/// DuckDB is the only parser that agrees with startup validation and the
+/// expiry cutoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExpireSnapshotsRetention {
+    months: i32,
+    days: i32,
+    nanos: i64,
+}
+
+impl ExpireSnapshotsRetention {
+    /// Returns the seconds between `now` and DuckLake's `now() - interval`
+    /// expiry cutoff, or `None` if the cutoff is outside the supported range.
+    ///
+    /// Subtracts months, then days, then time, like DuckDB timestamp
+    /// arithmetic, so calendar months and years keep their real length.
+    fn seconds_before(self, now: DateTime) -> Option<i64> {
+        let cutoff = now
+            .checked_sub(Span::new().try_months(self.months).ok()?)
+            .ok()?
+            .checked_sub(Span::new().try_days(self.days).ok()?)
+            .ok()?
+            .checked_sub(SignedDuration::from_nanos(self.nanos))
+            .ok()?;
+        Some(now.duration_since(cutoff).as_secs())
+    }
+}
+
+impl FromSql for ExpireSnapshotsRetention {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        match value {
+            ValueRef::Interval { months, days, nanos } => Ok(Self { months, days, nanos }),
+            _ => Err(FromSqlError::InvalidType),
+        }
+    }
 }
 
 /// Returns why file maintenance should run for a table.
@@ -601,7 +634,7 @@ pub struct DuckLakeDestination<S> {
     /// Atomically replaceable streaming and initial-copy connection pools.
     pools: Arc<DuckLakePoolHandle>,
     /// Number of warm connections created in each DuckDB pool.
-    pool_size: u32,
+    pool_size: NonZeroU16,
     blocking_slots: Arc<Semaphore>,
     /// Global gate that excludes external maintenance from foreground and
     /// table-scoped mutations after pinned copy sessions have drained.
@@ -615,6 +648,8 @@ pub struct DuckLakeDestination<S> {
     /// Immutable source namespace for this destination.
     table_namespace: Option<String>,
     expire_snapshots_older_than: Arc<str>,
+    /// Parsed `expire_snapshots_older_than` used for trigger sampling.
+    expire_snapshots_retention: ExpireSnapshotsRetention,
     /// Direct connection shared by foreground catalog queries and Postgres
     /// coordination.
     direct_pg_pool: PgPool,
@@ -643,10 +678,10 @@ pub struct DuckLakeDestination<S> {
     copy_buffer_peak_staged_bytes: Arc<AtomicU64>,
     /// Admission permits for connection-pinned initial-copy sessions.
     copy_session_slots: Arc<Semaphore>,
-    /// Live connection-local buffers keyed by destination table.
-    copy_buffers: Arc<Mutex<HashMap<DuckLakeTableName, Arc<DuckLakeCopyBufferHandle>>>>,
-    /// Attempts invalidated by a staging or flush failure until table reset.
-    failed_copy_buffers: Arc<Mutex<HashSet<DuckLakeTableName>>>,
+    /// Live connection-local buffers keyed by source table ID.
+    copy_buffers: Arc<Mutex<HashMap<TableId, Arc<DuckLakeCopyBufferHandle>>>>,
+    /// Abandoned attempts and staging failures fenced until table reset.
+    failed_copy_buffers: Arc<Mutex<HashSet<TableId>>>,
     /// Shared-instance tables currently forced to write COPY rows to Parquet.
     copy_direct_to_parquet_tables: Arc<Mutex<HashSet<DuckLakeTableName>>>,
     store: S,
@@ -676,7 +711,7 @@ pub struct DuckLakeDestinationBuilder<S> {
     /// Parquet data path.
     data_path: Url,
     /// Number of warm DuckDB connections per pool.
-    pool_size: u32,
+    pool_size: NonZeroU16,
     /// Optional S3 credentials and endpoint configuration.
     s3: Option<S3Config>,
     /// Optional schema that stores DuckLake metadata.
@@ -706,7 +741,7 @@ pub struct DuckLakeDestinationBuilder<S> {
 impl<S> DuckLakeDestinationBuilder<S> {
     /// Creates a builder with every optional runtime policy disabled or
     /// defaulted.
-    fn new(catalog_url: Url, data_path: Url, pool_size: u32, store: S) -> Self {
+    fn new(catalog_url: Url, data_path: Url, pool_size: NonZeroU16, store: S) -> Self {
         Self {
             catalog_url,
             catalog_pooler_url: None,
@@ -981,6 +1016,10 @@ where
         self.prepare_tables_after_restart().await?;
         self.spawn_layout_reconciliation_task().await;
         Ok(())
+    }
+
+    async fn abort_table_copy(&self, table_id: TableId) {
+        self.invalidate_copy_buffer(table_id);
     }
 
     async fn drop_table_for_copy(
@@ -1291,6 +1330,47 @@ fn ensure_ducklake_schema_plan_recoverable(
     Ok(())
 }
 
+/// Renders the final default after a physical addition or its replay.
+///
+/// When `drop_if_unsupported` is true, an unsupported future default emits
+/// `DROP DEFAULT` so an add-time default is not left installed for future
+/// inserts.
+fn plan_ducklake_column_default(
+    table_name: &DuckLakeTableName,
+    column: &ColumnSchema,
+    drop_if_unsupported: bool,
+) -> Option<DuckLakeSchemaDdlStatement> {
+    if let Some(expression) = column.default_expression.as_deref() {
+        if let Some(sql) = build_set_default_sql_ducklake(
+            table_name,
+            &column.name,
+            &column.typ,
+            column.modifier,
+            expression,
+        ) {
+            return Some(DuckLakeSchemaDdlStatement {
+                sql,
+                error_description: "DuckLake alter table set default failed",
+            });
+        }
+
+        warn!(
+            table_name = %table_name,
+            column_name = %column.name,
+            "skipping unsupported source column default for ducklake"
+        );
+
+        if !drop_if_unsupported {
+            return None;
+        }
+    }
+
+    Some(DuckLakeSchemaDdlStatement {
+        sql: build_drop_default_sql_ducklake(table_name, &column.name),
+        error_description: "DuckLake alter table drop default failed",
+    })
+}
+
 /// Renders a shared plan using live DuckLake name and nullability state.
 fn plan_ducklake_schema_ddl_with_nullability(
     table_name: &DuckLakeTableName,
@@ -1406,6 +1486,18 @@ fn plan_ducklake_schema_ddl_with_nullability(
                     );
                 }
 
+                if *reason == ColumnPresenceChangeReason::ReplicationMask
+                    && after_column_schema.default_expression.is_some()
+                {
+                    warn!(
+                        table_name = %table_name,
+                        column_name = %after_column_schema.name,
+                        "not applying the source default to a publication-added ducklake \
+                         column; the destination schema will differ from the logical source \
+                         schema"
+                    );
+                }
+
                 if find_ducklake_column(&column_names, &after_column_schema.name).is_some() {
                     debug!(
                         table = %table_name,
@@ -1413,37 +1505,25 @@ fn plan_ducklake_schema_ddl_with_nullability(
                         "ducklake add column skipped because destination column already exists"
                     );
 
-                    if *reason == ColumnPresenceChangeReason::ReplicationMask {
-                        if after_column_schema.default_expression.is_some() {
-                            warn!(
-                                table_name = %table_name,
-                                column_name = %after_column_schema.name,
-                                "not applying the source default to a publication-added ducklake \
-                                 column; the destination schema will differ from the logical source \
-                                 schema"
-                            );
+                    if *reason == ColumnPresenceChangeReason::TableSchema {
+                        let rendered_initial =
+                            after_column_schema.initial_default_expression().and_then(|expr| {
+                                ducklake_default_expression(
+                                    expr,
+                                    &after_column_schema.typ,
+                                    after_column_schema.modifier,
+                                )
+                            });
+
+                        if after_column_schema.default_expression.is_some()
+                            || rendered_initial.is_some()
+                        {
+                            statements.extend(plan_ducklake_column_default(
+                                table_name,
+                                after_column_schema,
+                                rendered_initial.is_some(),
+                            ));
                         }
-                    } else if let Some(default_expression) =
-                        after_column_schema.default_expression.as_deref()
-                    {
-                        let Some(sql) = build_set_default_sql_ducklake(
-                            table_name,
-                            &after_column_schema.name,
-                            &after_column_schema.typ,
-                            after_column_schema.modifier,
-                            default_expression,
-                        ) else {
-                            warn!(
-                                table_name = %table_name,
-                                column_name = %after_column_schema.name,
-                                "skipping unsupported source column default for ducklake"
-                            );
-                            continue;
-                        };
-                        statements.push(DuckLakeSchemaDdlStatement {
-                            sql,
-                            error_description: "DuckLake alter table set default failed",
-                        });
                     }
 
                     continue;
@@ -1452,20 +1532,43 @@ fn plan_ducklake_schema_ddl_with_nullability(
                 let mut destination_column_schema = after_column_schema.clone();
                 if *reason == ColumnPresenceChangeReason::ReplicationMask {
                     destination_column_schema.default_expression = None;
-                    if after_column_schema.default_expression.is_some() {
-                        warn!(
-                            table_name = %table_name,
-                            column_name = %after_column_schema.name,
-                            "not applying the source default to a publication-added ducklake \
-                             column; the destination schema will differ from the logical source \
-                             schema"
-                        );
-                    }
+                } else {
+                    destination_column_schema.default_expression =
+                        after_column_schema.initial_default_expression().map(ToOwned::to_owned);
                 }
+
                 statements.push(DuckLakeSchemaDdlStatement {
                     sql: build_add_column_sql_ducklake(table_name, &destination_column_schema),
                     error_description: "DuckLake alter table add column failed",
                 });
+
+                if *reason == ColumnPresenceChangeReason::TableSchema {
+                    let rendered_initial =
+                        destination_column_schema.default_expression.as_deref().and_then(|expr| {
+                            ducklake_default_expression(
+                                expr,
+                                &after_column_schema.typ,
+                                after_column_schema.modifier,
+                            )
+                        });
+                    let rendered_final =
+                        after_column_schema.default_expression.as_deref().and_then(|expr| {
+                            ducklake_default_expression(
+                                expr,
+                                &after_column_schema.typ,
+                                after_column_schema.modifier,
+                            )
+                        });
+
+                    if rendered_initial != rendered_final {
+                        statements.extend(plan_ducklake_column_default(
+                            table_name,
+                            after_column_schema,
+                            rendered_initial.is_some(),
+                        ));
+                    }
+                }
+
                 column_names.push(after_column_schema.name.clone());
                 nullable_column_names.insert(after_column_schema.name.clone());
             }
@@ -1817,7 +1920,7 @@ where
     pub fn builder(
         catalog_url: Url,
         data_path: Url,
-        pool_size: u32,
+        pool_size: NonZeroU16,
         store: S,
     ) -> DuckLakeDestinationBuilder<S> {
         DuckLakeDestinationBuilder::new(catalog_url, data_path, pool_size, store)
@@ -1855,7 +1958,7 @@ where
     pub async fn new(
         catalog_url: Url,
         data_path: Url,
-        pool_size: u32,
+        pool_size: NonZeroU16,
         s3: Option<S3Config>,
         metadata_schema: Option<String>,
         maintenance_target_file_size: Option<String>,
@@ -1876,7 +1979,7 @@ where
     pub async fn new_with_writer_config(
         catalog_url: Url,
         data_path: Url,
-        pool_size: u32,
+        pool_size: NonZeroU16,
         s3: Option<S3Config>,
         metadata_schema: Option<String>,
         writer_config: DuckLakeWriterConfig,
@@ -1908,7 +2011,7 @@ where
     pub async fn new_with_external_maintenance(
         catalog_url: Url,
         data_path: Url,
-        pool_size: u32,
+        pool_size: NonZeroU16,
         s3: Option<S3Config>,
         metadata_schema: Option<String>,
         maintenance_target_file_size: Option<String>,
@@ -1932,7 +2035,7 @@ where
     pub async fn new_with_table_sorting_and_external_maintenance(
         catalog_url: Url,
         data_path: Url,
-        pool_size: u32,
+        pool_size: NonZeroU16,
         s3: Option<S3Config>,
         metadata_schema: Option<String>,
         maintenance_target_file_size: Option<String>,
@@ -1958,7 +2061,7 @@ where
         catalog_url: Url,
         catalog_pooler_url: Option<Url>,
         data_path: Url,
-        pool_size: u32,
+        pool_size: NonZeroU16,
         s3: Option<S3Config>,
         metadata_schema: Option<String>,
         table_namespace: Option<String>,
@@ -1983,13 +2086,6 @@ where
             ));
         }
 
-        if pool_size == 0 {
-            return Err(etl_error!(
-                ErrorKind::ConfigError,
-                "DuckLake pool size must be greater than zero",
-                "Pool size must be at least 1"
-            ));
-        }
         copy_buffer_config.validate().map_err(|error| {
             classified_error(
                 ErrorKind::ConfigError,
@@ -2067,7 +2163,8 @@ where
         let pool = Arc::new(
             build_warm_ducklake_pool(manager.as_ref().clone(), pool_size, "write", ()).await?,
         );
-        let blocking_slots = Arc::new(Semaphore::new(pool_size as usize));
+        let pool_permits = usize::from(pool_size.get());
+        let blocking_slots = Arc::new(Semaphore::new(pool_permits));
 
         if table_namespace.is_some() {
             run_duckdb_blocking(Arc::clone(&pool), Arc::clone(&blocking_slots), |conn| {
@@ -2104,12 +2201,14 @@ where
         let expire_snapshots_validation_sql =
             validate_expire_snapshots_older_than_sql(expire_snapshots_older_than.as_ref());
         let expire_snapshots_older_than_for_error = Arc::clone(&expire_snapshots_older_than);
-        run_duckdb_blocking(
+        let expire_snapshots_retention = run_duckdb_blocking(
             Arc::clone(&pool),
             Arc::clone(&blocking_slots),
-            move |conn| -> EtlResult<()> {
-                let retention_is_safe: bool = conn
-                    .query_row(&expire_snapshots_validation_sql, [], |row| row.get(0))
+            move |conn| -> EtlResult<ExpireSnapshotsRetention> {
+                let (retention_is_safe, retention): (bool, ExpireSnapshotsRetention) = conn
+                    .query_row(&expire_snapshots_validation_sql, [], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
                     .map_err(|source| {
                         classified_error_with_detail(
                             ErrorKind::ConfigError,
@@ -2131,7 +2230,7 @@ where
                         )
                     ));
                 }
-                Ok(())
+                Ok(retention)
             },
         )
         .await?;
@@ -2172,13 +2271,6 @@ where
                     error,
                 )
             })?;
-        let copy_session_permits = usize::try_from(pool_size).map_err(|error| {
-            classified_error(
-                ErrorKind::ConfigError,
-                "DuckLake pool size does not fit this platform",
-                error,
-            )
-        })?;
 
         // Persist helper-table inlining options before warming COPY
         // connections. Actively copied user tables temporarily override the
@@ -2221,6 +2313,7 @@ where
             metadata_schema: Arc::clone(&metadata_schema),
             table_namespace,
             expire_snapshots_older_than: Arc::clone(&expire_snapshots_older_than),
+            expire_snapshots_retention,
             direct_pg_pool: direct_pg_pool.clone(),
             metadata_pg_pool: metadata_pg_pool.clone(),
             table_sorting,
@@ -2233,8 +2326,8 @@ where
             copy_buffer_capacity: Arc::new(Semaphore::new(copy_buffer_max_permits)),
             copy_buffer_max_permits,
             copy_buffer_peak_staged_bytes: Arc::new(AtomicU64::new(0)),
-            copy_session_slots: Arc::new(Semaphore::new(copy_session_permits)),
-            copy_buffers: Arc::new(Mutex::new(HashMap::with_capacity(copy_session_permits))),
+            copy_session_slots: Arc::new(Semaphore::new(pool_permits)),
+            copy_buffers: Arc::new(Mutex::new(HashMap::with_capacity(pool_permits))),
             failed_copy_buffers: Arc::default(),
             copy_direct_to_parquet_tables: Arc::default(),
             store,
@@ -2242,7 +2335,7 @@ where
             applied_batches_table_created,
             streaming_progress_table_created,
         };
-        gauge!(ETL_DUCKLAKE_POOL_SIZE).set(f64::from(pool_size));
+        gauge!(ETL_DUCKLAKE_POOL_SIZE).set(f64::from(pool_size.get()));
         destination.metrics_sampler = Arc::new(
             spawn_ducklake_metrics_sampler(
                 metadata_schema.to_string(),
@@ -2380,7 +2473,7 @@ where
     ) -> EtlResult<()> {
         let table_name = self.resolve_destination_table_name(replicated_table_schema).await?;
         let table_write_permit = self.acquire_table_write_slot(&table_name).await?;
-        self.copy_buffers.lock().remove(&table_name);
+        self.discard_copy_buffer(replicated_table_schema.id());
         #[cfg(feature = "test-utils")]
         maybe_fail_drop_table_for_copy_for_tests()?;
         self.ensure_applied_batches_table_exists().await?;
@@ -2441,7 +2534,7 @@ where
         );
 
         self.applied_tables.lock().remove(&table_name);
-        self.failed_copy_buffers.lock().remove(&table_name);
+        self.failed_copy_buffers.lock().remove(&replicated_table_schema.id());
         self.copy_direct_to_parquet_tables.lock().remove(&table_name);
 
         Ok(())
@@ -2603,6 +2696,7 @@ where
         batch_id: Option<TableCopyBatchId>,
         table_rows: Vec<TableRow>,
     ) -> EtlResult<()> {
+        let table_id = replicated_table_schema.id();
         let table_name = self.prepare_table_for_writes(replicated_table_schema).await?;
         self.ensure_applied_batches_table_exists().await?;
         let table_write_permit = self.acquire_table_write_slot(&table_name).await?;
@@ -2616,7 +2710,7 @@ where
         }
         let replay_epoch = self.read_table_replay_epoch(&table_name).await?;
 
-        if self.failed_copy_buffers.lock().contains(&table_name) {
+        if self.failed_copy_buffers.lock().contains(&table_id) {
             return Err(Self::invalidated_copy_buffer_error(&table_name));
         }
 
@@ -2628,7 +2722,7 @@ where
                 ));
             }
             let copy_complete = prepare_copy_complete_table_batch(table_name.clone(), replay_epoch);
-            let handle = self.copy_buffers.lock().get(&table_name).cloned();
+            let handle = self.copy_buffers.lock().get(&table_id).cloned();
             let Some(handle) = handle else {
                 let checkpoint_guard = self.acquire_mutation_guard().await;
                 apply_table_batch_with_retry(
@@ -2650,7 +2744,7 @@ where
                 .flush_copy_buffer(&handle, Some(copy_complete), Arc::clone(&table_write_permit))
                 .await
             {
-                self.invalidate_copy_buffer(&table_name);
+                self.invalidate_copy_buffer(table_id);
                 return Err(error);
             }
             self.restore_streaming_data_inlining(
@@ -2659,7 +2753,7 @@ where
             )
             .await?;
             handle.reservations.lock().clear();
-            self.copy_buffers.lock().remove(&table_name);
+            self.copy_buffers.lock().remove(&table_id);
             return Ok(());
         }
 
@@ -2674,31 +2768,31 @@ where
             table_rows,
         )?;
         self.validate_copy_buffer_batch_size(prepared_batch.estimated_bytes())?;
-        let handle = self.copy_buffer_handle(&table_name, &prepared_batch).await?;
+        let handle = self.copy_buffer_handle(table_id, &table_name, &prepared_batch).await?;
         let reservation = self
             .reserve_copy_buffer_capacity(
-                &table_name,
+                table_id,
                 &handle,
                 prepared_batch.estimated_bytes(),
                 Arc::clone(&table_write_permit),
             )
             .await?;
         // Store the reservation before the blocking call starts. If the async
-        // caller is cancelled, the detached blocking task and live session
-        // retain both the capacity and copy-session fences until reset.
+        // caller is cancelled, the blocking task retains the staged bytes and
+        // the table and session fences even if the attempt is abandoned.
         handle.reservations.lock().push(reservation);
-        let blocking_handle = Arc::clone(&handle);
+        let accumulator = Arc::clone(&handle.accumulator);
         let connection = handle.connection.clone();
-        let target_bytes = self.copy_buffer_config.target_bytes;
+        let target_bytes = self.copy_buffer_config.target_bytes.get();
         let table_write_permit = Arc::clone(&table_write_permit);
         let append_result = run_duckdb_dedicated_blocking_with_context(
             connection,
             Arc::clone(&self.blocking_slots),
+            (Arc::clone(&handle), table_write_permit),
             move |conn, _operation_context| {
-                let _table_write_permit = table_write_permit;
                 #[cfg(feature = "test-utils")]
                 wait_if_copy_append_paused_for_tests();
-                let mut accumulator = blocking_handle.accumulator.lock();
+                let mut accumulator = accumulator.lock();
                 let appended = accumulator.append(conn, prepared_batch)?;
                 let flushed = appended && accumulator.staged_bytes() >= target_bytes;
                 if flushed {
@@ -2712,7 +2806,7 @@ where
         let (appended, flushed) = match append_result {
             Ok(result) => result,
             Err(error) => {
-                self.invalidate_copy_buffer(&table_name);
+                self.invalidate_copy_buffer(table_id);
                 return Err(error);
             }
         };
@@ -2728,13 +2822,14 @@ where
     /// Returns or creates the dedicated staging session for one copied table.
     async fn copy_buffer_handle(
         &self,
+        table_id: TableId,
         table_name: &DuckLakeTableName,
         batch: &PreparedDuckLakeCopyBatch,
     ) -> EtlResult<Arc<DuckLakeCopyBufferHandle>> {
-        if let Some(handle) = self.copy_buffers.lock().get(table_name).cloned() {
+        if let Some(handle) = self.copy_buffers.lock().get(&table_id).cloned() {
             return Ok(handle);
         }
-        if self.failed_copy_buffers.lock().contains(table_name) {
+        if self.failed_copy_buffers.lock().contains(&table_id) {
             return Err(Self::invalidated_copy_buffer_error(table_name));
         }
 
@@ -2746,10 +2841,10 @@ where
             Arc::clone(&self.copy_session_slots).acquire_owned().await.map_err(|_| {
                 etl_error!(ErrorKind::InvalidState, "DuckLake copy session semaphore closed")
             })?;
-        if let Some(handle) = self.copy_buffers.lock().get(table_name).cloned() {
+        if let Some(handle) = self.copy_buffers.lock().get(&table_id).cloned() {
             return Ok(handle);
         }
-        if self.failed_copy_buffers.lock().contains(table_name) {
+        if self.failed_copy_buffers.lock().contains(&table_id) {
             return Err(Self::invalidated_copy_buffer_error(table_name));
         }
 
@@ -2763,7 +2858,7 @@ where
             session_permit,
             session_guard,
         ));
-        self.copy_buffers.lock().insert(table_name.clone(), Arc::clone(&handle));
+        self.copy_buffers.lock().insert(table_id, Arc::clone(&handle));
         Ok(handle)
     }
 
@@ -2787,7 +2882,7 @@ where
     /// first when its existing staged rows are preventing progress.
     async fn reserve_copy_buffer_capacity(
         &self,
-        table_name: &DuckLakeTableName,
+        table_id: TableId,
         handle: &Arc<DuckLakeCopyBufferHandle>,
         estimated_bytes: u64,
         table_write_permit: Arc<OwnedSemaphorePermit>,
@@ -2818,7 +2913,7 @@ where
         // This may wait for a cancelled caller's detached append. Both that
         // wait and the conditional DuckDB flush must stay on the blocking pool.
         if let Err(error) = self.flush_copy_buffer(handle, None, table_write_permit).await {
-            self.invalidate_copy_buffer(table_name);
+            self.invalidate_copy_buffer(table_id);
             return Err(error);
         }
         handle.reservations.lock().clear();
@@ -2853,24 +2948,35 @@ where
         copy_complete: Option<crate::ducklake::batches::PreparedDuckLakeTableBatch>,
         table_write_permit: Arc<OwnedSemaphorePermit>,
     ) -> EtlResult<()> {
-        let blocking_handle = Arc::clone(handle);
-        let connection = handle.connection.clone();
+        let accumulator = Arc::clone(&handle.accumulator);
         run_duckdb_dedicated_blocking_with_context(
-            connection,
+            handle.connection.clone(),
             Arc::clone(&self.blocking_slots),
-            move |conn, _operation_context| {
-                let _table_write_permit = table_write_permit;
-                blocking_handle.accumulator.lock().flush(conn, copy_complete)
-            },
+            (Arc::clone(handle), table_write_permit),
+            move |conn, _operation_context| accumulator.lock().flush(conn, copy_complete),
         )
         .await
     }
 
     /// Invalidates a failed table-copy session without allowing transparent
     /// connection replacement.
-    fn invalidate_copy_buffer(&self, table_name: &DuckLakeTableName) {
-        self.copy_buffers.lock().remove(table_name);
-        self.failed_copy_buffers.lock().insert(table_name.clone());
+    fn invalidate_copy_buffer(&self, table_id: TableId) {
+        // Before the first write there is no session to fence. A retry with
+        // no persisted destination metadata can start without a table reset.
+        if self.discard_copy_buffer(table_id) {
+            self.failed_copy_buffers.lock().insert(table_id);
+        }
+    }
+
+    /// Discards staging with its connection, which may still be in native use.
+    fn discard_copy_buffer(&self, table_id: TableId) -> bool {
+        let buffer = self.copy_buffers.lock().remove(&table_id);
+        let Some(buffer) = buffer else {
+            return false;
+        };
+
+        buffer.connection.discard();
+        true
     }
 
     /// Builds the sticky error returned after a buffered copy attempt fails.
@@ -4590,62 +4696,88 @@ where
         }
     }
 
-    /// Samples catalog state and returns which externally coordinated
-    /// maintenance operations should be requested now, applying the operation
-    /// policy before selecting file maintenance.
+    /// Checks snapshot eligibility without scanning file and deletion metrics.
+    async fn sample_snapshot_expiration(&self) -> EtlResult<bool> {
+        let now = Timestamp::now();
+        let Some(retention_seconds) =
+            self.expire_snapshots_retention.seconds_before(now.to_zoned(TimeZone::UTC).datetime())
+        else {
+            warn!(
+                metadata_schema = %self.metadata_schema,
+                expire_snapshots_older_than = %self.expire_snapshots_older_than,
+                "ducklake could not compute snapshot expiration cutoff"
+            );
+            return Ok(false);
+        };
+        let cutoff_epoch_ms = now.as_millisecond() - retention_seconds * 1_000;
+        let metadata_schema = quote_postgres_identifier(&self.metadata_schema);
+        // Preserve the epoch comparison regardless of session timezone.
+        let sql = format!(
+            "select exists(select 1 from {metadata_schema}.ducklake_snapshot offset 1)
+                 and exists(select 1 from {metadata_schema}.ducklake_snapshot
+                            where (extract(epoch from snapshot_time) * 1000)::bigint <= $1)",
+        );
+
+        self.metadata_pg_pool
+            .read("snapshot_expiration", (sql, cutoff_epoch_ms), |connection, (sql, cutoff)| {
+                Box::pin(
+                    sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
+                        .persistent(false)
+                        .bind(*cutoff)
+                        .fetch_one(connection),
+                )
+            })
+            .await
+            .map_err(|source| {
+                classified_error(
+                    ErrorKind::DestinationQueryFailed,
+                    "DuckLake snapshot expiration sample failed",
+                    source,
+                )
+            })
+    }
+
+    /// Samples independent maintenance triggers without discarding successful
+    /// samples when another optional catalog read fails. Copy-state failures
+    /// still abort sampling because they guard file maintenance.
     pub(super) async fn sample_external_maintenance_operations(
         &self,
         inline_flush_min_inlined_bytes: u64,
         rewrite_data_files_min_active_data_files: i64,
         policy: ExternalMaintenanceOperationPolicy,
+        resume_after: &mut Option<DuckLakeTableName>,
     ) -> EtlResult<ExternalMaintenanceOperationSample> {
-        let table_names = self.list_active_ducklake_tables().await?;
-        let inline_sampler = DuckLakePendingInlineSizeSampler::new(
-            self.metadata_schema.to_string(),
-            self.metadata_pg_pool.clone(),
-        );
         let copy_phase_active = self.has_active_table_copy().await?;
         let mut operations = ExternalMaintenanceOperations::default();
         let mut rewrite_data_files_reason = None;
         let mut file_maintenance_requested = false;
-        let catalog_metrics = query_catalog_maintenance_metrics(
-            &self.metadata_pg_pool,
-            self.metadata_schema.as_ref(),
-        )
-        .await?;
 
-        match expire_snapshots_retention_seconds(self.expire_snapshots_older_than.as_ref()) {
-            Some(retention_seconds) => {
-                operations.expire_snapshots = catalog_metrics.snapshots_total > 1
-                    && catalog_metrics.oldest_snapshot_age_seconds >= retention_seconds;
-                debug!(
-                    metadata_schema = %self.metadata_schema,
-                    expire_snapshots_older_than = %self.expire_snapshots_older_than,
-                    retention_seconds,
-                    snapshots_total = catalog_metrics.snapshots_total,
-                    oldest_snapshot_age_seconds = catalog_metrics.oldest_snapshot_age_seconds,
-                    expire_snapshots = operations.expire_snapshots,
-                    "ducklake sampled expire snapshots trigger: metadata_schema={}, \
-                     expire_snapshots_older_than={}, retention_seconds={}, snapshots_total={}, \
-                     oldest_snapshot_age_seconds={}, expire_snapshots={}",
-                    self.metadata_schema,
-                    self.expire_snapshots_older_than,
-                    retention_seconds,
-                    catalog_metrics.snapshots_total,
-                    catalog_metrics.oldest_snapshot_age_seconds,
-                    operations.expire_snapshots
-                );
+        match self.sample_snapshot_expiration().await {
+            Ok(expire_snapshots) => operations.expire_snapshots = expire_snapshots,
+            Err(error) => {
+                warn!(error = %error, "failed to sample ducklake snapshot expiration trigger");
             }
-            None => {
-                warn!(
-                    metadata_schema = %self.metadata_schema,
-                    expire_snapshots_older_than = %self.expire_snapshots_older_than,
-                    "ducklake could not parse expire_snapshots_older_than for external maintenance \
-                     trigger sampling: metadata_schema={}, expire_snapshots_older_than={}",
-                    self.metadata_schema,
-                    self.expire_snapshots_older_than
-                );
+        }
+
+        let mut table_names = match self.list_active_ducklake_tables().await {
+            Ok(table_names) => table_names,
+            Err(error) => {
+                warn!(error = %error, "failed to discover ducklake table maintenance triggers");
+                Vec::new()
             }
+        };
+        let inline_sampler = DuckLakePendingInlineSizeSampler::new(
+            self.metadata_schema.to_string(),
+            self.metadata_pg_pool.clone(),
+        );
+
+        // A pass that stopped at a failed table gives the next table the
+        // first turn. Discovery returns tables in schema and name order.
+        if !table_names.is_empty()
+            && let Some(previous) = resume_after.take()
+            && let Some(index) = table_names.iter().position(|table| *table == previous)
+        {
+            table_names.rotate_left(index + 1);
         }
 
         for table_name in table_names {
@@ -4653,18 +4785,43 @@ where
                 continue;
             }
 
+            let mut inline_failed = false;
             if !operations.inline_flush {
-                let sizes = inline_sampler.sample_table(&table_name).await?;
-                operations.inline_flush = sizes.inlined_bytes >= inline_flush_min_inlined_bytes;
+                match inline_sampler.sample_table(&table_name).await {
+                    Ok(sizes) => {
+                        operations.inline_flush =
+                            sizes.inlined_bytes >= inline_flush_min_inlined_bytes;
+                    }
+                    Err(error) => {
+                        warn!(
+                            error = %error,
+                            table = %table_name.id(),
+                            "failed to sample ducklake inline flush trigger"
+                        );
+                        inline_failed = true;
+                    }
+                }
             }
 
             if !file_maintenance_requested && !copy_phase_active {
-                let metrics = query_table_storage_metrics(
+                let metrics = match query_table_storage_metrics(
                     &self.metadata_pg_pool,
                     self.metadata_schema.as_ref(),
                     &table_name,
                 )
-                .await?;
+                .await
+                {
+                    Ok(metrics) => metrics,
+                    Err(error) => {
+                        warn!(
+                            error = %error,
+                            table = %table_name.id(),
+                            "failed to sample ducklake file maintenance triggers"
+                        );
+                        *resume_after = Some(table_name);
+                        break;
+                    }
+                };
                 let sample = ExternalMaintenanceOperationSample::for_file_metrics(
                     copy_phase_active,
                     metrics.active_data_files,
@@ -4677,6 +4834,11 @@ where
                 operations.rewrite_data_files = sample.operations.rewrite_data_files;
                 operations.cleanup_old_files = sample.operations.cleanup_old_files;
                 rewrite_data_files_reason = sample.rewrite_data_files_reason;
+            }
+
+            if inline_failed {
+                *resume_after = Some(table_name);
+                break;
             }
 
             if operations.inline_flush && file_maintenance_requested {
@@ -4702,19 +4864,18 @@ where
         let sql = namespaced_tables_query(self.metadata_schema.as_ref());
         let rows: Vec<(Option<String>, String, String)> = self
             .metadata_pg_pool
-            .read("list_tables", |pool| {
-                let sql = &sql;
-                async move {
-                    let mut transaction = pool.begin().await?;
-                    let result = sqlx::query_as(AssertSqlSafe(sql.as_str()))
-                        .persistent(false)
-                        .bind(self.table_namespace.as_deref())
-                        .fetch_all(&mut *transaction)
-                        .await?;
-                    transaction.commit().await?;
-                    Ok::<_, sqlx::Error>(result)
-                }
-            })
+            .read(
+                "list_tables",
+                (sql, self.table_namespace.as_deref()),
+                |connection, (sql, table_namespace)| {
+                    Box::pin(
+                        sqlx::query_as(AssertSqlSafe(sql.as_str()))
+                            .persistent(false)
+                            .bind(*table_namespace)
+                            .fetch_all(connection),
+                    )
+                },
+            )
             .await
             .map_err(|source| {
                 classified_error_with_detail(
@@ -4971,6 +5132,7 @@ mod tests {
         test_utils::{local_tls_config_from_env, test_database_port_from_env},
         tokio::test_utils::PgDatabase,
     };
+    use jiff::civil::date;
     use pg_escape::{quote_identifier, quote_literal};
     use tempfile::TempDir;
     use tokio_postgres::Client;
@@ -5188,11 +5350,42 @@ mod tests {
         }
     }
 
+    /// Trigger sampling must agree with DuckDB's `now() - interval` cutoff for
+    /// every interval startup validation accepts, including out-of-order,
+    /// repeated, mixed-sign, and calendar units at month ends and leap days.
     #[test]
-    fn expire_snapshots_retention_seconds_uses_humantime_duration_syntax() {
-        assert_eq!(expire_snapshots_retention_seconds("7 days"), Some(604_800));
-        assert_eq!(expire_snapshots_retention_seconds("2h 30min"), Some(9_000));
-        assert_eq!(expire_snapshots_retention_seconds("bad interval"), None);
+    fn expire_snapshots_retention_matches_duckdb_cutoff() {
+        let conn = Connection::open_in_memory().unwrap();
+
+        for now in [date(2026, 3, 31).at(12, 0, 0, 0), date(2024, 2, 29).at(0, 30, 0, 0)] {
+            for value in [
+                "7 days",
+                "12 hours 1 day",
+                "1 day 02:00:00",
+                "1 day 1 day",
+                "2 days -12 hours",
+                "1 month",
+                "1 month -2 days",
+                "1 year",
+                "1 year 2 months -3 days 04:05:06",
+            ] {
+                let retention: ExpireSnapshotsRetention = conn
+                    .query_row(&validate_expire_snapshots_older_than_sql(value), [], |row| {
+                        row.get(1)
+                    })
+                    .unwrap();
+                let expected: i64 = conn
+                    .query_row(
+                        "select cast(epoch(cast(?1 as timestamp)) - epoch(cast(?1 as timestamp) - \
+                         cast(?2 as interval)) as bigint)",
+                        [now.to_string(), value.to_owned()],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+
+                assert_eq!(retention.seconds_before(now), Some(expected), "{now} - {value}");
+            }
+        }
     }
 
     fn make_schema(table_id: u32, schema: &str, table: &str) -> TableSchema {
@@ -5302,7 +5495,7 @@ mod tests {
         let error = DuckLakeDestination::new_with_table_sorting_and_external_maintenance(
             Url::parse("postgres://localhost/ducklake").unwrap(),
             Url::parse("file:///tmp/ducklake").unwrap(),
-            1,
+            NonZeroU16::MIN,
             None,
             None,
             None,
@@ -5624,6 +5817,87 @@ mod tests {
             ]
         );
         assert_eq!(plan.column_names, vec!["id", "name", "status"]);
+    }
+
+    #[test]
+    fn plan_ducklake_schema_ddl_restores_future_default_after_addition_and_replay() {
+        for (future_default, restoration) in [
+            (
+                Some("2"),
+                r#"alter table "lake"."public"."users" alter column "score" set default 2"#,
+            ),
+            (None, r#"alter table "lake"."public"."users" alter column "score" drop default"#),
+            (
+                Some("nextval('score_seq'::regclass)"),
+                r#"alter table "lake"."public"."users" alter column "score" drop default"#,
+            ),
+        ] {
+            // GIVEN: an added column whose add-time value differs from its
+            // final source default.
+            let column = ColumnSchema::new("score".to_owned(), PgType::INT4, -1, 2, true)
+                .with_default_expression_option(future_default.map(ToOwned::to_owned))
+                .with_missing_value_expression(Some("1".to_owned()));
+            let shared_plan = shared_schema_plan(
+                SchemaDiff::new(vec![column], Vec::new(), Vec::new()),
+                ["id"],
+                ["id", "score"],
+            );
+
+            for already_added in [false, true] {
+                // WHEN: DuckLake plans the DDL on initial apply and on replay
+                // after column add.
+                let names = if already_added { vec!["id", "score"] } else { vec!["id"] };
+                let plan = plan_ducklake_schema_ddl(
+                    &ducklake_table_name(),
+                    names.into_iter().map(ToOwned::to_owned).collect(),
+                    &shared_plan,
+                )
+                .unwrap();
+
+                // THEN: it installs or drops the final default, and only adds
+                // the column if absent.
+                let sql: Vec<_> =
+                    plan.statements.iter().map(|statement| statement.sql.as_str()).collect();
+                let expected = if already_added {
+                    vec![restoration]
+                } else {
+                    vec![
+                        r#"alter table "lake"."public"."users" add column "score" integer default 1"#,
+                        restoration,
+                    ]
+                };
+
+                assert_eq!(sql, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn plan_ducklake_schema_ddl_omits_redundant_set_default_when_rendered_defaults_match() {
+        // GIVEN: an added column whose missing value and cast default render
+        // identically.
+        let column = ColumnSchema::new("status".to_owned(), PgType::TEXT, -1, 2, true)
+            .with_default_expression("'hello'::text".to_owned())
+            .with_missing_value_expression(Some("'hello'".to_owned()));
+        let shared_plan = shared_schema_plan(
+            SchemaDiff::new(vec![column], Vec::new(), Vec::new()),
+            ["id"],
+            ["id", "status"],
+        );
+
+        // WHEN: DuckLake plans the column addition.
+        let plan =
+            plan_ducklake_schema_ddl(&ducklake_table_name(), vec!["id".to_owned()], &shared_plan)
+                .unwrap();
+
+        // THEN: only ADD COLUMN is emitted without a redundant SET DEFAULT.
+        let sql: Vec<_> = plan.statements.iter().map(|statement| statement.sql.as_str()).collect();
+        assert_eq!(
+            sql,
+            vec![
+                r#"alter table "lake"."public"."users" add column "status" varchar default 'hello'"#
+            ]
+        );
     }
 
     #[test]
@@ -6069,7 +6343,7 @@ mod tests {
             .collect::<Vec<_>>();
 
         for root in candidate_roots {
-            let extension_dir = root.join("2.0.0").join(platform_dir);
+            let extension_dir = root.join("2.0.1").join(platform_dir);
             let ducklake_extension = extension_dir.join("ducklake.duckdb_extension");
             let postgres_scanner_extension = extension_dir.join(POSTGRES_SCANNER_EXTENSION_FILE);
 
@@ -6213,10 +6487,415 @@ mod tests {
     }
 
     mod postgres_backed {
+        use etl_maintenance::{
+            ExternalMaintenancePausePolicy, ExternalMaintenanceStore,
+            ExternalMaintenanceWatcherConfig, PostgresExternalMaintenanceStore,
+        };
+        use etl_postgres::test_utils::{test_tls_enabled_from_env, test_tls_root_cert_path};
         use etl_telemetry::metrics::init_metrics_handle;
+        use sqlx::error::DatabaseError;
         use tokio::{net::TcpListener, time::timeout};
 
         use super::*;
+        use crate::ducklake::{
+            config::build_setup_sql, external_maintenance::run_external_maintenance_watcher,
+        };
+
+        /// Verifies the configured DNS identity even when libpq dials a pinned
+        /// IP.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn catalog_attach_verifies_hostname_with_hostaddr() {
+            if !test_tls_enabled_from_env() {
+                return;
+            }
+
+            let (_database, mut catalog) = create_catalog_database().await;
+            let data_dir = TempDir::new().unwrap();
+            let data = path_to_file_url(data_dir.path());
+            let ca = test_tls_root_cert_path();
+            catalog.set_host(Some("localhost")).unwrap();
+            catalog.query_pairs_mut().extend_pairs([
+                ("hostaddr", "127.0.0.1"),
+                ("sslmode", "verify-full"),
+                ("sslrootcert", ca.to_str().unwrap()),
+            ]);
+
+            // PostgreSQL URIs encode spaces as %20, while query_pairs_mut uses
+            // '+'.
+            catalog.set_query(catalog.query().map(|query| query.replace('+', "%20")).as_deref());
+
+            let attach = |catalog: &Url| {
+                let setup = build_setup_sql(catalog, &data, None, None).unwrap();
+                Connection::open_in_memory().unwrap().execute_batch(&setup)
+            };
+            attach(&catalog).map_err(RedactedDuckDbError::from).unwrap();
+
+            catalog.set_host(Some("wrong-name.invalid")).unwrap();
+            let err = attach(&catalog).expect_err("wrong catalog hostname was accepted");
+
+            assert!(err.to_string().contains("does not match host name"));
+        }
+
+        /// Timed-out metadata queries stop on PostgreSQL, and successful reads
+        /// leave the shared foreground session's settings unchanged.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn metadata_timeout_stops_server_queries_and_preserves_session_settings() {
+            /// Identifies the backend, its statement timeout in
+            /// milliseconds, and its search path.
+            const SESSION_SETTINGS_QUERY: &str = "select pg_backend_pid(), setting::bigint,
+                current_setting('search_path')
+                from pg_settings where name = 'statement_timeout'";
+            /// Exported counter contract for shared metadata readers.
+            const METADATA_READ_ERRORS: &str = "etl_ducklake_catalog_metadata_read_errors_total";
+
+            let metrics = init_metrics_handle().unwrap();
+            let (database, catalog) = create_catalog_database().await;
+            let observer = database.client.as_ref().unwrap();
+            let direct = build_ducklake_catalog_pg_pool(&catalog).unwrap();
+            let reader = DuckLakeMetadataPool::new(direct.clone(), None).unwrap();
+
+            let before: (i32, i64, String) =
+                sqlx::query_as(SESSION_SETTINGS_QUERY).fetch_one(&direct).await.unwrap();
+
+            let during: (i32, i64, String) = reader
+                .read("session_settings", (), |connection, _| {
+                    Box::pin(
+                        sqlx::query_as(SESSION_SETTINGS_QUERY)
+                            .persistent(false)
+                            .fetch_one(connection),
+                    )
+                })
+                .await
+                .unwrap();
+
+            let after: (i32, i64, String) =
+                sqlx::query_as(SESSION_SETTINGS_QUERY).fetch_one(&direct).await.unwrap();
+
+            assert_eq!(during.0, before.0);
+            assert!(during.1 > 0);
+            assert_eq!(during.2, "pg_catalog, pg_temp");
+            assert_eq!(after, before);
+
+            // Follow the configured budget so tuning it does not require
+            // duplicating its value in this regression.
+            let query_delay = Duration::from_millis(u64::try_from(during.1).unwrap()) * 2;
+            let read_limit = DUCKLAKE_CATALOG_ACQUIRE_TIMEOUT + query_delay;
+
+            for canceled_queries in 1..=2 {
+                let error = timeout(
+                    read_limit,
+                    reader.read("slow_metadata", query_delay, |connection, delay| {
+                        Box::pin(
+                            sqlx::query("select pg_sleep($1)")
+                                .persistent(false)
+                                .bind(delay.as_secs_f64())
+                                .execute(connection),
+                        )
+                    }),
+                )
+                .await
+                .unwrap()
+                .unwrap_err();
+
+                assert_eq!(
+                    error.as_database_error().and_then(DatabaseError::code).as_deref(),
+                    Some("57014")
+                );
+                assert_eq!(direct.size(), 0);
+
+                let rendered = metrics.render();
+                let sample = rendered
+                    .lines()
+                    .find(|line| {
+                        line.starts_with(METADATA_READ_ERRORS)
+                            && line.contains("route=\"direct\"")
+                            && line.contains("reason=\"query_canceled\"")
+                    })
+                    .unwrap();
+
+                assert_eq!(sample.split_whitespace().last().unwrap(), canceled_queries.to_string());
+
+                let active: i64 = observer
+                    .query_one(
+                        "select count(*) from pg_stat_activity
+                         where datname = current_database() and pid <> pg_backend_pid()
+                           and state = 'active'",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+
+                assert_eq!(active, 0);
+                assert_eq!(
+                    sqlx::query_scalar::<_, i32>("select 1").fetch_one(&direct).await.unwrap(),
+                    1
+                );
+            }
+
+            direct.close().await;
+        }
+
+        /// Failed catalog reads still allow the watcher to handle a pause,
+        /// resume at the next table, and request independently eligible work.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn maintenance_progress_survives_failed_catalog_samples() {
+            let directory = TempDir::new().unwrap();
+            let data = path_to_file_url(directory.path());
+            let (mut database, catalog) = create_catalog_database().await;
+            let conn = open_lake_conn(&catalog, &data);
+            conn.execute_batch(
+                "create table lake.main.maintenance_rows (id integer);
+                 insert into lake.main.maintenance_rows values (1), (2);",
+            )
+            .unwrap();
+            drop(conn);
+
+            let destination = DuckLakeDestination::builder(
+                catalog.clone(),
+                data.clone(),
+                NonZeroU16::MIN,
+                MemoryStore::new(),
+            )
+            .build()
+            .await
+            .unwrap();
+            let metadata_schema = destination.metadata_schema.to_string();
+            let prefix = quote_identifier(&metadata_schema);
+            // Exercise the existing UTC epoch comparison even if a shared
+            // connection's session timezone changes.
+            sqlx::query("set timezone = 'Pacific/Honolulu'")
+                .execute(&destination.direct_pg_pool)
+                .await
+                .unwrap();
+
+            let client = database.client.as_mut().unwrap();
+            client
+                .batch_execute(&format!(
+                    "update {prefix}.ducklake_snapshot
+                     set snapshot_time = current_timestamp - interval '6 days 23 hours';",
+                ))
+                .await
+                .unwrap();
+
+            assert!(!destination.sample_snapshot_expiration().await.unwrap());
+
+            client
+                .batch_execute(&format!(
+                    "update {prefix}.ducklake_snapshot
+                     set snapshot_time = current_timestamp - interval '8 days'
+                     where snapshot_id < (select max(snapshot_id) from {prefix}.ducklake_snapshot);",
+                ))
+                .await
+                .unwrap();
+
+            assert!(destination.sample_snapshot_expiration().await.unwrap());
+
+            // Each failed observation suppresses only the triggers that need
+            // it. None of these failures invents file-maintenance work.
+            for (relation, inline_flush, expire_snapshots) in [
+                ("ducklake_snapshot", true, false),
+                ("ducklake_inlined_data_tables", false, true),
+                ("ducklake_table", false, true),
+            ] {
+                let lock = client.transaction().await.unwrap();
+                lock.batch_execute(&format!(
+                    "lock table {prefix}.{} in access exclusive mode;",
+                    quote_identifier(relation),
+                ))
+                .await
+                .unwrap();
+
+                let sample = destination
+                    .sample_external_maintenance_operations(
+                        0,
+                        40,
+                        ExternalMaintenanceOperationPolicy::default(),
+                        &mut None,
+                    )
+                    .await
+                    .unwrap();
+
+                assert_eq!(
+                    sample.operations,
+                    ExternalMaintenanceOperations {
+                        inline_flush,
+                        expire_snapshots,
+                        ..Default::default()
+                    },
+                    "{relation}"
+                );
+
+                lock.rollback().await.unwrap();
+            }
+
+            // The empty table sorts before the table with rows to flush.
+            let conn = open_lake_conn(&catalog, &data);
+            conn.execute_batch("create table lake.main.aaa_empty (id integer)").unwrap();
+            drop(conn);
+
+            let coordination_pool = build_ducklake_catalog_pg_pool(&catalog).unwrap();
+            let coordination = PostgresExternalMaintenanceStore::new(
+                "maintenance-progress",
+                coordination_pool.clone(),
+            );
+            coordination.ensure_schema().await.unwrap();
+            coordination
+                .ensure_pipeline_state(
+                    ExternalMaintenancePausePolicy::default(),
+                    ExternalMaintenanceOperationPolicy::default(),
+                )
+                .await
+                .unwrap();
+
+            // Keep the fault present until the watcher publishes its request.
+            // Both the full catalog scan and per-table storage sample need
+            // this relation; snapshot and inline-size reads do not.
+            let lock = client.transaction().await.unwrap();
+            lock.batch_execute(&format!(
+                "lock table {prefix}.ducklake_data_file in access exclusive mode;",
+            ))
+            .await
+            .unwrap();
+            assert!(
+                query_catalog_maintenance_metrics(&destination.metadata_pg_pool, &metadata_schema)
+                    .await
+                    .is_err()
+            );
+
+            let mut watcher = Box::pin(run_external_maintenance_watcher(
+                destination.clone(),
+                coordination.clone(),
+                ExternalMaintenanceWatcherConfig {
+                    poll_interval: Duration::from_millis(100),
+                    inline_flush_min_inlined_bytes: 1,
+                    ..Default::default()
+                },
+            ));
+            let operations = tokio::select! {
+                result = &mut watcher => panic!("Watcher exited: {result:?}"),
+
+                request = timeout(Duration::from_secs(30), async {
+                    let wait_for_operations = async |want_flush: bool| {
+                        loop {
+                            let state = coordination.load_state().await.unwrap();
+                            if let Some(request) = state.operation_request
+                                && (!want_flush || request.operations.inline_flush)
+                            {
+                                break request.operations;
+                            }
+
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    };
+
+                    let first = wait_for_operations(false).await;
+
+                    assert!(first.expire_snapshots);
+                    assert!(!first.inline_flush);
+
+                    sqlx::query(
+                        "update etl.external_maintenance_state set
+                         active_run = jsonb_build_object('runId', 'test-pause'),
+                         pause_request = jsonb_build_object('runId', 'test-pause',
+                             'requestedAt', now(), 'expiresAt', now() + interval '5 minutes')
+                         where pipeline_id = 'maintenance-progress'",
+                    )
+                    .execute(&coordination_pool)
+                    .await
+                    .unwrap();
+
+                    loop {
+                        let state = coordination.load_state().await.unwrap();
+                        if state.replicator.is_some_and(|status| {
+                            status.state_name() == "Quiesced"
+                                && status.observed_run_id.as_deref() == Some("test-pause")
+                        }) {
+                            break;
+                        }
+
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+
+                    sqlx::query(
+                        "update etl.external_maintenance_state set
+                         active_run = null, pause_request = null
+                         where pipeline_id = 'maintenance-progress'",
+                    )
+                    .execute(&coordination_pool)
+                    .await
+                    .unwrap();
+
+                    wait_for_operations(true).await
+                }) => request.unwrap(),
+            };
+            drop(watcher);
+
+            assert_eq!(
+                operations,
+                ExternalMaintenanceOperations {
+                    inline_flush: true,
+                    expire_snapshots: true,
+                    ..Default::default()
+                }
+            );
+
+            // Native maintenance must write this relation, so release the
+            // synthetic read blocker before executing the requested work.
+            lock.rollback().await.unwrap();
+            destination.shutdown().await.unwrap();
+            drop(destination);
+
+            let outcome = run_maintenance_once(DuckLakeMaintenanceConfig {
+                catalog_url: catalog.clone(),
+                catalog_pooler_url: None,
+                data_path: data.clone(),
+                s3: None,
+                metadata_schema: Some(metadata_schema.clone()),
+                table_namespace: None,
+                writer_config: DuckLakeWriterConfig::default(),
+                inline_flush: InlineFlushMaintenanceConfig {
+                    enabled: operations.inline_flush,
+                    min_inlined_bytes: 0,
+                },
+                merge_adjacent_files: MergeAdjacentFilesMaintenanceConfig {
+                    enabled: operations.merge_adjacent_files,
+                    max_compacted_files: 40,
+                    max_tables_per_run: 8,
+                    target_file_size: "256MiB".to_owned(),
+                },
+                rewrite_data_files: RewriteDataFilesMaintenanceConfig {
+                    enabled: operations.rewrite_data_files,
+                    min_active_data_files: 40,
+                    max_tables_per_run: 8,
+                },
+                expire_snapshots: ExpireSnapshotsMaintenanceConfig {
+                    enabled: operations.expire_snapshots,
+                    older_than: "7 days".to_owned(),
+                },
+                cleanup_old_files: CleanupOldFilesMaintenanceConfig {
+                    enabled: operations.cleanup_old_files,
+                },
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(outcome.inline_flush_rows, 2);
+            assert!(outcome.expired_snapshots > 0);
+            let retained: i64 = client
+                .query_one(&format!("select count(*) from {prefix}.ducklake_snapshot"), &[])
+                .await
+                .unwrap()
+                .get(0);
+            assert!(retained >= 1);
+            let conn = open_lake_conn(&catalog, &data);
+            let rows: i64 = conn
+                .query_row("select count(*) from lake.main.maintenance_rows", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(rows, 2);
+
+            coordination_pool.close().await;
+        }
 
         /// Both runtime sampling and maintenance survive an unavailable
         /// metadata pooler.
@@ -6238,12 +6917,13 @@ mod tests {
             let replicated = ReplicatedTableSchema::all(Arc::new(schema.clone()));
             let table = table_name_to_ducklake_table_name(&schema.name).unwrap();
             store.store_table_schema(schema).await.unwrap();
-            let destination = DuckLakeDestination::builder(catalog.clone(), data.clone(), 1, store)
-                .catalog_pooler_url(Some(pooler.clone()))
-                .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() })
-                .build()
-                .await
-                .unwrap();
+            let destination =
+                DuckLakeDestination::builder(catalog.clone(), data.clone(), NonZeroU16::MIN, store)
+                    .catalog_pooler_url(Some(pooler.clone()))
+                    .copy_buffer(DuckLakeCopyBufferConfig { enabled: false, ..Default::default() })
+                    .build()
+                    .await
+                    .unwrap();
             assert!(
                 metrics
                     .render()
@@ -6262,13 +6942,14 @@ mod tests {
             let tables = destination.list_active_ducklake_tables().await.unwrap();
             assert!(tables.contains(&table));
             // All later reads, including the sampler's cloned reader, must
-            // avoid another five-second wait on the unavailable endpoint.
+            // avoid another checkout timeout on the unavailable endpoint.
             timeout(Duration::from_secs(2), async {
                 destination
                     .sample_external_maintenance_operations(
                         0,
                         40,
                         ExternalMaintenanceOperationPolicy::default(),
+                        &mut None,
                     )
                     .await
                     .unwrap();
@@ -6405,10 +7086,18 @@ mod tests {
             let table_name = table_name_to_ducklake_table_name(&schema.name).unwrap();
 
             store.store_table_schema(schema).await.expect("failed to seed schema");
-            let destination =
-                DuckLakeDestination::new(catalog, data, 1, None, None, None, None, store)
-                    .await
-                    .expect("failed to create destination");
+            let destination = DuckLakeDestination::new(
+                catalog,
+                data,
+                NonZeroU16::MIN,
+                None,
+                None,
+                None,
+                None,
+                store,
+            )
+            .await
+            .expect("failed to create destination");
             destination
                 .write_table_rows(
                     &replicated_table_schema,
@@ -6483,7 +7172,7 @@ mod tests {
             let destination = DuckLakeDestination::new(
                 catalog.clone(),
                 data.clone(),
-                1,
+                NonZeroU16::MIN,
                 None,
                 None,
                 None,
@@ -6557,7 +7246,7 @@ mod tests {
             let destination = DuckLakeDestination::new(
                 catalog.clone(),
                 data.clone(),
-                1,
+                NonZeroU16::MIN,
                 None,
                 None,
                 None,
@@ -6628,7 +7317,7 @@ mod tests {
             let destination = DuckLakeDestination::new(
                 catalog.clone(),
                 data.clone(),
-                1,
+                NonZeroU16::MIN,
                 None,
                 None,
                 None,

@@ -1,4 +1,4 @@
-use std::{error::Error, sync::Arc, time::Duration};
+use std::{error::Error, num::NonZeroU64, sync::Arc, time::Duration};
 
 use etl::{
     activity::{self, ActivityKind},
@@ -11,7 +11,7 @@ use etl::{
     etl_error,
     event::{Event, EventType},
     pipeline::{Pipeline, PipelineId},
-    schema::{ColumnSchema, ReplicatedTableSchema, TableId},
+    schema::{ColumnSchema, ReplicatedTableSchema, TableId, TableName},
     store::{SchemaStore, StateStore, TableRetryPolicy, TableState, TableStateType, WorkerType},
     test_utils::{
         database::{
@@ -45,7 +45,7 @@ use etl_postgres::{
     below_version,
     slots::EtlReplicationSlot,
     tokio::test_utils::{PgDatabase, ReplicationSlotState, id_column_schema},
-    version::POSTGRES_15,
+    version::{POSTGRES_15, POSTGRES_19},
 };
 use etl_telemetry::tracing::init_test_tracing;
 use futures::FutureExt;
@@ -1340,7 +1340,7 @@ async fn table_copy_replicates_many_rows_with_parallel_connections() {
     .with_batch_config(BatchConfig {
         max_fill_ms: 1000,
         memory_budget_ratio: 0.2,
-        max_bytes: 8 * 1024 * 1024,
+        max_bytes: NonZeroU64::new(8 * 1024 * 1024).unwrap(),
     })
     .build();
 
@@ -1385,7 +1385,11 @@ async fn table_copy_waits_for_durable_terminal_barrier_after_accepted_write() {
         destination.clone(),
     )
     .with_max_copy_connections_per_table(1)
-    .with_batch_config(BatchConfig { max_fill_ms: 1000, memory_budget_ratio: 0.2, max_bytes: 1 })
+    .with_batch_config(BatchConfig {
+        max_fill_ms: 1000,
+        memory_budget_ratio: 0.2,
+        max_bytes: NonZeroU64::MIN,
+    })
     .build();
 
     // Arm notifications before starting because they only observe future
@@ -1678,6 +1682,84 @@ async fn publication_row_filter_changes_apply_without_restart() {
     assert_eq!(update.updated_table_row, UpdatedTableRow::Full(row(1, 11)));
     assert_eq!(exit.old_table_row, Some(OldTableRow::Full(row(2, 20))));
     assert_eq!(entry.table_row, row(3, 20));
+}
+
+/// Verifies copy and CDC for a database-wide publication with an exclusion.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipeline_respects_publication_table_exclusions() {
+    init_test_tracing();
+    let database = spawn_source_database().await;
+
+    if below_version!(database.server_version(), POSTGRES_19) {
+        eprintln!("Skipping test: PostgreSQL 19+ required for publication exclusions");
+        return;
+    }
+
+    let published = test_table_name("published");
+    let published_id =
+        database.create_table(published.clone(), true, &[("value", "int4")]).await.unwrap();
+    let published_in_public = TableName::new("public".to_owned(), "published".to_owned());
+    let published_in_public_id = database
+        .create_table(published_in_public.clone(), true, &[("value", "int4")])
+        .await
+        .unwrap();
+    let excluded = test_table_name("excluded");
+    let excluded_id =
+        database.create_table(excluded.clone(), true, &[("value", "int4")]).await.unwrap();
+    let publication_name = "test_pub_exclusions";
+    database
+        .run_sql(&format!(
+            "create publication {publication_name} for all tables except (table {})",
+            excluded.as_quoted_identifier()
+        ))
+        .await
+        .unwrap();
+    database.insert_values(published.clone(), &["value"], &[&1]).await.unwrap();
+    database.insert_values(published_in_public.clone(), &["value"], &[&2]).await.unwrap();
+    database.insert_values(excluded.clone(), &["value"], &[&2]).await.unwrap();
+
+    let store = NotifyingStore::new();
+    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
+    let pipeline_id = random_pipeline_id();
+    let mut pipeline = create_pipeline(
+        &database.config,
+        pipeline_id.as_str(),
+        publication_name.to_owned(),
+        store.clone(),
+        destination.clone(),
+    );
+    let sync_complete = store.notify_on_table_sync_complete(published_id).await;
+    let public_sync_complete = store.notify_on_table_sync_complete(published_in_public_id).await;
+
+    pipeline.start().await.unwrap();
+
+    sync_complete.notified().await;
+    public_sync_complete.notified().await;
+
+    let insert = destination
+        .wait_for_events(vec![
+            EventCondition::TableCount(EventType::Insert, published_id, 1),
+            EventCondition::TableCount(EventType::Insert, published_in_public_id, 1),
+        ])
+        .await;
+
+    database.insert_values(excluded, &["value"], &[&3]).await.unwrap();
+    database.insert_values(published, &["value"], &[&4]).await.unwrap();
+    database.insert_values(published_in_public, &["value"], &[&5]).await.unwrap();
+
+    insert.notified().await;
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let copied_rows = destination.get_table_rows().await;
+    assert_eq!(copied_rows.get(&published_id).unwrap().len(), 1);
+    assert_eq!(copied_rows.get(&published_in_public_id).unwrap().len(), 1);
+    assert!(!copied_rows.contains_key(&excluded_id));
+
+    let events = destination.get_events().await;
+    let grouped = group_events_by_type_and_table_id(&events);
+    assert_eq!(grouped.get(&(EventType::Insert, published_id)).unwrap().len(), 1);
+    assert_eq!(grouped.get(&(EventType::Insert, published_in_public_id)).unwrap().len(), 1);
+    assert!(!grouped.contains_key(&(EventType::Insert, excluded_id)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1995,9 +2077,23 @@ async fn publication_for_all_tables_in_schema_ignores_new_tables_until_restart()
         database.create_table(table_2.clone(), true, &[("value", "int4 not null")]).await.unwrap();
     database.insert_values(table_2.clone(), &["value"], &[&1_i32]).await.unwrap();
 
-    // Wait for the events to come in from the new table to make sure the
-    // pipeline reacts to them gracefully even if they are not replicated.
-    sleep(Duration::from_secs(2)).await;
+    // A later marker on the ready table proves apply consumed the new table's
+    // WAL.
+    let marker_name = "apply_progress_marker";
+    let marker_notify = destination
+        .notify_on_events(move |events| {
+            events.iter().any(|event| {
+                matches!(event, Event::Insert(insert)
+                    if insert.replicated_table_schema.id() == table_1_id
+                        && matches!(insert.table_row.values().get(1), Some(Cell::String(name))
+                            if name == marker_name))
+            })
+        })
+        .await;
+
+    database.insert_values(table_1.clone(), &["name"], &[&marker_name]).await.unwrap();
+
+    marker_notify.notified().await;
 
     // Shutdown and verify no errors occurred.
     pipeline.shutdown_and_wait().await.unwrap();
@@ -2014,7 +2110,7 @@ async fn publication_for_all_tables_in_schema_ignores_new_tables_until_restart()
     let events = destination.get_events().await;
     let grouped_events = group_events_by_type_and_table_id(&events);
     let insert_events = grouped_events.get(&(EventType::Insert, table_1_id)).unwrap();
-    assert_eq!(insert_events.len(), 1);
+    assert_eq!(insert_events.len(), 2);
 
     // We restart the pipeline and verify that the new table is now processed.
     let mut pipeline = create_pipeline(

@@ -5,6 +5,9 @@ use chrono::{DateTime, Utc};
 use etl::error::EtlResult;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "ducklake")]
+pub mod report;
+
 const DEFAULT_POLL_SECONDS: u64 = 5;
 const DEFAULT_INLINE_FLUSH_MIN_INLINED_BYTES: u64 = 10_000_000;
 const DEFAULT_REWRITE_DATA_FILES_MIN_ACTIVE_DATA_FILES: i64 = 40;
@@ -258,9 +261,18 @@ impl Default for ExternalMaintenanceOperationPolicy {
 /// Result of asking the coordination backend to create an operation request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExternalMaintenanceRequestOutcome {
+    /// The backend recorded the requested operations, extending any pending
+    /// request.
     Created,
+    /// The pending request already includes every requested operation.
     AlreadyCovered,
+    /// A maintenance run is active and its operations have already been
+    /// selected.
     RejectedActiveRun,
+    /// A concurrent update prevented the write. The watcher resamples on a
+    /// later poll.
+    StateChanged,
+    /// The coordination resource or database row does not exist.
     MissingState,
 }
 
