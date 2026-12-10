@@ -48,6 +48,7 @@ use tokio_postgres::{
 use crate::support::{
     partition::{create_nested_partition_hierarchy, partition_table_name},
     read_replica::wait_until,
+    role::with_test_role,
 };
 
 /// Creates a test column schema with sensible defaults.
@@ -3456,9 +3457,6 @@ async fn schema_change_messages_allow_alter_table_from_table_owner_role() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
-    let table_name = test_table_name("ddl_table_owner_role");
-    database.create_table(table_name.clone(), true, &[("name", "text not null")]).await.unwrap();
-
     let role_name = format!(
         "ddl_table_owner_role_user_{}",
         std::time::SystemTime::now()
@@ -3466,8 +3464,13 @@ async fn schema_change_messages_allow_alter_table_from_table_owner_role() {
             .expect("system clock should be after unix epoch")
             .as_nanos()
     );
-    let quoted_role_name = quote_identifier(&role_name);
-    database.run_sql(&format!("create role {quoted_role_name}")).await.unwrap();
+    with_test_role(database, &role_name, check_table_owner_role).await;
+}
+
+async fn check_table_owner_role(database: &PgDatabase<Client>, quoted_role_name: &str) {
+    let table_name = test_table_name("ddl_table_owner_role");
+    database.create_table(table_name.clone(), true, &[("name", "text not null")]).await.unwrap();
+
     database
         .run_sql(&format!(
             "grant usage on schema {} to {quoted_role_name}",
