@@ -17,6 +17,11 @@ use tokio::{
 use tokio_postgres::types::PgLsn;
 use tracing::{debug, info};
 
+#[cfg(feature = "failpoints")]
+use crate::failpoints::{
+    STORE_AFTER_DELETING_TABLE_STATE_FP, STORE_AFTER_DELETING_TABLE_SYNC_CHECKPOINT_FP,
+    etl_fail_point,
+};
 use crate::{
     config::{IntoConnectOptions, PgConnectionConfig, PgConnectionOptions},
     destination::{DestinationTableMetadata, DestinationTableSchema},
@@ -499,6 +504,12 @@ impl StateStore for PostgresStore {
         })
         .await?;
 
+        #[cfg(feature = "failpoints")]
+        for (_, state) in &updates {
+            let state_type = state.as_type();
+            etl_fail_point(&format!("table_sync_worker.after_storing_{state_type}_fp"))?;
+        }
+
         // Update the cache.
         for (table_id, state) in updates {
             inner.set_table_state(table_id, state);
@@ -577,6 +588,11 @@ impl StateStore for PostgresStore {
             Ok(())
         })
         .await?;
+
+        #[cfg(feature = "failpoints")]
+        if matches!(worker_type, WorkerType::TableSync { .. }) {
+            etl_fail_point(STORE_AFTER_DELETING_TABLE_SYNC_CHECKPOINT_FP)?;
+        }
 
         inner.replication_checkpoints.remove(&worker_type);
         inner.usable = true;
@@ -853,6 +869,11 @@ impl TableStateLifecycleStore for PostgresStore {
                     Ok(())
                 })
                 .await?;
+
+                #[cfg(feature = "failpoints")]
+                if delete_table_state {
+                    etl_fail_point(STORE_AFTER_DELETING_TABLE_STATE_FP)?;
+                }
 
                 inner.schema_prune_boundaries.remove(&table_id);
                 inner.replication_checkpoints.remove(&worker_type);

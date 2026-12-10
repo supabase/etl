@@ -3340,7 +3340,7 @@ where
     ///
     /// Dispatches to worker-specific implementation based on the worker
     /// context. Publishes the persisted commit boundary to the feedback task
-    /// unless draining for shutdown.
+    /// while the slot is still needed, unless draining for shutdown.
     async fn process_syncing_tables_after_flush(&mut self, current_lsn: PgLsn) -> EtlResult<()> {
         debug!(
             worker_type = %self.worker_context.worker_type(),
@@ -3378,6 +3378,12 @@ where
         };
 
         self.state.record_exit_intent(exit_intent);
+
+        if matches!(exit_intent, Some(ExitIntent::Complete)) {
+            // SyncDone records the durable handoff. The worker will now drop
+            // its slot and delete its checkpoint.
+            return Ok(());
+        }
 
         // Persist progress only after worker-specific state processing
         // succeeds.

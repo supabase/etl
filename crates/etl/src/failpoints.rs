@@ -16,10 +16,14 @@ pub const START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP: &str =
 pub const START_TABLE_SYNC_DURING_DATA_SYNC_FP: &str = "start_table_sync.during_data_sync_fp";
 pub const START_TABLE_SYNC_AFTER_FINISHED_COPY_FP: &str = "start_table_sync.after_finished_copy_fp";
 pub const TABLE_SYNC_WORKER_BEFORE_STREAMING_FP: &str = "table_sync_worker.before_streaming_fp";
-/// Reports an error after storing `SyncDone` and before publishing it in
-/// memory.
+/// Reports an error after committing `SyncDone` and before updating the cache.
 pub const TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP: &str =
     "table_sync_worker.after_storing_sync_done_fp";
+/// Reports an error after committing a table-sync checkpoint deletion.
+pub const STORE_AFTER_DELETING_TABLE_SYNC_CHECKPOINT_FP: &str =
+    "store.after_deleting_table_sync_checkpoint_fp";
+/// Reports an error after committing a table-state deletion.
+pub const STORE_AFTER_DELETING_TABLE_STATE_FP: &str = "store.after_deleting_table_state_fp";
 pub const SEND_STATUS_UPDATE_FP: &str = "send_status_update_fp";
 pub const STORE_REPLICATION_CHECKPOINT_FP: &str = "store_replication_checkpoint_fp";
 pub const APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP: &str =

@@ -14,10 +14,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, error, info, warn};
 
 #[cfg(feature = "failpoints")]
-use crate::failpoints::{
-    TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP, TABLE_SYNC_WORKER_BEFORE_STREAMING_FP,
-    etl_fail_point,
-};
+use crate::failpoints::{TABLE_SYNC_WORKER_BEFORE_STREAMING_FP, etl_fail_point};
 use crate::{
     bail,
     destination::PipelineDestination,
@@ -145,19 +142,34 @@ impl<'a> TableSyncWorkerStateGuard<'a> {
         self.table_state.clone()
     }
 
-    /// Publishes a transition only after any required durable write succeeds.
+    /// Publishes a transition after any required write succeeds or a read
+    /// confirms the requested durable state.
     pub(crate) async fn set_and_store<S: StateStore>(
         &mut self,
         state: TableState,
         state_store: &S,
     ) -> EtlResult<()> {
-        if state.as_type().should_store() {
-            state_store.update_table_state(self.state.inner.table_id, state.clone()).await?;
-
-            #[cfg(feature = "failpoints")]
-            if matches!(state, TableState::SyncDone { .. }) {
-                etl_fail_point(TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP)?;
+        let table_id = self.state.inner.table_id;
+        let table_state_type = state.as_type();
+        if table_state_type.should_store()
+            && let Err(error) = state_store.update_table_state(table_id, state.clone()).await
+        {
+            // A write can commit before the store reports an error. Verify
+            // the stored fields, since Errored also has an in-memory cause.
+            let stored_state = state_store.get_table_state(table_id).await;
+            if !matches!(
+                stored_state,
+                Ok(Some(stored)) if state.matches_persisted_state(&stored)
+            ) {
+                return Err(error);
             }
+
+            warn!(
+                table_id = table_id.0,
+                %table_state_type,
+                error = %error,
+                "confirmed requested table state after state store returned a write error"
+            );
         }
 
         self.set(state);
@@ -448,8 +460,8 @@ where
         let mut state_guard = state.lock().await;
         let table_state_type = state_guard.table_state.as_type();
 
-        // Preserve a completed handoff, including a SyncDone write that
-        // committed before the store returned an error to this worker.
+        // Preserve a completed handoff even if it could not be published to
+        // Apply. The table must only be recopied from an earlier state.
         if !table_state_type.would_perform_table_sync()
             || (table_state_type == TableStateType::Catchup
                 && self
@@ -774,28 +786,19 @@ where
 
     /// Cleans up resources owned by this table sync worker.
     ///
-    /// Once the table sync apply loop completes, its persisted checkpoint is no
-    /// longer needed for resume and its replication slot should be removed so
-    /// it stops retaining WAL.
-    ///
-    /// The checkpoint is deleted first so a slot deletion failure leaves only a
-    /// stale slot behind. That can retain WAL and may require manual cleanup,
-    /// but it does not leave a stale replay frontier for a completed worker.
+    /// Drop the slot first to release WAL even if checkpoint deletion fails.
+    /// A fresh copy clears any old checkpoint before creating a new slot.
     async fn cleanup_resources(
         &self,
         replication_client: &PgReplicationClient,
         store: S,
     ) -> EtlResult<()> {
-        store
-            .delete_replication_checkpoint(WorkerType::TableSync { table_id: self.table_id })
-            .await?;
-
         let slot_name: String =
             EtlReplicationSlot::for_table_sync_worker(&self.pipeline_id, self.table_id)
                 .try_into()?;
         replication_client.delete_slot_if_exists(&slot_name).await?;
 
-        Ok(())
+        store.delete_replication_checkpoint(WorkerType::TableSync { table_id: self.table_id }).await
     }
 }
 
