@@ -197,7 +197,10 @@ pub trait StateStore: CachedStore {
 | `get_table_states()` | Returns states for all tables from cache as [`TableStates`] |
 | `update_table_states()` | Persists table-state updates atomically, then updates the cache |
 | `update_table_state()` | Updates state in both cache and persistent storage |
-| `rollback_table_state()` | Reverts table to previous state. Returns the state after rollback |
+| `rollback_table_state()` | Restores and returns the previous state on explicit rollback |
+
+Automatic table-sync retries persist `Init` through `update_table_state()` to
+start a fresh copy. Built-in stores retain the `Errored` entry in the history.
 
 ### Replication Checkpoint Methods
 
@@ -261,14 +264,14 @@ Tables progress through these states:
 
 | State | Persisted | Description |
 |-------|-----------|-------------|
-| `Init` | Yes | Table discovered, ready to start |
+| `Init` | Yes | Ready for a fresh copy after discovery, reset, or a timed retry |
 | `DataSync` | Yes | Initial data being copied |
-| `FinishedCopy` | Yes | Copy complete, waiting for coordination |
+| `FinishedCopy` | Yes | Bulk copy complete. A restart in this state recopies the table |
 | `SyncWait` | No | Table sync worker signaling apply worker to pause |
 | `Catchup { lsn }` | No | Apply worker paused, table sync worker catching up to LSN |
-| `SyncDone { lsn }` | Yes | Caught up to LSN; awaiting a persisted apply checkpoint and local decoder before handover |
-| `Ready` | Yes | Changes via apply worker |
-| `Errored { reason, solution, retry_policy }` | Yes | Error occurred, excluded until rollback |
+| `SyncDone { lsn, table_decoding_state }` | Yes | Durable handoff with the boundary and decoder needed by the apply worker |
+| `Ready` | Yes | Apply checkpoint covers the handoff and the apply worker has materialized the table decoder |
+| `Errored { reason, solution, retry_policy }` | Yes | Table sync failed. A retry or explicit reset puts the table back in `Init` |
 
 ## TableStateLifecycleStore
 

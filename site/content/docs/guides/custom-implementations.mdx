@@ -105,11 +105,14 @@ and recovery behavior.
 
 <Callout className="etl-callout" type="warn" title="Instructional store">
   This example keeps state in memory so the trait contract is visible in one
-  file, including rollback during an in-process retry. It does not survive a
-  process restart. A production store must durably and atomically persist state
-  history, checkpoints, schemas, and destination metadata before acknowledging
-  each write.
+  file. A production store must durably and atomically persist state history,
+  checkpoints, schemas, and destination metadata before acknowledging each
+  write.
 </Callout>
+
+Automatic table-sync retries append an `Init` state after backoff. The
+rollback method in the example restores a previous state on explicit
+request. See [Table state methods](/explanation/traits/#table-state-methods).
 
 ```rust title="src/custom_store.rs" lineNumbers
 use std::collections::{BTreeMap, HashMap};

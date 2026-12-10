@@ -7,7 +7,7 @@ use etl::{
     error::ErrorKind,
     event::{Event, EventType},
     schema::TableId,
-    store::{StateStore, TableState},
+    store::{StateStore, TableRetryPolicy, TableState},
     test_utils::{
         database::{assert_table_locks_released, spawn_source_database, wait_for_table_lock},
         event::EventCondition,
@@ -182,11 +182,10 @@ async fn copy_retries_queued_partition_ddl() {
         .unwrap();
     let table_id: TableId = row.get(0);
     let later_id: TableId = row.get(1);
+
     let (ddl_client, _) = connect_to_pg_database(&database.config).await;
     let store = NotifyingStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
-    let hold = destination.hold_next(FaultyOp::WriteTableRows).await;
-    let retry_drop = destination.hold_next(FaultyOp::DropTableForCopy).await;
     let mut pipeline = PipelineBuilder::new(
         database.config.clone(),
         random_pipeline_id(),
@@ -197,6 +196,8 @@ async fn copy_retries_queued_partition_ddl() {
     .with_max_copy_connections_per_table(1)
     .build();
 
+    let hold = destination.hold_next(FaultyOp::WriteTableRows).await;
+    let retry_drop = destination.hold_next(FaultyOp::DropTableForCopy).await;
     let failed = store
         .notify_on_table_state(table_id, |state| {
             matches!(state, TableState::Errored { source_err, .. }
@@ -225,14 +226,24 @@ async fn copy_retries_queued_partition_ddl() {
         ),
         resume_copy,
     );
+
     ddl.unwrap();
 
-    // Retry rolls the error state back. Before the fresh copy can proceed,
-    // check that the previous attempt never recorded copy completion.
+    // The failed attempt did not finish copying. Its error stays in the
+    // history while the fresh attempt waits for the destination drop.
     retry_drop.wait_reached().await;
 
     let history = store.get_table_state_history(table_id).await;
-    assert!(history.iter().all(|state| matches!(state, TableState::Init | TableState::DataSync)));
+    assert!(matches!(
+        history.as_slice(),
+        [
+            TableState::Init,
+            TableState::DataSync,
+            TableState::Errored { retry_policy: TableRetryPolicy::TimedRetry { .. }, .. },
+        ]
+    ));
+    assert_eq!(store.get_table_state(table_id).await.unwrap(), Some(TableState::Init));
+
     retry_drop.release_ok();
 
     copied.notified().await;

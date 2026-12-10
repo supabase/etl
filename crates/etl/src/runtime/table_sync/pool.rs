@@ -105,9 +105,14 @@ impl TableSyncWorkerPool {
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         let worker_id = TableSyncWorkerId { table_id, run_id };
 
-        // Spawn the worker task.
+        // Capture the guard before spawning so even an abort before the first
+        // poll signals exit.
+        let exit_guard = state.exit_guard();
+
         let abort_handle = workers_join_set.spawn(async move {
+            let _exit_guard = exit_guard;
             let result = future.await;
+
             (worker_id, result)
         });
 
@@ -227,25 +232,41 @@ impl TableSyncWorkerPool {
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt;
     use tokio::sync::oneshot;
+    use tokio_postgres::types::PgLsn;
 
     use super::*;
+    use crate::replication::state::TableState;
 
-    /// The escalation path joins every cancelled worker and preserves genuine
-    /// failures instead of treating them as successful cancellation.
+    /// Escalation signals exit for an unpolled worker and preserves failures.
     #[tokio::test]
     async fn shutdown_deadline_joins_workers_and_preserves_errors() {
         let pool = TableSyncWorkerPool::new();
-        let (lifetime, dropped) = oneshot::channel::<()>();
-        pool.workers_join_set.lock().await.spawn(async move {
-            let _lifetime = lifetime;
+        let table_id = TableId::new(1);
+        let state = TableSyncWorkerState::new_for_test(
+            table_id,
+            TableState::Catchup { lsn: PgLsn::from(10) },
+        );
+        let (started, mut started_rx) = oneshot::channel();
+
+        pool.spawn(table_id, state.clone(), async move {
+            let _ = started.send(());
             std::future::pending().await
-        });
+        })
+        .await;
+
         let force_stop = CancellationToken::new();
         force_stop.cancel();
+
         pool.wait_all(&force_stop).await.unwrap();
-        assert!(dropped.await.is_err());
+
+        assert_eq!(started_rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
         assert!(pool.workers_join_set.lock().await.is_empty());
+        assert!(matches!(
+            state.lock().await.wait_for_catchup_end(&CancellationToken::new()).now_or_never(),
+            Some(Err(error)) if error.kind() == ErrorKind::InvalidState,
+        ));
 
         let task = pool.workers_join_set.lock().await.spawn(async {
             (
@@ -253,9 +274,11 @@ mod tests {
                 Err(etl_error!(ErrorKind::DestinationError, "Test worker failure")),
             )
         });
+
         while !task.is_finished() {
             tokio::task::yield_now().await;
         }
+
         assert_eq!(
             pool.wait_all(&force_stop).await.unwrap_err().kind(),
             ErrorKind::DestinationError

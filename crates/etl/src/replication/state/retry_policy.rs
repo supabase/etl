@@ -9,9 +9,10 @@ pub enum TableRetryPolicy {
     NoRetry,
     /// Retry after it was manually triggered.
     ManualRetry,
-    /// Retry after the specified timestamp.
+    /// Retry after the specified timestamp while the table-sync task is
+    /// running.
     TimedRetry {
-        /// Timestamp at which a timed retry should next run.
+        /// Scheduled time of the next attempt.
         next_retry: DateTime<Utc>,
     },
 }

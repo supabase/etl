@@ -20,11 +20,12 @@ use etl::{
         APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP, APPLY_LOOP_EXPIRE_DURABILITY_FP,
         APPLY_LOOP_PAUSE_INTAKE_FP, SEND_STATUS_UPDATE_FP, START_TABLE_SYNC_AFTER_FINISHED_COPY_FP,
         START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP, START_TABLE_SYNC_DURING_DATA_SYNC_FP,
-        STORE_REPLICATION_CHECKPOINT_FP, TABLE_SYNC_WORKER_BEFORE_STREAMING_FP,
+        STORE_REPLICATION_CHECKPOINT_FP, TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP,
+        TABLE_SYNC_WORKER_BEFORE_STREAMING_FP,
     },
     pipeline::{Pipeline, PipelineId},
     schema::{ReplicatedTableSchema, SnapshotId, TableId, TableName, TableSchema},
-    store::{StateStore, TableRetryPolicy, TableState, TableStateType, WorkerType},
+    store::{PostgresStore, StateStore, TableRetryPolicy, TableState, TableStateType, WorkerType},
     test_utils::{
         cdc_workload::notify_on_commit,
         database::{
@@ -38,7 +39,7 @@ use etl::{
         notifying_store::NotifyingStore,
         pipeline::{
             PipelineBuilder, create_database_and_sync_done_pipeline_with_table, create_pipeline,
-            random_pipeline_id,
+            random_pipeline_id, wait_for_pipeline_error,
         },
         schema::{
             assert_columns_names_types, assert_replicated_schema_column_names_types,
@@ -614,60 +615,58 @@ async fn table_copy_fails_after_data_sync_threw_an_error_with_no_retry() {
 #[tokio::test(flavor = "multi_thread")]
 async fn table_copy_fails_after_timed_retry_exceeded_max_attempts() {
     let _scenario = FailScenario::setup();
-    // Since we have table_error_retry_max_attempts: 2, we want to fail 3 times,
-    // so that on the 3rd time, the system switches to manual retry.
     fail::cfg(START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP, "3*return(timed_retry)").unwrap();
-
     init_test_tracing();
 
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-
-    // Insert initial test data.
-    let rows_inserted = 10;
-    insert_users_data(&mut database, &database_schema.users_schema().name, 1..=rows_inserted).await;
+    let users = database_schema.users_schema();
+    insert_users_data(&mut database, &users.name, 1..=10).await;
 
     let store = NotifyingStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
-
-    // We start the pipeline from scratch.
-    let pipeline_id = random_pipeline_id();
-    let mut pipeline = create_pipeline(
-        &database.config,
-        pipeline_id.as_str(),
+    let mut pipeline = PipelineBuilder::new(
+        database.config.clone(),
+        random_pipeline_id().as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-    );
+    )
+    .with_retry_config(PipelineConfig::MIN_TABLE_ERROR_RETRY_DELAY_MS, 2)
+    .build();
 
-    // Register notifications for waiting on the manual retry which is expected
-    // to be flipped by the max attempts handling.
-    let users_ready_notify = store
-        .notify_on_table_state(database_schema.users_schema().id, |state| {
+    let terminal_error = store
+        .notify_on_table_state(users.id, |state| {
             matches!(state, TableState::Errored { retry_policy: TableRetryPolicy::ManualRetry, .. })
         })
         .await;
 
     pipeline.start().await.unwrap();
 
-    users_ready_notify.notified().await;
+    terminal_error.notified().await;
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    let table_state =
-        store.get_table_state(database_schema.users_schema().id).await.unwrap().unwrap();
+    let history = store.get_table_state_history(users.id).await;
     assert!(matches!(
-        table_state,
-        TableState::Errored { retry_policy: TableRetryPolicy::ManualRetry, .. }
+        history.as_slice(),
+        [
+            TableState::Init,
+            TableState::DataSync,
+            TableState::Errored { retry_policy: TableRetryPolicy::TimedRetry { .. }, .. },
+            TableState::Init,
+            TableState::DataSync,
+            TableState::Errored { retry_policy: TableRetryPolicy::TimedRetry { .. }, .. },
+            TableState::Init,
+            TableState::DataSync,
+        ],
     ));
-
-    // Verify no data is there.
-    let table_rows = destination.get_table_rows().await;
-    assert!(table_rows.is_empty());
-
-    // Verify table schemas were correctly stored.
-    let table_schemas = store.get_latest_table_schemas().await;
-    assert!(table_schemas.is_empty());
+    assert!(matches!(
+        store.get_table_state(users.id).await.unwrap(),
+        Some(TableState::Errored { retry_policy: TableRetryPolicy::ManualRetry, .. })
+    ));
+    assert!(destination.get_table_rows().await.is_empty());
+    assert!(store.get_latest_table_schemas().await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1629,6 +1628,124 @@ async fn table_sync_catchup_error_does_not_block_apply_worker() {
     assert_eq!(copied_users_table_rows.len(), copied_rows);
     let copied_orders_table_rows = table_rows.get(&orders_table_id).unwrap();
     assert_eq!(copied_orders_table_rows.len(), copied_rows);
+}
+
+/// A task signals exit even after an earlier retry in the same task.
+#[tokio::test(flavor = "multi_thread")]
+async fn table_sync_catchup_exit_without_final_state_fails_pipeline() {
+    let _scenario = FailScenario::setup();
+    fail::cfg(TABLE_SYNC_WORKER_BEFORE_STREAMING_FP, "1*return(timed_retry)->1*return(no_retry)")
+        .unwrap();
+    init_test_tracing();
+
+    let database = spawn_source_database().await;
+    let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
+    let table_id = database_schema.users_schema().id;
+    let pipeline_id = random_pipeline_id();
+    let store = PostgresStore::new(pipeline_id.as_str(), database.config.clone()).await.unwrap();
+
+    // Let the first attempt record a timed retry and reject the later error.
+    database
+        .run_sql(
+            "alter table etl.replication_state add constraint reject_terminal_error
+             check (
+                 state <> 'errored'
+                 or (metadata -> 'retry_policy' ->> 'type' is not distinct from 'timed_retry')
+             )",
+        )
+        .await
+        .unwrap();
+
+    let destination = MemoryDestination::new(store.clone());
+    let mut pipeline = create_pipeline(
+        &database.config,
+        pipeline_id.as_str(),
+        database_schema.publication_name(),
+        store.clone(),
+        destination,
+    );
+
+    pipeline.start().await.unwrap();
+
+    let error = wait_for_pipeline_error(&pipeline).await;
+
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
+    assert_eq!(error.description(), Some("Table sync worker exited during catchup"));
+    assert_eq!(store.get_table_state(table_id).await.unwrap(), Some(TableState::FinishedCopy));
+}
+
+/// Shutdown during backoff preserves the error and ends the pending attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn table_sync_shutdown_cancels_pending_retry() {
+    let _scenario = FailScenario::setup();
+    fail::cfg(TABLE_SYNC_WORKER_BEFORE_STREAMING_FP, "return(timed_retry)").unwrap();
+    init_test_tracing();
+
+    let database = spawn_source_database().await;
+    let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
+    let table_id = schema.users_schema().id;
+    let store = NotifyingStore::new();
+    let destination = MemoryDestination::new(store.clone());
+    let pipeline_id = random_pipeline_id();
+    let mut pipeline = PipelineBuilder::new(
+        database.config.clone(),
+        pipeline_id.as_str(),
+        schema.publication_name(),
+        store.clone(),
+        destination,
+    )
+    .with_retry_config(60_000, 1)
+    .build();
+
+    let timeout = Duration::from_secs(30);
+    let errored = store.notify_on_table_state_type(table_id, TableStateType::Errored).await;
+
+    pipeline.start().await.unwrap();
+
+    errored.wait_for(timeout).notified().await;
+
+    tokio::time::timeout(timeout, pipeline.shutdown_and_wait())
+        .await
+        .expect("shutdown waited through the table retry backoff")
+        .unwrap();
+
+    assert!(matches!(
+        store.get_table_state(table_id).await.unwrap(),
+        Some(TableState::Errored { retry_policy: TableRetryPolicy::TimedRetry { .. }, .. })
+    ));
+}
+
+/// A committed `SyncDone` survives an error before the worker publishes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn table_sync_preserves_sync_done_when_its_write_reports_an_error() {
+    let _scenario = FailScenario::setup();
+    fail::cfg(TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP, "1*return(timed_retry)").unwrap();
+    init_test_tracing();
+
+    let database = spawn_source_database().await;
+    let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
+    let table_id = schema.users_schema().id;
+    let pipeline_id = random_pipeline_id();
+    let store = PostgresStore::new(pipeline_id.as_str(), database.config.clone()).await.unwrap();
+    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
+    let mut pipeline = create_pipeline(
+        &database.config,
+        pipeline_id.as_str(),
+        schema.publication_name(),
+        store.clone(),
+        destination.clone(),
+    );
+
+    pipeline.start().await.unwrap();
+
+    let error = wait_for_pipeline_error(&pipeline).await;
+
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
+    assert!(matches!(
+        store.get_table_state(table_id).await.unwrap(),
+        Some(TableState::SyncDone { .. })
+    ));
+    assert!(!destination.was_table_dropped_for_copy(table_id).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
