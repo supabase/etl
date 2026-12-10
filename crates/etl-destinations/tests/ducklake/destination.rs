@@ -2780,6 +2780,67 @@ async fn write_table_rows_empty_creates_table() {
     assert_eq!(count_rows(&conn, &table_name), 0, "table should exist but be empty");
 }
 
+/// Fresh COPY and stored mappings cannot modify or drop shared replay helpers.
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_helpers_reject_copy_and_reset() {
+    let lake = create_test_lake("replay_helpers_reject_copy_and_reset").await;
+    let store = MemoryStore::new();
+    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+    let unrelated_table = DuckLakeTableName::new("public", "example");
+
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    conn.execute_batch(
+        "insert into lake.main.__etl_streaming_progress values ('public.example', '__legacy__', \
+         10, 1, current_timestamp); insert into lake.main.__etl_applied_table_batches values \
+         ('public.example', '__legacy__', 'example-batch', 'copy', 1, 10, current_timestamp);",
+    )
+    .map_err(RedactedDuckDbError::from)
+    .unwrap();
+    drop(conn);
+
+    for (id, table) in [(1, "__etl_streaming_progress"), (2, "__etl_applied_table_batches")] {
+        let source = make_schema(id, "main", table);
+        let replicated = make_replicated_table_schema(&source);
+
+        let error = destination.write_table_rows(&replicated, None, vec![]).await.unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::DestinationTableNameInvalid);
+        assert_eq!(error.retryability(), Retryability::Permanent);
+        assert!(store.get_destination_table_metadata(source.id).await.unwrap().is_none());
+
+        // A safe source name does not make the stored target safe.
+        let source = make_schema(id, "public", "ordinary_source");
+        let replicated = make_replicated_table_schema(&source);
+        store.store_table_schema(source.clone()).await.unwrap();
+        let metadata = DestinationTableMetadata::new_creating(
+            DuckLakeTableName::new("main", table).to_metadata_id().unwrap(),
+            source.snapshot_id,
+            replicated.replication_mask().clone(),
+        );
+        store.store_destination_table_metadata(source.id, metadata.clone()).await.unwrap();
+
+        let reset = drop_table_for_copy_with_result(&destination, &replicated).await;
+
+        // Check helper rows first so deletion is the primary failure.
+        let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+        assert_eq!(count_applied_batches(&conn, &unrelated_table, "copy"), 1);
+        assert_eq!(read_streaming_progress(&conn, &unrelated_table), Some((10, 1)));
+        drop(conn);
+
+        let error = reset.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DestinationTableNameInvalid);
+        assert_eq!(error.retryability(), Retryability::Permanent);
+        assert_eq!(store.get_destination_table_metadata(source.id).await.unwrap(), Some(metadata));
+    }
+
+    let error = destination.startup().await.unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::DestinationTableNameInvalid);
+    assert_eq!(error.retryability(), Retryability::Permanent);
+
+    destination.shutdown().await.unwrap();
+}
+
 /// `truncate_table` deletes all rows while leaving the table schema intact.
 #[tokio::test(flavor = "multi_thread")]
 async fn truncate_clears_rows() {

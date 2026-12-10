@@ -27,6 +27,7 @@ use std::fmt;
 
 use etl::{
     error::{ErrorKind, EtlResult, Retryability},
+    etl_error,
     schema::{ColumnNameMapping, TableName},
 };
 pub use etl_config::shared::DuckLakeWriterConfig;
@@ -36,6 +37,13 @@ use crate::retry::{ClassifiedError, classified_error, classified_error_with_deta
 
 /// The DuckDB catalog alias used in every `lake.<table>` qualified name.
 pub(super) const LAKE_CATALOG: &str = "lake";
+/// Default DuckLake schema containing the ETL-managed replay helpers.
+const REPLAY_HELPER_SCHEMA: &str = "main";
+/// ETL-managed marker table storing per-table applied copy batches.
+const APPLIED_BATCHES_TABLE: &str = "__etl_applied_table_batches";
+/// ETL-managed per-table streaming replay progress for steady-state CDC
+/// retries.
+const STREAMING_PROGRESS_TABLE: &str = "__etl_streaming_progress";
 /// Column-name mapping used at every DuckLake destination boundary.
 ///
 /// DuckLake identifiers are canonicalized to deterministic ASCII lowercase.
@@ -113,21 +121,48 @@ impl DuckLakeTableName {
         })
     }
 
-    /// Parses a durable destination metadata table reference.
+    /// Parses and validates a stored replication target before restoring it.
     pub(super) fn from_metadata_id(value: &str) -> EtlResult<Self> {
-        serde_json::from_str(value).map_err(|source| {
+        let table_name: Self = serde_json::from_str(value).map_err(|source| {
             classified_error_with_detail(
                 ErrorKind::InvalidState,
                 "DuckLake destination table metadata is invalid",
                 format!("destination_table_id={value}"),
                 source,
             )
-        })
+        })?;
+        table_name.validate_source_target()?;
+
+        Ok(table_name)
     }
 
     /// Returns whether this is an internal ETL helper table.
     pub(super) fn is_internal_helper(&self) -> bool {
         self.0.is_internal_helper()
+    }
+
+    /// Rejects physical replay helpers as source-driven mutation targets.
+    ///
+    /// DuckDB compares even quoted identifiers without ASCII case distinctions.
+    /// Other schemas and nested namespaces do not collide with replay state.
+    fn validate_source_target(&self) -> EtlResult<()> {
+        if self.namespace().is_none()
+            && self.schema().eq_ignore_ascii_case(REPLAY_HELPER_SCHEMA)
+            && (self.table().eq_ignore_ascii_case(APPLIED_BATCHES_TABLE)
+                || self.table().eq_ignore_ascii_case(STREAMING_PROGRESS_TABLE))
+        {
+            return Err(etl_error!(
+                ErrorKind::DestinationTableNameInvalid,
+                "DuckLake destination table name is reserved",
+                format!(
+                    "Table '{self}' is an internal ETL replay helper. Exclude the source table \
+                     from replication or use a different source schema/table; existing \
+                     destination metadata must be resolved before retrying."
+                )
+            ));
+        }
+
+        Ok(())
     }
 }
 
@@ -186,3 +221,27 @@ pub use external_maintenance::{
     ExternalMaintenanceStore, ExternalMaintenanceWatcherConfig, PostgresExternalMaintenanceStore,
     run_external_maintenance_watcher,
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::ducklake::DuckLakeTableName;
+
+    /// Only the two top-level helper targets are reserved, ignoring ASCII case.
+    #[test]
+    fn replay_helpers_reserve_only_physical_targets() {
+        for table in ["__etl_streaming_progress", "__etl_applied_table_batches"] {
+            for (namespace, schema, table, reserved) in [
+                (None, "main", table.to_owned(), true),
+                (None, "MAIN", table.to_ascii_uppercase(), true),
+                (None, "public", table.to_owned(), false),
+                (Some("project_a"), "main", table.to_owned(), false),
+                (None, "main", format!("{table}_extra"), false),
+            ] {
+                let target = DuckLakeTableName::new(schema, table)
+                    .with_namespace(namespace.map(str::to_owned));
+
+                assert_eq!(target.validate_source_target().is_err(), reserved, "{target}");
+            }
+        }
+    }
+}
