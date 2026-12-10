@@ -3067,6 +3067,33 @@ async fn table_sync_drops_destination_table_after_state_reset() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn duplicate_source_connection_leaves_database_cleanup_to_creator() {
+    let database = spawn_source_database().await;
+    let database_name = database.config.name.clone();
+    let mut admin_config = database.config.clone();
+    admin_config.name = "postgres".to_owned();
+    let admin = PgDatabase::try_connect(admin_config).await.unwrap();
+
+    drop(database.duplicate().await);
+
+    database.run_sql("select 1").await.expect("Duplicate closed the creator's connection");
+
+    drop(database);
+
+    let row = admin
+        .client
+        .as_ref()
+        .unwrap()
+        .query_one(
+            "select exists (select 1 from pg_database where datname = $1)",
+            &[&database_name],
+        )
+        .await
+        .unwrap();
+    assert!(!row.get::<_, bool>(0), "Creator left the test database behind");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn pipeline_processes_concurrent_inserts_during_startup() {
     init_test_tracing();
     let database = spawn_source_database().await;
@@ -3131,8 +3158,6 @@ async fn pipeline_processes_concurrent_inserts_during_startup() {
     let orders_table_name = database_schema.orders_schema().name.clone();
     let mut duplicate_database = database.duplicate().await;
 
-    // Use a JoinHandle to ensure the task completes and the database isn't
-    // dropped prematurely.
     let insert_handle = tokio::spawn(async move {
         insert_mock_data(
             &mut duplicate_database,
@@ -3143,8 +3168,6 @@ async fn pipeline_processes_concurrent_inserts_during_startup() {
         )
         .await;
 
-        // Return the database to prevent it from being dropped and destroying
-        // the test database.
         duplicate_database
     });
 
@@ -3152,8 +3175,7 @@ async fn pipeline_processes_concurrent_inserts_during_startup() {
     orders_sync_complete_notify.notified().await;
     all_events_notify.notified().await;
 
-    // Wait for the insert task to complete and retrieve the database
-    // connection.
+    // Reuse the insert task's connection for updates and deletes.
     let duplicate_database = insert_handle.await.unwrap();
 
     // Validate that the sum of table rows (from copy) + insert events (from
@@ -3263,8 +3285,6 @@ async fn pipeline_processes_concurrent_inserts_during_startup() {
                 .await
                 .unwrap();
         }
-
-        duplicate_database
     });
 
     updates_deletes_notify.notified().await;
@@ -3273,8 +3293,7 @@ async fn pipeline_processes_concurrent_inserts_during_startup() {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // Wait for the update/delete task to complete.
-    let _duplicate_database = update_delete_handle.await.unwrap();
+    update_delete_handle.await.unwrap();
 
     // Validate that both tables are in Ready state.
     let states = store.get_table_states().await;

@@ -12,9 +12,9 @@
 
 use std::{fmt::Display, time::Duration};
 
+use etl::task::TaskGroup;
 use metrics::{Unit, describe_gauge, gauge};
 use tikv_jemalloc_ctl::{epoch, opt, raw, stats};
-use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 use crate::metrics::{APP_TYPE_LABEL, APP_TYPE_VALUE};
@@ -212,60 +212,60 @@ fn register_metrics() {
 /// This function should be called after
 /// [`etl_telemetry::metrics::init_metrics`] to ensure the metrics recorder is
 /// installed.
-pub(super) fn spawn_jemalloc_metrics_task() -> AbortOnDropHandle<()> {
+pub(super) fn spawn_jemalloc_metrics_task(tasks: &mut TaskGroup<()>) {
     register_metrics();
     log_jemalloc_config();
 
-    AbortOnDropHandle::new(tokio::spawn(async move {
+    tasks.spawn(async {
         // Initialize MIBs once for efficient repeated lookups. MIBs translate
         // string keys to numeric indices, avoiding string parsing on each read.
         let epoch_mib = match epoch::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc epoch mib");
-                return;
+                return Ok(());
             }
         };
         let allocated_mib = match stats::allocated::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc allocated mib");
-                return;
+                return Ok(());
             }
         };
         let active_mib = match stats::active::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc active mib");
-                return;
+                return Ok(());
             }
         };
         let resident_mib = match stats::resident::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc resident mib");
-                return;
+                return Ok(());
             }
         };
         let mapped_mib = match stats::mapped::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc mapped mib");
-                return;
+                return Ok(());
             }
         };
         let retained_mib = match stats::retained::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc retained mib");
-                return;
+                return Ok(());
             }
         };
         let metadata_mib = match stats::metadata::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc metadata mib");
-                return;
+                return Ok(());
             }
         };
 
@@ -310,5 +310,5 @@ pub(super) fn spawn_jemalloc_metrics_task() -> AbortOnDropHandle<()> {
 
             tokio::time::sleep(POLL_INTERVAL).await;
         }
-    }))
+    });
 }
