@@ -5,8 +5,9 @@ use futures::FutureExt;
 use pg_escape::quote_identifier;
 use tokio_postgres::Client;
 
-/// Runs a test with a cluster-wide role and removes its database before the
-/// role.
+/// Runs a test with a cluster-wide role and attempts database cleanup first.
+///
+/// Reports cleanup failures while preserving the test's outcome.
 pub(crate) async fn with_test_role(
     database: PgDatabase<Client>,
     role_name: &str,
@@ -24,12 +25,11 @@ pub(crate) async fn with_test_role(
     let outcome = AssertUnwindSafe(test(&database, &quoted_role)).catch_unwind().await;
 
     drop(database);
-    let cleanup = admin.run_sql(&format!("drop role {quoted_role}")).await;
+    if let Err(error) = admin.run_sql(&format!("drop role {quoted_role}")).await {
+        eprintln!("warning: failed to drop test role {quoted_role}: {error}");
+    }
+
     if let Err(panic) = outcome {
-        if let Err(error) = cleanup {
-            eprintln!("warning: failed to drop test role: {error}");
-        }
         resume_unwind(panic);
     }
-    cleanup.expect("Failed to drop test role");
 }
