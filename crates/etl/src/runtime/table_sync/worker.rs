@@ -14,7 +14,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, error, info, warn};
 
 #[cfg(feature = "failpoints")]
-use crate::failpoints::{TABLE_SYNC_WORKER_BEFORE_STREAMING_FP, etl_fail_point};
+use crate::failpoints::{TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP, etl_fail_point};
 use crate::{
     bail,
     destination::PipelineDestination,
@@ -708,7 +708,7 @@ where
         // Let tests fail after the apply worker has entered `Catchup`, so they
         // cover the apply worker unblocking on `Errored`.
         #[cfg(feature = "failpoints")]
-        etl_fail_point(TABLE_SYNC_WORKER_BEFORE_STREAMING_FP)?;
+        etl_fail_point(TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP)?;
 
         let worker_context = WorkerContext::TableSync(TableSyncWorkerContext {
             table_id: self.table_id,
