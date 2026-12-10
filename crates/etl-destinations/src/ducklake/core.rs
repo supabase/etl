@@ -5111,7 +5111,7 @@ mod tests {
         time::Instant,
     };
 
-    use duckdb::{Config, Connection};
+    use duckdb::Connection;
     use etl::{
         config::{PgConnectionConfig, TcpKeepaliveConfig},
         data::{Cell, PartialTableRow, TableRow},
@@ -5140,10 +5140,13 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::ducklake::{
-        LAKE_CATALOG,
-        config::catalog_conninfo_from_url,
-        metrics::{query_catalog_maintenance_metrics, query_table_storage_metrics},
+    use crate::{
+        ducklake::{
+            LAKE_CATALOG,
+            config::catalog_conninfo_from_url,
+            metrics::{query_catalog_maintenance_metrics, query_table_storage_metrics},
+        },
+        verification_connection::VerificationConnection,
     };
 
     const POSTGRES_SCANNER_EXTENSION_FILE: &str = "postgres_scanner.duckdb_extension";
@@ -6355,31 +6358,6 @@ mod tests {
         None
     }
 
-    fn open_verification_connection() -> Connection {
-        let duckdb_dir = tempfile::Builder::new()
-            .prefix("etl_ducklake_verify_")
-            .tempdir()
-            .expect("failed to create verification duckdb dir")
-            .keep();
-        let duckdb_path = duckdb_dir.join("verify.duckdb");
-
-        let conn = if current_vendored_extension_dir().is_some() {
-            Connection::open_with_flags(
-                &duckdb_path,
-                Config::default()
-                    .enable_autoload_extension(false)
-                    .expect("failed to disable DuckDB extension autoload"),
-            )
-            .expect("failed to open verification DuckDB")
-        } else {
-            Connection::open(&duckdb_path).expect("failed to open verification DuckDB")
-        };
-
-        conn.execute_batch("SET preserve_insertion_order = false;")
-            .expect("failed to configure verification DuckDB session");
-        conn
-    }
-
     fn ducklake_load_sql() -> String {
         if let Some(extension_dir) = current_vendored_extension_dir() {
             let ducklake_extension = extension_dir.join("ducklake.duckdb_extension");
@@ -6396,8 +6374,8 @@ mod tests {
             .to_owned()
     }
 
-    fn open_lake_conn(catalog: &Url, data: &Url) -> Connection {
-        let conn = open_verification_connection();
+    fn open_lake_conn(catalog: &Url, data: &Url) -> VerificationConnection {
+        let conn = VerificationConnection::open(current_vendored_extension_dir().is_some());
         let catalog_attach_target =
             catalog_conninfo_from_url(catalog).expect("invalid catalog url");
         conn.execute_batch(&format!(
@@ -6432,7 +6410,7 @@ mod tests {
         catalog: &Url,
         data: &Url,
         table_name: &DuckLakeTableName,
-    ) -> Connection {
+    ) -> VerificationConnection {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let conn = open_lake_conn(catalog, data);
