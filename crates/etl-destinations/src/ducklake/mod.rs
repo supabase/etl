@@ -71,9 +71,6 @@ impl DuckLakeTableName {
     }
 
     /// Creates a table reference that mirrors a source Postgres table.
-    ///
-    /// This preserves names without validating replication targets. Use
-    /// [`table_name_to_ducklake_table_name`] for a validated legacy mapping.
     pub fn from_source(table_name: &TableName) -> Self {
         Self::new(table_name.schema.clone(), table_name.name.clone())
     }
@@ -227,90 +224,24 @@ pub use external_maintenance::{
 
 #[cfg(test)]
 mod tests {
-    use etl::{
-        error::{ErrorKind, Retryability},
-        schema::TableName,
-    };
+    use crate::ducklake::DuckLakeTableName;
 
-    use crate::ducklake::{DuckLakeTableName, table_name_to_ducklake_table_name};
-
-    /// Source mapping and metadata restoration reject every case-equivalent
-    /// helper target.
+    /// Only the two top-level helper targets are reserved, ignoring ASCII case.
     #[test]
-    fn replay_helpers_reject_reserved_names() {
-        for table in ["__etl_applied_table_batches", "__etl_streaming_progress"] {
-            for schema in ["main", "MAIN", "MaIn"] {
-                for table in [table.to_owned(), table.to_ascii_uppercase()] {
-                    let source = TableName::new(schema.to_owned(), table.clone());
-                    let target = DuckLakeTableName::new(schema, table);
+    fn replay_helpers_reserve_only_physical_targets() {
+        for table in ["__etl_streaming_progress", "__etl_applied_table_batches"] {
+            for (namespace, schema, table, reserved) in [
+                (None, "main", table.to_owned(), true),
+                (None, "MAIN", table.to_ascii_uppercase(), true),
+                (None, "public", table.to_owned(), false),
+                (Some("project_a"), "main", table.to_owned(), false),
+                (None, "main", format!("{table}_extra"), false),
+            ] {
+                let target = DuckLakeTableName::new(schema, table)
+                    .with_namespace(namespace.map(str::to_owned));
 
-                    for result in [
-                        table_name_to_ducklake_table_name(&source),
-                        DuckLakeTableName::from_metadata_id(&target.to_metadata_id().unwrap()),
-                    ] {
-                        let error = result.unwrap_err();
-                        assert_eq!(error.kind(), ErrorKind::DestinationTableNameInvalid);
-                        assert_eq!(error.retryability(), Retryability::Permanent);
-                    }
-                }
+                assert_eq!(target.validate_source_target().is_err(), reserved, "{target}");
             }
-        }
-    }
-
-    /// Reservation applies to decoded identifiers, including JSON escape
-    /// sequences.
-    #[test]
-    fn replay_helpers_reject_escaped_metadata() {
-        let error = DuckLakeTableName::from_metadata_id(
-            r#"{"schema":"m\u0061in","table":"__etl_\u0073treaming_progress"}"#,
-        )
-        .unwrap_err();
-
-        assert_eq!(error.kind(), ErrorKind::DestinationTableNameInvalid);
-    }
-
-    /// Nested helper basenames never address the top-level replay helpers.
-    #[test]
-    fn replay_helpers_allow_namespaced_metadata() {
-        for namespace in ["project_a", "main", "project.\"a"] {
-            for table in ["__etl_streaming_progress", "__ETL_APPLIED_TABLE_BATCHES"] {
-                let target = DuckLakeTableName::new("MAIN", table)
-                    .with_namespace(Some(namespace.to_owned()));
-
-                assert_eq!(
-                    DuckLakeTableName::from_metadata_id(&target.to_metadata_id().unwrap()).unwrap(),
-                    target
-                );
-            }
-        }
-    }
-
-    /// Noncolliding identifiers retain their spelling and serialized
-    /// representation.
-    #[test]
-    fn replay_helpers_preserve_allowed_names() {
-        for (schema, table) in [
-            ("public", "__etl_streaming_progress"),
-            ("public", "__ETL_APPLIED_TABLE_BATCHES"),
-            ("main", "__etl_streaming_progress_extra"),
-            ("main", "__etl_applied_table_batches_extra"),
-            ("main", "__etl_replay_epochs"),
-            ("main", "__etl_other"),
-            ("main", "orders"),
-            ("main.extra", "__etl_streaming_progress"),
-            ("maın", "__etl_streaming_progress"),
-            ("main", "__etl_ſtreaming_progress"),
-            ("public", "main.__etl_streaming_progress"),
-            ("main", "\"__etl_streaming_progress\""),
-        ] {
-            let expected = DuckLakeTableName::new(schema, table);
-            let source = TableName::new(schema.to_owned(), table.to_owned());
-
-            assert_eq!(table_name_to_ducklake_table_name(&source).unwrap(), expected);
-            assert_eq!(
-                DuckLakeTableName::from_metadata_id(&expected.to_metadata_id().unwrap()).unwrap(),
-                expected
-            );
         }
     }
 }

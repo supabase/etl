@@ -5101,13 +5101,9 @@ pub(super) fn wait_if_copy_append_paused_for_tests() {
 /// Converts a Postgres [`TableName`] to the matching DuckLake schema/table.
 ///
 /// Source schemas are preserved in DuckLake. For example, `public.my_table`
-/// becomes the DuckLake table `lake.public.my_table`. Names that collide with
-/// internal replay helpers return [`ErrorKind::DestinationTableNameInvalid`].
+/// becomes the DuckLake table `lake.public.my_table`.
 pub fn table_name_to_ducklake_table_name(table_name: &TableName) -> EtlResult<DuckLakeTableName> {
-    let table_name = DuckLakeTableName::from_source(table_name);
-    table_name.validate_source_target()?;
-
-    Ok(table_name)
+    Ok(DuckLakeTableName::from_source(table_name))
 }
 
 #[cfg(test)]
