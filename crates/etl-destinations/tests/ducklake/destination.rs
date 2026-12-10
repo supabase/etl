@@ -2833,6 +2833,11 @@ async fn replay_helpers_reject_copy_and_reset() {
         assert_eq!(store.get_destination_table_metadata(source.id).await.unwrap(), Some(metadata));
     }
 
+    let error = destination.startup().await.unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::DestinationTableNameInvalid);
+    assert_eq!(error.retryability(), Retryability::Permanent);
+
     destination.shutdown().await.unwrap();
 }
 
