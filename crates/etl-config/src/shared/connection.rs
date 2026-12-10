@@ -240,15 +240,20 @@ impl Validate for PgConnectionConfigWithoutSecrets {}
 
 impl From<PgConnectionConfig> for PgConnectionConfigWithoutSecrets {
     fn from(value: PgConnectionConfig) -> Self {
-        PgConnectionConfigWithoutSecrets {
-            host: value.host,
-            hostaddr: value.hostaddr,
-            port: value.port,
-            name: value.name,
-            username: value.username,
-            tls: value.tls,
-            keepalive: value.keepalive,
-        }
+        // An exhaustive pattern makes new fields a compile error here until
+        // the conversion explicitly forwards or discards them.
+        let PgConnectionConfig {
+            host,
+            hostaddr,
+            port,
+            name,
+            username,
+            password: _,
+            tls,
+            keepalive,
+        } = value;
+
+        Self { host, hostaddr, port, name, username, tls, keepalive }
     }
 }
 
@@ -419,6 +424,7 @@ impl IntoConnectOptions<TokioPgConnectOptions> for PgConnectionConfig {
 mod tests {
     use std::process::Command;
 
+    use serde_json::{json, to_value};
     use sqlx::ConnectOptions;
 
     use super::*;
@@ -584,15 +590,27 @@ mod tests {
     }
 
     #[test]
-    fn config_without_secrets_preserves_hostaddr() {
-        let hostaddr = "2a05:d014:1c06:5f0c:d7a9:8616:bee2:30df".parse().unwrap();
-        let config = pg_connection_config(Some(hostaddr));
+    fn config_without_secrets_serializes_only_public_fields() {
+        let hostaddr = "2001:db8::10".parse().unwrap();
+        let mut config = pg_connection_config(Some(hostaddr));
+        config.password = Some(SecretString::from("placeholder-password"));
+        config.keepalive = TcpKeepaliveConfig { idle_secs: 45, interval_secs: 15, retries: 5 };
 
         let config_without_secrets = PgConnectionConfigWithoutSecrets::from(config);
-        let serialized = serde_json::to_value(&config_without_secrets).unwrap();
+        let serialized = to_value(&config_without_secrets).unwrap();
 
-        assert_eq!(config_without_secrets.hostaddr, Some(hostaddr));
-        assert_eq!(serialized["hostaddr"], hostaddr.to_string());
+        assert_eq!(
+            serialized,
+            json!({
+                "host": "db.abcdefghijklmnopqrst.supabase.co",
+                "hostaddr": "2001:db8::10",
+                "port": 5432,
+                "name": "postgres",
+                "username": "postgres",
+                "tls": { "trusted_root_certs": "root-certs", "enabled": true },
+                "keepalive": { "idle_secs": 45, "interval_secs": 15, "retries": 5 },
+            })
+        );
     }
 
     #[test]
