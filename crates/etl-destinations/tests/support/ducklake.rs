@@ -6,6 +6,7 @@ use std::{
     str::FromStr,
 };
 
+use duckdb::Connection;
 use etl::config::{PgConnectionConfig, TcpKeepaliveConfig};
 use etl_destinations::ducklake::DuckLakeTableName;
 use etl_maintenance::ducklake::RedactedDuckDbError;
@@ -22,7 +23,7 @@ use tokio_postgres::{
 use url::Url;
 use uuid::Uuid;
 
-use crate::support::verification_connection::VerificationConnection;
+use crate::support::verification_connection;
 
 const DUCKDB_EXTENSION_VERSION: &str = "2.0.1";
 const ICU_EXTENSION_FILE: &str = "icu.duckdb_extension";
@@ -94,8 +95,8 @@ fn current_vendored_extension_dir() -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn open_verification_connection() -> VerificationConnection {
-    VerificationConnection::open(current_vendored_extension_dir().is_some())
+pub(crate) fn open_verification_connection() -> Connection {
+    verification_connection::open(current_vendored_extension_dir().is_some())
 }
 
 pub fn ducklake_load_sql() -> String {
@@ -170,7 +171,7 @@ pub fn path_to_file_url(path: &Path) -> Url {
 ///
 /// Production async code must wrap equivalent DuckDB work in
 /// `run_duckdb_blocking`.
-pub(crate) fn open_lake_conn(catalog: &Url, data: &Url) -> VerificationConnection {
+pub(crate) fn open_lake_conn(catalog: &Url, data: &Url) -> Connection {
     let conn = open_verification_connection();
     let catalog_attach_target = catalog_attach_target(catalog);
     conn.execute_batch(&format!(

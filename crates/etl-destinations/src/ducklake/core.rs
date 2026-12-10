@@ -5146,7 +5146,7 @@ mod tests {
             config::catalog_conninfo_from_url,
             metrics::{query_catalog_maintenance_metrics, query_table_storage_metrics},
         },
-        verification_connection::VerificationConnection,
+        verification_connection,
     };
 
     const POSTGRES_SCANNER_EXTENSION_FILE: &str = "postgres_scanner.duckdb_extension";
@@ -6374,8 +6374,8 @@ mod tests {
             .to_owned()
     }
 
-    fn open_lake_conn(catalog: &Url, data: &Url) -> VerificationConnection {
-        let conn = VerificationConnection::open(current_vendored_extension_dir().is_some());
+    fn open_lake_conn(catalog: &Url, data: &Url) -> Connection {
+        let conn = verification_connection::open(current_vendored_extension_dir().is_some());
         let catalog_attach_target =
             catalog_conninfo_from_url(catalog).expect("invalid catalog url");
         conn.execute_batch(&format!(
@@ -6410,7 +6410,7 @@ mod tests {
         catalog: &Url,
         data: &Url,
         table_name: &DuckLakeTableName,
-    ) -> VerificationConnection {
+    ) -> Connection {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let conn = open_lake_conn(catalog, data);

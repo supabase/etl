@@ -1,6 +1,6 @@
 //! Test utilities for ClickHouse destinations.
 
-use clickhouse::{Client, error::Error};
+use clickhouse::Client;
 use etl::store::{SchemaStore, StateStore};
 use parking_lot::Mutex;
 use tokio::{runtime::Handle, sync::oneshot};
@@ -102,10 +102,9 @@ pub struct ClickHouseTestDatabase {
     user: String,
     password: Option<String>,
     database: String,
-    /// Whether explicit teardown has already removed the database.
-    database_dropped: bool,
-    /// Test users created by [`Self::use_user_with_settings`].
-    settings_users: Vec<String>,
+    /// User created by [`Self::use_user_with_settings`], dropped with the
+    /// database.
+    settings_user: Option<String>,
 }
 
 impl ClickHouseTestDatabase {
@@ -128,8 +127,7 @@ impl ClickHouseTestDatabase {
             user,
             password,
             database,
-            database_dropped: false,
-            settings_users: Vec::new(),
+            settings_user: None,
         }
     }
 
@@ -151,10 +149,15 @@ impl ClickHouseTestDatabase {
         }
     }
 
-    /// Drops the test database and consumes the fixture.
-    pub async fn drop_database(mut self) {
-        self.try_drop_database().await.expect("Failed to drop test ClickHouse database");
-        self.database_dropped = true;
+    /// Drops the test database from ClickHouse.
+    pub async fn drop_database(&self) {
+        let database = quote_identifier(&self.database);
+        self.root_client
+            .query(&format!("DROP DATABASE IF EXISTS {database}"))
+            .execute()
+            .await
+            .map_err(redact_clickhouse_error)
+            .expect("Failed to drop test ClickHouse database");
     }
 
     /// Routes destinations built afterward through a new user whose profile
@@ -178,8 +181,8 @@ impl ClickHouseTestDatabase {
             .map_err(redact_clickhouse_error)
             .expect("Failed to create test ClickHouse user");
         // Record the user before granting so `Drop` removes it if the grant
-        // fails. Existing destinations can still use previously created users.
-        self.settings_users.push(user.clone());
+        // fails.
+        self.settings_user = Some(user.clone());
         self.root_client
             .query(&format!("grant all on {}.* to {quoted_user}", quote_identifier(&self.database)))
             .execute()
@@ -299,43 +302,33 @@ impl ClickHouseTestDatabase {
             .map(|c| (c.name, c.type_name))
             .collect()
     }
-
-    /// Sends the database teardown command.
-    async fn try_drop_database(&self) -> Result<(), Error> {
-        let database = quote_identifier(&self.database);
-        self.root_client
-            .query(&format!("drop database if exists {database}"))
-            .execute()
-            .await
-            .map_err(redact_clickhouse_error)
-    }
 }
 
 impl Drop for ClickHouseTestDatabase {
     fn drop(&mut self) {
-        if self.database_dropped && self.settings_users.is_empty() {
-            return;
-        }
+        let root_client = self.root_client.clone();
+        let database = quote_identifier(&self.database);
+        let settings_user = self.settings_user.as_deref().map(quote_identifier);
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tokio::task::block_in_place(|| {
-                Handle::current().block_on(async {
-                    if !self.database_dropped
-                        && let Err(error) = self.try_drop_database().await
+            tokio::task::block_in_place(move || {
+                Handle::current().block_on(async move {
+                    if let Err(error) = root_client
+                        .query(&format!("DROP DATABASE IF EXISTS {database}"))
+                        .execute()
+                        .await
+                        .map_err(redact_clickhouse_error)
                     {
                         eprintln!("warning: failed to drop test ClickHouse database: {error}");
                     }
-                    for user in &self.settings_users {
-                        let user = quote_identifier(user);
-                        if let Err(error) = self
-                            .root_client
+                    if let Some(user) = settings_user
+                        && let Err(error) = root_client
                             .query(&format!("drop user if exists {user}"))
                             .execute()
                             .await
                             .map_err(redact_clickhouse_error)
-                        {
-                            eprintln!("warning: failed to drop test ClickHouse user: {error}");
-                        }
+                    {
+                        eprintln!("warning: failed to drop test ClickHouse user: {error}");
                     }
                 });
             });

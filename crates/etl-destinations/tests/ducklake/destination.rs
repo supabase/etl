@@ -105,15 +105,12 @@ use url::Url;
 
 #[cfg(feature = "test-utils")]
 use crate::support::ducklake::run_lake_test_on_current_thread;
+use crate::support::ducklake::{
+    catalog_attach_target, create_test_lake, ducklake_load_sql, open_verification_connection,
+    path_to_file_url,
+};
 #[cfg(feature = "test-utils")]
 use crate::support::transaction_pooler::TransactionPoolerGuard;
-use crate::support::{
-    ducklake::{
-        catalog_attach_target, create_test_lake, ducklake_load_sql, open_verification_connection,
-        path_to_file_url,
-    },
-    verification_connection::VerificationConnection,
-};
 
 // ── helpers
 // ───────────────────────────────────────────────────────────────────
@@ -317,10 +314,7 @@ fn make_replicated_table_schema(schema: &TableSchema) -> ReplicatedTableSchema {
 ///
 /// Returns `Err` when the catalog cannot be attached (e.g. DuckDB WAL
 /// checkpoint mismatch while another connection is still flushing).
-fn try_open_lake_conn(
-    catalog: &Url,
-    data: &Url,
-) -> Result<VerificationConnection, RedactedDuckDbError> {
+fn try_open_lake_conn(catalog: &Url, data: &Url) -> Result<Connection, RedactedDuckDbError> {
     let conn = open_verification_connection();
     let catalog_attach_target = catalog_attach_target(catalog);
     conn.execute_batch(&format!(
@@ -335,7 +329,7 @@ fn try_open_lake_conn(
 }
 
 /// Opens a verification connection, panicking on failure.
-fn open_lake_conn(catalog: &Url, data: &Url) -> VerificationConnection {
+fn open_lake_conn(catalog: &Url, data: &Url) -> Connection {
     try_open_lake_conn(catalog, data).unwrap()
 }
 
@@ -348,7 +342,7 @@ async fn open_lake_conn_when_tables_visible(
     catalog: &Url,
     data: &Url,
     table_names: &[&DuckLakeTableName],
-) -> VerificationConnection {
+) -> Connection {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let catalog = catalog.clone();
