@@ -105,14 +105,14 @@ and recovery behavior.
 
 <Callout className="etl-callout" type="warn" title="Instructional store">
   This example keeps state in memory so the trait contract is visible in one
-  file. A production store must durably and atomically persist state history,
+  file. A production store must durably and atomically persist table states,
   checkpoints, schemas, and destination metadata before acknowledging each
   write.
 </Callout>
 
-Automatic table-sync retries append an `Init` state after backoff. The
-rollback method in the example restores a previous state on explicit
-request. See [Table state methods](/explanation/traits/#table-state-methods).
+Automatic table-sync retries write `Init` after backoff to start a fresh copy.
+Table resets also queue a fresh copy in `Init`. See
+[Table state methods](/explanation/traits/#table-state-methods).
 
 ```rust title="src/custom_store.rs" lineNumbers
 use std::collections::{BTreeMap, HashMap};
@@ -122,20 +122,18 @@ use tracing::info;
 
 use etl::{
     destination::DestinationTableMetadata,
-    error::{ErrorKind, EtlResult},
+    error::EtlResult,
     schema::{PgLsn, SnapshotId, TableId, TableSchema},
     store::{
         CachedStore, SchemaStore, StateStore, TableState, TableStateLifecycleStore, TableStateOperation,
         TableStates, WorkerType,
     },
 };
-use etl::etl_error;
 
 #[derive(Debug, Clone, Default)]
 struct TableEntry {
     schemas: HashMap<SnapshotId, Arc<TableSchema>>,
     state: Option<TableState>,
-    state_history: Vec<TableState>,
     destination_metadata: Option<DestinationTableMetadata>,
 }
 
@@ -253,28 +251,10 @@ impl StateStore for CustomStore {
     async fn update_table_states(&self, updates: Vec<(TableId, TableState)>) -> EtlResult<()> {
         let mut tables = self.tables.lock().await;
         for (table_id, state) in updates {
-            info!("table {} -> {:?}", table_id.0, state);
-            let entry = tables.entry(table_id).or_default();
-            if let Some(current_state) = entry.state.replace(state) {
-                entry.state_history.push(current_state);
-            }
+            info!(table_id = table_id.0, %state, "stored table state");
+            tables.entry(table_id).or_default().state = Some(state);
         }
         Ok(())
-    }
-
-    async fn rollback_table_state(&self, table_id: TableId) -> EtlResult<TableState> {
-        let mut tables = self.tables.lock().await;
-        let entry = tables.get_mut(&table_id).ok_or_else(|| {
-            etl_error!(ErrorKind::StateRollbackError, "No table state available to roll back")
-        })?;
-        let previous_state = entry.state_history.pop().ok_or_else(|| {
-            etl_error!(
-                ErrorKind::StateRollbackError,
-                "No previous state available to roll back to"
-            )
-        })?;
-        entry.state = Some(previous_state.clone());
-        Ok(previous_state)
     }
 
     async fn get_replication_checkpoint(
@@ -343,9 +323,7 @@ impl TableStateLifecycleStore for CustomStore {
             TableStateOperation::ResetForResync => {
                 let mut tables = self.tables.lock().await;
                 for entry in tables.values_mut() {
-                    if let Some(current_state) = entry.state.replace(TableState::Init) {
-                        entry.state_history.push(current_state);
-                    }
+                    entry.state = Some(TableState::Init);
                 }
                 let mut checkpoints = self.checkpoints.lock().await;
                 checkpoints.remove(&WorkerType::Apply);

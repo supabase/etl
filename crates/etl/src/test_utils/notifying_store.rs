@@ -25,14 +25,6 @@ use crate::{
     test_utils::notify::TimedNotify,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum StateStoreMethod {
-    GetTableState,
-    GetTableStates,
-    StoreTableState,
-    RollbackTableState,
-}
-
 type TableStateTypeCondition = (TableId, TableStateType, Arc<Notify>);
 type TableStateCondition = (TableId, Arc<Notify>, Box<dyn Fn(&TableState) -> bool + Send + Sync>);
 type TableSchemaCountCondition = (TableId, usize, Arc<Notify>);
@@ -45,11 +37,12 @@ type TableSchemaPruneCondition = Arc<Notify>;
 #[derive(Default)]
 struct Inner {
     data: MemoryStoreData,
+    /// Replaced states retained for assertions in transition order.
+    table_state_history: HashMap<TableId, Vec<TableState>>,
     table_state_type_conditions: Vec<TableStateTypeCondition>,
     table_state_conditions: Vec<TableStateCondition>,
     table_schema_count_conditions: Vec<TableSchemaCountCondition>,
     table_schema_prune_conditions: Vec<TableSchemaPruneCondition>,
-    method_call_notifiers: HashMap<StateStoreMethod, Vec<Arc<Notify>>>,
 }
 
 impl Inner {
@@ -88,14 +81,6 @@ impl Inner {
             should_retain
         });
     }
-
-    fn dispatch_method_notification(&self, method: StateStoreMethod) {
-        if let Some(notifiers) = self.method_call_notifiers.get(&method) {
-            for notifier in notifiers {
-                notifier.notify_one();
-            }
-        }
-    }
 }
 
 /// In-memory store that notifies tests about state and schema changes.
@@ -124,7 +109,7 @@ impl NotifyingStore {
 
     /// Returns the previously stored states for one table in update order.
     pub async fn get_table_state_history(&self, table_id: TableId) -> Vec<TableState> {
-        self.inner.read().await.data.table_state_history(table_id).to_vec()
+        self.inner.read().await.table_state_history.get(&table_id).cloned().unwrap_or_default()
     }
 
     /// Returns the latest schema snapshot stored for each table.
@@ -261,7 +246,8 @@ impl NotifyingStore {
     /// Resets one table to [`TableState::Init`] and clears its state history.
     pub async fn reset_table_state(&self, table_id: TableId) -> EtlResult<()> {
         let mut inner = self.inner.write().await;
-        inner.data.reset_table_state(table_id);
+        inner.data.update_table_states([(table_id, TableState::Init)]);
+        inner.table_state_history.remove(&table_id);
         inner.check_conditions();
 
         Ok(())
@@ -276,37 +262,27 @@ impl CachedStore for NotifyingStore {
 
 impl StateStore for NotifyingStore {
     async fn get_table_state(&self, table_id: TableId) -> EtlResult<Option<TableState>> {
-        let inner = self.inner.read().await;
-        let table_state = inner.data.table_state(table_id);
-        inner.dispatch_method_notification(StateStoreMethod::GetTableState);
-
-        Ok(table_state)
+        Ok(self.inner.read().await.data.table_state(table_id))
     }
 
     async fn get_table_states(&self) -> EtlResult<TableStates> {
-        let inner = self.inner.read().await;
-        let table_states = inner.data.table_states();
-        inner.dispatch_method_notification(StateStoreMethod::GetTableStates);
-
-        Ok(table_states)
+        Ok(self.get_table_states().await)
     }
 
     async fn update_table_states(&self, updates: Vec<(TableId, TableState)>) -> EtlResult<()> {
         let mut inner = self.inner.write().await;
-        inner.data.update_table_states(updates);
+
+        for (table_id, state) in updates {
+            if let Some(previous_state) = inner.data.table_state(table_id) {
+                inner.table_state_history.entry(table_id).or_default().push(previous_state);
+            }
+
+            inner.data.update_table_states([(table_id, state)]);
+        }
+
         inner.check_conditions();
-        inner.dispatch_method_notification(StateStoreMethod::StoreTableState);
 
         Ok(())
-    }
-
-    async fn rollback_table_state(&self, table_id: TableId) -> EtlResult<TableState> {
-        let mut inner = self.inner.write().await;
-        let previous_state = inner.data.rollback_table_state(table_id)?;
-        inner.check_conditions();
-        inner.dispatch_method_notification(StateStoreMethod::RollbackTableState);
-
-        Ok(previous_state)
     }
 
     async fn get_replication_checkpoint(
@@ -389,6 +365,19 @@ impl SchemaStore for NotifyingStore {
 impl TableStateLifecycleStore for NotifyingStore {
     async fn apply_table_state_operation(&self, operation: TableStateOperation) -> EtlResult<()> {
         let mut inner = self.inner.write().await;
+
+        match operation {
+            TableStateOperation::ResetForResync => {
+                for (&table_id, state) in inner.data.table_states().iter() {
+                    inner.table_state_history.entry(table_id).or_default().push(state.clone());
+                }
+            }
+            TableStateOperation::Delete { table_id } => {
+                inner.table_state_history.remove(&table_id);
+            }
+            TableStateOperation::PrepareForCopy { .. } => {}
+        }
+
         inner.data.apply_table_state_operation(operation);
         inner.check_conditions();
 
@@ -422,10 +411,12 @@ mod tests {
         // synchronization.
         store.update_table_state(table_id, TableState::Ready).await.unwrap();
         assert!(sync_complete.inner().notified().now_or_never().is_none());
+        assert_eq!(store.get_table_state_history(table_id).await, [TableState::Ready]);
 
         store.reset_table_state(table_id).await.unwrap();
         store.update_table_state(table_id, TableState::Ready).await.unwrap();
 
         sync_complete.wait_for(Duration::from_secs(1)).notified().await;
+        assert_eq!(store.get_table_state_history(table_id).await, [TableState::Init]);
     }
 }

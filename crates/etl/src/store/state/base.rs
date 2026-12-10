@@ -38,6 +38,10 @@ pub trait StateStore: CachedStore {
 
     /// Updates the table state for a table with `table_id` in both the cache
     /// and the persistent store.
+    ///
+    /// Writing [`crate::store::TableState::Init`] queues a fresh copy. The copy
+    /// path uses existing schema and destination metadata to drop the previous
+    /// destination table before clearing its copy state.
     fn update_table_state(
         &self,
         table_id: TableId,
@@ -45,15 +49,6 @@ pub trait StateStore: CachedStore {
     ) -> impl Future<Output = EtlResult<()>> + Send {
         self.update_table_states(vec![(table_id, state)])
     }
-
-    /// Restores and returns the previous table state on explicit rollback.
-    ///
-    /// Automatic table-sync retries persist [`crate::store::TableState::Init`]
-    /// through [`Self::update_table_state`].
-    fn rollback_table_state(
-        &self,
-        table_id: TableId,
-    ) -> impl Future<Output = EtlResult<TableState>> + Send;
 
     /// Returns the worker's cached durable replay checkpoint, or `None`.
     ///

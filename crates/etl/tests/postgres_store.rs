@@ -230,66 +230,6 @@ async fn state_store_operations() {
     assert_eq!(state, Some(errored_state));
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn state_store_rollback() {
-    init_test_tracing();
-
-    let database = spawn_source_database().await;
-    let pipeline_id = "1";
-    let table_id = TableId::new(12345);
-
-    let store = PostgresStore::new(pipeline_id, database.config.clone()).await.unwrap();
-
-    // Set initial state
-    let init_state = TableState::Init;
-    store.update_table_state(table_id, init_state.clone()).await.unwrap();
-
-    // Update to a different state
-    let data_sync_state = TableState::DataSync;
-    store.update_table_state(table_id, data_sync_state.clone()).await.unwrap();
-
-    // Verify two rows exist before rollback (init + data_sync)
-    let pool = connect_to_source_database(&database.config, 0, 1, None)
-        .await
-        .expect("Failed to connect to source database with sqlx");
-    let count_before: i64 = sqlx::query_scalar(
-        "select count(*) from etl.replication_state where pipeline_id_v2 = $1 and table_id = $2",
-    )
-    .bind(pipeline_id)
-    .bind(SqlxTableId(table_id.into_inner()))
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(count_before, 2);
-
-    // Verify current state
-    let state = store.get_table_state(table_id).await.unwrap();
-    assert_eq!(state, Some(data_sync_state));
-
-    // Rollback to previous state
-    let rolled_back_state = store.rollback_table_state(table_id).await.unwrap();
-    assert_eq!(rolled_back_state, init_state);
-
-    // Verify state was rolled back
-    let state = store.get_table_state(table_id).await.unwrap();
-    assert_eq!(state, Some(init_state));
-
-    // Verify the rolled-from row was deleted to avoid buildup
-    let count_after: i64 = sqlx::query_scalar(
-        "select count(*) from etl.replication_state where pipeline_id_v2 = $1 and table_id = $2",
-    )
-    .bind(pipeline_id)
-    .bind(SqlxTableId(table_id.into_inner()))
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(count_after, 1);
-
-    // Test rollback when there's no previous state
-    let result = store.rollback_table_state(table_id).await;
-    assert!(result.is_err());
-}
-
 /// Checkpoints remain monotonic, cached across clones, and isolated by worker.
 /// A fresh store reloads persisted values after a restart.
 #[tokio::test(flavor = "multi_thread")]
@@ -1715,52 +1655,54 @@ async fn errored_state_with_different_retry_policies() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn state_transitions_and_history() {
+async fn retry_init_preserves_table_state_history() {
     init_test_tracing();
 
     let database = spawn_source_database().await;
     let pipeline_id = "1";
     let table_id = TableId::new(12345);
-
     let store = PostgresStore::new(pipeline_id, database.config.clone()).await.unwrap();
 
-    // Create a series of state transitions
-    let init_state = TableState::Init;
-    store.update_table_state(table_id, init_state.clone()).await.unwrap();
+    let error = etl_error!(ErrorKind::SourceConnectionFailed, "Connection interrupted during copy");
+    let states = [
+        TableState::Init,
+        TableState::DataSync,
+        TableState::Errored {
+            reason: error.to_string(),
+            solution: None,
+            retry_policy: TableRetryPolicy::retry_in(chrono::Duration::seconds(1)),
+            source_err: error,
+        },
+        TableState::Init,
+    ];
 
-    let data_sync_state = TableState::DataSync;
-    store.update_table_state(table_id, data_sync_state.clone()).await.unwrap();
+    for state in &states {
+        store.update_table_state(table_id, state.clone()).await.unwrap();
+    }
 
-    let finished_copy_state = TableState::FinishedCopy;
-    store.update_table_state(table_id, finished_copy_state.clone()).await.unwrap();
+    let client = database.client.as_ref().unwrap();
+    let rows = client
+        .query(
+            "select id, state::text, prev, is_current
+             from etl.replication_state
+             where pipeline_id_v2 = $1 and table_id = $2
+             order by id",
+            &[&pipeline_id, &table_id],
+        )
+        .await
+        .unwrap();
 
-    let lsn = "0/2000000".parse::<PgLsn>().unwrap();
-    let sync_done_state = TableState::SyncDone { lsn, table_decoding_state: None };
-    store.update_table_state(table_id, sync_done_state.clone()).await.unwrap();
+    assert_eq!(store.get_table_state(table_id).await.unwrap(), Some(TableState::Init));
+    assert_eq!(rows.len(), states.len());
 
-    let ready_state = TableState::Ready;
-    store.update_table_state(table_id, ready_state.clone()).await.unwrap();
-
-    // Verify final state
-    let state = store.get_table_state(table_id).await.unwrap();
-    assert_eq!(state, Some(ready_state));
-
-    // Test rollback through the history
-    let rolled_back_state = store.rollback_table_state(table_id).await.unwrap();
-    assert_eq!(rolled_back_state, sync_done_state);
-
-    let rolled_back_state = store.rollback_table_state(table_id).await.unwrap();
-    assert_eq!(rolled_back_state, finished_copy_state);
-
-    let rolled_back_state = store.rollback_table_state(table_id).await.unwrap();
-    assert_eq!(rolled_back_state, data_sync_state);
-
-    let rolled_back_state = store.rollback_table_state(table_id).await.unwrap();
-    assert_eq!(rolled_back_state, init_state);
-
-    // No more rollbacks possible
-    let result = store.rollback_table_state(table_id).await;
-    assert!(result.is_err());
+    let mut previous_id = None;
+    for (index, (row, state)) in rows.iter().zip(states).enumerate() {
+        let expected_state: &str = state.as_type().into();
+        assert_eq!(row.get::<_, String>("state"), expected_state);
+        assert_eq!(row.get::<_, Option<i64>>("prev"), previous_id);
+        assert_eq!(row.get::<_, bool>("is_current"), index + 1 == rows.len());
+        previous_id = Some(row.get("id"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2062,8 +2004,25 @@ async fn reset_table_states_for_resync_resets_states_and_apply_checkpoint_only()
     );
 
     // The reset chains each table to its own previous state.
-    assert_eq!(new_store.rollback_table_state(table_1_id).await.unwrap(), TableState::Ready);
-    assert_eq!(new_store.rollback_table_state(table_2_id).await.unwrap(), TableState::DataSync);
+    let client = database.client.as_ref().unwrap();
+    for (table_id, expected_state) in [(table_1_id, "ready"), (table_2_id, "data_sync")] {
+        let row = client
+            .query_one(
+                "select previous_state.state::text
+                 from etl.replication_state as current_state
+                 join etl.replication_state as previous_state
+                   on previous_state.id = current_state.prev
+                   and previous_state.pipeline_id_v2 = current_state.pipeline_id_v2
+                   and previous_state.table_id = current_state.table_id
+                 where current_state.pipeline_id_v2 = $1 and current_state.table_id = $2
+                   and current_state.is_current",
+                &[&pipeline_id, &table_id],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(row.get::<_, String>(0), expected_state);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
