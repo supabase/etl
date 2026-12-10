@@ -456,8 +456,8 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
         if self.prepared_views.read().await.contains(&table.table_id) {
             return Ok(());
         }
-        CompanionView::new(self.pipeline_id.clone(), table.table_id, name)
-            .prepare(&self.sql_client, name, schema)
+        CompanionView::new(&self.pipeline_id, table.table_id, name)
+            .prepare(&self.sql_client, schema)
             .await?;
         self.prepared_views.write().await.insert(table.table_id);
         Ok(())
@@ -472,9 +472,7 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
     /// Invalidates cached readiness before making the public view unavailable.
     pub(super) async fn park_view(&self, table: &TableLifecycleGuard, name: &str) -> Result<()> {
         self.prepared_views.write().await.remove(&table.table_id);
-        CompanionView::new(self.pipeline_id.clone(), table.table_id, name)
-            .park(&self.sql_client)
-            .await
+        CompanionView::new(&self.pipeline_id, table.table_id, name).park(&self.sql_client).await
     }
 
     /// Checks whether a table exists in the configured Snowflake namespace.
@@ -828,7 +826,7 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
                 self.park_view(&table, &table_name).await?;
             } else {
                 self.invalidate_view(&table).await;
-                CompanionView::new(self.pipeline_id.clone(), table.table_id, &table_name)
+                CompanionView::new(&self.pipeline_id, table.table_id, &table_name)
                     .remove(&self.sql_client)
                     .await?;
             }
