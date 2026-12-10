@@ -29,7 +29,7 @@ use tracing::warn;
 use crate::snowflake::{
     Config, Error, Result,
     config::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT},
-    private_key::load_private_key,
+    private_key::{KeyUse, load_private_key},
 };
 
 /// Self-signed JWT validity window (Snowflake rejects JWTs older than this).
@@ -157,7 +157,12 @@ impl AuthManager<HttpExchanger> {
     ///
     /// Creates its own internal `reqwest::Client` via `HttpExchanger`.
     pub fn new(config: Config) -> Result<Self> {
-        Self::with_exchanger(
+        Self::with_key_use(config, KeyUse::Configured)
+    }
+
+    /// Builds the HTTP token exchanger for the selected credential path.
+    pub(super) fn with_key_use(config: Config, key_use: KeyUse) -> Result<Self> {
+        Self::with_exchanger_and_key_use(
             config,
             HttpExchanger::new(
                 reqwest::Client::builder()
@@ -167,6 +172,7 @@ impl AuthManager<HttpExchanger> {
                     .build()
                     .expect("failed to build HTTP client"),
             ),
+            key_use,
         )
     }
 }
@@ -176,11 +182,19 @@ impl<E: TokenExchanger> AuthManager<E> {
     ///
     /// The public-key fingerprint is derived and reused for every JWT. Accepts
     /// PKCS#8 (encrypted or plain) and PKCS#1 PEM formats.
-    pub fn with_exchanger(mut config: Config, exchanger: E) -> Result<Self> {
+    pub fn with_exchanger(config: Config, exchanger: E) -> Result<Self> {
+        Self::with_exchanger_and_key_use(config, exchanger, KeyUse::Configured)
+    }
+
+    fn with_exchanger_and_key_use(
+        mut config: Config,
+        exchanger: E,
+        key_use: KeyUse,
+    ) -> Result<Self> {
         let account = config.account_id.to_uppercase();
         let user = config.username.to_uppercase();
         let (private_key, passphrase) = config.take_credentials()?;
-        let (pkcs1_der, key_pair) = load_private_key(&private_key, passphrase.as_ref())
+        let (pkcs1_der, key_pair) = load_private_key(&private_key, passphrase.as_ref(), key_use)
             .map_err(|e| Error::Auth(e.to_string()))?;
 
         // Snowflake identifies keys by SHA-256(DER-encoded public key).
