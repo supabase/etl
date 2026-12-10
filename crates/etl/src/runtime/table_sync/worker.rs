@@ -14,7 +14,10 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, error, info, warn};
 
 #[cfg(feature = "failpoints")]
-use crate::failpoints::{TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP, etl_fail_point};
+use crate::failpoints::{
+    TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP, TABLE_SYNC_WORKER_BEFORE_STREAMING_FP,
+    etl_fail_point,
+};
 use crate::{
     bail,
     destination::PipelineDestination,
@@ -142,34 +145,19 @@ impl<'a> TableSyncWorkerStateGuard<'a> {
         self.table_state.clone()
     }
 
-    /// Publishes a transition after any required write succeeds or a read
-    /// confirms the requested durable state.
+    /// Publishes a transition only after any required durable write succeeds.
     pub(crate) async fn set_and_store<S: StateStore>(
         &mut self,
         state: TableState,
         state_store: &S,
     ) -> EtlResult<()> {
-        let table_id = self.state.inner.table_id;
-        let table_state_type = state.as_type();
-        if table_state_type.should_store()
-            && let Err(error) = state_store.update_table_state(table_id, state.clone()).await
-        {
-            // A write can commit before the store reports an error. Verify
-            // the stored fields, since Errored also has an in-memory cause.
-            let stored_state = state_store.get_table_state(table_id).await;
-            if !matches!(
-                stored_state,
-                Ok(Some(stored)) if state.matches_persisted_state(&stored)
-            ) {
-                return Err(error);
-            }
+        if state.as_type().should_store() {
+            state_store.update_table_state(self.state.inner.table_id, state.clone()).await?;
 
-            warn!(
-                table_id = table_id.0,
-                %table_state_type,
-                error = %error,
-                "confirmed requested table state after state store returned a write error"
-            );
+            #[cfg(feature = "failpoints")]
+            if matches!(state, TableState::SyncDone { .. }) {
+                etl_fail_point(TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP)?;
+            }
         }
 
         self.set(state);
@@ -460,8 +448,8 @@ where
         let mut state_guard = state.lock().await;
         let table_state_type = state_guard.table_state.as_type();
 
-        // Preserve a completed handoff even if it could not be published to
-        // Apply. The table must only be recopied from an earlier state.
+        // Preserve a completed handoff, including a SyncDone write that
+        // committed before the store returned an error to this worker.
         if !table_state_type.would_perform_table_sync()
             || (table_state_type == TableStateType::Catchup
                 && self
@@ -708,7 +696,7 @@ where
         // Let tests fail after the apply worker has entered `Catchup`, so they
         // cover the apply worker unblocking on `Errored`.
         #[cfg(feature = "failpoints")]
-        etl_fail_point(TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP)?;
+        etl_fail_point(TABLE_SYNC_WORKER_BEFORE_STREAMING_FP)?;
 
         let worker_context = WorkerContext::TableSync(TableSyncWorkerContext {
             table_id: self.table_id,

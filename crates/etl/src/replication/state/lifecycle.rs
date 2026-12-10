@@ -286,14 +286,6 @@ impl TableState {
         Ok((state_type, metadata))
     }
 
-    /// Returns whether both states have the same durable representation.
-    pub(crate) fn matches_persisted_state(&self, other: &Self) -> bool {
-        match (self.to_storage_format(), other.to_storage_format()) {
-            (Ok(expected), Ok(stored)) => expected == stored,
-            _ => false,
-        }
-    }
-
     /// Deserializes a [`TableState`] from a state store row's metadata.
     pub(crate) fn from_state_row(row: StoredTableStateRow) -> EtlResult<Self> {
         let Some(metadata) = row.metadata else {

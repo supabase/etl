@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 #[cfg(feature = "failpoints")]
-use crate::failpoints::{TABLE_SYNC_AFTER_COPY_BATCH_FP, etl_fail_point};
+use crate::failpoints::{START_TABLE_SYNC_DURING_DATA_SYNC_FP, etl_fail_point};
 use crate::{
     activity::ActivityHandle,
     destination::{
@@ -752,7 +752,7 @@ where
                 .record(send_duration_seconds);
 
                 #[cfg(feature = "failpoints")]
-                etl_fail_point(TABLE_SYNC_AFTER_COPY_BATCH_FP)?;
+                etl_fail_point(START_TABLE_SYNC_DURING_DATA_SYNC_FP)?;
             }
         }
     }

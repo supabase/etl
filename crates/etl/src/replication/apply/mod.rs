@@ -32,8 +32,8 @@ use tracing::{debug, error, info, warn};
 
 #[cfg(feature = "failpoints")]
 use crate::failpoints::{
-    APPLY_LOOP_EXPIRE_DURABILITY_FP, APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP,
-    APPLY_LOOP_PAUSE_INTAKE_FP, APPLY_LOOP_SKIP_CHECKPOINT_FP, etl_fail_point_active,
+    APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP, APPLY_LOOP_EXPIRE_DURABILITY_FP,
+    APPLY_LOOP_PAUSE_INTAKE_FP, STORE_REPLICATION_CHECKPOINT_FP, etl_fail_point_active,
     etl_fail_point_active_for_parameter,
 };
 use crate::{
@@ -2345,14 +2345,14 @@ where
         // retriable error while the destination still owns the batch.
         #[cfg(feature = "failpoints")]
         if etl_fail_point_active_for_parameter(
-            APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP,
+            APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP,
             self.worker_context.worker_type().as_str(),
         ) {
             bail!(
                 ErrorKind::WithTimedRetry,
                 "Failpoint triggered an error",
                 format!(
-                    "Failpoint '{APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP}' failed the apply loop \
+                    "Failpoint '{APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP}' failed the apply loop \
                      after dispatching an event batch"
                 )
             );
@@ -3436,8 +3436,10 @@ where
         let worker_type = self.worker_context.worker_type();
 
         #[cfg(feature = "failpoints")]
-        if etl_fail_point_active_for_parameter(APPLY_LOOP_SKIP_CHECKPOINT_FP, worker_type.as_str())
-        {
+        if etl_fail_point_active_for_parameter(
+            STORE_REPLICATION_CHECKPOINT_FP,
+            worker_type.as_str(),
+        ) {
             warn!(
                 %worker_type,
                 %checkpoint_lsn,

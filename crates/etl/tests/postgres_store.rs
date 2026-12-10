@@ -18,8 +18,12 @@ use etl::{
     },
     test_utils::database::spawn_source_database,
 };
+#[cfg(feature = "failpoints")]
+use etl::{failpoints::table_state_commit_failpoint, store::TableStateType};
 use etl_postgres::source::connect_to_source_database;
 use etl_telemetry::tracing::init_test_tracing;
+#[cfg(feature = "failpoints")]
+use fail::FailScenario;
 use futures::FutureExt;
 use sqlx::postgres::types::Oid as SqlxTableId;
 use tokio_postgres::types::{PgLsn, Type as PgType};
@@ -228,6 +232,73 @@ async fn state_store_operations() {
 
     let state = store.get_table_state(table_id).await.unwrap();
     assert_eq!(state, Some(errored_state));
+}
+
+/// A lost commit reply must still let the caller report a durable table error.
+#[cfg(feature = "failpoints")]
+#[tokio::test(flavor = "multi_thread")]
+async fn table_state_updates_confirm_a_lost_commit_reply() {
+    let _scenario = FailScenario::setup();
+    let commit_failpoint = table_state_commit_failpoint(TableStateType::Errored);
+    fail::cfg(commit_failpoint.as_str(), "1*return").unwrap();
+
+    let database = spawn_source_database().await;
+    let store = PostgresStore::new("1", database.config.clone()).await.unwrap();
+    let first_table = TableId::new(1);
+    let second_table = TableId::new(2);
+    let errored = TableState::Errored {
+        reason: "Test error".to_owned(),
+        solution: None,
+        retry_policy: TableRetryPolicy::NoRetry,
+        source_err: etl_error!(ErrorKind::Unknown, "Test error"),
+    };
+
+    store
+        .update_table_states(vec![
+            (first_table, TableState::Init),
+            (second_table, errored.clone()),
+            (first_table, TableState::DataSync),
+        ])
+        .await
+        .unwrap();
+
+    let states = store.get_table_states().await.unwrap();
+    assert_eq!(states.get(&first_table), Some(&TableState::DataSync));
+    assert_eq!(states.get(&second_table), Some(&errored));
+    assert!(fail::eval(&commit_failpoint, |_| ()).is_none());
+}
+
+/// An identical existing state cannot confirm a write rejected at commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn table_state_updates_reject_a_rolled_back_commit_with_an_identical_state() {
+    let database = spawn_source_database().await;
+    let store = PostgresStore::new("1", database.config.clone()).await.unwrap();
+    let table_id = TableId::new(1);
+    store.update_table_state(table_id, TableState::Init).await.unwrap();
+
+    database
+        .client
+        .as_ref()
+        .unwrap()
+        .batch_execute(
+            r#"
+            create function etl.reject_test_state_commit() returns trigger language plpgsql as $$
+            begin
+                raise exception 'test rejected state commit';
+            end;
+            $$;
+            create constraint trigger reject_test_state_commit
+            after insert on etl.replication_state deferrable initially deferred
+            for each row execute function etl.reject_test_state_commit();
+            "#,
+        )
+        .await
+        .unwrap();
+
+    let error = store.update_table_state(table_id, TableState::Init).await.unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::SourceQueryFailed);
+    assert_eq!(store.get_table_state(table_id).await.unwrap(), Some(TableState::Init));
 }
 
 /// Checkpoints remain monotonic, cached across clones, and isolated by worker.

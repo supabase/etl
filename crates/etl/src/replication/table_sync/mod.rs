@@ -20,7 +20,8 @@ use tracing::{debug, info, warn};
 
 #[cfg(feature = "failpoints")]
 use crate::failpoints::{
-    TABLE_SYNC_AFTER_FINISHED_COPY_FP, TABLE_SYNC_BEFORE_SLOT_CREATION_FP, etl_fail_point,
+    START_TABLE_SYNC_AFTER_FINISHED_COPY_FP, START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP,
+    etl_fail_point,
 };
 use crate::{
     activity::{ActivityKind, ActivityRegistration},
@@ -235,7 +236,7 @@ where
 
             // Fail point to test when the table sync fails before copying data.
             #[cfg(feature = "failpoints")]
-            etl_fail_point(TABLE_SYNC_BEFORE_SLOT_CREATION_FP)?;
+            etl_fail_point(START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP)?;
 
             // Lock the table before the slot establishes its snapshot. A data
             // snapshot does not freeze the relation metadata used by COPY.
@@ -434,7 +435,7 @@ where
             }
 
             #[cfg(feature = "failpoints")]
-            fail_point!(TABLE_SYNC_AFTER_FINISHED_COPY_FP);
+            fail_point!(START_TABLE_SYNC_AFTER_FINISHED_COPY_FP);
 
             (slot.consistent_point, replicated_table_schema, _copy_lag)
         }
