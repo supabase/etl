@@ -7,6 +7,7 @@ mod error;
 mod identity;
 mod materialization;
 mod metrics;
+mod private_key;
 mod schema;
 mod sql;
 mod sql_client;
@@ -37,6 +38,7 @@ pub use config::Config;
 pub use encoding::{CdcMeta, CdcOperation};
 pub use error::{Error, LargestColumn, Result, SnowpipeError};
 pub use materialization::materialization_query;
+pub use private_key::{PrivateKeyValidationError, validate_private_key};
 pub use sql_client::SqlClient;
 #[cfg(feature = "test-utils")]
 pub use streaming::BuilderFootprint;

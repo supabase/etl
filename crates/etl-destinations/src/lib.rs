@@ -26,7 +26,9 @@ mod recovery;
     feature = "snowflake"
 ))]
 mod retry;
-#[cfg(feature = "snowflake")]
+// Expose just the offline credential API when the full connector is disabled.
+#[cfg(feature = "snowflake-key-validation")]
+#[cfg_attr(not(feature = "snowflake"), path = "snowflake/private_key.rs")]
 pub mod snowflake;
 #[cfg(any(feature = "ducklake", feature = "snowflake"))]
 mod sql;
