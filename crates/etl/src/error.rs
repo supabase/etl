@@ -213,8 +213,6 @@ pub enum ErrorKind {
     TableSyncWorkerPanic,
     /// A table sync worker task was canceled.
     TableSyncWorkerCancelled,
-    /// Table state rollback failed.
-    StateRollbackError,
 
     // Replication Errors
     /// Replication feedback is unavailable because its sender has stopped.
@@ -323,7 +321,6 @@ impl ErrorKind {
             | ErrorKind::ApplyWorkerCancelled
             | ErrorKind::TableSyncWorkerPanic
             | ErrorKind::TableSyncWorkerCancelled
-            | ErrorKind::StateRollbackError
             | ErrorKind::ReplicationSlotNotFound
             | ErrorKind::ReplicationSlotAlreadyExists
             | ErrorKind::ReplicationSlotNotCreated

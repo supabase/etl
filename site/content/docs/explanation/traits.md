@@ -176,7 +176,6 @@ pub trait StateStore: CachedStore {
     fn get_table_states(&self) -> impl Future<Output = EtlResult<TableStates>> + Send;
     fn update_table_states(&self, updates: Vec<(TableId, TableState)>) -> impl Future<Output = EtlResult<()>> + Send;
     fn update_table_state(&self, table_id: TableId, state: TableState) -> impl Future<Output = EtlResult<()>> + Send;
-    fn rollback_table_state(&self, table_id: TableId) -> impl Future<Output = EtlResult<TableState>> + Send;
 
     // Persisted replication checkpoints
     fn get_replication_checkpoint(&self, worker_type: WorkerType) -> impl Future<Output = EtlResult<Option<PgLsn>>> + Send;
@@ -197,10 +196,11 @@ pub trait StateStore: CachedStore {
 | `get_table_states()` | Returns states for all tables from cache as [`TableStates`] |
 | `update_table_states()` | Persists table-state updates atomically, then updates the cache |
 | `update_table_state()` | Updates state in both cache and persistent storage |
-| `rollback_table_state()` | Restores and returns the previous state on explicit rollback |
 
 Automatic table-sync retries persist `Init` through `update_table_state()` to
-start a fresh copy. Built-in stores retain the `Errored` entry in the history.
+start a fresh copy. Resetting a table also queues a fresh copy by setting its
+state to `Init`. `PostgresStore` keeps previous states in its database history
+when appending a state update.
 
 ### Replication Checkpoint Methods
 

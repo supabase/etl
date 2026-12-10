@@ -134,10 +134,6 @@ where
         Ok(())
     }
 
-    async fn rollback_table_state(&self, table_id: TableId) -> EtlResult<TableState> {
-        self.inner.rollback_table_state(table_id).await
-    }
-
     async fn get_replication_checkpoint(
         &self,
         worker_type: WorkerType,

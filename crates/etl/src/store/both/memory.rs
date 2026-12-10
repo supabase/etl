@@ -7,8 +7,7 @@ use tokio_postgres::types::PgLsn;
 
 use crate::{
     destination::DestinationTableMetadata,
-    error::{ErrorKind, EtlResult},
-    etl_error,
+    error::EtlResult,
     replication::{WorkerType, state::TableState},
     schema::{SnapshotId, TableId, TableSchema},
     store::{
@@ -25,8 +24,6 @@ use crate::{
 pub(crate) struct MemoryStoreData {
     /// Current state for each table.
     table_states: TableStates,
-    /// Replaced states for each table, oldest first, restored by rollback.
-    table_state_history: HashMap<TableId, Vec<TableState>>,
     /// Stored table schema snapshots.
     table_schemas: TableSchemaSnapshots,
     /// Destination table metadata indexed by table ID.
@@ -46,29 +43,12 @@ impl MemoryStoreData {
         Arc::clone(&self.table_states)
     }
 
-    /// Sets table states, recording each replaced state for rollback.
-    pub(crate) fn update_table_states(&mut self, updates: Vec<(TableId, TableState)>) {
-        let states = Arc::make_mut(&mut self.table_states);
-        for (table_id, state) in updates {
-            if let Some(replaced_state) = states.insert(table_id, state) {
-                self.table_state_history.entry(table_id).or_default().push(replaced_state);
-            }
-        }
-    }
-
-    /// Restores and returns the most recently replaced state of a table.
-    pub(crate) fn rollback_table_state(&mut self, table_id: TableId) -> EtlResult<TableState> {
-        let previous_state =
-            self.table_state_history.get_mut(&table_id).and_then(Vec::pop).ok_or_else(|| {
-                etl_error!(
-                    ErrorKind::StateRollbackError,
-                    "No previous state available to roll back to"
-                )
-            })?;
-
-        Arc::make_mut(&mut self.table_states).insert(table_id, previous_state.clone());
-
-        Ok(previous_state)
+    /// Sets the current state for each table in the update.
+    pub(crate) fn update_table_states(
+        &mut self,
+        updates: impl IntoIterator<Item = (TableId, TableState)>,
+    ) {
+        Arc::make_mut(&mut self.table_states).extend(updates);
     }
 
     /// Returns the persisted checkpoint for a worker.
@@ -143,47 +123,30 @@ impl MemoryStoreData {
     /// Applies a table lifecycle operation to every affected store domain.
     pub(crate) fn apply_table_state_operation(&mut self, operation: TableStateOperation) {
         match operation {
-            TableStateOperation::PrepareForCopy { table_id } => {
+            TableStateOperation::PrepareForCopy { table_id }
+            | TableStateOperation::Delete { table_id } => {
+                if matches!(operation, TableStateOperation::Delete { .. }) {
+                    Arc::make_mut(&mut self.table_states).remove(&table_id);
+                }
+
                 self.table_schemas.remove_table(table_id);
                 self.destination_tables_metadata.remove(&table_id);
                 self.replication_checkpoints.remove(&WorkerType::TableSync { table_id });
             }
             TableStateOperation::ResetForResync => {
-                let states = Arc::make_mut(&mut self.table_states);
-                for (&table_id, state) in states.iter_mut() {
-                    let previous = std::mem::replace(state, TableState::Init);
-                    self.table_state_history.entry(table_id).or_default().push(previous);
+                for state in Arc::make_mut(&mut self.table_states).values_mut() {
+                    *state = TableState::Init;
                 }
 
                 self.replication_checkpoints.remove(&WorkerType::Apply);
             }
-            TableStateOperation::Delete { table_id } => {
-                Arc::make_mut(&mut self.table_states).remove(&table_id);
-                self.table_state_history.remove(&table_id);
-                self.table_schemas.remove_table(table_id);
-                self.destination_tables_metadata.remove(&table_id);
-                self.replication_checkpoints.remove(&WorkerType::TableSync { table_id });
-            }
         }
-    }
-
-    /// Returns the replaced states of a table, oldest first.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn table_state_history(&self, table_id: TableId) -> &[TableState] {
-        self.table_state_history.get(&table_id).map(Vec::as_slice).unwrap_or_default()
     }
 
     /// Returns the number of stored schema snapshots for a table.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn table_schema_count(&self, table_id: TableId) -> usize {
         self.table_schemas.snapshots_count(table_id)
-    }
-
-    /// Resets a table to [`TableState::Init`] and clears its state history.
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn reset_table_state(&mut self, table_id: TableId) {
-        self.table_state_history.remove(&table_id);
-        Arc::make_mut(&mut self.table_states).insert(table_id, TableState::Init);
     }
 }
 
@@ -234,10 +197,6 @@ impl StateStore for MemoryStore {
         self.data().update_table_states(updates);
 
         Ok(())
-    }
-
-    async fn rollback_table_state(&self, table_id: TableId) -> EtlResult<TableState> {
-        self.data().rollback_table_state(table_id)
     }
 
     async fn get_replication_checkpoint(
