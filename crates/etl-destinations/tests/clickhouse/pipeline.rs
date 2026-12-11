@@ -128,7 +128,6 @@ async fn all_types_table_copy_inner(engine: ClickHouseEngine) {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: Postgres source with all supported column types ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("all_types_encoding");
 
@@ -233,7 +232,6 @@ async fn all_types_table_copy_inner(engine: ClickHouseEngine) {
         .await
         .unwrap();
 
-    // --- WHEN: pipeline copies data to ClickHouse ---
     let clickhouse_db = setup_clickhouse_database().await;
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
@@ -253,7 +251,6 @@ async fn all_types_table_copy_inner(engine: ClickHouseEngine) {
     table_sync_complete_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: every column round-trips correctly ---
     let query = current_state_query(engine, ALL_TYPES_TABLE, ALL_TYPES_PROJECTION, &["id"], "id");
     let rows: Vec<AllTypesRow> = clickhouse_db.query(&query).await;
 
@@ -333,7 +330,6 @@ async fn updates_are_streamed_to_clickhouse_inner(engine: ClickHouseEngine) {
     init_test_tracing();
     install_crypto_provider();
 
-    // GIVEN: a Postgres source with two rows.
     let database = spawn_source_database().await;
     let table_name = test_table_name("update_flow");
 
@@ -353,7 +349,6 @@ async fn updates_are_streamed_to_clickhouse_inner(engine: ClickHouseEngine) {
         .await
         .unwrap();
 
-    // WHEN: the pipeline copies data and updates are streamed.
     let clickhouse_db = setup_clickhouse_database().await;
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
@@ -401,7 +396,6 @@ async fn updates_are_streamed_to_clickhouse_inner(engine: ClickHouseEngine) {
     let query = current_state_query(engine, UPDATE_FLOW_TABLE, ID_VALUE_PROJECTION, &["id"], "id");
     let rows: Vec<IdValueRow> = clickhouse_db.query(&query).await;
 
-    // THEN: current state shows the updated value and the moved key.
     assert_eq!(rows.len(), 2, "expected two current-state rows after UPDATEs");
     assert_eq!(rows[0].id, 1);
     assert_eq!(rows[0].value, "after");
@@ -412,7 +406,6 @@ async fn updates_are_streamed_to_clickhouse_inner(engine: ClickHouseEngine) {
 /// Composite key changes use physical tuple positions even when the primary
 /// key definition has reversed order and a non-key column separates the keys.
 async fn composite_key_changes_inner(engine: ClickHouseEngine, full_identity: bool) {
-    // GIVEN: copied rows share key components in reversed tuple order.
     init_test_tracing();
     install_crypto_provider();
     let mut database = spawn_source_database().await;
@@ -472,7 +465,6 @@ async fn composite_key_changes_inner(engine: ClickHouseEngine, full_identity: bo
     pipeline.start().await.unwrap();
     copied.notified().await;
 
-    // WHEN: one transaction changes and reuses composite keys.
     let updated = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 4)])
         .await;
@@ -491,7 +483,6 @@ async fn composite_key_changes_inner(engine: ClickHouseEngine, full_identity: bo
     updated.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // THEN: all rows retain their final keys without stale keys.
     let query = current_state_query(
         engine,
         "test_composite__changes",
@@ -538,8 +529,8 @@ async fn composite_key_changes_full_identity_replacing_merge_tree() {
 /// 1` would emit old-key tombstones that hide the moved rows. The copy rejects
 /// the table before any row reaches ClickHouse.
 async fn deferrable_primary_key_is_rejected_inner(engine: ClickHouseEngine) {
-    // GIVEN: a table with a deferrable primary key and FULL identity, which
-    // PostgreSQL requires because a deferrable key cannot be the identity.
+    // A deferrable primary key cannot serve as the replica identity. Use
+    // `REPLICA IDENTITY FULL` for this fixture.
     init_test_tracing();
     install_crypto_provider();
     let database = spawn_source_database().await;
@@ -570,7 +561,6 @@ async fn deferrable_primary_key_is_rejected_inner(engine: ClickHouseEngine) {
         .await
         .unwrap();
 
-    // WHEN: the pipeline copies the table.
     let clickhouse_db = setup_clickhouse_database().await;
     let store = TestStore::new();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
@@ -588,8 +578,6 @@ async fn deferrable_primary_key_is_rejected_inner(engine: ClickHouseEngine) {
         .unwrap();
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // THEN: the deferrable-key check errors the table for a manual fix, and
-    // ClickHouse holds no table for it.
     let TableState::Errored { retry_policy, source_err, .. } =
         store.get_table_state(table_id).await.unwrap().unwrap()
     else {
@@ -614,7 +602,6 @@ async fn deferrable_primary_key_is_rejected_replacing_merge_tree() {
 /// A primary key recreated as deferrable after the copy fails the schema change
 /// before ClickHouse writes any row under that schema.
 async fn primary_key_made_deferrable_is_rejected_inner(engine: ClickHouseEngine) {
-    // GIVEN: a copied table with an ordinary primary key and one row.
     init_test_tracing();
     install_crypto_provider();
     let database = spawn_source_database().await;
@@ -655,8 +642,8 @@ async fn primary_key_made_deferrable_is_rejected_inner(engine: ClickHouseEngine)
     pipeline.start().await.unwrap();
     copied.notified().await;
 
-    // WHEN: the key becomes deferrable, which also needs FULL identity, and a
-    // later row carries the new schema.
+    // Switch to `REPLICA IDENTITY FULL` so PostgreSQL accepts the deferrable
+    // key.
     database
         .run_sql(&format!(
             "alter table {quoted_table_name} drop constraint deferrable_change_key, add \
@@ -670,8 +657,6 @@ async fn primary_key_made_deferrable_is_rejected_inner(engine: ClickHouseEngine)
         .await
         .unwrap();
 
-    // THEN: the pipeline stops on the deferrable-key check, and ClickHouse
-    // holds only the row copied before the change.
     let error = wait_for_pipeline_error(&pipeline).await;
     assert_eq!(error.kind(), ErrorKind::SourceSchemaError);
     assert_eq!(error.description(), Some(DEFERRABLE_KEY_REJECTION));
@@ -702,7 +687,6 @@ async fn primary_key_made_deferrable_is_rejected_replacing_merge_tree() {
 /// destination metadata stay. The pipeline-wide reset also deletes the apply
 /// checkpoint and starts a new slot, so it never replays the rejected change.
 async fn rejected_type_change_recovers_after_resync_inner(engine: ClickHouseEngine) {
-    // GIVEN: a copied table with an `integer` column and one row.
     init_test_tracing();
     install_crypto_provider();
     let database = spawn_source_database().await;
@@ -736,8 +720,7 @@ async fn rejected_type_change_recovers_after_resync_inner(engine: ClickHouseEngi
 
     copied.notified().await;
 
-    // WHEN: the column becomes `bigint`, which changes its ClickHouse type,
-    // and a later row carries the new schema.
+    // Widening `integer` to `bigint` changes the mapped ClickHouse type.
     database
         .run_sql(&format!("alter table {quoted_table_name} alter column amount type bigint"))
         .await
@@ -747,13 +730,12 @@ async fn rejected_type_change_recovers_after_resync_inner(engine: ClickHouseEngi
         .await
         .unwrap();
 
-    // THEN: the pipeline stops on the type-change check.
     let error = wait_for_pipeline_error(&pipeline).await;
     assert_eq!(error.kind(), ErrorKind::SourceSchemaError);
     assert_eq!(error.description(), Some("ClickHouse cannot apply a source column type change"));
 
-    // WHEN: the table is resynchronized and the source inserts another row
-    // after the copy.
+    // A fresh copy replaces the destination column with the new ClickHouse
+    // type.
     store.reset_table_state(table_id).await.unwrap();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
@@ -783,8 +765,6 @@ async fn rejected_type_change_recovers_after_resync_inner(engine: ClickHouseEngi
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // THEN: the recopied column has the new ClickHouse type, and ClickHouse
-    // holds every source row.
     assert!(destination.was_table_dropped_for_copy(table_id).await);
     let amount_type = clickhouse_db
         .column_types(TYPE_CHANGE_RESYNC_TABLE)
@@ -812,7 +792,6 @@ async fn rejected_type_change_recovers_after_resync_replacing_merge_tree() {
 /// non-key value changes. Other rows change each float key independently or
 /// move away and back within one transaction.
 async fn nan_key_changes_inner(engine: ClickHouseEngine, array_keys: bool) {
-    // GIVEN: copied rows have NaN float keys and FULL replica identity.
     init_test_tracing();
     install_crypto_provider();
     let mut database = spawn_source_database().await;
@@ -889,7 +868,6 @@ async fn nan_key_changes_inner(engine: ClickHouseEngine, array_keys: bool) {
     pipeline.start().await.unwrap();
     copied.notified().await;
 
-    // WHEN: one transaction preserves, changes, and reuses NaN-bearing keys.
     let updated = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 5)])
         .await;
@@ -914,7 +892,6 @@ async fn nan_key_changes_inner(engine: ClickHouseEngine, array_keys: bool) {
     updated.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // THEN: unchanged NaNs and final changed or reused keys survive.
     let query = current_state_query(
         engine,
         "test_nan__changes",
@@ -941,7 +918,7 @@ async fn nan_key_changes_inner(engine: ClickHouseEngine, array_keys: bool) {
     assert_eq!(rows[1].1, 5.5);
     assert_eq!(rows[2].2, 5.5);
 
-    // THEN: MergeTree tombstones reflect only actual key changes.
+    // Only key changes require MergeTree tombstones.
     if engine == ClickHouseEngine::MergeTree {
         assert_eq!(
             clickhouse_db
@@ -982,7 +959,6 @@ async fn in_flight_write_keeps_streaming_and_shuts_down_cleanly_merge_tree() {
     init_test_tracing();
     install_crypto_provider();
 
-    // GIVEN: a copied table with a pause armed for its next CDC insert.
     let database = spawn_source_database().await;
     let table_name = test_table_name("slowsink");
     let table_id = database
@@ -1015,17 +991,20 @@ async fn in_flight_write_keeps_streaming_and_shuts_down_cleanly_merge_tree() {
         destination.clone(),
     );
     pipeline.start().await.unwrap();
+
     table_sync_complete_notify.notified().await;
+
     let (reached, release) = arm_pause_before_insert_statement_for_tests(0);
 
-    // WHEN: two transactions stream while the first CDC batch is parked at
-    // its INSERT statement, then the batch is released.
     let events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Insert, table_id, 1),
             EventCondition::TableCount(EventType::Update, table_id, 1),
         ])
         .await;
+
+    // Queue both transactions before releasing the first insert to exercise
+    // dispatch with a write in flight.
     database
         .run_sql(&format!(
             "INSERT INTO {} (value) VALUES ('second')",
@@ -1040,12 +1019,12 @@ async fn in_flight_write_keeps_streaming_and_shuts_down_cleanly_merge_tree() {
         ))
         .await
         .unwrap();
+
     reached.await.unwrap();
     release.send(()).unwrap();
+
     events_notify.notified().await;
 
-    // THEN: shutdown drains the pending write and both transactions are
-    // durably visible.
     pipeline.shutdown_and_wait().await.unwrap();
     let query = current_state_query(
         ClickHouseEngine::MergeTree,
@@ -1078,8 +1057,6 @@ async fn replay_after_apply_worker_retry_waits_for_in_flight_insert_merge_tree()
     init_test_tracing();
     install_crypto_provider();
 
-    // GIVEN: an empty table whose initial copy has completed, so the apply
-    // worker owns its CDC events from here on.
     let database = spawn_source_database().await;
     let table_name = test_table_name("retryfence");
     let table_id = database
@@ -1118,6 +1095,7 @@ async fn replay_after_apply_worker_retry_waits_for_in_flight_insert_merge_tree()
 
     pipeline.start().await.unwrap();
 
+    // Let the empty copy finish so the apply worker owns the CDC insert.
     table_sync_complete_notify.notified().await;
 
     // Two INSERT pauses: the first parks the in-flight insert, the second
@@ -1127,8 +1105,6 @@ async fn replay_after_apply_worker_retry_waits_for_in_flight_insert_merge_tree()
     let (replay_reached, replay_release) = arm_pause_before_insert_statement_for_tests(0);
     fail::cfg(APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP, "1*return(apply)").unwrap();
 
-    // WHEN: one row is inserted, its batch parks at the INSERT, and the apply
-    // worker fails with the batch still in flight.
     let in_flight_applied = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
@@ -1218,8 +1194,6 @@ async fn boundary_values_table_copy_inner(engine: ClickHouseEngine) {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: Postgres source with boundary-value rows ---
-
     let database = spawn_source_database().await;
     let table_name = test_table_name("boundary_values");
 
@@ -1283,7 +1257,6 @@ async fn boundary_values_table_copy_inner(engine: ClickHouseEngine) {
         .await
         .unwrap();
 
-    // --- WHEN: pipeline copies data to ClickHouse ---
     let clickhouse_db = setup_clickhouse_database().await;
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
@@ -1303,7 +1276,6 @@ async fn boundary_values_table_copy_inner(engine: ClickHouseEngine) {
     table_sync_complete_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: ClickHouse data matches Postgres exactly ---
     let query = current_state_query(
         engine,
         "test_boundary__values",
@@ -1409,8 +1381,6 @@ async fn pre_1970_and_far_future_dates_round_trip_inner(engine: ClickHouseEngine
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: Postgres source with date boundary rows ---
-
     let database = spawn_source_database().await;
     let table_name = test_table_name("date_boundaries");
 
@@ -1433,7 +1403,6 @@ async fn pre_1970_and_far_future_dates_round_trip_inner(engine: ClickHouseEngine
             .unwrap_or_else(|_| panic!("Failed to insert {date_literal}"));
     }
 
-    // --- WHEN: pipeline copies data to ClickHouse ---
     let clickhouse_db = setup_clickhouse_database().await;
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
@@ -1453,7 +1422,6 @@ async fn pre_1970_and_far_future_dates_round_trip_inner(engine: ClickHouseEngine
     table_sync_complete_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: each date encodes as the expected signed day offset ---
     let query = current_state_query(engine, "test_date__boundaries", "id, date_col", &["id"], "id");
     let rows: Vec<DateBoundariesRow> = clickhouse_db.query(&query).await;
     assert_eq!(rows.len(), 5, "expected 5 rows in ClickHouse");
@@ -1511,8 +1479,6 @@ async fn deletes_are_streamed_to_clickhouse_inner(engine: ClickHouseEngine) {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: Postgres source with two rows, REPLICA IDENTITY FULL ---
-
     let database = spawn_source_database().await;
     let table_name = test_table_name("delete_flow");
 
@@ -1539,8 +1505,6 @@ async fn deletes_are_streamed_to_clickhouse_inner(engine: ClickHouseEngine) {
         ))
         .await
         .unwrap();
-
-    // --- WHEN: pipeline copies data and a DELETE is streamed ---
 
     let clickhouse_db = setup_clickhouse_database().await;
     let store = TestStore::new();
@@ -1578,7 +1542,6 @@ async fn deletes_are_streamed_to_clickhouse_inner(engine: ClickHouseEngine) {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: only the surviving row is visible in current state ---
     assert_eq!(rows.len(), 1, "deleted row must be absent from current state");
     assert_eq!(rows[0].id, 1);
     assert_eq!(rows[0].value, "keep_me");
@@ -1659,7 +1622,6 @@ async fn pipeline_restart_resumes_streaming_inner(engine: ClickHouseEngine) {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // Verify first run produced exactly one row.
     let restart_query =
         || current_state_query(engine, RESTART_FLOW_TABLE, ID_VALUE_PROJECTION, &["id"], "id");
     let rows: Vec<IdValueRow> = clickhouse_db.query(&restart_query()).await;
@@ -1846,7 +1808,6 @@ async fn truncate_clears_table_and_accepts_new_inserts_inner(engine: ClickHouseE
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: two rows copied to ClickHouse ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("truncate_flow");
 
@@ -1886,13 +1847,11 @@ async fn truncate_clears_table_and_accepts_new_inserts_inner(engine: ClickHouseE
     pipeline.start().await.unwrap();
     table_sync_complete_notify.notified().await;
 
-    // Verify both rows arrived from table copy.
     let truncate_query =
         || current_state_query(engine, TRUNCATE_FLOW_TABLE, ID_VALUE_PROJECTION, &["id"], "id");
     let rows: Vec<IdValueRow> = clickhouse_db.query(&truncate_query()).await;
     assert_eq!(rows.len(), 2, "table copy should produce two rows");
 
-    // --- WHEN: truncate and insert a new row ---
     let truncate_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Truncate, table_id, 1)])
         .await;
@@ -1922,7 +1881,6 @@ async fn truncate_clears_table_and_accepts_new_inserts_inner(engine: ClickHouseE
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: only the post-truncate row exists ---
     assert_eq!(rows.len(), 1, "only post-truncate row should exist");
     assert_eq!(rows[0].id, 3, "post-truncate row should have id=3 (serial continues)");
     assert_eq!(rows[0].value, "gamma");
@@ -1944,7 +1902,6 @@ async fn intermediate_flush_preserves_all_rows_inner(engine: ClickHouseEngine) {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: 10 rows and a tiny max_bytes_per_insert ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("flush_split");
 
@@ -1974,7 +1931,7 @@ async fn intermediate_flush_preserves_all_rows_inner(engine: ClickHouseEngine) {
         .build_destination_with_config(
             store.clone(),
             ClickHouseInserterConfig {
-                // 1 byte -- forces a new INSERT after every row.
+                // Force a new insert after each row.
                 max_bytes_per_insert: 1,
                 engine,
             },
@@ -1983,7 +1940,6 @@ async fn intermediate_flush_preserves_all_rows_inner(engine: ClickHouseEngine) {
 
     let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
 
-    // --- WHEN: pipeline copies data with aggressive flush splitting ---
     let mut pipeline = create_pipeline(
         &database.config,
         pipeline_id.as_str(),
@@ -1996,7 +1952,6 @@ async fn intermediate_flush_preserves_all_rows_inner(engine: ClickHouseEngine) {
     table_sync_complete_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: all rows arrive despite being split across many INSERTs ---
     let query =
         current_state_query(engine, "test_flush__split", ID_VALUE_PROJECTION, &["id"], "id");
     let rows: Vec<IdValueRow> = clickhouse_db.query(&query).await;
@@ -2043,7 +1998,6 @@ async fn multiple_tables_receive_independent_writes_inner(engine: ClickHouseEngi
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: two tables in one publication, each with one row ---
     let database = spawn_source_database().await;
     let table_a = test_table_name("multi_a");
     let table_b = test_table_name("multi_b");
@@ -2104,7 +2058,6 @@ async fn multiple_tables_receive_independent_writes_inner(engine: ClickHouseEngi
         ])
         .await;
 
-    // --- WHEN: insert one row into each table ---
     database
         .run_sql(&format!(
             "INSERT INTO {} (value) VALUES ('streamed_a')",
@@ -2130,7 +2083,6 @@ async fn multiple_tables_receive_independent_writes_inner(engine: ClickHouseEngi
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: each table has both rows in current state ---
     assert_eq!(rows_a.len(), 2, "multi_a should have 2 rows");
     assert_eq!(rows_b.len(), 2, "multi_b should have 2 rows");
     assert_eq!((rows_a[0].id, rows_a[0].value.as_str()), (1, "init_a"));
@@ -2189,7 +2141,6 @@ async fn delete_with_default_replica_identity_inner(engine: ClickHouseEngine) {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: wide table with all types, default replica identity ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("default_identity_delete");
 
@@ -2281,7 +2232,6 @@ async fn delete_with_default_replica_identity_inner(engine: ClickHouseEngine) {
         ])
         .await;
 
-    // --- WHEN: delete id=2, insert id=3 ---
     database
         .run_sql(&format!("DELETE FROM {} WHERE id = 2", table_name.as_quoted_identifier()))
         .await
@@ -2320,7 +2270,6 @@ async fn delete_with_default_replica_identity_inner(engine: ClickHouseEngine) {
     );
     let rows: Vec<DefaultIdentityRow> = clickhouse_db.query(&query).await;
 
-    // --- THEN: deleted row absent; surviving + post-insert rows present ---
     assert_eq!(rows.len(), 2, "current state should show id=1 and id=3 only");
     assert_eq!((rows[0].id, rows[0].text_col.as_str()), (1, "keep"));
     assert_eq!((rows[1].id, rows[1].text_col.as_str()), (3, "after"));
@@ -2357,7 +2306,6 @@ async fn exclusive_large_batch_table_copy_inner(engine: ClickHouseEngine) {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: 1024 rows with unique values ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("large_batch");
 
@@ -2390,7 +2338,6 @@ async fn exclusive_large_batch_table_copy_inner(engine: ClickHouseEngine) {
 
     let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
 
-    // --- WHEN: pipeline copies all rows ---
     let mut pipeline = create_pipeline(
         &database.config,
         pipeline_id.as_str(),
@@ -2403,7 +2350,6 @@ async fn exclusive_large_batch_table_copy_inner(engine: ClickHouseEngine) {
     table_sync_complete_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: all rows arrive, spot-check a sample ---
     let query =
         current_state_query(engine, "test_large__batch", ID_VALUE_PROJECTION, &["id"], "id");
     let rows: Vec<IdValueRow> = clickhouse_db.query(&query).await;
@@ -2474,7 +2420,6 @@ async fn schema_change_add_column_inner(engine: ClickHouseEngine) {
 
     let clickhouse_table_name = "test_schema__add__col";
 
-    // --- GIVEN: table with one row, copied to ClickHouse ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("schema_add_col");
 
@@ -2518,7 +2463,6 @@ async fn schema_change_add_column_inner(engine: ClickHouseEngine) {
     pipeline.start().await.unwrap();
     table_sync_complete_notify.notified().await;
 
-    // Verify initial state.
     let initial_columns = clickhouse_db.column_names(clickhouse_table_name).await;
     assert_eq!(initial_columns, vec!["id", "name", "age"]);
 
@@ -2526,7 +2470,6 @@ async fn schema_change_add_column_inner(engine: ClickHouseEngine) {
     assert!(initial_metadata.is_applied());
     let initial_snapshot_id = initial_metadata.snapshot_id();
 
-    // --- WHEN: add column and insert with new schema ---
     let events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Relation, table_id, 1),
@@ -2577,7 +2520,6 @@ async fn schema_change_add_column_inner(engine: ClickHouseEngine) {
         None
     };
 
-    // --- THEN: ClickHouse has the new columns, both rows present ---
     let final_columns = clickhouse_db.column_names(clickhouse_table_name).await;
     assert_eq!(final_columns, vec!["id", "name", "age", "email", "score"]);
 
@@ -2956,7 +2898,6 @@ async fn stale_relation_replay_rejected_inner(engine: ClickHouseEngine) {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: table with one row, copied to ClickHouse ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("schema_stale_replay");
 
@@ -3040,8 +2981,8 @@ async fn stale_relation_replay_rejected_inner(engine: ClickHouseEngine) {
     );
     let clickhouse_table_name = applied_metadata.table_id().to_owned();
 
-    // --- WHEN: a fresh destination on the same store replays the old relation
-    // ---
+    // Reopen the destination with the same store so replay uses the recorded
+    // schema metadata.
     let restarted_destination =
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
     let result = restarted_destination
@@ -3050,7 +2991,6 @@ async fn stale_relation_replay_rejected_inner(engine: ClickHouseEngine) {
         })])
         .await;
 
-    // --- THEN: the stale snapshot is rejected and no reverse DDL ran ---
     let err = result.unwrap_err();
     assert_eq!(err.kind(), ErrorKind::DestinationSchemaRewind);
 

@@ -1422,9 +1422,6 @@ async fn schema_evolution_add_column_rejects_stale_replay() {
     harness.store.store_table_schema(initial_schema.clone()).await.unwrap();
     harness.store.store_table_schema(evolved_schema.clone()).await.unwrap();
 
-    // Create table (write initial rows). Then add a column, then send a
-    // RelationEvent with the new schema. Finally, insert a row with the new
-    // column. Verify the new column exists in Snowflake.
     with_table_cleanup(&harness.sql, &[&sf_table], || async {
         write_table_copy_and_wait(
             &harness.destination,
@@ -2224,7 +2221,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
     };
 
     with_table_cleanup(&harness.sql, &[&sf_table], || async {
-        // Initial table copy with v1 schema.
         write_table_copy_and_wait(
             &harness.destination,
             &replicated_v1,
@@ -2232,7 +2228,7 @@ async fn schema_evolution_interleaved_ddl_dml() {
         )
         .await;
 
-        // Wait for initial data to commit before DDL.
+        // The channel refresh for DDL discards uncommitted rows.
         let copy_offset = first_copy_request_offset();
         let committed = poll_destination_offset(
             &harness.destination,
@@ -2251,7 +2247,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
         );
         harness.store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
 
-        // Phase 1: Insert(v1) + ADD COLUMN
         invoke_write_events(
             &harness.destination,
             WriteEventsDurability::MayDefer,
@@ -2274,7 +2269,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
         .await
         .unwrap();
 
-        // Phase 2: Insert(v2) + RENAME
         invoke_write_events(
             &harness.destination,
             WriteEventsDurability::MayDefer,
@@ -2301,7 +2295,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
         .await
         .unwrap();
 
-        // Phase 3: Insert(v3) + DROP COLUMN
         invoke_write_events(
             &harness.destination,
             WriteEventsDurability::MayDefer,
@@ -2328,7 +2321,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
         .await
         .unwrap();
 
-        // Phase 4: Final insert after all DDL.
         invoke_write_events(
             &harness.destination,
             WriteEventsDurability::MayDefer,
@@ -2349,8 +2341,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
             harness.config.schema()
         );
 
-        // Final schema should be (id, full_name) -- email was dropped, name was
-        // renamed.
         let rows = query_rows(
             &harness.sql,
             &format!("select \"id\", \"full_name\" from {fqn} order by \"id\""),
@@ -2358,7 +2348,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
         .await
         .unwrap();
 
-        // 5 rows: 1 from initial copy + 4 from CDC inserts.
         assert_eq!(rows.len(), 5, "expected 5 rows, got {}", rows.len());
         assert_eq!(rows[0][0], serde_json::json!("1"));
         assert_eq!(rows[0][1], serde_json::json!("Alice"));

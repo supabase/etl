@@ -4572,19 +4572,17 @@ mod tests {
         /// key-based destinations deduplicating on the old key.
         #[test]
         fn relation_with_changed_primary_key_is_detected() {
-            // GIVEN: a stored snapshot keyed on `id` alone.
             let mut case = published_case(
                 &[("id", Type::INT4), ("region", Type::TEXT)],
                 &[("id", Type::INT4), ("region", Type::TEXT)],
             );
             case.stored_primary_key = vec!["id".to_owned()];
 
-            // WHEN: the relation flags `(id, region)` as its default identity.
+            // The relation advertises both columns as the default identity.
             for column in &mut case.relation_columns {
                 column.2 = true;
             }
 
-            // THEN: the key change is reported as misaligning.
             assert_eq!(mismatch_kind(&case), Some(RelationSchemaMismatchKind::PrimaryKey));
         }
 
@@ -4593,28 +4591,24 @@ mod tests {
         /// explicit-index or full identity never imply a key change.
         #[test]
         fn relation_key_flags_match_only_default_identity_primary_keys() {
-            // GIVEN: matching columns where only `id` is the stored key.
             let mut case = published_case(
                 &[("id", Type::INT4), ("region", Type::TEXT)],
                 &[("id", Type::INT4), ("region", Type::TEXT)],
             );
             case.stored_primary_key = vec!["id".to_owned()];
 
-            // WHEN/THEN: no flags, as for a deferrable or invalid key, agree.
             assert_eq!(mismatch_kind(&case), None);
 
-            // WHEN/THEN: default identity flagging the stored key agrees.
             case.relation_columns[0].2 = true;
             assert_eq!(mismatch_kind(&case), None);
 
-            // WHEN/THEN: explicit-index identity flags its own index, not
-            // necessarily the primary key, without a mismatch.
+            // An explicit replica-identity index can flag a column outside
+            // the primary key.
             case.replica_identity = b'i';
             case.relation_columns[0].2 = false;
             case.relation_columns[1].2 = true;
             assert_eq!(mismatch_kind(&case), None);
 
-            // WHEN/THEN: full identity flags every column without a mismatch.
             case.replica_identity = b'f';
             for column in &mut case.relation_columns {
                 column.2 = true;
@@ -4644,17 +4638,13 @@ mod tests {
         /// relation now maps it to a native type.
         #[test]
         fn relation_with_native_type_for_stored_text_keeps_decoding() {
-            // GIVEN: a stored snapshot that decodes `a` as text.
-            // WHEN: the relation maps `a` to a native type.
             let case = published_case(&[("a", Type::INT8)], &[("a", Type::TEXT)]);
 
-            // THEN: the difference is harmless, so replication continues.
             assert_eq!(mismatch_kind(&case), Some(RelationSchemaMismatchKind::TextCompatibleType));
 
-            // GIVEN/WHEN: the reverse, a native stored type receiving text.
+            // A stored native type could reject arbitrary source text.
             let reverse = published_case(&[("a", Type::TEXT)], &[("a", Type::INT8)]);
 
-            // THEN: native decoding of arbitrary text still stops replication.
             assert_eq!(mismatch_kind(&reverse), Some(RelationSchemaMismatchKind::Type));
         }
 
@@ -4662,18 +4652,15 @@ mod tests {
         // metadata stale.
         #[test]
         fn relation_with_changed_type_modifier_is_detected() {
-            // GIVEN: a relation whose varchar modifier (14) differs from the
-            // stored schema (-1).
             let case = published_case(&[("a", Type::VARCHAR)], &[("a", Type::VARCHAR)]);
             let mut bytes = encode_relation(&case).to_vec();
+            // The single column's type modifier occupies the last four bytes.
             *bytes.last_chunk_mut::<4>().unwrap() = 14_i32.to_be_bytes();
             let relation = parse_relation(&Bytes::from(bytes));
 
-            // WHEN: the relation is materialized against the stored schema.
             let (_, mismatch) =
                 replicated_table_schema_from_relation(stored_schema(&case), &relation).unwrap();
 
-            // THEN: a TypeModifier mismatch is reported.
             assert_eq!(
                 mismatch.map(|mismatch| mismatch.kind()),
                 Some(RelationSchemaMismatchKind::TypeModifier)

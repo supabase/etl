@@ -232,7 +232,6 @@ async fn table_copy_and_streaming_with_restart() {
 
     let bigquery_database = setup_bigquery_database().await;
 
-    // Insert initial test data.
     insert_mock_data(
         &mut database,
         &database_schema.users_schema().name,
@@ -248,7 +247,6 @@ async fn table_copy_and_streaming_with_restart() {
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
 
-    // Start pipeline from scratch.
     let mut pipeline = create_pipeline(
         &database.config,
         pipeline_id.as_str(),
@@ -257,7 +255,6 @@ async fn table_copy_and_streaming_with_restart() {
         destination.clone(),
     );
 
-    // Register notifications for table copy completion.
     let users_sync_complete_notify =
         store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
     let orders_sync_complete_notify =
@@ -270,8 +267,6 @@ async fn table_copy_and_streaming_with_restart() {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // We query BigQuery directly to get the data which has been inserted by
-    // tests.
     let users_rows =
         bigquery_database.query_table(database_schema.users_schema().name).await.unwrap();
     let parsed_users_rows = parse_bigquery_table_rows::<BigQueryUser>(users_rows);
@@ -287,15 +282,11 @@ async fn table_copy_and_streaming_with_restart() {
         vec![BigQueryOrder::new(1, "description_1"), BigQueryOrder::new(2, "description_2"),]
     );
 
-    // Rebuild the destination for the restart so the test exercises
-    // state/schema recovery instead of relying on a reused, previously
-    // shut-down wrapper.
+    // Rebuild the destination to exercise recovery from the preserved store.
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
 
-    // We restart the pipeline and check that we can process events since we
-    // have loaded the table schema from persisted state.
     let mut pipeline = create_pipeline(
         &database.config,
         pipeline_id.as_str(),
@@ -306,7 +297,6 @@ async fn table_copy_and_streaming_with_restart() {
 
     pipeline.start().await.unwrap();
 
-    // We expect 2 insert events for each table.
     let events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Insert, database_schema.users_schema().id, 2),
@@ -314,7 +304,6 @@ async fn table_copy_and_streaming_with_restart() {
         ])
         .await;
 
-    // Insert additional data.
     insert_mock_data(
         &mut database,
         &database_schema.users_schema().name,
@@ -328,8 +317,6 @@ async fn table_copy_and_streaming_with_restart() {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // We query BigQuery directly to get the data which has been inserted by
-    // tests.
     let users_rows =
         bigquery_database.query_table(database_schema.users_schema().name).await.unwrap();
     let parsed_users_rows = parse_bigquery_table_rows::<BigQueryUser>(users_rows);
@@ -503,7 +490,6 @@ async fn table_insert_update_delete() {
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
 
-    // Start pipeline from scratch.
     let mut pipeline = create_pipeline(
         &database.config,
         pipeline_id.as_str(),
@@ -512,7 +498,6 @@ async fn table_insert_update_delete() {
         destination.clone(),
     );
 
-    // Register notifications for table copy completion.
     let users_sync_complete_notify =
         store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
 
@@ -520,7 +505,6 @@ async fn table_insert_update_delete() {
 
     users_sync_complete_notify.notified().await;
 
-    // Wait for the first insert.
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(
             EventType::Insert,
@@ -529,7 +513,6 @@ async fn table_insert_update_delete() {
         )])
         .await;
 
-    // Insert a row.
     database
         .insert_values(
             database_schema.users_schema().name.clone(),
@@ -541,13 +524,11 @@ async fn table_insert_update_delete() {
 
     events_notify.notified().await;
 
-    // We query BigQuery to check for the insert.
     let users_rows =
         bigquery_database.query_table(database_schema.users_schema().name).await.unwrap();
     let parsed_users_rows = parse_bigquery_table_rows::<BigQueryUser>(users_rows);
     assert_eq!(parsed_users_rows, vec![BigQueryUser::new(1, "user_1", 1),]);
 
-    // Wait for the update.
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(
             EventType::Update,
@@ -556,7 +537,6 @@ async fn table_insert_update_delete() {
         )])
         .await;
 
-    // Update the row.
     database
         .update_values(
             database_schema.users_schema().name.clone(),
@@ -568,13 +548,11 @@ async fn table_insert_update_delete() {
 
     events_notify.notified().await;
 
-    // We query BigQuery to check for the update.
     let users_rows =
         bigquery_database.query_table(database_schema.users_schema().name).await.unwrap();
     let parsed_users_rows = parse_bigquery_table_rows::<BigQueryUser>(users_rows);
     assert_eq!(parsed_users_rows, vec![BigQueryUser::new(1, "user_10", 10),]);
 
-    // Wait for the update.
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(
             EventType::Delete,
@@ -583,7 +561,6 @@ async fn table_insert_update_delete() {
         )])
         .await;
 
-    // Update the row.
     database
         .delete_values(database_schema.users_schema().name.clone(), &["name"], &["'user_10'"], "")
         .await
@@ -593,7 +570,6 @@ async fn table_insert_update_delete() {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // We query BigQuery to check for deletion.
     assert!(bigquery_database.wait_for_no_rows(database_schema.users_schema().name).await);
 }
 
@@ -618,7 +594,6 @@ async fn table_subsequent_updates() {
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
 
-    // Start pipeline from scratch.
     let mut pipeline = create_pipeline(
         &database_1.config,
         pipeline_id.as_str(),
@@ -627,7 +602,6 @@ async fn table_subsequent_updates() {
         destination.clone(),
     );
 
-    // Register notifications for table copy completion.
     let users_sync_complete_notify =
         store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
 
@@ -635,7 +609,6 @@ async fn table_subsequent_updates() {
 
     users_sync_complete_notify.notified().await;
 
-    // Wait for the first insert.
     let events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Insert, database_schema.users_schema().id, 1),
@@ -643,7 +616,6 @@ async fn table_subsequent_updates() {
         ])
         .await;
 
-    // Insert a row.
     database_1
         .insert_values(
             database_schema.users_schema().name.clone(),
@@ -653,8 +625,7 @@ async fn table_subsequent_updates() {
         .await
         .unwrap();
 
-    // Create two transactions A and B on separate connections to make sure that
-    // the updates are ordered correctly.
+    // Use separate connections to exercise commit order across sessions.
     let transaction_a = database_1.begin_transaction().await;
     transaction_a
         .update_values(
@@ -680,7 +651,6 @@ async fn table_subsequent_updates() {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // We query BigQuery to check for the final value.
     let users_rows =
         bigquery_database.query_table(database_schema.users_schema().name).await.unwrap();
     let parsed_users_rows = parse_bigquery_table_rows::<BigQueryUser>(users_rows);
@@ -948,15 +918,13 @@ async fn table_truncate_with_batching() {
         .await;
     let destination = TestDestinationWrapper::wrap(raw_destination.clone());
 
-    // Start pipeline from scratch.
     let mut pipeline = create_pipeline_with_batch_config(
         &database.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-        // We use a batch size > 1, so that we can make sure that interleaved truncate statements
-        // work well with multiple batches of events.
+        // Allow DML and truncate events to share a batch.
         BatchConfig {
             max_fill_ms: 1000,
             memory_budget_ratio: 0.2,
@@ -964,7 +932,6 @@ async fn table_truncate_with_batching() {
         },
     );
 
-    // Register notifications for table copy completion.
     let users_sync_complete_notify =
         store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
     let orders_sync_complete_notify =
@@ -975,7 +942,6 @@ async fn table_truncate_with_batching() {
     users_sync_complete_notify.notified().await;
     orders_sync_complete_notify.notified().await;
 
-    // Wait for 4 inserts and 1 truncate per table.
     let events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Insert, database_schema.users_schema().id, 4),
@@ -985,7 +951,6 @@ async fn table_truncate_with_batching() {
         ])
         .await;
 
-    // Insert 2 rows per each table.
     insert_mock_data(
         &mut database,
         &database_schema.users_schema().name,
@@ -995,11 +960,9 @@ async fn table_truncate_with_batching() {
     )
     .await;
 
-    // We truncate both tables.
     database.truncate_table(database_schema.users_schema().name.clone()).await.unwrap();
     database.truncate_table(database_schema.orders_schema().name.clone()).await.unwrap();
 
-    // Insert 2 extra rows per each table.
     insert_mock_data(
         &mut database,
         &database_schema.users_schema().name,
@@ -1025,8 +988,6 @@ async fn table_truncate_with_batching() {
     assert_ne!(users_metadata.table_id(), "test_users_1");
     assert!(bigquery_database.get_table_metadata_by_id("test_users_1").await.is_none());
 
-    // We query BigQuery directly to get the data which tests have inserted,
-    // expecting that only the rows after truncation are there.
     let users_rows =
         bigquery_database.query_table(database_schema.users_schema().name).await.unwrap();
     let parsed_users_rows = parse_bigquery_table_rows::<BigQueryUser>(users_rows);
@@ -1108,7 +1069,6 @@ async fn table_nullable_scalar_columns() {
 
     table_sync_complete_notify.notified().await;
 
-    // Insert
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
@@ -1149,12 +1109,10 @@ async fn table_nullable_scalar_columns() {
     let parsed_table_rows = parse_bigquery_table_rows::<NullableColsScalar>(table_rows);
     assert_eq!(parsed_table_rows, vec![NullableColsScalar::all_nulls(1),]);
 
-    // Update
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 1)])
         .await;
 
-    // Define test values
     let updated_bool = true;
     let updated_text = "updated_text".to_owned();
     let updated_i2 = 42i16;
@@ -1231,7 +1189,6 @@ async fn table_nullable_scalar_columns() {
 
     assert_eq!(parsed_table_rows, vec![expected_row]);
 
-    // delete
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Delete, table_id, 1)])
         .await;
@@ -1310,12 +1267,10 @@ async fn table_non_nullable_scalar_columns() {
 
     table_sync_complete_notify.notified().await;
 
-    // insert with non-null values
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
 
-    // Define test values - all non-null
     let test_bool = true;
     let test_text = "test_text".to_owned();
     let test_i2 = 42i16;
@@ -1392,12 +1347,10 @@ async fn table_non_nullable_scalar_columns() {
 
     assert_eq!(parsed_table_rows, vec![expected_row]);
 
-    // update with different non-null values
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 1)])
         .await;
 
-    // Define updated test values
     let updated_bool = false;
     let updated_text = "updated_text".to_owned();
     let updated_i2 = 84i16;
@@ -1474,7 +1427,6 @@ async fn table_non_nullable_scalar_columns() {
 
     assert_eq!(parsed_table_rows, vec![expected_updated_row]);
 
-    // delete
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Delete, table_id, 1)])
         .await;
@@ -1553,12 +1505,10 @@ async fn table_non_nullable_array_columns() {
 
     table_sync_complete_notify.notified().await;
 
-    // insert with non-null array values
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
 
-    // Define test array values - all non-null
     let test_bool_arr = vec![true, false, true];
     let test_text_arr = vec!["hello".to_owned(), "world".to_owned()];
     let test_i2_arr = vec![1i16, 2i16, 3i16];
@@ -1652,12 +1602,10 @@ async fn table_non_nullable_array_columns() {
 
     assert_eq!(parsed_table_rows, vec![expected_row]);
 
-    // update with different non-null array values
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 1)])
         .await;
 
-    // Define updated test array values
     let updated_bool_arr = vec![false, true];
     let updated_text_arr = vec!["updated".to_owned(), "arrays".to_owned(), "test".to_owned()];
     let updated_i2_arr = vec![10i16, 20i16];
@@ -1751,7 +1699,6 @@ async fn table_non_nullable_array_columns() {
 
     assert_eq!(parsed_table_rows, vec![expected_updated_row]);
 
-    // delete
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Delete, table_id, 1)])
         .await;
@@ -2478,7 +2425,6 @@ async fn schema_change_applies_rename_cycle_and_same_name_replacement() {
     assert!(initial_state.is_applied());
     let initial_snapshot_id = initial_state.snapshot_id();
 
-    // Insert the initial row.
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
@@ -2543,7 +2489,6 @@ async fn schema_change_applies_rename_cycle_and_same_name_replacement() {
         .await
         .unwrap();
 
-    // Insert row with new schema.
     database
         .insert_values(
             table_name.clone(),

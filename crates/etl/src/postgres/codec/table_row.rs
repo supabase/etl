@@ -548,7 +548,6 @@ mod tests {
             test_column("col3", Type::TEXT, 3, false, false),
         ];
 
-        // Escapes at the beginning, middle, and end of fields
         let row_data = b"\\tstart\tmiddle\\nvalue\tend\\r\n";
         let result = parse_copy_row(row_data, &column_schemas).unwrap();
 
@@ -561,8 +560,6 @@ mod tests {
     fn try_from_postgres_multibyte_with_escapes() {
         let column_schemas = create_single_column_schema("data", Type::TEXT);
 
-        // Unicode text with escape sequences (testing multibyte character
-        // handling)
         let row_data = "Hello\\t🌍\\nWorld\\r测试".as_bytes();
         let mut row_with_newline = row_data.to_vec();
         row_with_newline.push(b'\n');
@@ -576,8 +573,6 @@ mod tests {
     fn try_from_postgres_escape_sequences() {
         let column_schemas = create_single_column_schema("data", Type::TEXT);
 
-        // Comprehensive test of all escape sequences that Postgres COPY TO
-        // produces
         let test_cases: Vec<(&[u8], &str)> = vec![
             // Control character escapes
             (b"\\b\n", "\u{0008}"), // backspace
@@ -594,14 +589,12 @@ mod tests {
             (b"\\@\n", "@"),   // symbol
             (b"\\\"\n", "\""), // quote
             (b"value\\Ntail\n", "valueNtail"),
-            // Complex patterns
             (b"\\\\A\n", "\\A"),
             ("Text\\bwith\\bbackspaces\n".as_bytes(), "Text\u{0008}with\u{0008}backspaces"),
             ("Form\\ffeed\\ftest\n".as_bytes(), "Form\u{000C}feed\u{000C}test"),
             ("Vertical\\vtab\\vtest\n".as_bytes(), "Vertical\u{000B}tab\u{000B}test"),
             ("Path\\\\to\\\\file.txt\n".as_bytes(), "Path\\to\\file.txt"),
             ("\\n\\n\\t\\t\\r\\r\n".as_bytes(), "\n\n\t\t\r\r"), // consecutive escapes
-            // Mixed escape combinations
             ("Line1\\nTab:\\tBackslash:\\\\End\n".as_bytes(), "Line1\nTab:\tBackslash:\\End"),
         ];
 
@@ -620,7 +613,6 @@ mod tests {
     fn try_from_postgres_null_handling() {
         let column_schemas = create_single_column_schema("data", Type::TEXT);
 
-        // Test NULL marker vs empty string vs literal \N
         let test_cases: Vec<(&[u8], Cell)> = vec![
             (b"\\N\n", Cell::Null),                                 // NULL marker
             (b"\n", Cell::String("".to_owned())),                   // empty string
@@ -652,7 +644,6 @@ mod tests {
         let long = parse(b"1\tfirst\\tvalue with a long tail\n").unwrap();
         assert_eq!(long.values()[1], Cell::String("first\tvalue with a long tail".to_owned()));
 
-        // A shorter escaped value must not keep the previous row's tail.
         let short = parse(b"2\ta\\nb\n").unwrap();
         assert_eq!(short.values()[1], Cell::String("a\nb".to_owned()));
 

@@ -1090,17 +1090,13 @@ mod tests {
 
     #[test]
     fn replication_base_name_fits_worker_suffix_without_clamping() {
-        // --- GIVEN: a worker suffix with pipeline id and table oid summing to
-        // 15 digits, the documented no-clamp bound for the replication
-        // base name ---
+        // The replication base name leaves room for 15 combined ID digits.
         let name = table_sync_worker_application_name(
             APP_NAME_REPLICATOR_REPLICATION,
             99_999,
             TableId::new(u32::MAX),
         );
 
-        // --- THEN: the name fits Postgres's 63-byte limit with the base intact
-        // ---
         assert!(name.len() <= 63, "worker application_name '{name}' exceeds Postgres limit");
         assert!(name.starts_with(APP_NAME_REPLICATOR_REPLICATION));
     }

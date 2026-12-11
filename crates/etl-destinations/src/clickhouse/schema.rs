@@ -646,7 +646,6 @@ mod tests {
 
     #[test]
     fn create_replacing_merge_tree_sql_single_pk() {
-        // GIVEN: a single-column PK with a nullable non-PK column.
         let schemas = vec![
             ColumnSchema {
                 missing_value_expression: None,
@@ -670,10 +669,8 @@ mod tests {
             },
         ];
 
-        // WHEN: the ReplacingMergeTree DDL is built.
         let sql = create_replacing_merge_tree_sql("public_users", &schemas).unwrap();
 
-        // THEN: the trailing ETL columns, engine, and ORDER BY are correct.
         assert!(sql.contains("\"id\" Int32"));
         assert!(sql.contains("\"name\" Nullable(String)"));
         assert!(sql.contains("\"_etl_version\" UInt128"));
@@ -684,7 +681,6 @@ mod tests {
 
     #[test]
     fn create_replacing_merge_tree_sql_composite_pk_orders_by_ordinal() {
-        // GIVEN: a composite PK whose ordinal order differs from table order.
         let schemas = vec![
             ColumnSchema {
                 missing_value_expression: None,
@@ -718,10 +714,8 @@ mod tests {
             },
         ];
 
-        // WHEN: the ReplacingMergeTree DDL is built.
         let sql = create_replacing_merge_tree_sql("public_users", &schemas).unwrap();
 
-        // THEN: ORDER BY follows the PK ordinal, not the table ordinal.
         assert!(
             sql.contains("ORDER BY (\"tenant_id\", \"id\")"),
             "ORDER BY must follow PK ordinal: {sql}"
@@ -730,7 +724,6 @@ mod tests {
 
     #[test]
     fn create_replacing_merge_tree_sql_rejects_pkless_schema() {
-        // GIVEN: a schema with no PK columns.
         let schemas = vec![ColumnSchema {
             missing_value_expression: None,
             name: "value".to_owned(),
@@ -742,16 +735,13 @@ mod tests {
             default_expression: None,
         }];
 
-        // WHEN: the ReplacingMergeTree DDL is built.
         let err = create_replacing_merge_tree_sql("public_events", &schemas).unwrap_err();
 
-        // THEN: the builder rejects it with SourceSchemaError.
         assert_eq!(err.kind(), ErrorKind::SourceSchemaError);
     }
 
     #[test]
     fn create_table_sql_dispatches_on_engine() {
-        // GIVEN: a schema with a single PK column.
         let schemas = vec![ColumnSchema {
             missing_value_expression: None,
             name: "id".to_owned(),
@@ -763,8 +753,6 @@ mod tests {
             default_expression: None,
         }];
 
-        // WHEN: the DDL is built for each engine.
-        // THEN: the dispatcher selects the matching engine branch.
         let merge_tree =
             create_table_sql(ClickHouseEngine::MergeTree, "public_t", &schemas).unwrap();
         assert!(merge_tree.contains("ENGINE = MergeTree()"));
@@ -775,7 +763,6 @@ mod tests {
 
     #[test]
     fn create_current_view_sql_selects_user_columns_only() {
-        // GIVEN: a two-column schema.
         let schemas = vec![
             ColumnSchema {
                 missing_value_expression: None,
@@ -799,11 +786,8 @@ mod tests {
             },
         ];
 
-        // WHEN: the current-state view DDL is built.
         let sql = create_current_view_sql("public_users", &schemas);
 
-        // THEN: the view uses the __current suffix, reads FINAL, filters
-        // tombstones, and omits ETL columns.
         assert!(sql.contains("CREATE VIEW IF NOT EXISTS \"public_users__current\""));
         assert!(sql.contains("SELECT \"id\", \"name\""));
         assert!(sql.contains("FROM \"public_users\" FINAL"));

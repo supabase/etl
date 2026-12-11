@@ -110,7 +110,6 @@ async fn large_row_inner(engine: ClickHouseEngine, field_chars: usize) {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: Postgres source with one pre-pipeline large JSONB row ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("large_rows");
 
@@ -130,7 +129,6 @@ async fn large_row_inner(engine: ClickHouseEngine, field_chars: usize) {
         .await
         .expect("Failed to insert large JSONB row");
 
-    // --- WHEN: pipeline copies row 1 and row 2 streams as an INSERT event ---
     let clickhouse_db = setup_clickhouse_database().await;
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
@@ -168,7 +166,6 @@ async fn large_row_inner(engine: ClickHouseEngine, field_chars: usize) {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: both rows arrived intact and byte-exact ---
     assert_eq!(rows.len(), 2, "expected 2 current-state rows (copy + streaming)");
 
     let expected_len = (PAYLOAD_OVERHEAD + 2 * field_chars) as u64;

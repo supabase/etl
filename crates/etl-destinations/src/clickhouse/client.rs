@@ -1273,8 +1273,8 @@ mod tests {
     /// that keeps reading slowly cannot hold one statement past the budget.
     #[tokio::test]
     async fn insert_timeout_bounds_whole_statement_with_slow_body() {
-        // GIVEN: a server that reads about 8 MiB/s, so no single network
-        // step waits long, and a 16 MiB statement that takes ~2 s to upload.
+        // The server reads about 8 MiB/s so each read makes progress while the
+        // full statement exceeds the timeout.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(serve_slow_insert(listener));
@@ -1314,7 +1314,6 @@ mod tests {
             })
             .collect();
 
-        // WHEN: the rows are inserted as one statement.
         let started = Instant::now();
         let error = client
             .insert_rows("events", rows, &layout, u64::MAX, None, "cdc")
@@ -1322,8 +1321,6 @@ mod tests {
             .unwrap_err()
             .error;
 
-        // THEN: the statement times out near the budget instead of finishing
-        // the ~2 s upload.
         assert_eq!(error.kind(), ErrorKind::DestinationTimeout);
         assert!(started.elapsed() < Duration::from_secs(3));
         server.abort();
@@ -1494,7 +1491,6 @@ mod tests {
     /// the quoted column list.
     #[test]
     fn row_binary_layout_lists_names_before_types() {
-        // GIVEN: an identifier that needs quoting and a nullable column.
         let columns = [
             ClickHouseTableColumn { name: "id".to_owned(), type_name: "Int64".to_owned() },
             ClickHouseTableColumn {
@@ -1503,11 +1499,8 @@ mod tests {
             },
         ];
 
-        // WHEN: the layout is built.
         let layout = RowBinaryLayout::new(&columns);
 
-        // THEN: the SQL, header bytes, and column encodings follow column
-        // order.
         assert_eq!(
             build_insert_rows_sql("table\"name", &layout),
             "INSERT INTO \"table\\\"name\" (\"id\", \"na\\\"me\") FORMAT \
@@ -1524,28 +1517,23 @@ mod tests {
     /// The client timeout is the server timeout plus the configured epsilon.
     #[test]
     fn client_timeout_adds_epsilon_to_server_timeout() {
-        // GIVEN: a config with a custom server timeout and epsilon.
         let config = ClickHouseClientConfig {
             connectivity_check_timeout: Duration::from_secs(10),
             client_timeout_epsilon: Duration::from_secs(3),
             ..Default::default()
         };
 
-        // WHEN: the client timeout is queried.
-        // THEN: it adds the epsilon to the server timeout.
         assert_eq!(
             config.client_timeout_for(ClickHouseOperationKind::ConnectivityCheck),
             Duration::from_secs(13)
         );
 
-        // GIVEN: a zero server timeout.
         let config = ClickHouseClientConfig {
             connectivity_check_timeout: Duration::ZERO,
             client_timeout_epsilon: Duration::from_secs(3),
             ..Default::default()
         };
 
-        // THEN: the client timeout is the epsilon alone.
         assert_eq!(
             config.client_timeout_for(ClickHouseOperationKind::ConnectivityCheck),
             Duration::from_secs(3)
@@ -1556,9 +1544,6 @@ mod tests {
     /// `timeout_call`.
     #[test]
     fn operation_kind_display_matches_error_messages() {
-        // GIVEN: each operation kind.
-        // WHEN: it is displayed.
-        // THEN: it renders the human-readable operation name.
         assert_eq!(ClickHouseOperationKind::ConnectivityCheck.to_string(), "connectivity check");
         assert_eq!(ClickHouseOperationKind::SchemaQuery.to_string(), "schema query");
         assert_eq!(ClickHouseOperationKind::Ddl.to_string(), "DDL");
@@ -1569,9 +1554,7 @@ mod tests {
     /// detail.
     #[tokio::test(start_paused = true)]
     async fn timeout_call_returns_destination_timeout_on_deadline() {
-        // GIVEN: a future that never resolves. Tokio's paused clock advances
-        // virtual time when all tasks are stalled, so the timeout fires
-        // immediately in wall-clock terms.
+        // Tokio advances the paused clock once the pending future stalls.
         let config = ClickHouseClientConfig {
             connectivity_check_timeout: Duration::from_millis(10),
             client_timeout_epsilon: Duration::from_millis(3),
@@ -1579,13 +1562,11 @@ mod tests {
         };
         let never = std::future::pending::<Result<(), clickhouse::error::Error>>();
 
-        // WHEN: the call is awaited.
         let started = TokioInstant::now();
         let err = timeout_call(ClickHouseOperationKind::ConnectivityCheck, &config, None, never)
             .await
             .unwrap_err();
 
-        // THEN: the configured timeout fires and names the operation.
         assert_eq!(started.elapsed(), Duration::from_millis(13));
         assert_eq!(err.kind(), ErrorKind::DestinationTimeout);
         assert!(
@@ -1599,17 +1580,14 @@ mod tests {
     /// A missed deadline keeps the caller's context in the error detail.
     #[tokio::test(start_paused = true)]
     async fn timeout_call_appends_context_to_detail() {
-        // GIVEN: a never-resolving future and a context string.
         let config = ClickHouseClientConfig::default();
         let never = std::future::pending::<Result<(), clickhouse::error::Error>>();
 
-        // WHEN: the deadline fires.
         let err =
             timeout_call(ClickHouseOperationKind::Insert, &config, Some("table: users"), never)
                 .await
                 .unwrap_err();
 
-        // THEN: the detail contains the context.
         assert!(
             err.detail().is_some_and(|d| d.contains("table: users")),
             "unexpected detail: {:?}",
@@ -1620,16 +1598,13 @@ mod tests {
     /// An inner ClickHouse error maps to the operation's failed kind.
     #[tokio::test(start_paused = true)]
     async fn timeout_call_propagates_inner_error() {
-        // GIVEN: a future that fails before the deadline.
         let config = ClickHouseClientConfig::default();
         let fut = async { Err::<(), _>(clickhouse::error::Error::NotEnoughData) };
 
-        // WHEN: the call is awaited without context.
         let err = timeout_call(ClickHouseOperationKind::SchemaQuery, &config, None, fut)
             .await
             .unwrap_err();
 
-        // THEN: the error has the failed kind and names the operation.
         assert_eq!(err.kind(), ErrorKind::DestinationQueryFailed);
         assert!(
             err.detail().is_some_and(|d| d.contains("schema query") && d.contains("failed")),
@@ -1641,15 +1616,12 @@ mod tests {
     /// A successful future passes its value through unchanged.
     #[tokio::test(start_paused = true)]
     async fn timeout_call_passes_through_success() {
-        // GIVEN: a future that resolves before the deadline.
         let config = ClickHouseClientConfig::default();
         let fut = async { Ok::<u32, clickhouse::error::Error>(42) };
 
-        // WHEN: the call is awaited.
         let value =
             timeout_call(ClickHouseOperationKind::Insert, &config, None, fut).await.unwrap();
 
-        // THEN: the inner value is returned.
         assert_eq!(value, 42);
     }
 
@@ -1658,16 +1630,13 @@ mod tests {
     async fn timeout_call_inner_error_includes_context() {
         use std::error::Error as _;
 
-        // GIVEN: a failing future and a context string.
         let config = ClickHouseClientConfig::default();
         let fut = async { Err::<(), _>(clickhouse::error::Error::NotEnoughData) };
 
-        // WHEN: the call is awaited.
         let err = timeout_call(ClickHouseOperationKind::Insert, &config, Some("table: users"), fut)
             .await
             .unwrap_err();
 
-        // THEN: the error has the failed kind, the context, and the source.
         assert_eq!(err.kind(), ErrorKind::DestinationQueryFailed);
         assert!(
             err.detail().is_some_and(|d| d.contains("insert failed") && d.contains("table: users")),
@@ -1680,11 +1649,8 @@ mod tests {
     /// Each operation kind reads its own server timeout from the config.
     #[test]
     fn server_timeout_per_operation_kind() {
-        // GIVEN: a default config.
         let config = ClickHouseClientConfig::default();
 
-        // WHEN: each operation kind's server timeout is queried.
-        // THEN: it returns the matching config field.
         assert_eq!(
             config.server_timeout_for(ClickHouseOperationKind::ConnectivityCheck),
             config.connectivity_check_timeout
@@ -1708,8 +1674,6 @@ mod tests {
 
         let bad_response = |message: &str| Error::BadResponse(message.to_owned());
 
-        // GIVEN: lost connections, temporary server errors, and 5xx statuses.
-        // THEN: they are retryable.
         for error in [
             Error::Network("connection reset".into()),
             Error::TimedOut,
@@ -1728,8 +1692,6 @@ mod tests {
             assert_eq!(error.retryability(), Retryability::Retryable, "{error}");
         }
 
-        // GIVEN: rejected statements, client-side statuses, and local errors.
-        // THEN: they are not retryable.
         for error in [
             bad_response("Code: 36. DB::Exception: Bad arguments. (BAD_ARGUMENTS)"),
             bad_response("Code: 43. DB::Exception: Nested type ... (ILLEGAL_TYPE_OF_ARGUMENT)"),
@@ -1761,9 +1723,8 @@ mod tests {
 
         let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "non-public IP address");
 
-        // GIVEN: the guard's rejection, bare, behind a `source()` link, and
-        // wrapped inside another `io::Error`.
-        // THEN: none of them is retryable.
+        // The network guard rejection can surface through multiple `source()`
+        // links.
         for error in [
             Error::Network(Box::new(denied())),
             Error::Network(Box::new(ConnectError(denied()))),
@@ -1772,8 +1733,6 @@ mod tests {
             assert_eq!(error.retryability(), Retryability::Permanent, "{error:?}");
         }
 
-        // GIVEN: a refused connection behind the same wrapper.
-        // THEN: it is still retryable.
         let refused = io::Error::new(io::ErrorKind::ConnectionRefused, "refused");
         assert_eq!(
             Error::Network(Box::new(ConnectError(refused))).retryability(),
@@ -1794,12 +1753,9 @@ mod tests {
         }
 
         for op in [ClickHouseOperationKind::Ddl, ClickHouseOperationKind::Insert] {
-            // GIVEN: a server timeout and a rejected statement.
-            // WHEN: each passes through `timeout_call`.
             let timeout = failure(op, "Code: 159. DB::Exception: Timeout exceeded.").await;
             let rejected = failure(op, "Code: 43. DB::Exception: Illegal type.").await;
 
-            // THEN: only the timeout is retryable.
             assert_eq!(timeout.retryability(), Retryability::Retryable, "{op}");
             assert_eq!(rejected.retryability(), Retryability::Permanent, "{op}");
         }
@@ -1809,9 +1765,6 @@ mod tests {
     /// sub-second durations do not disable server-side timeouts.
     #[test]
     fn floor_secs_floors_at_one_second() {
-        // GIVEN: whole, zero, sub-second, and fractional durations.
-        // WHEN: each is formatted.
-        // THEN: whole seconds at or above 1 pass through unchanged.
         assert_eq!(floor_secs(Duration::from_secs(1)), "1");
         assert_eq!(floor_secs(Duration::from_secs(5)), "5");
         assert_eq!(floor_secs(Duration::from_secs(60)), "60");
@@ -1830,7 +1783,6 @@ mod tests {
     /// Only a column-list or header rejection counts as a stale insert layout.
     #[test]
     fn insert_layout_rejection_matches_only_layout_errors() {
-        // GIVEN: server rejections of the column list and header.
         let rejections = [
             "Code: 117. DB::Exception: Type of 'id' must be Int64, not Int32: (while reading \
              header). (INCORRECT_DATA)",
@@ -1839,14 +1791,11 @@ mod tests {
             // The crate's fallback when the error body cannot be read.
             "Code: 117",
         ];
-        // GIVEN: transient server failures.
         let transient = [
             "Code: 159. DB::Exception: Timeout exceeded: elapsed 1.2 seconds. (TIMEOUT_EXCEEDED)",
             "Code: 210. DB::NetException: I/O error: Broken pipe. (NETWORK_ERROR)",
         ];
 
-        // WHEN: each failure is classified.
-        // THEN: only the rejections count.
         let bad_response = |message: &str| clickhouse::error::Error::BadResponse(message.into());
         for message in rejections {
             assert!(is_insert_layout_rejection(&bad_response(message)), "{message}");
@@ -1855,22 +1804,18 @@ mod tests {
             assert!(!is_insert_layout_rejection(&bad_response(message)), "{message}");
         }
 
-        // GIVEN: a client-side timeout, which carries no server response.
-        // THEN: it does not count.
+        // A client-side timeout carries no server response from which to detect
+        // a layout rejection.
         assert!(!is_insert_layout_rejection(&clickhouse::error::Error::TimedOut));
     }
 
     /// Malformed server messages yield no error code instead of panicking.
     #[test]
     fn clickhouse_error_code_rejects_malformed_messages() {
-        // GIVEN: a server body and the crate's bare header fallback.
-        // THEN: both codes are parsed.
+        // The client can fall back to a bare `Code:` header.
         assert_eq!(clickhouse_error_code("Code: 117. DB::Exception: x"), Some(117));
         assert_eq!(clickhouse_error_code("Code: 117"), Some(117));
 
-        // GIVEN: empty, truncated, non-numeric, overflowing, trailing-text, and
-        // non-ASCII input.
-        // THEN: no code is returned.
         for message in [
             "",
             "Code: ",

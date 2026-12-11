@@ -365,9 +365,7 @@ mod tests {
 
     #[test]
     fn slot_name_length_validation() {
-        // Test that normal slot names are within limits Max u64
         let pipeline_id = 9223372036854775807_u64;
-        // Max u32
         let result: Result<String, EtlReplicationSlotError> =
             EtlReplicationSlot::for_table_sync_worker(pipeline_id, TableId::new(4294967295))
                 .try_into();
@@ -376,8 +374,6 @@ mod tests {
         let slot_name = result.unwrap();
         assert!(slot_name.len() <= MAX_SLOT_NAME_LENGTH);
 
-        // The longest possible slot name with current prefixes should still be
-        // valid
         assert_eq!(slot_name, "supabase_etl_table_sync_9223372036854775807_4294967295");
         assert!(slot_name.len() <= MAX_SLOT_NAME_LENGTH);
     }

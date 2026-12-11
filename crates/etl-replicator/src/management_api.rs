@@ -382,7 +382,6 @@ mod tests {
         let hash1 = compute_error_hash(&err1);
         let hash2 = compute_error_hash(&err2);
 
-        // Different errors should produce different hashes.
         assert_ne!(hash1, hash2);
     }
 

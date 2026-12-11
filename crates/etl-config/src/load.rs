@@ -392,7 +392,6 @@ mod tests {
 
         let original_config = create_mock_config();
 
-        // Write base file (empty)
         let base_file = config_dir.join(format!("base.{extension}"));
         let base_content = match extension {
             "json" => "{}",
@@ -401,14 +400,12 @@ mod tests {
         };
         fs::write(&base_file, base_content).unwrap();
 
-        // Write environment file with actual config
         let env_file = config_dir.join(format!("prod.{extension}"));
         let env_content = match extension {
             "json" => serde_json::to_string_pretty(&original_config).unwrap(),
             "yaml" | "yml" => {
-                // YAML serialization for externally tagged enums doesn't match
-                // what config crate expects For now, manually construct YAML
-                // that config crate can deserialize
+                // The config crate expects a mapping key for the variant.
+                // serde_yaml serializes the variant as a YAML tag.
                 format!(
                     "name: \"{}\"\nmode:\n  disk:\n    path: \"{}\"\n    max_size: {}\n",
                     original_config.name,
@@ -426,17 +423,14 @@ mod tests {
         };
         fs::write(&env_file, env_content).unwrap();
 
-        // Set environment and working directory
         unsafe {
             std::env::remove_var("APP_CONFIG_DIR");
             std::env::set_var("APP_ENVIRONMENT", "prod");
         }
         std::env::set_current_dir(temp_dir.path()).unwrap();
 
-        // Load config
         let loaded_config: ApplicationConfig = load_config().unwrap();
 
-        // Verify the loaded config matches the original exactly
         assert_eq!(loaded_config, original_config);
     }
 
@@ -462,7 +456,6 @@ mod tests {
         let config_dir = temp_dir.path().join("configuration");
         fs::create_dir(&config_dir).unwrap();
 
-        // Test each supported extension is correctly detected
         for extension in CONFIG_FILE_EXTENSIONS {
             let test_file = config_dir.join(format!("base.{extension}"));
             fs::write(&test_file, "{}").unwrap();
@@ -471,7 +464,7 @@ mod tests {
             assert!(result.is_ok());
             assert_eq!(result.unwrap(), test_file);
 
-            // Clean up for next iteration
+            // Clear the candidate so the next extension is tested in isolation.
             fs::remove_file(&test_file).unwrap();
         }
     }
@@ -481,13 +474,11 @@ mod tests {
         let _guard = env_lock().lock().unwrap();
 
         let temp_dir = TempDir::new().unwrap();
-        // Note: NOT using "configuration" subdirectory, using a custom path
         let custom_config_dir = temp_dir.path().join("my-custom-config");
         fs::create_dir(&custom_config_dir).unwrap();
 
         let original_config = create_mock_config();
 
-        // Write base and environment files
         let base_file = custom_config_dir.join("base.json");
         fs::write(&base_file, "{}").unwrap();
 
@@ -495,20 +486,15 @@ mod tests {
         let env_content = serde_json::to_string_pretty(&original_config).unwrap();
         fs::write(&env_file, env_content).unwrap();
 
-        // Set APP_CONFIG_DIR to the custom path (absolute path)
         unsafe {
             std::env::set_var("APP_CONFIG_DIR", custom_config_dir.to_str().unwrap());
             std::env::set_var("APP_ENVIRONMENT", "prod");
         }
 
-        // Load config - should use APP_CONFIG_DIR, not
-        // current_dir/configuration
         let loaded_config: ApplicationConfig = load_config().unwrap();
 
-        // Verify the loaded config matches the original
         assert_eq!(loaded_config, original_config);
 
-        // Clean up
         unsafe {
             std::env::remove_var("APP_CONFIG_DIR");
         }

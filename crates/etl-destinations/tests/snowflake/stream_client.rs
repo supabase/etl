@@ -50,12 +50,10 @@ async fn channel_open_insert_status_drop() {
     let channel = format!("etl_test_{}_ch0", uuid::Uuid::new_v4().simple());
 
     with_table_cleanup(&sql, &[&table], || async {
-        // Create test table.
         sql.create_table_if_not_exists(&table, r#""id" NUMBER(10,0), "name" VARCHAR"#)
             .await
             .expect("create table failed");
 
-        // Open channel, no offset on fresh channel.
         let resp = stream
             .open_channel(config.database(), config.schema(), &table, &channel, None)
             .await
@@ -63,7 +61,6 @@ async fn channel_open_insert_status_drop() {
         assert!(!resp.continuation_token.is_empty(), "expected non-empty continuation_token");
         assert!(resp.offset_token.is_none(), "unexpected offset on fresh channel");
 
-        // Insert rows.
         let cols = [
             ColumnSchema::new("id".into(), Type::INT4, -1, 1, true),
             ColumnSchema::new("name".into(), Type::TEXT, -1, 2, true),
@@ -93,7 +90,6 @@ async fn channel_open_insert_status_drop() {
             "expected non-empty continuation_token after insert"
         );
 
-        // Poll status until offset is committed.
         let committed = poll_stream_offset(
             &stream,
             &config,
@@ -106,7 +102,6 @@ async fn channel_open_insert_status_drop() {
         .await;
         assert_eq!(committed, Some(offset), "committed offset must match inserted offset");
 
-        // Drop channel.
         stream
             .drop_channel(config.database(), config.schema(), &table, &channel)
             .await
@@ -129,7 +124,6 @@ async fn channel_reopen_preserves_offset() {
             .await
             .expect("create table failed");
 
-        // Open and insert.
         let open_resp = stream
             .open_channel(config.database(), config.schema(), &table, &channel, None)
             .await
@@ -157,7 +151,6 @@ async fn channel_reopen_preserves_offset() {
             .await
             .expect("insert_rows failed");
 
-        // Poll until offset is committed.
         let committed = poll_stream_offset(
             &stream,
             &config,
@@ -170,7 +163,6 @@ async fn channel_reopen_preserves_offset() {
         .await;
         assert_eq!(committed, Some(offset.clone()), "committed offset must match inserted offset");
 
-        // Reopen channel, idempotent, should return the committed offset.
         let reopen_resp = stream
             .open_channel(config.database(), config.schema(), &table, &channel, None)
             .await
@@ -492,7 +484,6 @@ async fn continuation_token() {
             ColumnSchema::new("name".into(), Type::TEXT, -1, 2, true),
         ];
 
-        // Batch 1
         let offset1: OffsetToken = "0000000000000001/0000000000000000".parse().unwrap();
         let batch1 = build_batch(
             &cols,
@@ -513,7 +504,6 @@ async fn continuation_token() {
 
         wait_for_offset(&stream, &config, &table, &channel, &offset1).await;
 
-        // Batch 2: uses continuation_token from batch 1.
         let offset2: OffsetToken = "0000000000000001/0000000000000001".parse().unwrap();
         let batch2 = build_batch(
             &cols,
@@ -538,7 +528,7 @@ async fn continuation_token() {
         );
         wait_for_offset(&stream, &config, &table, &channel, &offset2).await;
 
-        // Batch 3: use STALE token from batch 1 (already consumed by batch 2).
+        // Batch 2 consumes the token. Reuse it to exercise fencing.
         let offset3: OffsetToken = "0000000000000001/0000000000000002".parse().unwrap();
         let batch3 = build_batch(
             &cols,
@@ -557,16 +547,12 @@ async fn continuation_token() {
             .await
             .expect("insert with stale token should not error");
 
-        // Same continuation token returned.
         assert!(
             insert3.continuation_token == insert2.continuation_token,
             "stale token should not advance the sequencer"
         );
-        // Still 2 rows, offset token is not advanced to offset3.
         assert_row_count(&sql, &fqn, 2).await;
 
-        // Retry batch 3 with the CORRECT token, data commits, offset is
-        // updated.
         let insert3_retry = stream
             .insert_rows(
                 config.database(),
@@ -586,7 +572,6 @@ async fn continuation_token() {
         wait_for_offset(&stream, &config, &table, &channel, &offset3).await;
         assert_row_count(&sql, &fqn, 3).await;
 
-        // Cleanup
         let _ = stream.drop_channel(config.database(), config.schema(), &table, &channel).await;
     })
     .await;

@@ -935,11 +935,8 @@ fn array_row(id: i64, values: Vec<Option<i64>>) -> ArrayRow {
 /// copy and the change stream, and `NULL` elements inside an array survive.
 #[tokio::test(flavor = "multi_thread")]
 async fn null_arrays_are_stored_as_empty_arrays_on_copy_and_streaming() {
-    // GIVEN: a table with a nullable `bigint[]` column.
     let table = PropertyTable::create("nullablearray", &[("values", Type::INT8_ARRAY, true)]).await;
 
-    // WHEN: the copy writes an empty array, a NULL array, and an array with a
-    // NULL element, and the change stream inserts another NULL array.
     table.write(vec![Cell::Array(ArrayCell::I64(vec![]))]).await.unwrap();
     table.write(vec![Cell::Null]).await.unwrap();
     table.write(vec![Cell::Array(ArrayCell::I64(vec![None, Some(1)]))]).await.unwrap();
@@ -954,7 +951,6 @@ async fn null_arrays_are_stored_as_empty_arrays_on_copy_and_streaming() {
         .await
         .unwrap();
 
-    // THEN: both NULL arrays read back as empty arrays.
     assert_eq!(
         table
             .database
@@ -976,7 +972,6 @@ async fn null_arrays_are_stored_as_empty_arrays_on_copy_and_streaming() {
 /// Rows stored before it read as empty arrays, and later rows keep their value.
 #[tokio::test(flavor = "multi_thread")]
 async fn publication_added_array_columns_read_empty_for_existing_rows() {
-    // GIVEN: one copied row while the publication omits the `tags` column.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -1014,7 +1009,6 @@ async fn publication_added_array_columns_read_empty_for_existing_rows() {
         .await;
     destination.write_table_rows(&before, vec![TableRow::new(vec![Cell::I64(1)])]).await.unwrap();
 
-    // WHEN: the publication adds `tags` and the source inserts a row.
     destination
         .write_events(vec![
             Event::Relation(RelationEvent { replicated_table_schema: after.clone() }),
@@ -1023,7 +1017,6 @@ async fn publication_added_array_columns_read_empty_for_existing_rows() {
         .await
         .unwrap();
 
-    // THEN: the old row reads an empty array and the new row its value.
     assert_eq!(
         database
             .query::<ArrayRow>(
@@ -1111,7 +1104,6 @@ async fn out_of_range_timestamps_are_rejected_or_roundtrip() {
 /// Connectivity validation succeeds against the running test ClickHouse.
 #[tokio::test(flavor = "multi_thread")]
 async fn validate_connectivity_succeeds_against_running_clickhouse() {
-    // GIVEN: a client pointed at the running test ClickHouse instance.
     let client = ClickHouseClient::new(
         get_clickhouse_url(),
         get_clickhouse_user(),
@@ -1120,15 +1112,12 @@ async fn validate_connectivity_succeeds_against_running_clickhouse() {
         ClickHouseClientConfig::default(),
     );
 
-    // WHEN: connectivity is validated.
-    // THEN: it succeeds.
     assert!(client.validate_connectivity().await.is_ok());
 }
 
 /// Connectivity validation fails when nothing listens at the URL.
 #[tokio::test(flavor = "multi_thread")]
 async fn validate_connectivity_fails_against_unreachable_clickhouse() {
-    // GIVEN: a client pointed at a URL where nothing is listening.
     let client = ClickHouseClient::new(
         Url::parse("http://localhost:1").unwrap(),
         "nobody",
@@ -1137,8 +1126,6 @@ async fn validate_connectivity_fails_against_unreachable_clickhouse() {
         ClickHouseClientConfig::default(),
     );
 
-    // WHEN: connectivity is validated.
-    // THEN: it fails.
     assert!(client.validate_connectivity().await.is_err());
 }
 
@@ -1198,30 +1185,24 @@ async fn destination_behind_flaky_proxy(
 /// succeeds.
 #[tokio::test(flavor = "multi_thread")]
 async fn engine_support_check_retries_proxy_server_errors() {
-    // GIVEN: a proxy that answers the first probe with its own 502 body.
     let bad_gateway =
         "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Gateway";
     let (destination, connections) = destination_behind_flaky_proxy(1, bad_gateway).await;
 
-    // WHEN: the engine support check runs.
     destination.validate_engine_support().await.unwrap();
 
-    // THEN: it succeeded on the second attempt.
     assert_eq!(connections.load(Ordering::SeqCst), 2);
 }
 
 /// The startup engine check does not retry a proxy's client error body.
 #[tokio::test(flavor = "multi_thread")]
 async fn engine_support_check_fails_fast_on_proxy_client_errors() {
-    // GIVEN: a proxy that rejects every probe with its own 403 body.
     let forbidden =
         "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden";
     let (destination, connections) = destination_behind_flaky_proxy(usize::MAX, forbidden).await;
 
-    // WHEN: the engine support check runs.
     let error = destination.validate_engine_support().await.unwrap_err();
 
-    // THEN: it failed permanently after one attempt.
     assert_eq!(error.retryability(), Retryability::Permanent);
     assert_eq!(connections.load(Ordering::SeqCst), 1);
 }
@@ -1276,7 +1257,6 @@ async fn store_id_value_schema(store: &MemoryStore, table: &str) -> ReplicatedTa
 /// the documented manual upgrade while preserving existing metadata.
 #[tokio::test(flavor = "multi_thread")]
 async fn legacy_merge_tree_resumes_only_after_manual_ordinal_upgrade() {
-    // GIVEN: a legacy MergeTree table with retained rows and metadata.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -1308,7 +1288,6 @@ async fn legacy_merge_tree_resumes_only_after_manual_ordinal_upgrade() {
         .map_err(redact_clickhouse_error)
         .unwrap();
 
-    // WHEN: a new destination attempts to write without upgrading the table.
     let destination =
         database.build_destination_with_engine(store.clone(), ClickHouseEngine::MergeTree).await;
     let error = destination
@@ -1319,7 +1298,6 @@ async fn legacy_merge_tree_resumes_only_after_manual_ordinal_upgrade() {
         .await
         .unwrap_err();
 
-    // THEN: the write fails without changing rows, columns, or metadata.
     assert_eq!(error.kind(), ErrorKind::CorruptedTableSchema);
     drop(destination);
 
@@ -1341,7 +1319,6 @@ async fn legacy_merge_tree_resumes_only_after_manual_ordinal_upgrade() {
         Some(metadata.clone())
     );
 
-    // WHEN: the ordinal column is added and the destination restarts.
     database
         .db_client()
         .query("alter table retained_rows add column cdc_tx_ordinal UInt64 default 0 after cdc_lsn")
@@ -1362,7 +1339,7 @@ async fn legacy_merge_tree_resumes_only_after_manual_ordinal_upgrade() {
         .unwrap();
     drop(restarted);
 
-    // THEN: old rows keep ordinal zero and new rows use their event ordinal.
+    // The upgrade backfills ordinal zero for legacy rows.
     assert_eq!(
         database
             .query::<(i64, String, u64, u64)>(
@@ -1378,7 +1355,6 @@ async fn legacy_merge_tree_resumes_only_after_manual_ordinal_upgrade() {
 /// ALTER runs or metadata advances, mirroring the DML and recovery paths.
 #[tokio::test(flavor = "multi_thread")]
 async fn legacy_merge_tree_rejects_schema_change_before_altering() {
-    // GIVEN: a legacy MergeTree table with retained rows and applied metadata.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -1410,7 +1386,6 @@ async fn legacy_merge_tree_rejects_schema_change_before_altering() {
         .map_err(redact_clickhouse_error)
         .unwrap();
 
-    // WHEN: a newer source snapshot adds a column before any row is written.
     let new_schema = store
         .store_table_schema(TableSchema::with_snapshot_id(
             schema.id(),
@@ -1433,8 +1408,6 @@ async fn legacy_merge_tree_rejects_schema_change_before_altering() {
         .await
         .unwrap_err();
 
-    // THEN: the upgrade error surfaces with rows, columns, and metadata
-    // untouched.
     assert_eq!(error.kind(), ErrorKind::CorruptedTableSchema);
     assert_eq!(
         error.description(),
@@ -1462,7 +1435,6 @@ async fn legacy_merge_tree_rejects_schema_change_before_altering() {
 /// without ALTER or recopy when a new destination loads retained metadata.
 #[tokio::test(flavor = "multi_thread")]
 async fn existing_replacing_merge_tree_resumes_without_layout_changes() {
-    // GIVEN: an existing ReplacingMergeTree table, view, and retained metadata.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -1504,7 +1476,6 @@ async fn existing_replacing_merge_tree_resumes_without_layout_changes() {
         .map_err(redact_clickhouse_error)
         .unwrap();
 
-    // WHEN: a new destination writes an update without changing the layout.
     let destination = database
         .build_destination_with_engine(store.clone(), ClickHouseEngine::ReplacingMergeTree)
         .await;
@@ -1523,8 +1494,6 @@ async fn existing_replacing_merge_tree_resumes_without_layout_changes() {
         .unwrap();
     drop(destination);
 
-    // THEN: the view shows the update and retained row, and metadata is
-    // unchanged.
     assert_eq!(
         database
             .query::<(i64, String)>("select id, value from retained_rows__current order by id")
@@ -1558,7 +1527,6 @@ fn replay_key_change(
 /// its replacement. Restart and at-least-once replay must converge, including
 /// when a later event in the same transaction reuses the original key.
 async fn partial_key_change_restart_replay_inner(engine: ClickHouseEngine) {
-    // GIVEN: copied rows, single-row inserts, and a rejecting constraint.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -1588,14 +1556,11 @@ async fn partial_key_change_restart_replay_inner(engine: ClickHouseEngine) {
         .map_err(redact_clickhouse_error)
         .unwrap();
 
-    // WHEN: a key change fails after writing its old-key tombstone.
     let error = destination
         .write_events(vec![replay_key_change(&schema, 1, 2, "moved", 7)])
         .await
         .unwrap_err();
 
-    // THEN: the constraint rejection is permanent and only the unaffected row
-    // remains.
     assert_eq!(error.retryability(), Retryability::Permanent);
     drop(destination);
 
@@ -1613,7 +1578,6 @@ async fn partial_key_change_restart_replay_inner(engine: ClickHouseEngine) {
     };
     assert_eq!(database.query::<i64>(tombstone_query).await, vec![1]);
 
-    // WHEN: the constraint is removed and the key change replays on restart.
     database
         .db_client()
         .query("alter table public_replay drop constraint reject_two")
@@ -1624,18 +1588,15 @@ async fn partial_key_change_restart_replay_inner(engine: ClickHouseEngine) {
     let restarted = database.build_destination_with_config(store, config).await;
     restarted.write_events(vec![replay_key_change(&schema, 1, 2, "moved", 7)]).await.unwrap();
 
-    // THEN: replay restores the moved row and preserves the unaffected row.
     assert_eq!(
         database.query::<(i64, String)>(&current_query).await,
         vec![(2, "moved".to_owned()), (9, "unaffected".to_owned())]
     );
 
-    // WHEN: a later event reuses the original key before stale replay.
     restarted.write_events(vec![replay_key_change(&schema, 2, 1, "reused", 8)]).await.unwrap();
     restarted.write_events(vec![replay_key_change(&schema, 1, 2, "moved", 7)]).await.unwrap();
     drop(restarted);
 
-    // THEN: the reused key survives and the stale replacement stays absent.
     assert_eq!(
         database.query::<(i64, String)>(&current_query).await,
         vec![(1, "reused".to_owned()), (9, "unaffected".to_owned())]
@@ -1658,7 +1619,6 @@ async fn partial_key_change_restart_replay_replacing_merge_tree() {
 /// with identical rows are all stored, and a redelivered batch is stored once.
 #[tokio::test(flavor = "multi_thread")]
 async fn copy_batches_deduplicate_by_batch_id_not_content() {
-    // GIVEN: a keyless MergeTree table with block deduplication enabled.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -1688,14 +1648,13 @@ async fn copy_batches_deduplicate_by_batch_id_not_content() {
         || (0..100).map(|_| TableRow::new(vec![Cell::String("/home".to_owned())])).collect();
     let attempt_id = TableCopyAttemptId::from_u128(4260);
 
-    // WHEN: three distinct batches with identical rows are copied, then the
-    // first one is redelivered.
+    // Sequence 0 at the end models a retry of the first batch with the same
+    // batch ID.
     for sequence in [0, 1, 2, 0] {
         let batch_id = TableCopyBatchId::new(attempt_id, sequence);
         write_table_rows_with_batch_id(&destination, &schema, batch_id, batch()).await.unwrap();
     }
 
-    // THEN: each distinct batch is stored exactly once.
     assert_eq!(database.query::<u64>("select count() from public_clicks").await, vec![300]);
 }
 
@@ -1705,8 +1664,6 @@ async fn copy_batches_deduplicate_by_batch_id_not_content() {
 /// insert queued, so it can restore rows the `TRUNCATE` removed.
 #[tokio::test(flavor = "multi_thread")]
 async fn timed_out_queued_insert_does_not_land_after_truncate() {
-    // GIVEN: a destination whose user profile queues inserts, waits one second
-    // for a flush, and flushes the queue only after a minute.
     init_test_tracing();
     install_crypto_provider();
     let mut database = setup_clickhouse_database().await;
@@ -1722,8 +1679,7 @@ async fn timed_out_queued_insert_does_not_land_after_truncate() {
         database.build_destination_with_engine(store, ClickHouseEngine::MergeTree).await;
     destination.write_table_rows(&schema, vec![]).await.unwrap();
 
-    // WHEN: an insert is written, then the table is truncated. A queued insert
-    // reports a timeout here, and replay then moves on to the truncate.
+    // Advance to the truncate even if the queued insert times out.
     let _ = destination.write_events(vec![lifecycle_insert(&schema, 1, "restored")]).await;
     destination.write_events(vec![lifecycle_truncate(&schema)]).await.unwrap();
     database
@@ -1734,7 +1690,6 @@ async fn timed_out_queued_insert_does_not_land_after_truncate() {
         .map_err(redact_clickhouse_error)
         .unwrap();
 
-    // THEN: the truncate leaves the table empty.
     assert_eq!(database.query::<u64>("select count() from public_queued").await, vec![0]);
 }
 
@@ -1779,7 +1734,6 @@ fn computed_insert(schema: &ReplicatedTableSchema, commit_lsn: u64, cells: Vec<C
 /// inserts, and schema changes that add a column or relax nullability still
 /// succeed, and ClickHouse keeps computing the derived values.
 async fn computed_columns_added_outside_etl_do_not_block_writes_inner(engine: ClickHouseEngine) {
-    // GIVEN: a copied table with MATERIALIZED, ALIAS, and EPHEMERAL columns.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -1805,8 +1759,6 @@ async fn computed_columns_added_outside_etl_do_not_block_writes_inner(engine: Cl
         .map_err(redact_clickhouse_error)
         .unwrap();
 
-    // WHEN: a restarted destination streams a row, adds a source column, makes
-    // `value` nullable, and streams a row using both changes.
     let with_note = store_computed_schema(&store, test_snapshot_id(200, 200), false, true).await;
     let nullable = store_computed_schema(&store, test_snapshot_id(300, 300), true, true).await;
     let restarted = database.build_destination_with_engine(store, engine).await;
@@ -1838,7 +1790,6 @@ async fn computed_columns_added_outside_etl_do_not_block_writes_inner(engine: Cl
         .unwrap();
     drop(restarted);
 
-    // THEN: every row is stored and ClickHouse computes the derived columns.
     assert_eq!(
         database
             .query::<(i64, Option<String>, Option<String>, i64, i64)>(
@@ -1873,8 +1824,6 @@ async fn computed_columns_added_outside_etl_do_not_block_writes_replacing_merge_
 /// the column got when it was added, as Postgres does.
 #[tokio::test(flavor = "multi_thread")]
 async fn default_changes_keep_values_of_rows_older_than_the_column() {
-    // GIVEN: rows 1 and 2 were copied, then the source added
-    // `status text default 'pending'`, which Postgres returns for both rows.
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
@@ -1934,7 +1883,6 @@ async fn default_changes_keep_values_of_rows_older_than_the_column() {
         .await
         .unwrap();
 
-    // WHEN: the source changes the default to 'new', then drops it.
     destination
         .write_events(vec![
             Event::Relation(RelationEvent { replicated_table_schema: changed }),
@@ -1943,8 +1891,6 @@ async fn default_changes_keep_values_of_rows_older_than_the_column() {
         .await
         .unwrap();
 
-    // THEN: rows 1 and 2 still read the value they got when the column was
-    // added.
     assert_eq!(
         clickhouse_db
             .query::<(i64, Option<String>)>("select id, status from public_tickets order by id")
@@ -2072,7 +2018,6 @@ async fn type_changes_that_change_the_clickhouse_type_fail_before_applying_inner
     ];
 
     for (table_id, table, before_type, before_value, after_type, after_value) in cases {
-        // GIVEN: one copied row under the original column type.
         let store = MemoryStore::new();
         let table_id = TableId::new(table_id);
         let before = store_amount_schema(
@@ -2100,7 +2045,6 @@ async fn type_changes_that_change_the_clickhouse_type_fail_before_applying_inner
             .unwrap();
         let column_types = database.column_types(&format!("public_{table}")).await;
 
-        // WHEN: the source changes the column type and inserts a row.
         let error = destination
             .write_events(vec![
                 Event::Relation(RelationEvent { replicated_table_schema: after.clone() }),
@@ -2109,8 +2053,6 @@ async fn type_changes_that_change_the_clickhouse_type_fail_before_applying_inner
             .await
             .unwrap_err();
 
-        // THEN: the schema change is rejected, and the table, its metadata,
-        // and its rows are untouched.
         assert_eq!(error.kind(), ErrorKind::SourceSchemaError, "{table}");
         let metadata = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
         assert!(!metadata.is_pending(), "{table}");
@@ -2171,7 +2113,6 @@ async fn store_array_nullability_schema(
 /// arrays cannot be `Nullable`, and replication continues.
 #[tokio::test(flavor = "multi_thread")]
 async fn array_column_drop_not_null_continues_replicating() {
-    // GIVEN: one copied row in a table with a NOT NULL array column.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -2189,7 +2130,6 @@ async fn array_column_drop_not_null_continues_replicating() {
         .await
         .unwrap();
 
-    // WHEN: the source drops NOT NULL on the array and inserts a NULL array.
     destination
         .write_events(vec![
             Event::Relation(RelationEvent { replicated_table_schema: after.clone() }),
@@ -2198,8 +2138,6 @@ async fn array_column_drop_not_null_continues_replicating() {
         .await
         .unwrap();
 
-    // THEN: the column type is unchanged, the metadata reached the new
-    // snapshot, and the NULL array is stored as an empty array.
     assert_eq!(
         database.column_types("public_arraynull").await,
         vec![
@@ -2224,7 +2162,6 @@ async fn array_column_drop_not_null_continues_replicating() {
 /// longer `varchar`, is applied without DDL and replication continues.
 #[tokio::test(flavor = "multi_thread")]
 async fn type_changes_that_keep_the_clickhouse_type_continue_replicating() {
-    // GIVEN: one copied `varchar(50)` row.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -2260,7 +2197,6 @@ async fn type_changes_that_keep_the_clickhouse_type_continue_replicating() {
         .await
         .unwrap();
 
-    // WHEN: the source widens the column to `varchar(100)` and inserts a row.
     destination
         .write_events(vec![
             Event::Relation(RelationEvent { replicated_table_schema: after.clone() }),
@@ -2269,7 +2205,6 @@ async fn type_changes_that_keep_the_clickhouse_type_continue_replicating() {
         .await
         .unwrap();
 
-    // THEN: both rows are stored and the metadata reached the new snapshot.
     assert_eq!(
         database
             .query::<(i64, String)>(
@@ -2286,7 +2221,6 @@ async fn type_changes_that_keep_the_clickhouse_type_continue_replicating() {
 /// literal whatever the reader's session time zone.
 #[tokio::test(flavor = "multi_thread")]
 async fn timestamp_filters_match_source_values_in_any_session_time_zone() {
-    // GIVEN: one copied `timestamp` row with source value 2024-01-01 12:00:00.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -2311,8 +2245,7 @@ async fn timestamp_filters_match_source_values_in_any_session_time_zone() {
         .await
         .unwrap();
 
-    // WHEN: a reader whose session time zone is not UTC queries the row.
-    // Drivers and BI tools set the time zone per session.
+    // Drivers and BI tools can select their time zone per session.
     let matching = database
         .db_client()
         .query("select count() from public_amountwall where amount = '2024-01-01 12:00:00'")
@@ -2322,7 +2255,6 @@ async fn timestamp_filters_match_source_values_in_any_session_time_zone() {
         .map_err(redact_clickhouse_error)
         .unwrap();
 
-    // THEN: the source literal matches the row.
     assert_eq!(matching, vec![1]);
 }
 
@@ -2331,8 +2263,6 @@ async fn timestamp_filters_match_source_values_in_any_session_time_zone() {
 /// destination then reports the drift instead of retrying a stale layout.
 #[tokio::test(flavor = "multi_thread")]
 async fn clickhouse_column_type_drift_fails_writes() {
-    // GIVEN: one copied `bigint` row, and a destination whose layout is
-    // already cached.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -2355,7 +2285,8 @@ async fn clickhouse_column_type_drift_fails_writes() {
         .await
         .unwrap();
 
-    // WHEN: the ClickHouse column changes to a type with the same byte width.
+    // The new type has the same byte width, so only the header exposes the
+    // mismatch.
     database
         .db_client()
         .query("alter table public_amountdrift modify column amount Float64")
@@ -2364,18 +2295,14 @@ async fn clickhouse_column_type_drift_fails_writes() {
         .map_err(redact_clickhouse_error)
         .unwrap();
 
-    // THEN: ClickHouse rejects the cached layout's insert header, and the
-    // failure is retryable because the next write reloads the layout.
     let error =
         cached.write_events(vec![amount_insert(&schema, 2, Cell::I64(13))]).await.unwrap_err();
     assert_eq!(error.retryability(), Retryability::Retryable);
 
-    // THEN: the retried write reloads the layout and reports the drift.
     let error =
         cached.write_events(vec![amount_insert(&schema, 2, Cell::I64(13))]).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::CorruptedTableSchema);
 
-    // THEN: only the copied row is stored.
     assert_eq!(
         database.query::<(i64, f64)>("select id, amount from public_amountdrift").await,
         vec![(1, 12.0)]
@@ -2387,7 +2314,6 @@ async fn clickhouse_column_type_drift_fails_writes() {
 /// streaming rows past its write buffer.
 #[tokio::test(flavor = "multi_thread")]
 async fn clickhouse_column_type_drift_reloads_layout_after_large_insert() {
-    // GIVEN: one copied text row and a destination whose layout is cached.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -2411,7 +2337,6 @@ async fn clickhouse_column_type_drift_reloads_layout_after_large_insert() {
         .await
         .unwrap();
 
-    // GIVEN: the ClickHouse column type changed outside ETL.
     database
         .db_client()
         .query("alter table public_amountlarge modify column amount LowCardinality(String)")
@@ -2420,14 +2345,13 @@ async fn clickhouse_column_type_drift_reloads_layout_after_large_insert() {
         .map_err(redact_clickhouse_error)
         .unwrap();
 
-    // WHEN: about 4 MiB of rows is copied in one insert statement, far past the
-    // client's 256 KiB write buffer.
+    // The payload exceeds the client's 256 KiB buffer to exercise a streamed
+    // insert.
     let large_rows = (2..1026)
         .map(|id| TableRow::new(vec![Cell::I64(id), Cell::String("x".repeat(4096))]))
         .collect();
     destination.write_table_rows(&schema, large_rows).await.unwrap_err();
 
-    // THEN: the retried write reloads the layout and reports the drift.
     let error = destination
         .write_table_rows(
             &schema,
@@ -2443,8 +2367,8 @@ async fn clickhouse_column_type_drift_reloads_layout_after_large_insert() {
 /// writes each row once.
 #[tokio::test(flavor = "multi_thread")]
 async fn aborted_streaming_insert_commits_zero_rows_and_retry_writes_one_copy() {
-    // GIVEN: about 4 MiB of copy rows, far past the 256 KiB insert chunk, and
-    // a last row whose NULL cannot be encoded into its non-nullable column.
+    // A batch larger than the insert chunk forces the encoder to fail after
+    // streaming earlier rows.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -2465,17 +2389,13 @@ async fn aborted_streaming_insert_commits_zero_rows_and_retry_writes_one_copy() 
     let mut rows: Vec<TableRow> = good_rows().collect();
     rows.push(TableRow::new(vec![Cell::I64(1025), Cell::Null]));
 
-    // WHEN: the batch is copied.
     let error = destination.write_table_rows(&schema, rows).await.unwrap_err();
 
-    // THEN: the statement is aborted and no row is stored.
     assert_eq!(error.kind(), ErrorKind::ConversionError);
     assert_eq!(database.query::<u64>("select count() from public_amountabort").await, vec![0]);
 
-    // WHEN: the batch is retried without the bad row.
     destination.write_table_rows(&schema, good_rows().collect()).await.unwrap();
 
-    // THEN: every row is stored exactly once.
     assert_eq!(
         database.query::<(u64, u64)>("select count(), uniqExact(id) from public_amountabort").await,
         vec![(1024, 1024)]
@@ -2486,7 +2406,6 @@ async fn aborted_streaming_insert_commits_zero_rows_and_retry_writes_one_copy() 
 /// so a transient failure costs no extra schema query on the next write.
 #[tokio::test(flavor = "multi_thread")]
 async fn non_layout_insert_failure_keeps_cached_layout() {
-    // GIVEN: one copied row, a cached layout, and a constraint rejecting id 2.
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
@@ -2514,8 +2433,6 @@ async fn non_layout_insert_failure_keeps_cached_layout() {
         .map_err(redact_clickhouse_error)
         .unwrap();
 
-    // WHEN: the constraint rejects an insert, and the column type then changes
-    // outside ETL.
     destination.write_events(vec![amount_insert(&schema, 2, Cell::I64(13))]).await.unwrap_err();
     database
         .db_client()
@@ -2525,8 +2442,8 @@ async fn non_layout_insert_failure_keeps_cached_layout() {
         .map_err(redact_clickhouse_error)
         .unwrap();
 
-    // THEN: the next write still uses the cached layout, so ClickHouse rejects
-    // its header instead of a reload reporting the drift.
+    // A constraint failure keeps the cached layout. The next insert surfaces a
+    // header rejection.
     let error =
         destination.write_events(vec![amount_insert(&schema, 3, Cell::I64(14))]).await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::DestinationQueryFailed);
@@ -2554,19 +2471,15 @@ async fn table_named_like_current_view_is_rejected_under_replacing_merge_tree() 
     init_test_tracing();
     install_crypto_provider();
 
-    // GIVEN: a ReplacingMergeTree destination.
     let clickhouse_db = setup_clickhouse_database().await;
     let destination = clickhouse_db
         .build_destination_with_engine(MemoryStore::new(), ClickHouseEngine::ReplacingMergeTree)
         .await;
 
-    // WHEN: `public.foo_current` is created, then `public.foo`.
     let error =
         destination.write_table_rows(&id_only_schema(1, "foo_current"), vec![]).await.unwrap_err();
     destination.write_table_rows(&id_only_schema(2, "foo"), vec![]).await.unwrap();
 
-    // THEN: the colliding table is rejected and `public.foo` owns the view
-    // name.
     assert_eq!(error.kind(), ErrorKind::SourceSchemaError);
     assert_eq!(
         clickhouse_db
@@ -2587,8 +2500,6 @@ struct RecoveryMaskRow {
 /// snapshot instead of replaying DDL against it.
 #[tokio::test(flavor = "multi_thread")]
 async fn schema_change_recovery_rejects_stale_snapshot_merge_tree() {
-    // GIVEN: destination metadata in `Applying` state targeting snapshot 200
-    // with previous snapshot 100, an interrupted schema change.
     init_test_tracing();
     install_crypto_provider();
 
@@ -2623,8 +2534,8 @@ async fn schema_change_recovery_rejects_stale_snapshot_merge_tree() {
         .build_destination_with_engine(store.clone(), ClickHouseEngine::MergeTree)
         .await;
 
-    // WHEN: recovery runs with a schema carrying snapshot 100, a stale replay
-    // arriving before the interrupted change's relation event.
+    // Snapshot 100 can replay before the relation that recorded the interrupted
+    // change.
     let err = destination
         .write_events(vec![Event::Relation(RelationEvent {
             replicated_table_schema: stale_schema,
@@ -2632,8 +2543,8 @@ async fn schema_change_recovery_rejects_stale_snapshot_merge_tree() {
         .await
         .expect_err("recovery with a stale schema snapshot should be rejected");
 
-    // THEN: the write fails instead of diffing against the stale schema and
-    // wrongly marking the interrupted change as applied.
+    // Diffing the stale schema could incorrectly mark the interrupted change as
+    // applied.
     assert_eq!(err.kind(), ErrorKind::DestinationSchemaRewind);
 }
 
@@ -2685,10 +2596,6 @@ async fn schema_change_recovery_rejects_mismatched_mask_merge_tree() {
 /// change applied when the arriving schema matches the recovery target.
 #[tokio::test(flavor = "multi_thread")]
 async fn schema_change_recovery_replays_interrupted_diff_merge_tree() {
-    // GIVEN: a table physically created at snapshot 100 (id, name) whose
-    // metadata was then flipped to `Applying` targeting snapshot 200 (id, name,
-    // email), the state a crash leaves after `handle_relation_event` recorded
-    // the change but before the DDL completed.
     init_test_tracing();
     install_crypto_provider();
 
@@ -2719,7 +2626,6 @@ async fn schema_change_recovery_replays_interrupted_diff_merge_tree() {
         .build_destination_with_engine(store.clone(), ClickHouseEngine::MergeTree)
         .await;
 
-    // Create the physical table and `Applied` metadata at snapshot 100.
     destination.write_table_rows(&old_schema, vec![]).await.unwrap();
 
     let mut new_columns = old_columns;
@@ -2751,9 +2657,8 @@ async fn schema_change_recovery_replays_interrupted_diff_merge_tree() {
     .unwrap();
     store.store_destination_table_metadata(table_id, interrupted_metadata).await.unwrap();
 
-    // WHEN: a restarted destination, with an empty process-local cache,
-    // receives the target relation and must replay the interrupted diff from
-    // durable metadata.
+    // Restart with an empty layout cache so the recorded metadata drives
+    // recovery.
     let restarted_destination = clickhouse_db
         .build_destination_with_engine(store.clone(), ClickHouseEngine::MergeTree)
         .await;
@@ -2762,7 +2667,6 @@ async fn schema_change_recovery_replays_interrupted_diff_merge_tree() {
         .await
         .unwrap();
 
-    // THEN: recovery adds `email` and marks snapshot 200 applied.
     let columns = clickhouse_db.column_names(&clickhouse_table_name).await;
     assert_eq!(columns, vec!["id", "name", "email"], "recovery must add the interrupted column");
 
@@ -2987,8 +2891,6 @@ async fn yield_rounds() {
 /// lands.
 #[tokio::test(flavor = "multi_thread")]
 async fn write_events_dispatch_returns_while_insert_is_pending() {
-    // GIVEN: a destination table and a pause armed before the batch's first
-    // INSERT statement.
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
@@ -2999,8 +2901,6 @@ async fn write_events_dispatch_returns_while_insert_is_pending() {
     destination.write_table_rows(&schema, vec![]).await.unwrap();
     let (reached, release) = arm_pause_before_insert_statement_for_tests(0);
 
-    // WHEN: one insert event batch dispatched through the trait parks at
-    // the armed statement.
     let probe = Arc::new(DispatchTimingProbe {
         inner: destination,
         write_events_dispatch: Mutex::new(None),
@@ -3020,8 +2920,6 @@ async fn write_events_dispatch_returns_while_insert_is_pending() {
     reached.await.unwrap();
     yield_until(|| probe.write_events_dispatch.lock().is_some()).await;
 
-    // THEN: dispatch returned while the parked write had sent nothing and
-    // its result was pending; releasing the pause completes it durably.
     assert!(!write_handle.is_finished());
     assert_eq!(
         clickhouse_db.query::<i64>("select id from \"public_deferred\"").await,
@@ -3172,8 +3070,6 @@ async fn reset_waits_for_cancelled_copy_owner_replacing_merge_tree() {
 /// table, so the parked insert lands and the drop waits for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn drop_table_for_copy_waits_for_admitted_write() {
-    // GIVEN: a destination table and a write parked at its first INSERT
-    // statement.
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
@@ -3197,8 +3093,6 @@ async fn drop_table_for_copy_waits_for_admitted_write() {
     });
     reached.await.unwrap();
 
-    // WHEN: a table reset starts while the write is parked, and the write
-    // is released afterwards.
     let reset_handle = tokio::spawn({
         let destination = destination.clone();
         let schema = schema.clone();
@@ -3211,8 +3105,6 @@ async fn drop_table_for_copy_waits_for_admitted_write() {
     let write_status = write_handle.await.unwrap();
     let drop_result = reset_handle.await.unwrap();
 
-    // THEN: the released write completed durably instead of racing the
-    // dropped table, and the reset then removed the table.
     assert_eq!(write_status.unwrap(), DestinationWriteStatus::Durable);
     drop_result.unwrap();
     assert_eq!(
@@ -3307,15 +3199,12 @@ async fn replicate_and_swap_orders_by_rename() -> RenameSwap {
 /// table recorded in metadata, not the table matching the new source name.
 #[tokio::test(flavor = "multi_thread")]
 async fn drop_table_for_copy_after_rename_drops_recorded_table() {
-    // GIVEN: `orders` and `ordersnew` were replicated, then swapped names.
     let swap = replicate_and_swap_orders_by_rename().await;
 
-    // WHEN: the replacement table, now named `orders`, is reset for a fresh
-    // copy.
     drop_table_for_copy_via_trait(&swap.destination, &swap.replacement_renamed).await.unwrap();
 
-    // THEN: only the replacement's own table and view are gone; the archived
-    // table, which still writes to `public_orders`, keeps its rows.
+    // The archived source table still writes to `public_orders` after the
+    // rename.
     assert_eq!(
         swap.clickhouse_db
             .query::<String>(
@@ -3336,8 +3225,7 @@ async fn drop_table_for_copy_after_rename_drops_recorded_table() {
 /// source name, because it belongs to another source table.
 #[tokio::test(flavor = "multi_thread")]
 async fn copy_after_rename_reset_rejects_other_tables_destination() {
-    // GIVEN: after the swap, the replacement was reset the way table sync
-    // does it: drop its table, clear its ETL state, store the copy schema.
+    // Mirror table sync's reset to exercise ownership on a fresh copy.
     let swap = replicate_and_swap_orders_by_rename().await;
     drop_table_for_copy_via_trait(&swap.destination, &swap.replacement_renamed).await.unwrap();
     swap.store.prepare_table_state_for_copy(swap.replacement_id).await.unwrap();
@@ -3350,7 +3238,6 @@ async fn copy_after_rename_reset_rejects_other_tables_destination() {
     )
     .await;
 
-    // WHEN: the fresh copy writes under the current name `orders`.
     let error = swap
         .destination
         .write_table_rows(
@@ -3360,8 +3247,6 @@ async fn copy_after_rename_reset_rejects_other_tables_destination() {
         .await
         .unwrap_err();
 
-    // THEN: the copy fails without claiming the table, and the archived
-    // table's rows are untouched.
     assert_eq!(error.kind(), ErrorKind::DestinationTableAlreadyExists);
     assert!(
         swap.store.get_destination_table_metadata(swap.replacement_id).await.unwrap().is_none()
@@ -3378,8 +3263,6 @@ async fn copy_after_rename_reset_rejects_other_tables_destination() {
 /// aborted task as an error instead of a silent success.
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_aborts_admitted_write_without_silent_success() {
-    // GIVEN: a destination table and a write parked at its first INSERT
-    // statement.
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
@@ -3403,11 +3286,8 @@ async fn shutdown_aborts_admitted_write_without_silent_success() {
     });
     reached.await.unwrap();
 
-    // WHEN: shutdown runs while the write is parked.
     Destination::shutdown(&destination).await.unwrap();
 
-    // THEN: the aborted write surfaced as an error rather than a fabricated
-    // success, and nothing reached the table.
     let error = write_handle.await.unwrap().unwrap_err();
     assert_eq!(error.kind(), ErrorKind::DestinationError);
     assert_eq!(
@@ -3421,8 +3301,6 @@ async fn shutdown_aborts_admitted_write_without_silent_success() {
 /// reaches its explicit release; otherwise every later batch for that table
 /// would wait forever on the same destination.
 async fn aborted_write_releases_fence_for_later_writes_inner(engine: ClickHouseEngine) {
-    // GIVEN: a destination table and a write parked at its first INSERT
-    // statement while holding the table's fence.
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
@@ -3444,8 +3322,6 @@ async fn aborted_write_releases_fence_for_later_writes_inner(engine: ClickHouseE
     });
     reached.await.unwrap();
 
-    // WHEN: shutdown aborts the parked write and the same table is written
-    // again through the same destination.
     Destination::shutdown(&destination).await.unwrap();
     write_handle.await.unwrap().unwrap_err();
     // A leaked fence would park this call forever; the timeout turns that
@@ -3462,7 +3338,6 @@ async fn aborted_write_releases_fence_for_later_writes_inner(engine: ClickHouseE
     .unwrap()
     .unwrap();
 
-    // THEN: the later write was admitted past the fence and landed alone.
     assert_eq!(status, DestinationWriteStatus::Durable);
     assert_eq!(clickhouse_db.query::<i64>("select id from \"public_refenced\"").await, vec![2]);
 }
@@ -3483,7 +3358,6 @@ async fn aborted_write_releases_fence_for_later_writes_replacing_merge_tree() {
 /// admitting later work.
 #[tokio::test(flavor = "multi_thread")]
 async fn copy_and_event_writes_report_insert_failure() {
-    // GIVEN: a destination table with a constraint that rejects one key.
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
@@ -3500,8 +3374,6 @@ async fn copy_and_event_writes_report_insert_failure() {
         .map_err(redact_clickhouse_error)
         .unwrap();
 
-    // WHEN: copy and event inserts are rejected, followed by an accepted
-    // insert.
     let copy_error = write_table_rows_via_trait(
         &destination,
         &schema,
@@ -3524,8 +3396,6 @@ async fn copy_and_event_writes_report_insert_failure() {
     .await
     .unwrap();
 
-    // THEN: both failures carried the permanent insert rejection and later
-    // admission still succeeded.
     assert_eq!(copy_error.kind(), ErrorKind::DestinationQueryFailed);
     assert_eq!(copy_error.retryability(), Retryability::Permanent);
     assert_eq!(error.kind(), ErrorKind::DestinationQueryFailed);
@@ -3537,13 +3407,14 @@ async fn copy_and_event_writes_report_insert_failure() {
 /// A write aborted between INSERT statements replays to a converged current
 /// state after a destination restart.
 async fn aborted_write_replays_to_converged_state_inner(engine: ClickHouseEngine) {
-    // GIVEN: single-row INSERT statements and a pause armed before the
-    // batch's second statement.
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
     let schema = lifecycle_schema("replayed");
     let store = MemoryStore::new();
+
+    // Single-row statements let shutdown interrupt the batch after the first
+    // row commits.
     let config = ClickHouseInserterConfig { engine, max_bytes_per_insert: 1 };
     let destination = clickhouse_db.build_destination_with_config(store.clone(), config).await;
     destination.write_table_rows(&schema, vec![]).await.unwrap();
@@ -3556,9 +3427,6 @@ async fn aborted_write_replays_to_converged_state_inner(engine: ClickHouseEngine
     };
     let (reached, _release) = arm_pause_before_insert_statement_for_tests(1);
 
-    // WHEN: shutdown aborts the admitted batch exactly between its first and
-    // second statements, and a restarted destination replays the identical
-    // batch.
     let write_handle = tokio::spawn({
         let destination = destination.clone();
         let events = batch();
@@ -3566,17 +3434,19 @@ async fn aborted_write_replays_to_converged_state_inner(engine: ClickHouseEngine
             write_events_via_trait(&destination, WriteEventsDurability::MayDefer, events).await
         }
     });
+
     reached.await.unwrap();
+
     Destination::shutdown(&destination).await.unwrap();
+
     let error = write_handle.await.unwrap().unwrap_err();
     let surviving_rows =
         clickhouse_db.query::<i64>("select id from \"public_replayed\" order by id").await;
+
     let restarted = clickhouse_db.build_destination_with_config(store, config).await;
     let status =
         write_events_via_trait(&restarted, WriteEventsDurability::MayDefer, batch()).await.unwrap();
 
-    // THEN: the abort surfaced as an error, exactly the first statement
-    // survived it, and the replay converged on the batch contents.
     assert_eq!(error.kind(), ErrorKind::DestinationError);
     assert_eq!(surviving_rows, vec![1]);
     assert_eq!(status, DestinationWriteStatus::Durable);
@@ -3603,8 +3473,6 @@ async fn aborted_write_replays_to_converged_state_replacing_merge_tree() {
 /// completes and publishes its result.
 #[tokio::test(flavor = "multi_thread")]
 async fn write_admission_waits_for_table_reset() {
-    // GIVEN: a write parked at the gated table's first INSERT statement and
-    // an untouched bystander table.
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
@@ -3630,8 +3498,6 @@ async fn write_admission_waits_for_table_reset() {
     });
     reached.await.unwrap();
 
-    // WHEN: a reset starts draining the parked write and a bystander write
-    // is dispatched while the reset holds the task registry.
     let reset_handle = tokio::spawn({
         let destination = destination.clone();
         let schema = gated_schema.clone();
@@ -3639,6 +3505,7 @@ async fn write_admission_waits_for_table_reset() {
     });
     yield_rounds().await;
     assert!(!reset_handle.is_finished());
+
     let bystander_handle = tokio::spawn({
         let destination = destination.clone();
         let schema = bystander_schema.clone();
@@ -3656,10 +3523,9 @@ async fn write_admission_waits_for_table_reset() {
     // bystander write must still be blocked even though its own table is
     // unaffected.
     assert!(!bystander_handle.is_finished());
+
     release.send(()).unwrap();
 
-    // THEN: every operation completed after the release, and the bystander
-    // row landed in its own table.
     assert_eq!(gated_handle.await.unwrap().unwrap(), DestinationWriteStatus::Durable);
     reset_handle.await.unwrap().unwrap();
     assert_eq!(bystander_handle.await.unwrap().unwrap(), DestinationWriteStatus::Durable);
@@ -3673,8 +3539,6 @@ async fn write_admission_waits_for_table_reset() {
 /// every in-flight task, not only the reset table's.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_writes_complete_independently_and_reset_drains_both() {
-    // GIVEN: writes to two tables, each parked at its first INSERT
-    // statement by one of two armed pauses.
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
@@ -3714,8 +3578,6 @@ async fn concurrent_writes_complete_independently_and_reset_drains_both() {
     first_reached.await.unwrap();
     second_reached.await.unwrap();
 
-    // WHEN: a reset of the left table starts while both writes are parked,
-    // and both writes are released afterwards.
     let reset_handle = tokio::spawn({
         let destination = destination.clone();
         let schema = left_schema.clone();
@@ -3727,9 +3589,6 @@ async fn concurrent_writes_complete_independently_and_reset_drains_both() {
     first_release.send(()).unwrap();
     second_release.send(()).unwrap();
 
-    // THEN: each write delivered its own durable result, the reset removed
-    // the left table only after both tasks finished, and the surviving row
-    // landed in its own table.
     assert_eq!(left_handle.await.unwrap().unwrap(), DestinationWriteStatus::Durable);
     assert_eq!(right_handle.await.unwrap().unwrap(), DestinationWriteStatus::Durable);
     reset_handle.await.unwrap().unwrap();
@@ -3766,8 +3625,8 @@ fn lifecycle_truncate(schema: &ReplicatedTableSchema) -> Event {
 /// restore rows the truncate removed.
 #[tokio::test(flavor = "multi_thread")]
 async fn replayed_truncate_waits_for_abandoned_insert_on_same_table() {
-    // GIVEN: a destination table, one pause for the abandoned insert, and
-    // one pause for the replay's insert so its progress is observable.
+    // The second pause lets the test observe whether replay reaches its own
+    // insert.
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
@@ -3795,8 +3654,6 @@ async fn replayed_truncate_waits_for_abandoned_insert_on_same_table() {
     });
     abandoned_reached.await.unwrap();
 
-    // WHEN: the retried attempt replays the same insert followed by a
-    // truncate of the table through the same destination.
     let replay_handle = tokio::spawn({
         let destination = destination.clone();
         let schema = schema.clone();
@@ -3810,10 +3667,8 @@ async fn replayed_truncate_waits_for_abandoned_insert_on_same_table() {
         }
     });
 
-    // THEN: the replay waits at the fence behind the abandoned insert, so it
-    // does not reach its own INSERT statement. An unfenced replay reaches it
-    // within a few polls, so holding across the whole yield budget makes a
-    // regression fail rather than race.
+    // An unfenced replay reaches its insert within a few polls. Repeated yields
+    // give it a chance to reach the pause.
     for _ in 0..10_000 {
         assert!(matches!(replay_reached.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
         tokio::task::yield_now().await;
@@ -3838,7 +3693,6 @@ async fn replayed_truncate_waits_for_abandoned_insert_on_same_table() {
 /// Durable rather than Accepted.
 #[tokio::test(flavor = "multi_thread")]
 async fn require_durable_writes_report_durable() {
-    // GIVEN: a created destination table.
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
@@ -3848,8 +3702,6 @@ async fn require_durable_writes_report_durable() {
         .await;
     destination.write_table_rows(&schema, vec![]).await.unwrap();
 
-    // WHEN: a nonempty RequireDurable write and an empty durability barrier
-    // are dispatched.
     let write_status = write_events_via_trait(
         &destination,
         WriteEventsDurability::RequireDurable,
@@ -3862,8 +3714,8 @@ async fn require_durable_writes_report_durable() {
             .await
             .unwrap();
 
-    // THEN: both report Durable, which the apply loop requires for
-    // RequireDurable calls, and the write landed.
+    // The apply loop requires `Durable` for both data writes and empty
+    // durability barriers.
     assert_eq!(write_status, DestinationWriteStatus::Durable);
     assert_eq!(barrier_status, DestinationWriteStatus::Durable);
     assert_eq!(clickhouse_db.query::<i64>("select id from \"public_barrier\"").await, vec![1]);
@@ -3873,7 +3725,6 @@ async fn require_durable_writes_report_durable() {
 /// usable afterwards.
 #[tokio::test(flavor = "multi_thread")]
 async fn table_reset_succeeds_after_failed_write() {
-    // GIVEN: a write already rejected by a server constraint.
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
@@ -3900,7 +3751,6 @@ async fn table_reset_succeeds_after_failed_write() {
     .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::DestinationQueryFailed);
 
-    // WHEN: the failed table is reset and a bystander write follows.
     let reset_result = drop_table_for_copy_via_trait(&destination, &failing_schema).await;
     let bystander_status = write_events_via_trait(
         &destination,
@@ -3909,8 +3759,6 @@ async fn table_reset_succeeds_after_failed_write() {
     )
     .await;
 
-    // THEN: the reset drained the failed task without resurfacing its error
-    // and later admission completed durably.
     reset_result.unwrap();
     assert_eq!(bystander_status.unwrap(), DestinationWriteStatus::Durable);
     assert_eq!(
@@ -3923,7 +3771,6 @@ async fn table_reset_succeeds_after_failed_write() {
 /// releases the registry for later admission, and can be retried.
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_table_reset_publishes_error_and_reopens_admission() {
-    // GIVEN: two created tables and a one-shot injected reset failure.
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
@@ -3936,8 +3783,6 @@ async fn failed_table_reset_publishes_error_and_reopens_admission() {
     destination.write_table_rows(&bystander_schema, vec![]).await.unwrap();
     arm_fail_drop_table_for_copy_once_for_tests();
 
-    // WHEN: the reset fails, a bystander write follows, and the reset is
-    // retried.
     let reset_error =
         drop_table_for_copy_via_trait(&destination, &failing_schema).await.unwrap_err();
     let bystander_status = write_events_via_trait(
@@ -3949,9 +3794,6 @@ async fn failed_table_reset_publishes_error_and_reopens_admission() {
     .unwrap();
     let retried_reset = drop_table_for_copy_via_trait(&destination, &failing_schema).await;
 
-    // THEN: the injected failure travelled the async result, admission
-    // stayed usable afterwards, and the one-shot failure did not stick to
-    // the retried reset.
     assert_eq!(reset_error.kind(), ErrorKind::DestinationError);
     assert_eq!(bystander_status, DestinationWriteStatus::Durable);
     retried_reset.unwrap();
