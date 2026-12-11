@@ -5,7 +5,7 @@ use etl::{
     error::ErrorKind,
     event::{Event, EventType},
     schema::TableId,
-    store::{StateStore, TableRetryPolicy, TableState, TableStateType},
+    store::{TableRetryPolicy, TableState, TableStateType},
     test_utils::{
         cdc_workload::{
             AfterFaultStep, DeliveryOrder, TxPhase, WORKLOAD_TIMEOUT, Workload, WorkloadCoverage,
@@ -33,6 +33,9 @@ use etl_postgres::{slots::EtlReplicationSlot, tokio::test_utils::PgDatabase};
 use etl_telemetry::tracing::init_test_tracing;
 use proptest::prelude::*;
 use tokio_postgres::{Client, types::PgLsn};
+
+/// Seed rows used by the tests that retry a failed resync drop.
+const RESYNC_INITIAL_ROWS: usize = 2;
 
 /// Destination the walsender roulette property records into.
 type RouletteDestination = TestDestinationWrapper<MemoryDestination<NotifyingStore>>;
@@ -429,167 +432,90 @@ async fn apply_retry_reselects_relation_snapshots_after_ambiguous_write() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn drop_table_for_copy_rejection_keeps_table_restartable_until_retry() {
+/// Verifies a failed resync drop keeps ETL state available for the retry.
+async fn assert_drop_table_for_copy_recovers(
+    fault: FaultAction,
+    expected_rows_after_failure: Option<usize>,
+) {
     init_test_tracing();
 
-    // GIVEN: a pipeline whose table is Ready.
     let mut database = spawn_source_database().await;
-    let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-    let table_id = database_schema.users_schema().id;
-
-    let initial_rows = 2;
-    insert_users_data(&mut database, &database_schema.users_schema().name, 1..=initial_rows).await;
+    let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
+    let users = schema.users_schema();
+    insert_users_data(&mut database, &users.name, 1..=RESYNC_INITIAL_ROWS).await;
 
     let store = NotifyingStore::new();
     let memory_destination = MemoryDestination::new(store.clone());
     let destination = TestDestinationWrapper::wrap(memory_destination.clone());
-
-    let pipeline_id = random_pipeline_id();
     let mut pipeline = create_pipeline(
         &database.config,
-        pipeline_id.as_str(),
-        database_schema.publication_name(),
+        random_pipeline_id(),
+        schema.publication_name(),
         store.clone(),
         destination.clone(),
     );
-
-    let users_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-    let users_ready_notify =
-        store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
+    let sync_complete = store.notify_on_table_sync_complete(users.id).await;
+    let ready = store.notify_on_table_state_type(users.id, TableStateType::Ready).await;
 
     pipeline.start().await.unwrap();
 
-    users_sync_complete_notify.notified().await;
+    sync_complete.notified().await;
     database
         .run_sql(&format!(
             "update {} set age = age where id = 1",
-            database_schema.users_schema().name.as_quoted_identifier()
+            users.name.as_quoted_identifier()
         ))
         .await
         .unwrap();
-    users_ready_notify.notified().await;
+    ready.notified().await;
 
-    // WHEN: a resync starts and the destination rejects the drop
-    destination
-        .inject_fault(
-            FaultyOp::DropTableForCopy,
-            FaultAction::reject(ErrorKind::DestinationConnectionFailed, "injected drop rejection"),
-        )
-        .await;
+    destination.inject_fault(FaultyOp::DropTableForCopy, fault).await;
+    let (hold, retry) = FaultAction::hold_dispatch();
+    destination.inject_fault(FaultyOp::DropTableForCopy, hold).await;
+    let recopy_complete = store.notify_on_table_sync_complete(users.id).await;
 
-    let users_errored_notify =
-        store.notify_on_table_state_type(table_id, TableStateType::Errored).await;
+    store.reset_table_state(users.id).await.unwrap();
 
-    store.reset_table_state(table_id).await.unwrap();
+    // Inspect the failed drop while the retry is held before changing the
+    // destination.
+    retry.wait_reached().await;
 
-    users_errored_notify.notified().await;
-
-    // THEN: the table errors with a timed retry and nothing was torn down
-    let table_state = store.get_table_state(table_id).await.unwrap().unwrap();
-    assert!(matches!(
-        table_state,
+    let history = store.get_table_state_history(users.id).await;
+    assert!(history.iter().any(|state| matches!(
+        state,
         TableState::Errored { retry_policy: TableRetryPolicy::TimedRetry { .. }, .. }
-    ));
-    assert!(!destination.was_table_dropped_for_copy(table_id).await);
-    assert!(store.get_latest_table_schemas().await.contains_key(&table_id));
+    )));
+    assert!(!destination.was_table_dropped_for_copy(users.id).await);
+    assert!(store.get_latest_table_schemas().await.contains_key(&users.id));
+    assert_eq!(
+        memory_destination.table_rows().await.get(&users.id).map(Vec::len),
+        expected_rows_after_failure
+    );
 
-    // The drop never ran on the inner destination, so its rows are untouched.
-    assert_eq!(memory_destination.table_rows().await.get(&table_id).unwrap().len(), initial_rows);
-
-    // THEN: the timed retry drops and recopies the table cleanly
-    let users_sync_complete_again_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    users_sync_complete_again_notify.notified().await;
-
-    assert!(destination.was_table_dropped_for_copy(table_id).await);
-    let table_rows = destination.get_table_rows().await;
-    assert_eq!(table_rows.get(&table_id).unwrap().len(), initial_rows);
+    retry.release_ok();
+    recopy_complete.notified().await;
 
     pipeline.shutdown_and_wait().await.unwrap();
+
+    assert!(destination.was_table_dropped_for_copy(users.id).await);
+    let table_rows = destination.get_table_rows().await;
+    assert_eq!(table_rows.get(&users.id).unwrap().len(), RESYNC_INITIAL_ROWS);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drop_table_for_copy_rejection_keeps_table_restartable_until_retry() {
+    let fault =
+        FaultAction::reject(ErrorKind::DestinationConnectionFailed, "injected drop rejection");
+    assert_drop_table_for_copy_recovers(fault, Some(RESYNC_INITIAL_ROWS)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn drop_table_for_copy_failure_after_write_keeps_table_restartable_until_retry() {
-    init_test_tracing();
-
-    // GIVEN: a pipeline whose table is Ready.
-    let mut database = spawn_source_database().await;
-    let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-    let table_id = database_schema.users_schema().id;
-
-    let initial_rows = 2;
-    insert_users_data(&mut database, &database_schema.users_schema().name, 1..=initial_rows).await;
-
-    let store = NotifyingStore::new();
-    let memory_destination = MemoryDestination::new(store.clone());
-    let destination = TestDestinationWrapper::wrap(memory_destination.clone());
-
-    let pipeline_id = random_pipeline_id();
-    let mut pipeline = create_pipeline(
-        &database.config,
-        pipeline_id.as_str(),
-        database_schema.publication_name(),
-        store.clone(),
-        destination.clone(),
+    let fault = FaultAction::fail_after_write(
+        ErrorKind::DestinationConnectionFailed,
+        "injected drop failure after write",
     );
-
-    let users_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-    let users_ready_notify =
-        store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
-
-    pipeline.start().await.unwrap();
-
-    users_sync_complete_notify.notified().await;
-    database
-        .run_sql(&format!(
-            "update {} set age = age where id = 1",
-            database_schema.users_schema().name.as_quoted_identifier()
-        ))
-        .await
-        .unwrap();
-    users_ready_notify.notified().await;
-
-    // WHEN: a resync starts and the drop fails after being applied
-    destination
-        .inject_fault(
-            FaultyOp::DropTableForCopy,
-            FaultAction::fail_after_write(
-                ErrorKind::DestinationConnectionFailed,
-                "injected drop failure after write",
-            ),
-        )
-        .await;
-
-    let users_errored_notify =
-        store.notify_on_table_state_type(table_id, TableStateType::Errored).await;
-
-    store.reset_table_state(table_id).await.unwrap();
-
-    users_errored_notify.notified().await;
-
-    // THEN: the table errors with a timed retry and ETL state was not cleared
-    let table_state = store.get_table_state(table_id).await.unwrap().unwrap();
-    assert!(matches!(
-        table_state,
-        TableState::Errored { retry_policy: TableRetryPolicy::TimedRetry { .. }, .. }
-    ));
-    assert!(store.get_latest_table_schemas().await.contains_key(&table_id));
-
-    // The inner destination applied the drop; the apply loop saw a failure.
-    assert!(!destination.was_table_dropped_for_copy(table_id).await);
-    assert!(!memory_destination.table_rows().await.contains_key(&table_id));
-
-    // THEN: the timed retry replays the drop and recopies the table cleanly
-    let users_sync_complete_again_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    users_sync_complete_again_notify.notified().await;
-
-    assert!(destination.was_table_dropped_for_copy(table_id).await);
-    let table_rows = destination.get_table_rows().await;
-    assert_eq!(table_rows.get(&table_id).unwrap().len(), initial_rows);
-
-    pipeline.shutdown_and_wait().await.unwrap();
+    assert_drop_table_for_copy_recovers(fault, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

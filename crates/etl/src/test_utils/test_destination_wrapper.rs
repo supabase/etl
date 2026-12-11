@@ -246,10 +246,14 @@ impl<D> TestDestinationWrapper<D> {
         handle
     }
 
-    /// Consumes the next fault for the operation, applying rejections here.
+    /// Consumes the next fault and handles dispatch faults before forwarding.
     async fn take_fault(&self, op: FaultyOp) -> EtlResult<Option<FaultAction>> {
         match self.faults.next(op).await {
             Some(FaultAction::Reject(injected)) => Err(injected.to_etl_error()),
+            Some(FaultAction::HoldDispatch(gate)) => {
+                gate.apply(Ok(())).await?;
+                Ok(None)
+            }
             fault => Ok(fault),
         }
     }
