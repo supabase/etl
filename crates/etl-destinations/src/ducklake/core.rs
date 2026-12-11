@@ -4315,7 +4315,11 @@ where
 
     /// Builds a physical path only when no durable destination identity exists.
     fn source_table_name(&self, source: &TableName) -> EtlResult<DuckLakeTableName> {
-        Ok(DuckLakeTableName::from_source(source).with_namespace(self.table_namespace.clone()))
+        let table_name =
+            DuckLakeTableName::from_source(source).with_namespace(self.table_namespace.clone());
+        table_name.validate_source_target()?;
+
+        Ok(table_name)
     }
 
     /// Prevents configuration edits from redirecting an existing pipeline.

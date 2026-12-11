@@ -32,8 +32,8 @@ use tracing::{debug, error, info, warn};
 
 #[cfg(feature = "failpoints")]
 use crate::failpoints::{
-    APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP, APPLY_LOOP_EXPIRE_DURABILITY_FP,
-    APPLY_LOOP_PAUSE_INTAKE_FP, STORE_REPLICATION_CHECKPOINT_FP, etl_fail_point_active,
+    APPLY_LOOP_EXPIRE_DURABILITY_FP, APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP,
+    APPLY_LOOP_PAUSE_INTAKE_FP, APPLY_LOOP_SKIP_CHECKPOINT_FP, etl_fail_point_active,
     etl_fail_point_active_for_parameter,
 };
 use crate::{
@@ -2345,14 +2345,14 @@ where
         // retriable error while the destination still owns the batch.
         #[cfg(feature = "failpoints")]
         if etl_fail_point_active_for_parameter(
-            APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP,
+            APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP,
             self.worker_context.worker_type().as_str(),
         ) {
             bail!(
                 ErrorKind::WithTimedRetry,
                 "Failpoint triggered an error",
                 format!(
-                    "Failpoint '{APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP}' failed the apply loop \
+                    "Failpoint '{APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP}' failed the apply loop \
                      after dispatching an event batch"
                 )
             );
@@ -3340,7 +3340,7 @@ where
     ///
     /// Dispatches to worker-specific implementation based on the worker
     /// context. Publishes the persisted commit boundary to the feedback task
-    /// unless draining for shutdown.
+    /// while the slot is still needed, unless draining for shutdown.
     async fn process_syncing_tables_after_flush(&mut self, current_lsn: PgLsn) -> EtlResult<()> {
         debug!(
             worker_type = %self.worker_context.worker_type(),
@@ -3378,6 +3378,12 @@ where
         };
 
         self.state.record_exit_intent(exit_intent);
+
+        if matches!(exit_intent, Some(ExitIntent::Complete)) {
+            // SyncDone records the durable handoff. The worker can go
+            // straight to best-effort slot and checkpoint cleanup.
+            return Ok(());
+        }
 
         // Persist progress only after worker-specific state processing
         // succeeds.
@@ -3430,10 +3436,8 @@ where
         let worker_type = self.worker_context.worker_type();
 
         #[cfg(feature = "failpoints")]
-        if etl_fail_point_active_for_parameter(
-            STORE_REPLICATION_CHECKPOINT_FP,
-            worker_type.as_str(),
-        ) {
+        if etl_fail_point_active_for_parameter(APPLY_LOOP_SKIP_CHECKPOINT_FP, worker_type.as_str())
+        {
             warn!(
                 %worker_type,
                 %checkpoint_lsn,

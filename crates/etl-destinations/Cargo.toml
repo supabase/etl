@@ -75,17 +75,16 @@ clickhouse = [
     "dep:url",
     "dep:uuid",
 ]
+snowflake-key-validation = ["dep:aws-lc-rs", "dep:pkcs8", "dep:secrecy"]
 snowflake = [
+    "snowflake-key-validation",
     "dep:futures",
     "dep:base64",
     "dep:bytes",
     "dep:jsonwebtoken",
     "dep:metrics",
     "dep:reqwest",
-    "dep:aws-lc-rs",
     "dep:percent-encoding",
-    "dep:pkcs8",
-    "dep:secrecy",
     "dep:serde",
     "dep:serde_json",
     "dep:sha2",

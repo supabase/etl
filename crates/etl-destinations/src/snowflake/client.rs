@@ -30,6 +30,7 @@ use crate::{
             ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_SECONDS, ETL_SNOWFLAKE_STREAMING_PENDING_BYTES,
             ETL_SNOWFLAKE_STREAMING_PENDING_CHANNELS, ETL_SNOWFLAKE_STREAMING_PENDING_ROW_BATCHES,
         },
+        private_key::KeyUse,
         schema,
         sql::{quote_identifier, quote_string_literal},
         sql_client::SqlClient,
@@ -343,7 +344,7 @@ impl Client<AuthManager<HttpExchanger>> {
     /// Check that credentials are valid and the target database and schema
     /// exist.
     pub async fn validate_connectivity(config: Config) -> Result<()> {
-        let auth = Arc::new(AuthManager::new(config)?);
+        let auth = Arc::new(AuthManager::with_key_use(config, KeyUse::Validation)?);
 
         let http = reqwest::Client::builder()
             .https_only(true)
