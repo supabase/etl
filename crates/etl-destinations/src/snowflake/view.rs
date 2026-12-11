@@ -27,7 +27,9 @@ fn fingerprint(value: &str) -> String {
 }
 
 /// Ordinary current-state view and its reserved name during schema transitions.
-pub(super) struct CompanionView {
+pub(super) struct CompanionView<'a> {
+    /// Recorded physical table name used by the view definition.
+    table: &'a str,
     /// Customer-facing view name in the raw table's namespace.
     name: String,
     /// Reserved name that retains ownership and grants while the view is
@@ -38,10 +40,10 @@ pub(super) struct CompanionView {
     owner: String,
 }
 
-impl CompanionView {
+impl<'a> CompanionView<'a> {
     /// Derives names from recorded destination ownership, never a new source
     /// name.
-    pub(super) fn new(pipeline_id: PipelineId, table_id: TableId, table: &str) -> Self {
+    pub(super) fn new(pipeline_id: &PipelineId, table_id: TableId, table: &'a str) -> Self {
         // Snowflake identifiers allow 255 characters. Reserve room for the
         // temporary suffix too; the fallback prefix cannot be a raw table name.
         let name = if table.chars().count() + "_CURRENT_PENDING".len() > 255 {
@@ -50,6 +52,7 @@ impl CompanionView {
             format!("{table}_CURRENT")
         };
         Self {
+            table,
             pending: format!("{name}_PENDING"),
             name,
             owner: format!(
@@ -73,9 +76,9 @@ impl CompanionView {
     pub(super) async fn prepare<T: TokenProvider>(
         &self,
         sql: &SqlClient<T>,
-        table: &str,
         schema: &ReplicatedTableSchema,
     ) -> Result<()> {
+        let table = self.table;
         let query = match view_query(table, schema) {
             Ok(query) => query,
             Err(error @ (Error::UnsupportedIdentity(_) | Error::Config(_))) => {
@@ -244,7 +247,7 @@ mod tests {
 
     #[test]
     fn companion_names_do_not_collide_with_encoded_source_names() {
-        let view = CompanionView::new("150".into(), TableId::new(42), "PUBLIC_USERS");
+        let view = CompanionView::new(&"150".into(), TableId::new(42), "PUBLIC_USERS");
         assert_eq!(view.owner, "supabase-etl:view:v1:[150,42,\"PUBLIC_USERS\"]:");
         let long = format!("a{}b", "_".repeat(61));
         let parts = [
@@ -272,15 +275,16 @@ mod tests {
             })
             .flatten()
             .collect::<std::collections::HashSet<_>>();
+        let pipeline_id = "1".into();
         for length in [239, 240] {
             let name = "é".repeat(length);
-            let view = CompanionView::new("1".into(), TableId::new(1), &name);
+            let view = CompanionView::new(&pipeline_id, TableId::new(1), &name);
             assert_eq!(view.name.starts_with("_ETL_"), length == 240);
             assert!(view.pending.chars().count() <= 255);
         }
         let mut views = std::collections::HashSet::new();
         for name in &raw {
-            let view = CompanionView::new("1".into(), TableId::new(1), name);
+            let view = CompanionView::new(&pipeline_id, TableId::new(1), name);
             assert!(view.pending.chars().count() <= 255);
             assert!(!raw.contains(&view.name));
             assert!(!raw.contains(&view.pending));
