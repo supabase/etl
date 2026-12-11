@@ -4,7 +4,7 @@ use etl::{
     config::BatchConfig,
     error::ErrorKind,
     event::{Event, EventType, RelationEvent},
-    failpoints::APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP,
+    failpoints::APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP,
     schema::ReplicatedTableSchema,
     store::{
         CachedStore, PostgresStore, SchemaStore, StateStore, TableRetryPolicy, TableState,
@@ -1126,7 +1126,7 @@ async fn replay_after_apply_worker_retry_waits_for_in_flight_insert_merge_tree()
     // worker once, right after the first CDC batch is dispatched.
     let (in_flight_reached, in_flight_release) = arm_pause_before_insert_statement_for_tests(0);
     let (replay_reached, replay_release) = arm_pause_before_insert_statement_for_tests(0);
-    fail::cfg(APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP, "1*return(apply)").unwrap();
+    fail::cfg(APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP, "1*return(apply)").unwrap();
 
     // WHEN: one row is inserted, its batch parks at the INSERT, and the apply
     // worker fails with the batch still in flight.

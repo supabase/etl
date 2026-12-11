@@ -21,7 +21,7 @@ use tracing::debug;
 use tracing::warn;
 
 #[cfg(feature = "failpoints")]
-use crate::failpoints::{SEND_STATUS_UPDATE_FP, etl_fail_point_active};
+use crate::failpoints::{FEEDBACK_SKIP_STATUS_UPDATE_FP, etl_fail_point_active};
 use crate::{
     constants::DEFAULT_CHANNEL_CAPACITY,
     error::{ErrorKind, EtlError, EtlResult},
@@ -210,7 +210,7 @@ where
         // useful for testing the system when we want to check what happens when
         // no status updates are sent.
         #[cfg(feature = "failpoints")]
-        if etl_fail_point_active(SEND_STATUS_UPDATE_FP) {
+        if etl_fail_point_active(FEEDBACK_SKIP_STATUS_UPDATE_FP) {
             warn!("not sending status update due to active failpoint");
 
             return Ok(false);

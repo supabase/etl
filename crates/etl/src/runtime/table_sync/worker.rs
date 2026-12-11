@@ -15,8 +15,7 @@ use tracing::{Instrument, debug, error, info, warn};
 
 #[cfg(feature = "failpoints")]
 use crate::failpoints::{
-    TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP, TABLE_SYNC_WORKER_BEFORE_STREAMING_FP,
-    etl_fail_point,
+    TABLE_SYNC_AFTER_SYNC_DONE_WRITE_FP, TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP, etl_fail_point,
 };
 use crate::{
     bail,
@@ -156,7 +155,7 @@ impl<'a> TableSyncWorkerStateGuard<'a> {
 
             #[cfg(feature = "failpoints")]
             if matches!(state, TableState::SyncDone { .. }) {
-                etl_fail_point(TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP)?;
+                etl_fail_point(TABLE_SYNC_AFTER_SYNC_DONE_WRITE_FP)?;
             }
         }
 
@@ -696,7 +695,7 @@ where
         // Let tests fail after the apply worker has entered `Catchup`, so they
         // cover the apply worker unblocking on `Errored`.
         #[cfg(feature = "failpoints")]
-        etl_fail_point(TABLE_SYNC_WORKER_BEFORE_STREAMING_FP)?;
+        etl_fail_point(TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP)?;
 
         let worker_context = WorkerContext::TableSync(TableSyncWorkerContext {
             table_id: self.table_id,
@@ -772,30 +771,23 @@ where
         }
     }
 
-    /// Cleans up resources owned by this table sync worker.
+    /// Attempts to clean up resources after the durable handoff.
     ///
-    /// Once the table sync apply loop completes, its persisted checkpoint is no
-    /// longer needed for resume and its replication slot should be removed so
-    /// it stops retaining WAL.
-    ///
-    /// The checkpoint is deleted first so a slot deletion failure leaves only a
-    /// stale slot behind. That can retain WAL and may require manual cleanup,
-    /// but it does not leave a stale replay frontier for a completed worker.
+    /// Cleanup is best effort. A worker exit or source outage can leave an
+    /// unused slot retaining WAL. Drop the slot first so a checkpoint
+    /// deletion error cannot leave it behind.
+    /// A fresh copy clears any old checkpoint before creating a new slot.
     async fn cleanup_resources(
         &self,
         replication_client: &PgReplicationClient,
         store: S,
     ) -> EtlResult<()> {
-        store
-            .delete_replication_checkpoint(WorkerType::TableSync { table_id: self.table_id })
-            .await?;
-
         let slot_name: String =
             EtlReplicationSlot::for_table_sync_worker(&self.pipeline_id, self.table_id)
                 .try_into()?;
         replication_client.delete_slot_if_exists(&slot_name).await?;
 
-        Ok(())
+        store.delete_replication_checkpoint(WorkerType::TableSync { table_id: self.table_id }).await
     }
 }
 
