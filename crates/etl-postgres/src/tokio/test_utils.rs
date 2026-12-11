@@ -1,7 +1,4 @@
-use std::{
-    num::NonZeroI32,
-    time::{Duration, Instant},
-};
+use std::{num::NonZeroI32, time::Duration};
 
 use etl_config::shared::{IntoConnectOptions, PgConnectionConfig};
 use pg_escape::quote_identifier;
@@ -26,6 +23,9 @@ use crate::{
 
 /// Maximum time to wait for a replication slot to become inactive in tests.
 const WAIT_FOR_SLOT_INACTIVE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Poll interval for server state that has no notification channel.
+const WAL_RETENTION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Table modification operations for ALTER TABLE statements.
 pub enum TableModification<'a> {
@@ -522,103 +522,147 @@ impl<G: GenericClient> PgDatabase<G> {
 
     /// Invalidates a replication slot by exceeding the WAL retention limit.
     ///
-    /// This method temporarily sets `max_slot_wal_keep_size` to a small value
-    /// (64kB), generates WAL, and switches segments before checkpointing.
-    /// The configuration is reset and the WAL generator table is removed before
-    /// this method returns.
+    /// Allows physical standbys to flush the new WAL before lowering the limit.
+    /// Requires a superuser on a disposable test cluster, since the checkpoint
+    /// can also invalidate other logical slots that retain old WAL.
     ///
-    /// Returns an error if PostgreSQL does not invalidate the slot before the
-    /// deadline.
+    /// # Errors
+    ///
+    /// Returns an error if the slot cannot be invalidated safely or the
+    /// previous WAL retention setting cannot be restored.
     ///
     /// # Panics
     ///
-    /// Panics if the ALTER SYSTEM command fails (requires superuser
-    /// privileges).
+    /// Panics if the database client has already been removed.
     pub async fn invalidate_slot(&self, slot_name: &str) -> Result<(), String> {
         const INVALIDATION_TIMEOUT: Duration = Duration::from_secs(60);
+        const WAL_MARKER: &str = "select pg_create_restore_point('etl_slot_invalidation')";
 
         let client = self.client.as_ref().unwrap();
-
-        // Try to set max_slot_wal_keep_size very low, this requires superuser
-        // privileges.
-        if let Err(e) =
-            client.execute("ALTER SYSTEM SET max_slot_wal_keep_size = '64kB'", &[]).await
-        {
-            panic!("invalidate_slot: ALTER SYSTEM failed (requires superuser privileges): {e}");
-        }
-
-        if let Err(e) = client.execute("SELECT pg_reload_conf()", &[]).await {
-            let _ = client.execute("ALTER SYSTEM RESET max_slot_wal_keep_size", &[]).await;
-            panic!("invalidate_slot: pg_reload_conf failed: {e}");
-        }
-
-        // Use a logged table so the inserts advance WAL.
-        let _ = client
-            .execute(
-                "CREATE TABLE IF NOT EXISTS _etl_wal_generator (id serial primary key, data text)",
+        let settings = client
+            .query_one(
+                "select pg_size_bytes(current_setting('wal_segment_size')) / 1048576,
+                        pg_size_bytes(current_setting('wal_keep_size')) /
+                            pg_size_bytes(current_setting('wal_segment_size')),
+                        setting::bigint,
+                        coalesce(sourcefile like '%/postgresql.auto.conf', false)
+                 from pg_settings where name = 'max_slot_wal_keep_size'",
                 &[],
             )
-            .await;
+            .await
+            .map_err(|error| format!("Failed to read WAL retention settings: {error}"))?;
+        let segment_size_mb: i64 = settings.get(0);
+        let wal_keep_segments: i64 = settings.get(1);
+        let previous_limit_mb: i64 = settings.get(2);
+        let has_system_override: bool = settings.get(3);
 
-        // Helper closure to reset config and clean up.
-        let cleanup = || async {
-            let _ = client.execute("DROP TABLE IF EXISTS _etl_wal_generator", &[]).await;
-            let _ = client.execute("ALTER SYSTEM RESET max_slot_wal_keep_size", &[]).await;
-            let _ = client.execute("SELECT pg_reload_conf()", &[]).await;
-        };
-
-        let mut invalidated = false;
-        let started_at = Instant::now();
-        let mut iteration = 0;
-
-        // Generate WAL until the slot is invalidated or the deadline expires.
-        while started_at.elapsed() < INVALIDATION_TIMEOUT {
-            // Generate WAL.
-            for _ in 0..20 {
-                let _ = client
-                    .execute(
-                        "INSERT INTO _etl_wal_generator (data) SELECT repeat('x', 10000) FROM \
-                         generate_series(1, 100)",
-                        &[],
-                    )
-                    .await;
+        // Keep one segment of headroom for the standbys and advance beyond
+        // both that limit and wal_keep_size. A restore point gives each
+        // switch a WAL record to flush even on an idle primary.
+        let prepare_wal = async {
+            for _ in 0..=wal_keep_segments.max(1) {
+                client.execute(WAL_MARKER, &[]).await?;
+                client.execute("select pg_switch_wal()", &[]).await?;
             }
 
-            // A checkpoint can keep the slot's WAL while it is still in the
-            // current segment, regardless of the retention limit.
-            if let Err(error) = client.execute("select pg_switch_wal()", &[]).await {
-                cleanup().await;
-                return Err(format!("Failed to switch WAL segments: {error}"));
-            }
-
-            let _ = client.execute("CHECKPOINT", &[]).await;
-
-            iteration += 1;
-
-            // Check if slot is invalidated.
-            if let Ok(Some(_)) = client
-                .query_opt(
-                    "SELECT 1 FROM pg_replication_slots WHERE slot_name = $1 AND wal_status = \
-                     'lost'",
-                    &[&slot_name],
+            let barrier: PgLsn = client.query_one(WAL_MARKER, &[]).await?.get(0);
+            while client
+                .query_one(
+                    "select exists (select 1 from pg_replication_slots
+                     where slot_type = 'physical' and restart_lsn < $1)",
+                    &[&barrier],
                 )
-                .await
+                .await?
+                .get(0)
             {
-                info!(slot_name, iteration, "slot invalidated successfully");
-                invalidated = true;
-                break;
+                tokio::time::sleep(WAL_RETENTION_POLL_INTERVAL).await;
             }
-        }
 
-        // IMPORTANT: Reset config BEFORE returning to avoid invalidating new
-        // slots when the pipeline restarts and creates table sync slots.
-        cleanup().await;
+            Ok::<_, tokio_postgres::Error>(())
+        };
+        tokio::time::timeout(INVALIDATION_TIMEOUT, prepare_wal)
+            .await
+            .map_err(|_| {
+                format!(
+                    "Timed out preparing WAL and waiting for physical standby slots before \
+                     invalidating {slot_name}"
+                )
+            })?
+            .map_err(|error| {
+                format!("Failed to prepare WAL or check physical standby progress: {error}")
+            })?;
 
-        if invalidated {
+        client
+            .execute(&format!("alter system set max_slot_wal_keep_size = {segment_size_mb}"), &[])
+            .await
+            .map_err(|error| format!("Failed to lower the WAL retention limit: {error}"))?;
+
+        let checkpoint = async {
+            self.reload_slot_wal_keep_size(segment_size_mb).await?;
+            client
+                .execute("checkpoint", &[])
+                .await
+                .map_err(|error| format!("Failed to checkpoint: {error}"))?;
             Ok(())
+        };
+        let result = tokio::time::timeout(INVALIDATION_TIMEOUT, checkpoint)
+            .await
+            .unwrap_or_else(|_| Err(format!("Timed out checkpointing to invalidate {slot_name}")));
+
+        let restore = if has_system_override {
+            format!("alter system set max_slot_wal_keep_size = {previous_limit_mb}")
         } else {
-            Err(format!("replication slot was not invalidated within {INVALIDATION_TIMEOUT:?}"))
+            "alter system reset max_slot_wal_keep_size".to_owned()
+        };
+        client
+            .execute(&restore, &[])
+            .await
+            .map_err(|error| format!("Failed to restore the WAL retention limit: {error}"))?;
+        self.reload_slot_wal_keep_size(previous_limit_mb).await?;
+
+        result?;
+
+        let state = self
+            .get_replication_slot_state(slot_name)
+            .await
+            .map_err(|error| format!("Failed to check replication slot {slot_name}: {error}"))?;
+        if state != Some(ReplicationSlotState::Invalidated) {
+            return Err(format!(
+                "Expected replication slot {slot_name} to be invalidated, got {state:?}"
+            ));
         }
+
+        Ok(())
+    }
+
+    /// Reloads the cluster settings and waits for this connection to see the
+    /// new limit.
+    async fn reload_slot_wal_keep_size(&self, limit_mb: i64) -> Result<(), String> {
+        const RELOAD_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let client = self.client.as_ref().unwrap();
+        let reload = async {
+            client.execute("select pg_reload_conf()", &[]).await?;
+            while client
+                .query_one(
+                    "select setting::bigint from pg_settings where name = 'max_slot_wal_keep_size'",
+                    &[],
+                )
+                .await?
+                .get::<_, i64>(0)
+                != limit_mb
+            {
+                tokio::time::sleep(WAL_RETENTION_POLL_INTERVAL).await;
+            }
+
+            Ok::<_, tokio_postgres::Error>(())
+        };
+        tokio::time::timeout(RELOAD_TIMEOUT, reload)
+            .await
+            .map_err(|_| {
+                format!("Timed out waiting for max_slot_wal_keep_size to become {limit_mb} MB")
+            })?
+            .map_err(|error| format!("Failed to reload the WAL retention limit: {error}"))
     }
 }
 
