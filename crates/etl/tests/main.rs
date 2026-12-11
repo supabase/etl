@@ -18,6 +18,7 @@ mod pipeline_with_faulty_destination;
 mod pipeline_with_inherited_table;
 mod pipeline_with_partitioned_table;
 mod pipeline_with_schema_changes;
+mod pipeline_with_unsupported_values;
 mod postgres_store;
 mod replication;
 mod replication_copy_locks;
