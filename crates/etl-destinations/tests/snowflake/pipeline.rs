@@ -1,3 +1,5 @@
+//! PostgreSQL-to-Snowflake pipeline tests for schema changes and durability.
+
 use std::sync::Arc;
 
 use etl::{
@@ -77,7 +79,7 @@ async fn schema_change_batched_operations() {
         Arc::clone(&auth),
         reqwest::Client::new(),
     );
-    let snowflake_table = snowflake_table_name(&table_name);
+    let snowflake_table = snowflake_table_name(&table_name.schema, &table_name.name);
 
     with_table_cleanup(&sql, &[&snowflake_table], || async {
         let store = TestStore::new();
@@ -168,7 +170,7 @@ async fn schema_change_batched_operations() {
             DESTINATION_OFFSET_MAX_ATTEMPTS,
         )
         .await;
-        // The post-DDL row must be durable before querying destination state.
+
         assert_eq!(committed, Some(expected_offset));
 
         let expected = vec![
@@ -215,7 +217,7 @@ async fn durability_deadline_advances_live_snowflake_checkpoint() {
         Arc::clone(&auth),
         reqwest::Client::new(),
     );
-    let snowflake_table = snowflake_table_name(&table_name);
+    let snowflake_table = snowflake_table_name(&table_name.schema, &table_name.name);
 
     with_table_cleanup(&sql, &[&snowflake_table], || async {
         let store = TestStore::new();

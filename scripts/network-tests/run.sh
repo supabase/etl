@@ -34,30 +34,30 @@ case "${1:-test}" in
     mkdir -p "$NETWORK_LAB_DIR"
     mode=${1:-test}
     filter='test(/^hostname_connections::/)'
-    extra_env=()
+    tester_exec=(exec -T)
     if [[ "$mode" == ipv4-first ]]; then
       # This file exists only in the disposable tester container.
       "${compose[@]}" exec -T tester sh -c 'printf "precedence ::ffff:0:0/96 100\n" > /etc/gai.conf'
       filter='test(/^hostname_connections::mixed_address_fallback$/)'
-      extra_env=(-e NETWORK_IPV4_FIRST=1)
+      tester_exec+=(-e NETWORK_IPV4_FIRST=1)
     else
       "${compose[@]}" exec -T tester sh -c ': > /etc/gai.conf'
     fi
     status=0
     if [[ "$suite" != api ]]; then
-      "${compose[@]}" exec -T -w /work/etl -e CARGO_TARGET_DIR=/targets/etl "${extra_env[@]}" tester \
-        cargo nextest run --locked -p etl --test main --features test-utils,failpoints \
+      "${compose[@]}" "${tester_exec[@]}" -w /work/etl -e CARGO_TARGET_DIR=/targets/etl tester \
+        cargo nextest run --locked -p etl --test network --features test-utils,failpoints \
         --tool-config-file network:/work/etl/scripts/network-tests/nextest.toml \
-        --run-ignored only --test-threads 1 --success-output immediate --failure-output immediate \
+        --run-ignored only --test-threads 1 --no-tests fail --success-output immediate --failure-output immediate \
         -E "$filter" 2>&1 | tee "$NETWORK_LAB_DIR/etl-$mode.log" || status=1
     fi
     if [[ "$suite" != etl ]]; then
       # Use the Rust image's system linker instead of the API's optional clang/lld
       # speed optimization. This changes build tooling, not connection behavior.
-      "${compose[@]}" exec -T -w /work/api -e CARGO_TARGET_DIR=/targets/api \
+      "${compose[@]}" "${tester_exec[@]}" -w /work/api -e CARGO_TARGET_DIR=/targets/api \
         -e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=cc \
         -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc \
-        -e CARGO_ENCODED_RUSTFLAGS= "${extra_env[@]}" tester \
+        -e CARGO_ENCODED_RUSTFLAGS= tester \
         cargo nextest run --locked -p etl-api --test main --no-default-features \
         --tool-config-file network:/work/etl/scripts/network-tests/nextest.toml \
         --run-ignored only --test-threads 1 --success-output immediate --failure-output immediate \

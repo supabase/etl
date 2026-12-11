@@ -262,7 +262,7 @@ mod tests {
         // Days aged 80-89 come right after today and yesterday, oldest first.
         assert_eq!(order[2], day("2026-07-30"));
         assert_eq!(order[11], day("2026-08-08"));
-        // Then the recent window, newest first.
+        // Recent days follow, newest first.
         assert_eq!(order[12], day("2026-10-25"));
         // Older backfill last, newest first.
         assert_eq!(order.last(), Some(&day("2026-07-20")));

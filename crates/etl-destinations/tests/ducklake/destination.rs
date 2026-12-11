@@ -1,23 +1,12 @@
-//! Integration tests for the DuckLake destination.
+//! DuckLake destination tests for copy, CDC, schema recovery, and maintenance.
 //!
-//! These tests use a PostgreSQL-backed DuckLake catalog with a local Parquet
-//! data directory.
+//! The cases verify durable rows, catalog metadata, and Parquet files directly.
+//! The fixture owns the PostgreSQL catalog and removes the printed data path
+//! during teardown.
 //!
-//! Run with `-- --nocapture` to see the paths printed for each test:
-//!
-//! ```
-//! cargo test -p etl-destinations --features ducklake --test ducklake_destination -- --nocapture
-//! ```
-//!
-//! After the tests finish you can query the lake directly with the DuckDB CLI:
-//!
-//! ```
-//! duckdb :memory: -c "
-//!   LOAD '/absolute/path/to/ducklake.duckdb_extension';
-//!   ATTACH 'ducklake:postgres:host=... dbname=... user=...' AS lake
-//!     (DATA_PATH 'file:///path/printed/data');
-//!   SELECT * FROM lake.public.users;
-//! "
+//! ```bash
+//! cargo nextest run --locked -p etl-destinations --features ducklake,test-utils \
+//!   --test main -E 'test(/^ducklake::destination::/)' --success-output immediate
 //! ```
 
 use std::{
@@ -111,9 +100,6 @@ use crate::support::ducklake::{
 };
 #[cfg(feature = "test-utils")]
 use crate::support::transaction_pooler::TransactionPoolerGuard;
-
-// ── helpers
-// ───────────────────────────────────────────────────────────────────
 
 #[cfg(feature = "test-utils")]
 static DUCKLAKE_TEST_HOOKS_GUARD: LazyLock<Arc<Semaphore>> =
@@ -349,9 +335,7 @@ async fn open_lake_conn_when_tables_visible(
         let data = data.clone();
         let owned_table_names =
             table_names.iter().map(|table_name| (*table_name).clone()).collect::<Vec<_>>();
-        // The attach can fail transiently (e.g. DuckDB WAL checkpoint mismatch
-        // while the destination connection is still flushing). Retry instead of
-        // panicking.
+        // A concurrent flush can briefly prevent DuckDB from attaching.
         let connection = tokio::task::spawn_blocking(move || {
             let conn = try_open_lake_conn(&catalog, &data).ok()?;
             owned_table_names
@@ -774,21 +758,11 @@ fn flush_inlined_rows(conn: &Connection, table_name: &DuckLakeTableName) -> i64 
     .unwrap()
 }
 
-/// Forces DuckLake to checkpoint catalog metadata before cross-connection
-/// verification.
-///
-/// Some tests shut the destination down and then open a brand-new DuckDB
-/// connection to verify the resulting lake state. Without an explicit
-/// checkpoint here, that fresh connection can temporarily observe stale catalog
-/// metadata even after shutdown has finished, which makes the assertions flaky.
-/// Running `CHECKPOINT` makes the final durable state visible
-/// deterministically.
+/// Makes committed catalog metadata visible to a fresh DuckDB connection.
 fn checkpoint_lake(catalog: &Url, data: &Url) {
     let conn = open_lake_conn(catalog, data);
     conn.execute_batch("CHECKPOINT").map_err(RedactedDuckDbError::from).unwrap();
 }
-
-// ── tests ─────────────────────────────────────────────────────────────────────
 
 /// Connection setup stores the Parquet writer options in the catalog, so files
 /// written by the destination use them.
@@ -1927,18 +1901,6 @@ async fn buffered_copy_continues_while_maintenance_waits_for_session() {
     assert_eq!(row_count, 2);
 }
 
-/// An external maintenance pause that expires while a buffered copy is active
-/// must cancel its queued exclusive lock request.
-#[cfg(feature = "test-utils")]
-#[tokio::test(flavor = "multi_thread")]
-async fn buffered_copy_expired_maintenance_pause_resumes_watcher() {
-    run_lake_test_on_current_thread(
-        "buffered_copy_expired_maintenance_pause_resumes_watcher",
-        check_buffered_copy_expired_maintenance_pause_resumes_watcher,
-    )
-    .await;
-}
-
 #[cfg(feature = "test-utils")]
 async fn check_buffered_copy_expired_maintenance_pause_resumes_watcher(
     catalog_url: Url,
@@ -2045,6 +2007,18 @@ async fn check_buffered_copy_expired_maintenance_pause_resumes_watcher(
     let row_count = count_rows_when_visible(&catalog_url, &data_url, &table_name).await;
     assert_eq!(row_count, 2);
     drop(destination);
+}
+
+/// An external maintenance pause that expires while a buffered copy is active
+/// must cancel its queued exclusive lock request.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_copy_expired_maintenance_pause_resumes_watcher() {
+    run_lake_test_on_current_thread(
+        "buffered_copy_expired_maintenance_pause_resumes_watcher",
+        check_buffered_copy_expired_maintenance_pause_resumes_watcher,
+    )
+    .await;
 }
 
 /// Reaching the configured byte target should flush one window while leaving
@@ -2667,10 +2641,8 @@ async fn concurrent_same_table_copy_batches_complete() {
 
     let conn = open_lake_conn_when_tables_visible(&catalog_url, &data_url, &[&table_name]).await;
 
-    // Diagnostic block: capture both counts plus direct-parquet and marker
-    // detail so the failure message distinguishes between a silent rollback
-    // (one missing marker) and a catalog snapshot clobber (markers present but
-    // catalog reports fewer rows than the parquet files on disk).
+    // Compare the replay markers and Parquet files to distinguish a rolled-back
+    // batch from a catalog snapshot that lost rows.
     let rows = count_rows(&conn, &table_name);
     let markers = count_applied_batches(&conn, &table_name, "copy");
 
@@ -2883,7 +2855,6 @@ async fn truncate_clears_rows() {
     let conn = open_lake_conn_when_tables_visible(&catalog_url, &data_url, &[&table_name]).await;
     assert_eq!(count_rows(&conn, &table_name), 0, "table should be empty after truncate");
 
-    // Confirm the schema is still intact.
     let col_count: i64 = conn
         .query_row(
             &format!(
@@ -7193,19 +7164,6 @@ async fn startup_layout_failure_is_isolated_and_retried() {
     }
 }
 
-/// The hourly task repairs both layouts without writes or resets, isolates a
-/// broken table, preserves unmanaged layouts, and leaves matching catalogs
-/// alone.
-#[cfg(feature = "test-utils")]
-#[tokio::test(flavor = "multi_thread")]
-async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables() {
-    run_lake_test_on_current_thread(
-        "periodic_layout_reconciliation",
-        check_periodic_layout_reconciliation,
-    )
-    .await;
-}
-
 #[cfg(feature = "test-utils")]
 async fn check_periodic_layout_reconciliation(catalog_url: Url, data_url: Url) {
     let store = MemoryStore::new();
@@ -7388,51 +7346,15 @@ async fn check_periodic_layout_reconciliation(catalog_url: Url, data_url: Url) {
     metadata.close().await;
 }
 
-/// Exercises catalog metadata routing, replay, checkpointing, and maintenance
-/// against a real transaction pooler. Both URLs must name one disposable
-/// catalog.
+/// The hourly task repairs both layouts without writes or resets, isolates a
+/// broken table, preserves unmanaged layouts, and leaves matching catalogs
+/// alone.
 #[cfg(feature = "test-utils")]
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires TESTS_DUCKLAKE_DIRECT_URL and TESTS_DUCKLAKE_POOLER_URL"]
-async fn transaction_pooler_catalog_roundtrip() {
-    let direct = Url::parse(&std::env::var("TESTS_DUCKLAKE_DIRECT_URL").unwrap()).unwrap();
-    let pooler = Url::parse(&std::env::var("TESTS_DUCKLAKE_POOLER_URL").unwrap()).unwrap();
-    let writer = if std::env::var_os("TESTS_DUCKLAKE_POOLED_WRITER").is_some() {
-        pooler.clone()
-    } else {
-        direct.clone()
-    };
-    // The pooled-writer experiment changes catalog_url itself; its
-    // session-dependent coordination path remains outside this experiment.
-    let test_coordination = writer == direct;
-    catalog_pooler_roundtrip(direct, writer, pooler, test_coordination).await;
-}
-
-/// Covers transaction-pooler protocol safety in the regular Postgres suite.
-#[cfg(feature = "test-utils")]
-#[tokio::test(flavor = "multi_thread")]
-async fn catalog_metadata_pins_backend_and_keeps_replay_and_coordination_direct() {
-    let lake = create_test_lake("catalog_pooler_protocol").await;
-    catalog_pooler_roundtrip(
-        lake.catalog_url.clone(),
-        lake.catalog_url.clone(),
-        lake.catalog_url.clone(),
-        true,
-    )
-    .await;
-}
-
-/// Covers the pooled-writer experiment's metrics-only metadata path without
-/// requiring a real pooler for the writer.
-#[cfg(feature = "test-utils")]
-#[tokio::test(flavor = "multi_thread")]
-async fn catalog_metadata_without_coordination_samples_metrics_through_pooler() {
-    let lake = create_test_lake("catalog_pooler_metrics").await;
-    catalog_pooler_roundtrip(
-        lake.catalog_url.clone(),
-        lake.catalog_url.clone(),
-        lake.catalog_url.clone(),
-        false,
+async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables() {
+    run_lake_test_on_current_thread(
+        "periodic_layout_reconciliation",
+        check_periodic_layout_reconciliation,
     )
     .await;
 }
@@ -7627,4 +7549,53 @@ async fn catalog_pooler_roundtrip(direct: Url, writer: Url, pooler: Url, test_co
     drop(conn);
     coordination_pool.close().await;
     guard.shutdown().await;
+}
+
+/// Exercises catalog metadata routing, replay, checkpointing, and maintenance
+/// against a real transaction pooler. Both URLs must name one disposable
+/// catalog.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TESTS_DUCKLAKE_DIRECT_URL and TESTS_DUCKLAKE_POOLER_URL"]
+async fn transaction_pooler_catalog_roundtrip() {
+    let direct = Url::parse(&std::env::var("TESTS_DUCKLAKE_DIRECT_URL").unwrap()).unwrap();
+    let pooler = Url::parse(&std::env::var("TESTS_DUCKLAKE_POOLER_URL").unwrap()).unwrap();
+    let writer = if std::env::var_os("TESTS_DUCKLAKE_POOLED_WRITER").is_some() {
+        pooler.clone()
+    } else {
+        direct.clone()
+    };
+    // The pooled-writer experiment changes catalog_url itself; its
+    // session-dependent coordination path remains outside this experiment.
+    let test_coordination = writer == direct;
+    catalog_pooler_roundtrip(direct, writer, pooler, test_coordination).await;
+}
+
+/// Covers transaction-pooler protocol safety in the regular Postgres suite.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_metadata_pins_backend_and_keeps_replay_and_coordination_direct() {
+    let lake = create_test_lake("catalog_pooler_protocol").await;
+    catalog_pooler_roundtrip(
+        lake.catalog_url.clone(),
+        lake.catalog_url.clone(),
+        lake.catalog_url.clone(),
+        true,
+    )
+    .await;
+}
+
+/// Covers the pooled-writer experiment's metrics-only metadata path without
+/// requiring a real pooler for the writer.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_metadata_without_coordination_samples_metrics_through_pooler() {
+    let lake = create_test_lake("catalog_pooler_metrics").await;
+    catalog_pooler_roundtrip(
+        lake.catalog_url.clone(),
+        lake.catalog_url.clone(),
+        lake.catalog_url.clone(),
+        false,
+    )
+    .await;
 }

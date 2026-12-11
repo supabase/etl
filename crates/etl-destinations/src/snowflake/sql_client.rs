@@ -766,8 +766,8 @@ mod tests {
         for (final_status, final_body) in
             [(200, r#"{"statementHandle":"test-statement"}"#), (401, "{}")]
         {
-            // GIVEN: the statement is still running, then Snowflake rejects
-            // the cached token and answers the resent poll.
+            // HTTP 202 leaves the statement running so a later poll can reject
+            // the cached token.
             let (url, server) =
                 serve_responses(vec![(202, "{}"), (401, "{}"), (final_status, final_body)]).await;
             let auth = Arc::new(CountingTokenProvider::default());
@@ -779,10 +779,8 @@ mod tests {
                 Client::builder().no_proxy().build().unwrap(),
             );
 
-            // WHEN: the statement is polled to completion.
             let polled = client.poll_until_complete(&url, "test-statement").await;
 
-            // THEN: only the rejected poll was resent, with a fresh token.
             match final_status {
                 200 => assert_eq!(polled.unwrap().statement_handle.unwrap(), "test-statement"),
                 _ => assert!(matches!(

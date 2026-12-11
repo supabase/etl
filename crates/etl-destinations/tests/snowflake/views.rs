@@ -1,3 +1,5 @@
+//! Ownership and recovery of companion views during schema changes and resync.
+
 use std::sync::Arc;
 
 use etl::{

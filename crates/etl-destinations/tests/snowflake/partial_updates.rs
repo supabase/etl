@@ -1,3 +1,8 @@
+//! Snowflake materialized state after partial updates, replay, and resync.
+//!
+//! The cases distinguish omission from SQL and JSON nulls, including
+//! unchanged TOAST values under PostgreSQL's DEFAULT and FULL replica identity.
+
 use std::sync::Arc;
 
 use etl::{
@@ -136,7 +141,7 @@ async fn materialization_history_lifetimes_and_restart() {
                 .unwrap(),
             DestinationWriteStatus::Durable
         );
-        // Persist the generated query after mixed complete and partial updates.
+
         sql.execute_ddl(&format!("create transient table {snapshot_name} as {query}"))
             .await
             .unwrap();

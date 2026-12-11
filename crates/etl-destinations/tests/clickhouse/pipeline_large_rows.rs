@@ -1,12 +1,6 @@
-//! Tests that exercise the Postgres -> ClickHouse pipeline with very large
-//! single-row JSONB payloads.
-//!
-//! Each row is a two-field JSON object: `{"x":"aaa...","y":"aaa..."}`. The
-//! field values are built server-side with PostgreSQL's `repeat('a', N)`, and
-//! on read-back the row is summarised in ClickHouse into a small `(id, len,
-//! a_count, head, tail)` tuple -- the payload bytes never leave the database.
-//! That keeps both the SQL we send and test-process memory tiny no matter how
-//! large the row is.
+//! Large JSONB rows exercise initial copy and streaming on both engines.
+//! PostgreSQL generates the payloads and ClickHouse returns counts and
+//! boundary slices, keeping assertion readbacks small.
 
 use etl::{
     event::EventType,
@@ -51,9 +45,7 @@ const EXPECTED_HEAD: &str = r#"{"x":"aaaaaaaaaa"#;
 /// by the 2-byte closer `"}`.
 const EXPECTED_TAIL: &str = r#"aaaaaaaaaaaaaa"}"#;
 
-/// ClickHouse-side projection summarising each row server-side. The `length` /
-/// `countSubstrings` aggregates and the boundary `substring`s are all bounded,
-/// so the response stays tiny regardless of payload size.
+/// Returns lengths, counts, and fixed-size slices for bounded readback.
 const SUMMARY_PROJECTION: &str = concat!(
     "id, ",
     "toUInt64(length(payload)) AS len, ",
@@ -62,8 +54,7 @@ const SUMMARY_PROJECTION: &str = concat!(
     "substring(payload, length(payload) - 15, 16) AS tail",
 );
 
-/// One row read back from ClickHouse, summarised entirely server-side so the
-/// payload never crosses the wire to the test process.
+/// Payload summary read back from ClickHouse for assertions.
 #[derive(clickhouse::Row, serde::Deserialize, Debug)]
 struct LargeRowSummary {
     id: i64,
@@ -92,25 +83,13 @@ fn insert_two_field_payload_sql(table_name: &TableName, field_chars: usize) -> S
     )
 }
 
-/// Drives one large-row test for the given engine and per-field byte count.
-///
-/// # GIVEN
-///
-/// A Postgres table `(id bigserial pk, payload jsonb not null)`. Row 1 is
-/// inserted before the pipeline starts (initial-copy path) and row 2 is
-/// inserted after the pipeline is ready (streaming INSERT-event path).
-///
-/// # THEN
-///
-/// Both rows arrive in ClickHouse with `length(payload) ==
-/// PAYLOAD_OVERHEAD + 2 * field_chars`, the expected count of `'a'`
-/// characters (`2 * field_chars`; neither key contains an `'a'`), and
-/// matching head / tail boundary slices.
+/// Sends one large JSONB row through copy and another through CDC.
+/// Length, character count, and boundary slices check for truncation and
+/// encoding drift.
 async fn large_row_inner(engine: ClickHouseEngine, field_chars: usize) {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: Postgres source with one pre-pipeline large JSONB row ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("large_rows");
 
@@ -124,13 +103,11 @@ async fn large_row_inner(engine: ClickHouseEngine, field_chars: usize) {
         .await
         .expect("Failed to create large_rows publication");
 
-    // Row 1 exercises the initial table-copy path.
     database
         .run_sql(&insert_two_field_payload_sql(&table_name, field_chars))
         .await
         .expect("Failed to insert large JSONB row");
 
-    // --- WHEN: pipeline copies row 1 and row 2 streams as an INSERT event ---
     let clickhouse_db = setup_clickhouse_database().await;
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
@@ -155,7 +132,6 @@ async fn large_row_inner(engine: ClickHouseEngine, field_chars: usize) {
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
 
-    // Row 2 exercises the streaming INSERT-event path.
     database
         .run_sql(&insert_two_field_payload_sql(&table_name, field_chars))
         .await
@@ -168,7 +144,6 @@ async fn large_row_inner(engine: ClickHouseEngine, field_chars: usize) {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: both rows arrived intact and byte-exact ---
     assert_eq!(rows.len(), 2, "expected 2 current-state rows (copy + streaming)");
 
     let expected_len = (PAYLOAD_OVERHEAD + 2 * field_chars) as u64;

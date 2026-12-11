@@ -1,4 +1,4 @@
-//! Integration tests against a Multigres cluster.
+//! Opt-in integration tests against the isolated Multigres cluster.
 
-mod pipeline_failover;
-mod support;
+mod cluster;
+mod failover;

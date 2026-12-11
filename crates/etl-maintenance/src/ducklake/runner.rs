@@ -3437,6 +3437,8 @@ fn resolve_ducklake_metadata_schema_blocking(conn: &duckdb::Connection) -> EtlRe
 
 #[cfg(test)]
 mod tests {
+    //! DuckLake rewrite decisions, scheduling, and helper table cleanup.
+
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
@@ -4147,8 +4149,7 @@ mod tests {
         #[cfg(unix)]
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-        // Exercise a literal plus alongside a percent-encoded space in a
-        // PostgreSQL URI.
+        // Use raw `+` and `%20` to distinguish a literal plus from a space.
         let query = url.query().unwrap().replace('+', "%20").replace("%2B", "+");
         url.set_query(Some(&query));
 

@@ -152,7 +152,7 @@ jobs:
 
       - name: Check AWS-LC integration tests
         run: |
-          cargo check --locked -p etl --test main --no-default-features \
+          cargo check --locked -p etl --tests --no-default-features \
             --features tls-rustls-aws-lc-rs,test-utils
 
   snowflake:

@@ -1,7 +1,5 @@
-//! MergeTree-only integration tests. These verify event-log semantics
-//! (`cdc_operation` + `cdc_lsn` + `cdc_tx_ordinal`) on the MergeTree engine;
-//! the parameterized spine in `pipeline.rs` covers current-state behavior on
-//! both engines.
+//! MergeTree keeps an event log. These tests check ordering across commits
+//! and within a transaction that changes a primary key.
 
 use etl::{
     event::EventType,
@@ -19,6 +17,12 @@ use etl_telemetry::tracing::init_test_tracing;
 
 use crate::support::{clickhouse::current_state_query, crypto::install_crypto_provider};
 
+const TX_ORDER_SELECT: &str = concat!(
+    "select id, value, cdc_operation, cdc_lsn, cdc_tx_ordinal ",
+    "from \"test_tx__order\" ",
+    "order by id, cdc_lsn, cdc_tx_ordinal",
+);
+
 /// MergeTree event-log row with source CDC ordering metadata.
 #[derive(clickhouse::Row, serde::Deserialize, Debug)]
 struct EventLogRow {
@@ -29,23 +33,19 @@ struct EventLogRow {
     cdc_tx_ordinal: u64,
 }
 
-const TX_ORDER_SELECT: &str = concat!(
-    "select id, value, cdc_operation, cdc_lsn, cdc_tx_ordinal ",
-    "from \"test_tx__order\" ",
-    "order by id, cdc_lsn, cdc_tx_ordinal",
-);
+/// Current user row projected from MergeTree event history.
+#[derive(clickhouse::Row, serde::Deserialize, Debug)]
+struct CurrentRow {
+    id: i64,
+    value: String,
+}
 
-/// MergeTree-only: verifies that updates from separately committed transactions
-/// arrive with strictly increasing `cdc_lsn` matching Postgres commit order.
-///
-/// ReplacingMergeTree collapses the event log under `FINAL`, so this ordering
-/// check has no analog on the ReplacingMergeTree side.
+/// Updates from separate transactions arrive in PostgreSQL commit order.
 #[tokio::test(flavor = "multi_thread")]
 async fn sequential_transactions_preserve_commit_order_merge_tree() {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: one row, two database connections ---
     let mut database_1 = spawn_source_database().await;
     let mut database_2 = database_1.duplicate().await;
     let table_name = test_table_name("tx_order");
@@ -95,8 +95,6 @@ async fn sequential_transactions_preserve_commit_order_merge_tree() {
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 2)])
         .await;
 
-    // --- WHEN: two transactions commit sequentially on separate connections
-    // ---
     let tx_a = database_1.begin_transaction().await;
     tx_a.run_sql(&format!(
         "UPDATE {} SET value = 'update_a' WHERE id = 1",
@@ -121,7 +119,6 @@ async fn sequential_transactions_preserve_commit_order_merge_tree() {
 
     let rows: Vec<EventLogRow> = clickhouse_db.query(TX_ORDER_SELECT).await;
 
-    // --- THEN: three rows on id=1 with strictly increasing LSNs ---
     assert_eq!(rows.len(), 3, "expected INSERT + two UPDATEs");
 
     assert_eq!(rows[0].id, 1);
@@ -140,13 +137,6 @@ async fn sequential_transactions_preserve_commit_order_merge_tree() {
     assert!(rows[2].cdc_lsn > rows[1].cdc_lsn, "update_b must have a higher LSN than update_a");
 }
 
-/// Current user row projected from MergeTree event history.
-#[derive(clickhouse::Row, serde::Deserialize, Debug)]
-struct CurrentRow {
-    id: i64,
-    value: String,
-}
-
 /// MergeTree preserves same-transaction order when primary-key changes move a
 /// row away from a key and then back to it.
 #[tokio::test(flavor = "multi_thread")]
@@ -154,7 +144,6 @@ async fn same_transaction_primary_key_change_preserves_order_merge_tree() {
     init_test_tracing();
     install_crypto_provider();
 
-    // GIVEN: a source table with one row ready for initial copy.
     let mut database = spawn_source_database().await;
     let table_name = test_table_name("same_tx_pk_change");
     let table_id = database
@@ -194,7 +183,6 @@ async fn same_transaction_primary_key_change_preserves_order_merge_tree() {
     pipeline.start().await.unwrap();
     table_sync_complete_notify.notified().await;
 
-    // WHEN: one transaction updates the row and moves its key away and back.
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 3)])
         .await;
@@ -222,7 +210,6 @@ async fn same_transaction_primary_key_change_preserves_order_merge_tree() {
     events_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // THEN: source order and final current state are preserved.
     let event_rows: Vec<EventLogRow> = clickhouse_db
         .query(
             "select id, value, cdc_operation, cdc_lsn, cdc_tx_ordinal from \

@@ -3082,7 +3082,6 @@ mod tests {
 
     #[test]
     fn validate_bigquery_table_shape_rejects_deferrable_primary_key() {
-        // GIVEN: a table whose primary key is DEFERRABLE.
         let table_schema = Arc::new(
             TableSchema::new(
                 TableId::new(1),
@@ -3097,10 +3096,8 @@ mod tests {
         );
         let replicated_table_schema = ReplicatedTableSchema::all(table_schema);
 
-        // WHEN: BigQuery validates the table.
         let error = validate_bigquery_table_shape(&replicated_table_schema).unwrap_err();
 
-        // THEN: it rejects the deferrable key.
         assert_eq!(error.kind(), ErrorKind::SourceSchemaError);
         assert_eq!(error.description(), Some("BigQuery requires a non-deferrable primary key"));
     }

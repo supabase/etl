@@ -1,3 +1,7 @@
+//! Direct BigQuery destination tests using typed rows and CDC events.
+//! They exercise write ordering, physical table options, and recovery
+//! from interrupted or repeated table preparation.
+
 use std::{collections::HashSet, sync::Arc};
 
 use etl::{
@@ -48,6 +52,32 @@ fn make_users_schema_with_id(table_id: u32, table_name: &str) -> TableSchema {
 fn test_snapshot_id(value: u64) -> SnapshotId {
     let lsn = PgLsn::from(value);
     SnapshotId::new(lsn, lsn)
+}
+
+fn make_events_schema_with_id(table_id: u32, table_name: &str) -> TableSchema {
+    TableSchema::new(
+        TableId::new(table_id),
+        TableName::new("public".to_owned(), table_name.to_owned()),
+        vec![
+            ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("occurred_on".to_owned(), Type::DATE, -1, 2, false),
+        ],
+    )
+}
+
+/// Sets creation-time partitioning and clustering for one source table.
+fn table_options(
+    table_id: TableId,
+    partition_by: Option<BigQueryPartitionBy>,
+    cluster_by: &[&str],
+) -> BigQueryTableOptionsConfig {
+    BigQueryTableOptionsConfig {
+        tables: vec![BigQueryTableOptions {
+            table_id: table_id.into_inner(),
+            partition_by,
+            cluster_by: cluster_by.iter().map(|column| (*column).to_owned()).collect(),
+        }],
+    }
 }
 
 /// Parallel copy and retries preserve distinct keys, and partial transaction
@@ -481,31 +511,6 @@ async fn flexible_column_names_work_for_copy_cdc_and_schema_changes() {
     streamed_values.push(Some("priority".to_owned()));
 
     assert_eq!(rows, [(1, copied_values), (2, streamed_values)]);
-}
-
-fn make_events_schema_with_id(table_id: u32, table_name: &str) -> TableSchema {
-    TableSchema::new(
-        TableId::new(table_id),
-        TableName::new("public".to_owned(), table_name.to_owned()),
-        vec![
-            ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
-            ColumnSchema::new("occurred_on".to_owned(), Type::DATE, -1, 2, false),
-        ],
-    )
-}
-
-fn table_options(
-    table_id: TableId,
-    partition_by: Option<BigQueryPartitionBy>,
-    cluster_by: &[&str],
-) -> BigQueryTableOptionsConfig {
-    BigQueryTableOptionsConfig {
-        tables: vec![BigQueryTableOptions {
-            table_id: table_id.into_inner(),
-            partition_by,
-            cluster_by: cluster_by.iter().map(|column| (*column).to_owned()).collect(),
-        }],
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

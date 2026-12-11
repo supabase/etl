@@ -464,11 +464,9 @@ mod tests {
 
     #[test]
     fn parse_numeric_array_with_parsing_error() {
-        // This should return an error because "invalid" cannot be parsed as a
-        // number
         let result = parse_cell_from_postgres_text(&Type::INT4_ARRAY, "{1,invalid,3}");
         assert!(result.is_err());
-        // The error should be a parsing error, not related to NULL handling
+
         let error = result.unwrap_err();
         assert!(!error.to_string().contains("NULL"));
     }
@@ -1135,13 +1133,8 @@ mod tests {
 
     #[test]
     fn parse_array_invalid_format() {
-        // Missing opening brace
         assert!(parse_cell_from_postgres_text(&Type::INT4_ARRAY, "1,2,3}").is_err());
-
-        // Missing closing brace
         assert!(parse_cell_from_postgres_text(&Type::INT4_ARRAY, "{1,2,3").is_err());
-
-        // Too short
         assert!(parse_cell_from_postgres_text(&Type::INT4_ARRAY, "{").is_err());
         assert!(parse_cell_from_postgres_text(&Type::INT4_ARRAY, "}").is_err());
         assert!(parse_cell_from_postgres_text(&Type::INT4_ARRAY, "").is_err());
@@ -1153,16 +1146,12 @@ mod tests {
 
     #[test]
     fn parse_array_escape_sequences() {
-        // The array parser doesn't process escape sequences in the same way as
-        // the table row parser It expects literal characters in the array
-        // string
+        // In array literals, a doubled backslash yields one literal backslash.
         let cell =
             parse_cell_from_postgres_text(&Type::TEXT_ARRAY, r#"{"line1\\nline2","tab\\there"}"#)
                 .unwrap();
         match cell {
             Cell::Array(ArrayCell::String(v)) => {
-                // These should be literal strings since array parser doesn't
-                // decode escapes like table parser
                 assert_eq!(
                     v,
                     vec![Some("line1\\nline2".to_owned()), Some("tab\\there".to_owned())]
@@ -1192,7 +1181,7 @@ mod tests {
     #[test]
     fn unknown_types_to_string() {
         use tokio_postgres::types::Type;
-        // Create a custom type that's not normally supported
+
         let custom_type = Type::new(
             "custom".to_owned(),
             99999,

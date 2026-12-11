@@ -1,3 +1,6 @@
+//! Tracing initialization in a child test process with a controlled
+//! environment.
+
 use std::{env, process::Command};
 
 use etl_telemetry::tracing::init_test_tracing;
@@ -10,8 +13,10 @@ const INFO_MESSAGE: &str = "tracing info event";
 #[ignore = "Invoked by the parent test with a controlled process environment"]
 fn tracing_subprocess() {
     let environment = env::var_os("APP_ENVIRONMENT");
+
     init_test_tracing();
     init_test_tracing();
+
     assert_eq!(env::var_os("APP_ENVIRONMENT"), environment);
     tracing::info!("{INFO_MESSAGE}");
 }
@@ -34,6 +39,7 @@ fn enabled_tracing_preserves_process_environment() {
         }
 
         let output = command.output().unwrap();
+
         assert!(output.status.success(), "Tracing subprocess failed: {output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(stdout.contains(INFO_MESSAGE));

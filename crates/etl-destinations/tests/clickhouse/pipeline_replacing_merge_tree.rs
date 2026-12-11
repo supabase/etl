@@ -1,7 +1,6 @@
-//! ReplacingMergeTree-only integration tests. These verify
-//! ReplacingMergeTree-specific semantics that have no analog under MergeTree:
-//! same-LSN tie-break, FINAL reads, the `__current` view, `OPTIMIZE ... FINAL
-//! CLEANUP` cleanup, PK-less source rejection, and composite PK ORDER BY.
+//! ReplacingMergeTree resolves each key to its newest row version.
+//! These tests cover tie-breaks, current-state reads, tombstone cleanup,
+//! and the table ownership and primary-key requirements for that engine.
 
 use etl::{
     event::EventType,
@@ -43,7 +42,6 @@ async fn replacing_merge_tree_rejects_pkless_source_table() {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: a PK-less source table ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("pkless_events");
 
@@ -66,7 +64,6 @@ async fn replacing_merge_tree_rejects_pkless_source_table() {
         .await
         .expect("Failed to insert seed row");
 
-    // --- WHEN: pipeline runs under ReplacingMergeTree ---
     let clickhouse_db = setup_clickhouse_database().await;
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
@@ -89,7 +86,6 @@ async fn replacing_merge_tree_rejects_pkless_source_table() {
     table_errored_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: the Errored state reason names the PK-less rejection ---
     let state = store
         .get_table_state(table_id)
         .await
@@ -115,7 +111,6 @@ async fn replacing_merge_tree_same_lsn_tx_insert_then_update_keeps_update() {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: an empty table copied to ClickHouse ---
     let mut database = spawn_source_database().await;
     let table_name = test_table_name("tie_break");
 
@@ -152,7 +147,6 @@ async fn replacing_merge_tree_same_lsn_tx_insert_then_update_keeps_update() {
     pipeline.start().await.unwrap();
     table_sync_complete_notify.notified().await;
 
-    // --- WHEN: INSERT + UPDATE in the same transaction ---
     let events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Insert, table_id, 1),
@@ -188,7 +182,6 @@ async fn replacing_merge_tree_same_lsn_tx_insert_then_update_keeps_update() {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: the post-UPDATE value wins under FINAL ---
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, 1);
     assert_eq!(rows[0].value, "final");
@@ -202,7 +195,6 @@ async fn replacing_merge_tree_same_lsn_tx_delete_then_insert_keeps_insert() {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: a row already replicated under REPLICA IDENTITY FULL ---
     let mut database = spawn_source_database().await;
     let table_name = test_table_name("del_ins");
 
@@ -255,7 +247,6 @@ async fn replacing_merge_tree_same_lsn_tx_delete_then_insert_keeps_insert() {
     pipeline.start().await.unwrap();
     table_sync_complete_notify.notified().await;
 
-    // --- WHEN: DELETE + INSERT of the same id in one transaction ---
     let events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Delete, table_id, 1),
@@ -288,7 +279,6 @@ async fn replacing_merge_tree_same_lsn_tx_delete_then_insert_keeps_insert() {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: current state shows the re-inserted row, not the tombstone ---
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, 1);
     assert_eq!(rows[0].value, "recreated");
@@ -301,7 +291,6 @@ async fn replacing_merge_tree_current_view_exposes_user_columns_and_current_stat
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: a row copied + then updated ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("current_view");
 
@@ -358,14 +347,12 @@ async fn replacing_merge_tree_current_view_exposes_user_columns_and_current_stat
         .expect("Failed to update row");
     events_notify.notified().await;
 
-    // --- WHEN: read via the __current view ---
     let rows: Vec<IdValueRow> = clickhouse_db
         .query("SELECT id, value FROM \"test_current__view__current\" ORDER BY id")
         .await;
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: view returns the post-UPDATE row ---
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, 1);
     assert_eq!(rows[0].value, "after");
@@ -378,14 +365,9 @@ async fn composite_pk_pk_order_by_matches_pk_ordinal() {
     init_test_tracing();
     install_crypto_provider();
 
-    // GIVEN: a Postgres table with a composite PK whose ordinal order differs
-    // from table column order
     let database = spawn_source_database().await;
     let table_name = test_table_name("composite_pk");
 
-    // Source schema: (id serial PK is added by create_table). To get a true
-    // composite PK whose ordinal differs from table order, we drop the
-    // single-column PK and add a composite one.
     let table_id = database
         .create_table(
             table_name.clone(),
@@ -395,6 +377,7 @@ async fn composite_pk_pk_order_by_matches_pk_ordinal() {
         .await
         .expect("Failed to create composite_pk table");
 
+    // Reverse the key order relative to the table columns.
     database
         .run_sql(&format!(
             "ALTER TABLE {} DROP CONSTRAINT {}_pkey",
@@ -447,8 +430,6 @@ async fn composite_pk_pk_order_by_matches_pk_ordinal() {
     table_sync_complete_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- WHEN: query system.tables for the created ReplacingMergeTree ORDER BY
-    // clause ---
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct EngineRow {
         engine: String,
@@ -458,7 +439,6 @@ async fn composite_pk_pk_order_by_matches_pk_ordinal() {
     assert_eq!(engine_rows.len(), 1);
     assert_eq!(engine_rows[0].engine, "ReplacingMergeTree");
 
-    // Read the sorting key from system.tables.
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct SortingKeyRow {
         sorting_key: String,
@@ -470,7 +450,6 @@ async fn composite_pk_pk_order_by_matches_pk_ordinal() {
         )
         .await;
 
-    // --- THEN: sorting_key matches PK ordinal order (tenant_id, id) ---
     assert_eq!(sorting.len(), 1);
     assert_eq!(sorting[0].sorting_key, "tenant_id, id");
 }
@@ -484,7 +463,6 @@ async fn replacing_merge_tree_streamed_update_wins_over_initial_copy_row() {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: a row copied via initial copy ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("copy_then_update");
 
@@ -529,7 +507,6 @@ async fn replacing_merge_tree_streamed_update_wins_over_initial_copy_row() {
     pipeline.start().await.unwrap();
     table_sync_complete_notify.notified().await;
 
-    // --- WHEN: stream an UPDATE for the copied row ---
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 1)])
         .await;
@@ -553,7 +530,6 @@ async fn replacing_merge_tree_streamed_update_wins_over_initial_copy_row() {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: the streamed UPDATE wins over the initial-copy row ---
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].value, "streamed_value");
 }
@@ -565,7 +541,6 @@ async fn replacing_merge_tree_optimize_cleanup_physically_removes_tombstoned_row
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: a copied row, REPLICA IDENTITY FULL ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("final_cleanup");
 
@@ -627,7 +602,6 @@ async fn replacing_merge_tree_optimize_cleanup_physically_removes_tombstoned_row
         .expect("Failed to delete");
     events_notify.notified().await;
 
-    // --- WHEN: operator runs OPTIMIZE ... FINAL CLEANUP ---
     let optimize_sql = optimize_final_cleanup_sql("test_final__cleanup");
     let optimize_result = clickhouse_db
         .db_client()
@@ -638,11 +612,8 @@ async fn replacing_merge_tree_optimize_cleanup_physically_removes_tombstoned_row
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // CH ships ReplacingMergeTree-with-CLEANUP behind an experimental gate that
-    // has shifted names across versions (26.x removed the previous setting
-    // name). When the server does not allow the call, treat this test as
-    // covered by the FINAL-based spine assertions and skip the physical-removal
-    // check.
+    // Some server versions gate physical cleanup. The current-state
+    // assertions still exercise delete visibility.
     match optimize_result {
         Ok(()) => {
             let counts: Vec<CountRow> =
@@ -662,19 +633,6 @@ async fn replacing_merge_tree_optimize_cleanup_physically_removes_tombstoned_row
     }
 }
 
-/// A second pipeline with no metadata for an existing MergeTree table must
-/// hard-fail instead of adopting it under ReplacingMergeTree.
-#[tokio::test(flavor = "multi_thread")]
-async fn existing_merge_tree_table_rejected_by_replacing_merge_tree_pipeline() {
-    unowned_table_runs(ClickHouseEngine::MergeTree, ClickHouseEngine::ReplacingMergeTree).await;
-}
-
-/// The reverse direction must also hard-fail.
-#[tokio::test(flavor = "multi_thread")]
-async fn existing_replacing_merge_tree_table_rejected_by_merge_tree_pipeline() {
-    unowned_table_runs(ClickHouseEngine::ReplacingMergeTree, ClickHouseEngine::MergeTree).await;
-}
-
 /// Pipeline A creates the table under `first` and shuts down; pipeline B has
 /// no destination metadata for it, so under `second` the table goes Errored
 /// because ETL cannot prove it owns the existing table.
@@ -682,7 +640,6 @@ async fn unowned_table_runs(first: ClickHouseEngine, second: ClickHouseEngine) {
     init_test_tracing();
     install_crypto_provider();
 
-    // --- GIVEN: a source table replicated under engine `first` ---
     let database = spawn_source_database().await;
     let table_name = test_table_name("engine_mismatch");
 
@@ -707,7 +664,6 @@ async fn unowned_table_runs(first: ClickHouseEngine, second: ClickHouseEngine) {
 
     let clickhouse_db = setup_clickhouse_database().await;
 
-    // First pipeline run: creates the CH table under `first` and shuts down.
     {
         let store = TestStore::new();
         let pipeline_id = random_pipeline_id();
@@ -725,8 +681,8 @@ async fn unowned_table_runs(first: ClickHouseEngine, second: ClickHouseEngine) {
         pipeline.shutdown_and_wait().await.unwrap();
     }
 
-    // WHEN: a second pipeline configures the OTHER engine for the same
-    // destination database
+    // Reuse the ClickHouse database so the second engine encounters the first
+    // pipeline's table.
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), second).await;
@@ -744,7 +700,6 @@ async fn unowned_table_runs(first: ClickHouseEngine, second: ClickHouseEngine) {
     table_errored_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // --- THEN: the Errored state reason names the ownership conflict ---
     let state = store
         .get_table_state(table_id)
         .await
@@ -755,4 +710,17 @@ async fn unowned_table_runs(first: ClickHouseEngine, second: ClickHouseEngine) {
         other => panic!("expected Errored state, got {other:?}"),
     };
     assert!(reason.contains("ClickHouse destination table already exists"), "{reason}");
+}
+
+/// A second pipeline with no metadata for an existing MergeTree table must
+/// hard-fail instead of adopting it under ReplacingMergeTree.
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_merge_tree_table_rejected_by_replacing_merge_tree_pipeline() {
+    unowned_table_runs(ClickHouseEngine::MergeTree, ClickHouseEngine::ReplacingMergeTree).await;
+}
+
+/// The reverse direction must also hard-fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_replacing_merge_tree_table_rejected_by_merge_tree_pipeline() {
+    unowned_table_runs(ClickHouseEngine::ReplacingMergeTree, ClickHouseEngine::MergeTree).await;
 }

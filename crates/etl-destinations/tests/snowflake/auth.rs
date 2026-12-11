@@ -1,7 +1,9 @@
+//! Authentication against Snowflake with the configured test credential.
+
 use etl_destinations::snowflake::{AuthManager, TokenProvider, test_utils::load_test_config};
 
 #[tokio::test]
-#[ignore = "requires Snowflake credentials — see etl-destinations/src/snowflake/README.md"]
+#[ignore = "requires Snowflake credentials — see crates/etl-destinations/src/snowflake/README.md"]
 async fn authenticate_against_snowflake() {
     let auth = AuthManager::new(load_test_config()).expect("AuthManager creation failed");
 

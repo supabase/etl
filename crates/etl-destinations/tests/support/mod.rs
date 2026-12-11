@@ -1,3 +1,5 @@
+//! Fixtures and infrastructure used by destination integration tests.
+
 pub(crate) mod bigquery;
 #[cfg(all(feature = "clickhouse", feature = "test-utils"))]
 pub(crate) mod clickhouse;

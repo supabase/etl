@@ -1,6 +1,9 @@
 #![allow(dead_code)]
 #![cfg(all(feature = "bigquery", feature = "test-utils"))]
 
+//! BigQuery response adapters for typed destination assertions. These
+//! fixtures decode scalar and repeated fields returned by query jobs.
+
 use std::{fmt, str::FromStr};
 
 use base64::{Engine, prelude::BASE64_STANDARD};

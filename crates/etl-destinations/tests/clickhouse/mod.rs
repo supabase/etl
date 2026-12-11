@@ -1,3 +1,6 @@
+//! ClickHouse integration coverage for destination writes, PostgreSQL
+//! replication, and replay on both table engines.
+
 mod cdc_property;
 mod destination;
 mod pipeline;

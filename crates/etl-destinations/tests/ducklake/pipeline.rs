@@ -1,7 +1,7 @@
-//! End-to-end integration tests for DuckLake using a real ETL [`Pipeline`].
+//! DuckLake replication through an [`etl::pipeline::Pipeline`].
 //!
-//! These tests use a PostgreSQL-backed DuckLake catalog and verify the final
-//! table contents by querying DuckLake directly through DuckDB.
+//! Source writes exercise snapshots, CDC, schema changes, and recovery.
+//! Test-only DuckDB connections then check the committed lake contents.
 
 use std::{
     num::{NonZeroU16, NonZeroU64},
@@ -44,28 +44,6 @@ use crate::support::ducklake::{
 
 /// Row size that exceeds the test's preferred 8 MiB batch limit.
 const OVERSIZED_COPY_ROW_BYTES: i32 = 9_000_000;
-
-/// A source decode error must release staging before the pipeline reports it.
-#[tokio::test(flavor = "multi_thread")]
-async fn source_copy_failure_releases_ducklake_session() {
-    assert_failed_copy_releases_session(
-        "text[]",
-        "(array['valid']), (array[['two'], ['dimensions']])",
-        "multidimensional",
-    )
-    .await;
-}
-
-/// A rejected destination batch must release rows accepted earlier in the copy.
-#[tokio::test(flavor = "multi_thread")]
-async fn ducklake_copy_failure_releases_ducklake_session() {
-    assert_failed_copy_releases_session(
-        "text",
-        "('valid'), (repeat('x', 8192))",
-        "ducklake copy batch exceeds the configured buffer maximum",
-    )
-    .await;
-}
 
 /// Stages the first row, fails on the second, and checks that maintenance can
 /// acquire the session fence while the table waits for a manual retry.
@@ -115,11 +93,13 @@ async fn assert_failed_copy_releases_session(
     })
     .with_max_copy_connections_per_table(1)
     .build();
+
     let errored = store.notify_on_table_state_type(table_id, TableStateType::Errored).await;
 
     pipeline.start().await.unwrap();
 
     timeout(Duration::from_secs(30), errored.notified()).await.unwrap();
+
     let Some(TableState::Errored { retry_policy, source_err, .. }) =
         store.get_table_state(table_id).await.unwrap()
     else {
@@ -128,6 +108,7 @@ async fn assert_failed_copy_releases_session(
     assert_eq!(retry_policy, TableRetryPolicy::ManualRetry);
     assert!(source_err.to_string().to_ascii_lowercase().contains(expected_error));
     assert!(destination.copy_buffer_peak_staged_bytes() > 0);
+
     let pause = timeout(Duration::from_secs(5), destination.acquire_external_maintenance_pause())
         .await
         .unwrap();
@@ -217,10 +198,6 @@ fn query_payload_summary(conn: &Connection, table_name: &DuckLakeTableName) -> (
         .unwrap()
 }
 
-/// Queries replicated user rows using blocking DuckDB APIs.
-///
-/// Production async code must wrap equivalent DuckDB work in
-/// `run_duckdb_blocking`.
 fn query_user_rows(conn: &Connection, table_name: &DuckLakeTableName) -> Vec<(i64, String, i32)> {
     let sql =
         format!("select id, name, age from {} order by id", qualified_lake_table_name(table_name));
@@ -235,10 +212,6 @@ fn query_user_rows(conn: &Connection, table_name: &DuckLakeTableName) -> Vec<(i6
     result
 }
 
-/// Queries replicated order rows using blocking DuckDB APIs.
-///
-/// Production async code must wrap equivalent DuckDB work in
-/// `run_duckdb_blocking`.
 fn query_order_rows(conn: &Connection, table_name: &DuckLakeTableName) -> Vec<(i64, String)> {
     let sql = format!(
         "select id, description from {} order by id",
@@ -255,10 +228,7 @@ fn query_order_rows(conn: &Connection, table_name: &DuckLakeTableName) -> Vec<(i
     result
 }
 
-/// Queries DuckLake table columns using blocking DuckDB APIs.
-///
-/// Production async code must wrap equivalent DuckDB work in
-/// `run_duckdb_blocking`.
+/// Returns DuckLake's column names in catalog order.
 fn query_table_columns(conn: &Connection, table_name: &DuckLakeTableName) -> Vec<String> {
     let sql = format!(
         "select column_name from information_schema.columns where table_catalog = {} and \
@@ -295,10 +265,7 @@ fn query_case_mapped_rows(conn: &Connection, table_name: &DuckLakeTableName) -> 
     result
 }
 
-/// Queries rows after an add-column schema change using blocking DuckDB APIs.
-///
-/// Production async code must wrap equivalent DuckDB work in
-/// `run_duckdb_blocking`.
+/// Queries rows after adding columns.
 fn query_schema_add_rows(conn: &Connection, table_name: &DuckLakeTableName) -> Vec<SchemaAddRow> {
     let sql = format!(
         "select id, name, age, email, score from {} order by id",
@@ -341,11 +308,7 @@ fn query_publication_add_rows(
     result
 }
 
-/// Queries rows after an ordered name-reuse schema change using blocking DuckDB
-/// APIs.
-///
-/// Production async code must wrap equivalent DuckDB work in
-/// `run_duckdb_blocking`.
+/// Queries rows after a rename cycle and same-name replacement.
 fn query_schema_multi_rows(
     conn: &Connection,
     table_name: &DuckLakeTableName,
@@ -370,11 +333,7 @@ fn query_schema_multi_rows(
     result
 }
 
-/// Queries rows after schema evolution and mutations using blocking DuckDB
-/// APIs.
-///
-/// Production async code must wrap equivalent DuckDB work in
-/// `run_duckdb_blocking`.
+/// Queries rows after mutations against the evolved schema.
 fn query_schema_mutation_rows(
     conn: &Connection,
     table_name: &DuckLakeTableName,
@@ -399,11 +358,7 @@ fn query_schema_mutation_rows(
     result
 }
 
-/// Queries rows after generated-column rotation using blocking
-/// DuckDB APIs.
-///
-/// Production async code must wrap equivalent DuckDB work in
-/// `run_duckdb_blocking`.
+/// Queries rows after generated-column rotation.
 fn query_ddl_rotation_rows(
     conn: &Connection,
     table_name: &DuckLakeTableName,
@@ -427,11 +382,7 @@ fn query_ddl_rotation_rows(
     result
 }
 
-/// Queries the final row after generated-column type changes
-/// using blocking DuckDB APIs.
-///
-/// Production async code must wrap equivalent DuckDB work in
-/// `run_duckdb_blocking`.
+/// Queries the final row after generated-column type changes.
 fn query_ddl_type_row(conn: &Connection, table_name: &DuckLakeTableName) -> DdlTypeRow {
     let sql = format!(
         "select id, text_col, ddl_col_0_0, ddl_col_1_0, ddl_col_2_0, ddl_col_3_0 is not null, \
@@ -473,6 +424,87 @@ async fn build_destination(
     .unwrap();
 
     TestDestinationWrapper::wrap(raw_destination)
+}
+
+/// Builds each restart with a cold, persistent state store and a new DuckDB
+/// instance, matching the resources reconstructed by the replicator process.
+#[cfg(feature = "test-utils")]
+async fn build_shutdown_replay_pipeline(
+    config: &etl::config::PgConnectionConfig,
+    pipeline_id: PipelineId,
+    publication: String,
+    catalog: &Url,
+    data: &Url,
+) -> (
+    etl::pipeline::Pipeline<
+        etl::store::PostgresStore,
+        DuckLakeDestination<etl::store::PostgresStore>,
+    >,
+    etl::store::PostgresStore,
+) {
+    let store = etl::store::PostgresStore::new(&pipeline_id, config.clone()).await.unwrap();
+    let destination = DuckLakeDestination::new(
+        catalog.clone(),
+        data.clone(),
+        NonZeroU16::MIN,
+        None,
+        None,
+        None,
+        None,
+        store.clone(),
+    )
+    .await
+    .unwrap();
+    let pipeline = etl::test_utils::pipeline::PipelineBuilder::new(
+        config.clone(),
+        pipeline_id,
+        publication,
+        store.clone(),
+        destination,
+    )
+    .with_shutdown_drain_timeout_ms(250)
+    .with_batch_config(BatchConfig { max_fill_ms: 100, ..BatchConfig::default() })
+    .build();
+    (pipeline, store)
+}
+
+/// Generates mixed CDC with repeated updates, deletes, key reuse, and two
+/// tables. Every cycle is a short source transaction; the initial burst is
+/// committed together to force a partially applied destination sequence.
+#[cfg(feature = "test-utils")]
+fn shutdown_traffic_sql(users: &str, orders: &str, id: i64) -> String {
+    let existing = id % 100 + 1;
+    format!(
+        "insert into {users} (id, name, age) values ({id}, repeat('payload', 64), 1);
+         update {users} set age = age + 1, name = 'updated_' || age where id = {existing};
+         delete from {users} where id = {id};
+         insert into {users} (id, name, age) values ({id}, 'reused', 2);
+         insert into {orders} (id, description) values ({id}, 'new_order');
+         update {orders} set description = 'updated_{id}' where id = {existing};
+         delete from {orders} where id = {id};"
+    )
+}
+
+/// A source decode error must release staging before the pipeline reports it.
+#[tokio::test(flavor = "multi_thread")]
+async fn source_copy_failure_releases_ducklake_session() {
+    assert_failed_copy_releases_session(
+        "text[]",
+        "(array['valid']), (array[['two'], ['dimensions']])",
+        "multidimensional",
+    )
+    .await;
+}
+
+/// A rejected destination batch must release rows accepted earlier in the copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn ducklake_copy_failure_releases_ducklake_session() {
+    assert_failed_copy_releases_session(
+        "text",
+        "('valid'), (repeat('x', 8192))",
+        "ducklake copy batch exceeds the configured buffer maximum",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1181,7 +1213,6 @@ async fn schema_change_add_column() {
 async fn ddl_defaults_preserve_existing_rows_and_future_defaults() {
     init_test_tracing();
 
-    // GIVEN: a synced table with one existing row before any column additions.
     let mut database = spawn_source_database().await;
     let table_name = test_table_name("ordered_ddl_defaults");
     let table_id =
@@ -1210,8 +1241,6 @@ async fn ddl_defaults_preserve_existing_rows_and_future_defaults() {
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
 
-    // WHEN: columns are added with default 1, altered to 2 or dropped, and a
-    // new row is inserted.
     let transaction = database.begin_transaction().await;
     for clauses in [
         "add column ordered_value integer default 1",
@@ -1231,8 +1260,8 @@ async fn ddl_defaults_preserve_existing_rows_and_future_defaults() {
     drop(destination);
     checkpoint_lake(&lake.catalog_url, &lake.data_url);
 
-    // THEN: the pre-DDL row keeps 1 while replicated and native post-DDL
-    // inserts use the final default.
+    // Compare replicated and native inserts to check the default that
+    // subsequent writes see.
     let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
     let target =
         qualified_lake_table_name(&table_name_to_ducklake_table_name(&table_name).unwrap());
@@ -2091,8 +2120,7 @@ async fn special_temporal_values_survive_copy_and_cdc() {
     database.create_publication(publication, std::slice::from_ref(&table_name)).await.unwrap();
     let source = database.client.as_ref().unwrap();
     let source_table = table_name.as_quoted_identifier();
-    // Include null array elements and both infinities to distinguish them from
-    // nulls.
+    // Check that infinity and SQL NULL remain distinct inside arrays.
     let values = "'-infinity', '24:00:00', '24:00:00+02', '0044-02-01 11:12:13 BC', 'infinity',
         array['-infinity'::date, null, 'infinity'::date, '0001-01-01 BC'::date],
         array['24:00:00'::time, null, '00:00:00'::time],
@@ -2199,65 +2227,6 @@ fn verification_query_errors_redact_credentials() {
     assert!(!message.contains("placeholder-password"));
     assert!(message.contains("[redacted]"));
     assert!(message.contains("Catalog Error"));
-}
-
-/// Builds each restart with a cold, persistent state store and a new DuckDB
-/// instance, matching the resources reconstructed by the replicator process.
-#[cfg(feature = "test-utils")]
-async fn build_shutdown_replay_pipeline(
-    config: &etl::config::PgConnectionConfig,
-    pipeline_id: PipelineId,
-    publication: String,
-    catalog: &Url,
-    data: &Url,
-) -> (
-    etl::pipeline::Pipeline<
-        etl::store::PostgresStore,
-        DuckLakeDestination<etl::store::PostgresStore>,
-    >,
-    etl::store::PostgresStore,
-) {
-    let store = etl::store::PostgresStore::new(&pipeline_id, config.clone()).await.unwrap();
-    let destination = DuckLakeDestination::new(
-        catalog.clone(),
-        data.clone(),
-        NonZeroU16::MIN,
-        None,
-        None,
-        None,
-        None,
-        store.clone(),
-    )
-    .await
-    .unwrap();
-    let pipeline = etl::test_utils::pipeline::PipelineBuilder::new(
-        config.clone(),
-        pipeline_id,
-        publication,
-        store.clone(),
-        destination,
-    )
-    .with_shutdown_drain_timeout_ms(250)
-    .with_batch_config(BatchConfig { max_fill_ms: 100, ..BatchConfig::default() })
-    .build();
-    (pipeline, store)
-}
-
-/// Generates mixed CDC with repeated updates, deletes, key reuse, and two
-/// tables. Every cycle is a short source transaction; the initial burst is
-/// committed together to force a partially applied destination sequence.
-#[cfg(feature = "test-utils")]
-fn shutdown_traffic_sql(users: &str, orders: &str, id: i64) -> String {
-    let existing = id % 100 + 1;
-    format!(
-        "insert into {users} (id, name, age) values ({id}, repeat('payload', 64), 1);
-         update {users} set age = age + 1, name = 'updated_' || age where id = {existing};
-         delete from {users} where id = {id};
-         insert into {users} (id, name, age) values ({id}, 'reused', 2);
-         insert into {orders} (id, description) values ({id}, 'new_order');
-         update {orders} set description = 'updated_{id}' where id = {existing};
-         delete from {orders} where id = {id};"
-    )
 }
 
 /// A bounded stop during a partially committed sequence must preserve both
@@ -2368,8 +2337,7 @@ async fn bounded_shutdown_replays_partial_commits_under_mixed_traffic() {
             client.query_one("select pg_current_wal_lsn()", &[]).await.unwrap().get(0);
         tokio::time::timeout(Duration::from_secs(60), committed).await.unwrap().unwrap();
 
-        // Keep producing while shutdown runs. The barrier is only released by
-        // cancellation, never by a time-based test signal.
+        // Keep producing through shutdown. Cancellation releases the barrier.
         let producer_client = Arc::clone(&client);
         let producer_users = users.clone();
         let producer_orders = orders.clone();
@@ -2413,7 +2381,7 @@ async fn bounded_shutdown_replays_partial_commits_under_mixed_traffic() {
         assert!(replication_slot_state(&client, &slot).await.0 < burst_lsn);
         drop(cold_store);
 
-        // Prove this was partial execution, not a stop before the write began.
+        // The committed rows show that part of the sequence reached DuckLake.
         checkpoint_lake(&lake.catalog_url, &lake.data_url);
         let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
         let partial = query_user_rows(&conn, &lake_users);

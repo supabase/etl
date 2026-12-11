@@ -1,4 +1,4 @@
-//! Polling waits for core integration tests.
+//! Polling for PostgreSQL conditions that have no test notification.
 
 use std::{
     future::Future,
@@ -12,7 +12,7 @@ const CONDITION_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Polls a PostgreSQL condition until it returns true.
 ///
-/// Checks the deadline between polls.
+/// Checks the deadline after each completed query.
 ///
 /// # Panics
 ///

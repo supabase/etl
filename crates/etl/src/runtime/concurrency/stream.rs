@@ -526,8 +526,7 @@ mod tests {
         memory.set_backpressure_active_for_test(true);
         let memory_sub = memory.subscribe();
 
-        // When backpressure is active, wrapped stream stays pending even if it
-        // has data.
+        // Use an immediately ready source to isolate the backpressure gate.
         let mut stream = Box::pin(MemoryBackpressureStream::wrap(
             futures::stream::iter(vec![10]),
             "test_stream",
@@ -542,7 +541,6 @@ mod tests {
 
         memory.set_backpressure_active_for_test(false);
 
-        // Once unblocked, wrapper yields underlying item.
         let item = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
         assert_eq!(item, Some(10));
     }
@@ -638,7 +636,6 @@ mod tests {
         let batch = stream.next().await.unwrap().unwrap();
         assert_eq!(batch, vec![SizedToken { value: 1, bytes: 100 }]);
 
-        // The stream remains paused until the memory monitor releases it.
         poll_fn(|cx| match stream.as_mut().poll_next(cx) {
             Poll::Pending => Poll::Ready(()),
             _ => panic!("expected source intake to remain paused"),
@@ -708,7 +705,6 @@ mod tests {
 
         memory.set_backpressure_active_for_test(false);
 
-        // Releasing pressure lets the final one-item batch through.
         let batch = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
         assert_eq!(batch, Some(Ok(vec![1])));
     }
@@ -858,8 +854,6 @@ mod tests {
         })
         .await;
 
-        // Advancing past the deadline should trigger timeout-based flush to
-        // bound latency.
         tokio::time::advance(Duration::from_millis(120)).await;
 
         let flushed = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
@@ -916,13 +910,9 @@ mod tests {
             test_batch_memory_governor(&memory),
         ));
 
-        // End-of-stream with buffered items must emit one final batch before
-        // completion.
         let last = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
         assert_eq!(last, Some(Ok(vec![7, 8])));
 
-        // A subsequent poll must return None, proving the stream transitions to
-        // ended state.
         let done = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
         assert!(done.is_none());
     }
@@ -941,8 +931,6 @@ mod tests {
             test_batch_memory_governor(&memory),
         ));
 
-        // Empty streams should complete immediately without emitting empty
-        // batches.
         let result = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
         assert!(result.is_none());
     }

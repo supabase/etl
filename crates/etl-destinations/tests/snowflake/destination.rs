@@ -1,3 +1,8 @@
+//! Snowflake destination writes, replay, and schema evolution.
+//!
+//! These tests exercise raw-table ownership and compare committed rows and
+//! offsets across retries and reopened clients.
+
 use std::{
     sync::{
         Arc,
@@ -37,7 +42,9 @@ use futures::FutureExt;
 use serde_json::{Value, json};
 
 use crate::{
-    snowflake::common::{build_auth, poll_destination_offset, with_table_cleanup},
+    snowflake::common::{
+        build_auth, poll_destination_offset, snowflake_table_name, with_table_cleanup,
+    },
     support::table_name::table_name_schemas,
 };
 
@@ -170,12 +177,6 @@ impl TestHarness {
 
         Self { destination, sql, config, store }
     }
-}
-
-fn snowflake_table_name(src_schema: &str, src_table: &str) -> String {
-    let escaped_schema = src_schema.replace('_', "__");
-    let escaped_table = src_table.replace('_', "__");
-    format!("{escaped_schema}_{escaped_table}").to_uppercase()
 }
 
 fn first_copy_request_offset() -> OffsetToken {
@@ -408,7 +409,6 @@ async fn boundary_underscore_names_survive_destination_lifecycle() {
             Client::new(build_auth(), u64::MAX.to_string().into()),
             harness.store.clone(),
         );
-        // One batch submits every table before waiting for CDC durability.
         let events = cases
             .iter()
             .enumerate()
@@ -627,22 +627,6 @@ async fn replay_of_accepted_rows_uses_remote_committed_offset() {
     assert!(!harness.sql.table_exists(&sf_table).await.unwrap());
 }
 
-/// An unknown append outcome must recover with and without earlier known
-/// accepted work, using real Snowflake channel state and raw row counts.
-#[tokio::test]
-#[ignore = "requires Snowflake credentials"]
-async fn replay_after_lost_append_response_preserves_rows() {
-    assert_lost_append_response_recovery(false).await;
-}
-
-/// Transient status and Open outages must recover without duplicating real
-/// Snowflake rows, both with and without a known accepted prefix.
-#[tokio::test]
-#[ignore = "requires Snowflake credentials"]
-async fn replay_recovers_transient_status_and_open_outages() {
-    assert_lost_append_response_recovery(true).await;
-}
-
 /// Exercises lost responses against real channel state, with optional faults
 /// around the recovery endpoints and the same raw-row assertions.
 async fn assert_lost_append_response_recovery(recovery_outage: bool) {
@@ -756,6 +740,22 @@ async fn assert_lost_append_response_recovery(recovery_outage: bool) {
         .await;
         assert!(!sql.table_exists(&sf_table).await.unwrap());
     }
+}
+
+/// An unknown append outcome must recover with and without earlier known
+/// accepted work, using real Snowflake channel state and raw row counts.
+#[tokio::test]
+#[ignore = "requires Snowflake credentials"]
+async fn replay_after_lost_append_response_preserves_rows() {
+    assert_lost_append_response_recovery(false).await;
+}
+
+/// Transient status and Open outages must recover without duplicating real
+/// Snowflake rows, both with and without a known accepted prefix.
+#[tokio::test]
+#[ignore = "requires Snowflake credentials"]
+async fn replay_recovers_transient_status_and_open_outages() {
+    assert_lost_append_response_recovery(true).await;
 }
 
 #[tokio::test]
@@ -1093,8 +1093,6 @@ async fn write_events_insert_update_delete() {
 
     harness.store.store_table_schema(table_schema).await.unwrap();
 
-    // Send Insert, Update (Full), Delete (Full) events. Poll and verify 3 rows
-    // with operations "insert", "update", "delete".
     with_table_cleanup(&harness.sql, &[&sf_table], || async {
         initialize_empty_table(&harness.destination, &schema).await;
 
@@ -1146,8 +1144,7 @@ async fn write_events_insert_update_delete() {
         .await;
         assert_eq!(rows.len(), 3, "expected 3 rows (insert + update + delete)");
 
-        // Column order: id, name, _cdc_operation, _cdc_sequence_number Rows
-        // ordered by _cdc_sequence_number.
+        // Rows follow CDC sequence order. Source columns precede CDC columns.
         assert_eq!(rows[0][0], serde_json::json!("1"));
         assert_eq!(rows[0][1], serde_json::json!("Alice"));
         assert_eq!(rows[0][2], serde_json::json!("insert"));
@@ -1268,8 +1265,6 @@ async fn write_events_delete_key_only() {
 
     harness.store.store_table_schema(table_schema).await.unwrap();
 
-    // Delete event with `OldTableRow::Key`. Verify the delete row has PK value
-    // present but non-PK columns are NULL.
     with_table_cleanup(&harness.sql, &[&sf_table], || async {
         initialize_empty_table(&harness.destination, &schema).await;
 
@@ -1422,9 +1417,6 @@ async fn schema_evolution_add_column_rejects_stale_replay() {
     harness.store.store_table_schema(initial_schema.clone()).await.unwrap();
     harness.store.store_table_schema(evolved_schema.clone()).await.unwrap();
 
-    // Create table (write initial rows). Then add a column, then send a
-    // RelationEvent with the new schema. Finally, insert a row with the new
-    // column. Verify the new column exists in Snowflake.
     with_table_cleanup(&harness.sql, &[&sf_table], || async {
         write_table_copy_and_wait(
             &harness.destination,
@@ -1978,7 +1970,7 @@ async fn schema_evolution_applies_ordered_name_reuse_plan() {
             DESTINATION_OFFSET_MAX_ATTEMPTS,
         )
         .await;
-        // The post-DDL row must reach the expected durable offset.
+
         assert_eq!(committed, Some(expected_offset));
 
         let fqn = format!(
@@ -2154,7 +2146,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
     let table_id = TableId::new(1009);
     let table_name = TableName::new("public".to_owned(), src_table.clone());
 
-    // v1: (id, name)
     let schema_v1 = TableSchema::new(
         table_id,
         table_name.clone(),
@@ -2165,7 +2156,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
     );
     let replicated_v1 = ReplicatedTableSchema::all(Arc::new(schema_v1.clone()));
 
-    // v2: ADD COLUMN email (ordinal 3)
     let schema_v2 = TableSchema::with_snapshot_id(
         table_id,
         table_name.clone(),
@@ -2178,7 +2168,7 @@ async fn schema_evolution_interleaved_ddl_dml() {
     );
     let replicated_v2 = ReplicatedTableSchema::all(Arc::new(schema_v2.clone()));
 
-    // v3: RENAME name -> full_name (ordinal 2 unchanged)
+    // The renamed column retains its original ordinal.
     let schema_v3 = TableSchema::with_snapshot_id(
         table_id,
         table_name.clone(),
@@ -2191,7 +2181,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
     );
     let replicated_v3 = ReplicatedTableSchema::all(Arc::new(schema_v3.clone()));
 
-    // v4: DROP COLUMN email (ordinal 3 removed)
     let schema_v4 = TableSchema::with_snapshot_id(
         table_id,
         table_name.clone(),
@@ -2224,7 +2213,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
     };
 
     with_table_cleanup(&harness.sql, &[&sf_table], || async {
-        // Initial table copy with v1 schema.
         write_table_copy_and_wait(
             &harness.destination,
             &replicated_v1,
@@ -2232,7 +2220,7 @@ async fn schema_evolution_interleaved_ddl_dml() {
         )
         .await;
 
-        // Wait for initial data to commit before DDL.
+        // The channel refresh for DDL discards uncommitted rows.
         let copy_offset = first_copy_request_offset();
         let committed = poll_destination_offset(
             &harness.destination,
@@ -2251,7 +2239,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
         );
         harness.store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
 
-        // Phase 1: Insert(v1) + ADD COLUMN
         invoke_write_events(
             &harness.destination,
             WriteEventsDurability::MayDefer,
@@ -2274,7 +2261,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
         .await
         .unwrap();
 
-        // Phase 2: Insert(v2) + RENAME
         invoke_write_events(
             &harness.destination,
             WriteEventsDurability::MayDefer,
@@ -2301,7 +2287,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
         .await
         .unwrap();
 
-        // Phase 3: Insert(v3) + DROP COLUMN
         invoke_write_events(
             &harness.destination,
             WriteEventsDurability::MayDefer,
@@ -2328,7 +2313,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
         .await
         .unwrap();
 
-        // Phase 4: Final insert after all DDL.
         invoke_write_events(
             &harness.destination,
             WriteEventsDurability::MayDefer,
@@ -2349,8 +2333,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
             harness.config.schema()
         );
 
-        // Final schema should be (id, full_name) -- email was dropped, name was
-        // renamed.
         let rows = query_rows(
             &harness.sql,
             &format!("select \"id\", \"full_name\" from {fqn} order by \"id\""),
@@ -2358,7 +2340,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
         .await
         .unwrap();
 
-        // 5 rows: 1 from initial copy + 4 from CDC inserts.
         assert_eq!(rows.len(), 5, "expected 5 rows, got {}", rows.len());
         assert_eq!(rows[0][0], serde_json::json!("1"));
         assert_eq!(rows[0][1], serde_json::json!("Alice"));

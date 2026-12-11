@@ -1,9 +1,7 @@
-//! Credentialed tests for request packing and large rows (PIPE-1170).
+//! Snowflake request limits, multi-frame packing, and large-row replication.
 //!
-//! These run through the production encoder and destination. They pin the
-//! measured Snowflake request limit, prove that multi-frame request bodies
-//! land every row, carry rows far above the old 2 MiB cap through copy and
-//! CDC, and show that a rejected row never acknowledges unsent data.
+//! Production writes verify that all packed rows reach Snowflake and that
+//! a rejected row leaves the committed offset at the durable prefix.
 
 use std::{
     error::Error as _,
@@ -41,8 +39,8 @@ use etl_destinations::snowflake::{
 use sha2::{Digest, Sha256};
 
 use crate::snowflake::common::{
-    build_auth, poll_destination_offset, poll_stream_offset, wait_for_replication_checkpoint,
-    with_table_cleanup,
+    build_auth, poll_destination_offset, poll_stream_offset, snowflake_table_name,
+    wait_for_replication_checkpoint, with_table_cleanup,
 };
 
 /// Measured Snowflake request limit, in bytes.
@@ -195,12 +193,6 @@ impl Harness {
         .await
         .unwrap()
     }
-}
-
-fn snowflake_table_name(src_schema: &str, src_table: &str) -> String {
-    let escaped_schema = src_schema.replace('_', "__");
-    let escaped_table = src_table.replace('_', "__");
-    format!("{escaped_schema}_{escaped_table}").to_uppercase()
 }
 
 fn unique_source_table() -> String {

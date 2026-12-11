@@ -881,7 +881,7 @@ mod tests {
             let mut buf = BytesMut::new();
             ToSql::to_sql(&num, &Type::NUMERIC, &mut buf).unwrap();
             let round = PgNumeric::from_sql(&Type::NUMERIC, &buf).unwrap();
-            // Internal representation should be canonical zero with same scale.
+
             assert_eq!(num, round);
             if let PgNumeric::Value { sign, weight, digits, .. } = round {
                 assert_eq!(sign, Sign::Positive);
@@ -933,7 +933,6 @@ mod tests {
             assert_eq!(sign, Sign::Positive);
             assert_eq!(weight, 1);
             assert_eq!(scale, 4);
-            // The value has two integer groups and one fractional group.
             assert_eq!(digits.as_slice(), &[1, 0, 1]);
         } else {
             panic!("Expected Value variant");
@@ -964,11 +963,7 @@ mod tests {
             let printed = parsed.to_string();
             let reparsed = PgNumeric::from_str(&printed).unwrap();
 
-            // String form should be stable across two parses.
             assert_eq!(printed, reparsed.to_string(), "unstable print for {case}");
-
-            // Value representation should be equal across parse, print, and
-            // parse.
             assert_eq!(parsed, reparsed, "unstable internal value for {case}");
         }
     }
