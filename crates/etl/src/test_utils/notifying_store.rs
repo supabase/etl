@@ -12,7 +12,8 @@ use tokio_postgres::types::PgLsn;
 
 use crate::{
     destination::DestinationTableMetadata,
-    error::EtlResult,
+    error::{ErrorKind, EtlResult},
+    etl_error,
     replication::{
         WorkerType,
         state::{TableState, TableStateType},
@@ -30,7 +31,7 @@ type TableStateCondition = (TableId, Arc<Notify>, Box<dyn Fn(&TableState) -> boo
 type TableSchemaCountCondition = (TableId, usize, Arc<Notify>);
 type TableSchemaPruneCondition = Arc<Notify>;
 
-/// Store data and observers guarded by one lock.
+/// Store data, observers, and injected failures guarded by one lock.
 ///
 /// Conditions are checked under the same write lock as the update that may
 /// satisfy them, so no state transition is missed.
@@ -43,6 +44,8 @@ struct Inner {
     table_state_conditions: Vec<TableStateCondition>,
     table_schema_count_conditions: Vec<TableSchemaCountCondition>,
     table_schema_prune_conditions: Vec<TableSchemaPruneCondition>,
+    table_state_update_rejection: Option<TableStateCondition>,
+    checkpoint_deletion_rejection: Option<(WorkerType, Arc<Notify>)>,
 }
 
 impl Inner {
@@ -83,12 +86,11 @@ impl Inner {
     }
 }
 
-/// In-memory store that notifies tests about state and schema changes.
+/// In-memory store that supports notifications and injected store failures.
 ///
-/// Store operations are those of [`crate::store::MemoryStore`]; this store
-/// only adds observation.
+/// Store operations use the same data as [`crate::store::MemoryStore`].
 ///
-/// Notification helpers only observe changes that happen after registration.
+/// Notifications only observe operations that happen after registration.
 /// Register the returned [`TimedNotify`] before starting the producer that is
 /// expected to satisfy it.
 #[derive(Clone, Default)]
@@ -243,6 +245,33 @@ impl NotifyingStore {
         TimedNotify::new(notify)
     }
 
+    /// Rejects the next state update containing a matching state for this
+    /// table. The returned notification fires when the update is rejected.
+    pub async fn reject_next_table_state_update<F>(
+        &self,
+        table_id: TableId,
+        condition: F,
+    ) -> TimedNotify
+    where
+        F: Fn(&TableState) -> bool + Send + Sync + 'static,
+    {
+        let rejected = Arc::new(Notify::new());
+        self.inner.write().await.table_state_update_rejection =
+            Some((table_id, Arc::clone(&rejected), Box::new(condition)));
+
+        TimedNotify::new(rejected)
+    }
+
+    /// Rejects the next checkpoint deletion for the specified worker.
+    /// The returned notification fires when the deletion is rejected.
+    pub async fn reject_next_checkpoint_deletion(&self, worker_type: WorkerType) -> TimedNotify {
+        let rejected = Arc::new(Notify::new());
+        self.inner.write().await.checkpoint_deletion_rejection =
+            Some((worker_type, Arc::clone(&rejected)));
+
+        TimedNotify::new(rejected)
+    }
+
     /// Resets one table to [`TableState::Init`] and clears its state history.
     pub async fn reset_table_state(&self, table_id: TableId) -> EtlResult<()> {
         let mut inner = self.inner.write().await;
@@ -271,6 +300,18 @@ impl StateStore for NotifyingStore {
 
     async fn update_table_states(&self, updates: Vec<(TableId, TableState)>) -> EtlResult<()> {
         let mut inner = self.inner.write().await;
+
+        if let Some((_, rejected, _)) =
+            inner.table_state_update_rejection.take_if(|(table_id, _, condition)| {
+                updates.iter().any(|(id, state)| id == table_id && condition(state))
+            })
+        {
+            rejected.notify_one();
+            return Err(etl_error!(
+                ErrorKind::SourceQueryFailed,
+                "Test rejected table state update"
+            ));
+        }
 
         for (table_id, state) in updates {
             if let Some(previous_state) = inner.data.table_state(table_id) {
@@ -301,7 +342,19 @@ impl StateStore for NotifyingStore {
     }
 
     async fn delete_replication_checkpoint(&self, worker_type: WorkerType) -> EtlResult<()> {
-        self.inner.write().await.data.delete_replication_checkpoint(worker_type);
+        let mut inner = self.inner.write().await;
+
+        if let Some((_, rejected)) =
+            inner.checkpoint_deletion_rejection.take_if(|(worker, _)| *worker == worker_type)
+        {
+            rejected.notify_one();
+            return Err(etl_error!(
+                ErrorKind::SourceQueryFailed,
+                "Test rejected checkpoint deletion"
+            ));
+        }
+
+        inner.data.delete_replication_checkpoint(worker_type);
 
         Ok(())
     }
