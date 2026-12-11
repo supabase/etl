@@ -1,3 +1,5 @@
+//! Snowflake integration tests for SQL, Snowpipe Streaming, and ETL pipelines.
+
 mod auth;
 mod common;
 mod crash_replay;

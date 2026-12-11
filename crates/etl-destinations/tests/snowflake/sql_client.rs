@@ -1,10 +1,12 @@
+//! Snowflake SQL client tests for DDL and idempotent request IDs.
+
 use etl_destinations::snowflake::{
     AuthManager, HttpExchanger, SqlClient,
     test_utils::{load_test_config, query_rows},
 };
 use uuid::Uuid;
 
-use super::common::{build_auth, with_table_cleanup};
+use crate::snowflake::common::{build_auth, with_table_cleanup};
 
 fn build_sql_client() -> SqlClient<AuthManager<HttpExchanger>> {
     let config = load_test_config();
@@ -13,7 +15,7 @@ fn build_sql_client() -> SqlClient<AuthManager<HttpExchanger>> {
 }
 
 #[tokio::test]
-#[ignore = "requires Snowflake credentials — see etl-destinations/src/snowflake/README.md"]
+#[ignore = "requires Snowflake credentials — see crates/etl-destinations/src/snowflake/README.md"]
 async fn ddl_lifecycle() {
     let client = build_sql_client();
     let table = format!("etl_test_{}", uuid::Uuid::new_v4().simple());
@@ -47,7 +49,7 @@ async fn ddl_lifecycle() {
 }
 
 #[tokio::test]
-#[ignore = "requires Snowflake credentials — see etl-destinations/src/snowflake/README.md"]
+#[ignore = "requires Snowflake credentials — see crates/etl-destinations/src/snowflake/README.md"]
 async fn truncate_request_id_is_idempotent_across_clients() {
     let client = build_sql_client();
     let config = load_test_config();
@@ -94,7 +96,7 @@ async fn truncate_request_id_is_idempotent_across_clients() {
 }
 
 #[tokio::test]
-#[ignore = "requires Snowflake credentials — see etl-destinations/src/snowflake/README.md"]
+#[ignore = "requires Snowflake credentials — see crates/etl-destinations/src/snowflake/README.md"]
 async fn table_exists_returns_false_for_nonexistent() {
     let client = build_sql_client();
     let table = format!("etl_nonexistent_{}", uuid::Uuid::new_v4().simple());
@@ -106,7 +108,7 @@ async fn table_exists_returns_false_for_nonexistent() {
 }
 
 #[tokio::test]
-#[ignore = "requires Snowflake credentials — see etl-destinations/src/snowflake/README.md"]
+#[ignore = "requires Snowflake credentials — see crates/etl-destinations/src/snowflake/README.md"]
 async fn create_table_idempotent() {
     let client = build_sql_client();
     let table = format!("etl_test_{}", uuid::Uuid::new_v4().simple());
@@ -126,7 +128,7 @@ async fn create_table_idempotent() {
 }
 
 #[tokio::test]
-#[ignore = "requires Snowflake credentials — see etl-destinations/src/snowflake/README.md"]
+#[ignore = "requires Snowflake credentials — see crates/etl-destinations/src/snowflake/README.md"]
 async fn schema_evolution_ddl() {
     let client = build_sql_client();
     let table = format!("etl_test_{}", uuid::Uuid::new_v4().simple());

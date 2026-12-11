@@ -3437,6 +3437,8 @@ fn resolve_ducklake_metadata_schema_blocking(conn: &duckdb::Connection) -> EtlRe
 
 #[cfg(test)]
 mod tests {
+    //! File rewrite eligibility, maintenance scheduling, and helper table cleanup.
+
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;

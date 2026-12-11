@@ -84,7 +84,11 @@ impl CrashReplayTarget for SnowflakeTarget {
             Arc::clone(&auth),
             reqwest::Client::new(),
         );
-        let tables = tables.names().iter().map(snowflake_table_name).collect();
+        let tables = tables
+            .names()
+            .iter()
+            .map(|table| snowflake_table_name(&table.schema, &table.name))
+            .collect();
 
         Self { config, auth, sql, pipeline_id: pipeline_id.clone(), tables }
     }
@@ -98,7 +102,7 @@ impl CrashReplayTarget for SnowflakeTarget {
             "select \"id\"::varchar, \"note\", \"counter\"::varchar from {}.{}.{}",
             quote(self.config.database()),
             quote(self.config.schema()),
-            quote(&companion_name(&snowflake_table_name(table)))
+            quote(&companion_name(&snowflake_table_name(&table.schema, &table.name)))
         );
         let rows = query_rows(&self.sql, &sql)
             .await

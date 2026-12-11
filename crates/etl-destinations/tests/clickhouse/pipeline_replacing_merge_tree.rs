@@ -1,7 +1,6 @@
-//! ReplacingMergeTree-only integration tests. These verify
-//! ReplacingMergeTree-specific semantics that have no analog under MergeTree:
-//! same-LSN tie-break, FINAL reads, the `__current` view, `OPTIMIZE ... FINAL
-//! CLEANUP` cleanup, PK-less source rejection, and composite PK ORDER BY.
+//! ReplacingMergeTree resolves each key to its newest row version.
+//! These tests cover tie-breaks, current-state reads, tombstone cleanup,
+//! and the table ownership and primary-key requirements for that engine.
 
 use etl::{
     event::EventType,
@@ -366,14 +365,9 @@ async fn composite_pk_pk_order_by_matches_pk_ordinal() {
     init_test_tracing();
     install_crypto_provider();
 
-    // The primary key constraint orders `tenant_id` before `id` even though the
-    // table columns have the opposite order.
     let database = spawn_source_database().await;
     let table_name = test_table_name("composite_pk");
 
-    // Source schema: (id serial PK is added by create_table). To get a true
-    // composite PK whose ordinal differs from table order, we drop the
-    // single-column PK and add a composite one.
     let table_id = database
         .create_table(
             table_name.clone(),
@@ -383,6 +377,7 @@ async fn composite_pk_pk_order_by_matches_pk_ordinal() {
         .await
         .expect("Failed to create composite_pk table");
 
+    // Reverse the key order relative to the table columns.
     database
         .run_sql(&format!(
             "ALTER TABLE {} DROP CONSTRAINT {}_pkey",
@@ -444,7 +439,6 @@ async fn composite_pk_pk_order_by_matches_pk_ordinal() {
     assert_eq!(engine_rows.len(), 1);
     assert_eq!(engine_rows[0].engine, "ReplacingMergeTree");
 
-    // Read the sorting key from system.tables.
     #[derive(clickhouse::Row, serde::Deserialize)]
     struct SortingKeyRow {
         sorting_key: String,
@@ -618,11 +612,8 @@ async fn replacing_merge_tree_optimize_cleanup_physically_removes_tombstoned_row
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // CH ships ReplacingMergeTree-with-CLEANUP behind an experimental gate that
-    // has shifted names across versions (26.x removed the previous setting
-    // name). When the server does not allow the call, treat this test as
-    // covered by the FINAL-based spine assertions and skip the physical-removal
-    // check.
+    // Some server versions gate physical cleanup. The current-state
+    // assertions still exercise delete visibility.
     match optimize_result {
         Ok(()) => {
             let counts: Vec<CountRow> =
@@ -640,19 +631,6 @@ async fn replacing_merge_tree_optimize_cleanup_physically_removes_tombstoned_row
             );
         }
     }
-}
-
-/// A second pipeline with no metadata for an existing MergeTree table must
-/// hard-fail instead of adopting it under ReplacingMergeTree.
-#[tokio::test(flavor = "multi_thread")]
-async fn existing_merge_tree_table_rejected_by_replacing_merge_tree_pipeline() {
-    unowned_table_runs(ClickHouseEngine::MergeTree, ClickHouseEngine::ReplacingMergeTree).await;
-}
-
-/// The reverse direction must also hard-fail.
-#[tokio::test(flavor = "multi_thread")]
-async fn existing_replacing_merge_tree_table_rejected_by_merge_tree_pipeline() {
-    unowned_table_runs(ClickHouseEngine::ReplacingMergeTree, ClickHouseEngine::MergeTree).await;
 }
 
 /// Pipeline A creates the table under `first` and shuts down; pipeline B has
@@ -686,7 +664,6 @@ async fn unowned_table_runs(first: ClickHouseEngine, second: ClickHouseEngine) {
 
     let clickhouse_db = setup_clickhouse_database().await;
 
-    // First pipeline run: creates the CH table under `first` and shuts down.
     {
         let store = TestStore::new();
         let pipeline_id = random_pipeline_id();
@@ -733,4 +710,17 @@ async fn unowned_table_runs(first: ClickHouseEngine, second: ClickHouseEngine) {
         other => panic!("expected Errored state, got {other:?}"),
     };
     assert!(reason.contains("ClickHouse destination table already exists"), "{reason}");
+}
+
+/// A second pipeline with no metadata for an existing MergeTree table must
+/// hard-fail instead of adopting it under ReplacingMergeTree.
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_merge_tree_table_rejected_by_replacing_merge_tree_pipeline() {
+    unowned_table_runs(ClickHouseEngine::MergeTree, ClickHouseEngine::ReplacingMergeTree).await;
+}
+
+/// The reverse direction must also hard-fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_replacing_merge_tree_table_rejected_by_merge_tree_pipeline() {
+    unowned_table_runs(ClickHouseEngine::ReplacingMergeTree, ClickHouseEngine::MergeTree).await;
 }

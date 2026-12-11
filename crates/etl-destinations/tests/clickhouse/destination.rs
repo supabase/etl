@@ -1,4 +1,5 @@
-//! Direct integration tests for the ClickHouse destination.
+//! Direct ClickHouse destination tests for encoding, schema recovery, and
+//! the write lifecycle.
 //!
 //! Each property generates typed [`Cell`] values, writes them through the
 //! production destination path (schema DDL, `cell_to_clickhouse_value`,
@@ -2608,8 +2609,7 @@ async fn schema_change_recovery_replays_interrupted_diff_merge_tree() {
         ColumnSchema::new("id".to_owned(), Type::INT8, -1, 1, false).with_primary_key(1),
         ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 2, true),
     ];
-    // Recovery loads the previous snapshot from the schema store, so the old
-    // schema must be stored, not just passed to the write call.
+    // Recovery reloads the previous snapshot from the schema store.
     let old_table_schema = store
         .store_table_schema(TableSchema::with_snapshot_id(
             table_id,

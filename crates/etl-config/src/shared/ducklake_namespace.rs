@@ -196,6 +196,13 @@ mod tests {
 
     use crate::shared::{DuckLakeTableName, Validate, validate_ducklake_table_namespace};
 
+    /// Matches the permissive metadata parser in pre-namespace binaries.
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct LegacyDuckLakeTableName {
+        schema: String,
+        table: String,
+    }
+
     /// Namespace validation preserves flat layouts and literal identifier
     /// contents.
     #[test]
@@ -229,13 +236,6 @@ mod tests {
         for namespace in ["", "project\0a"] {
             assert!(validate_ducklake_table_namespace(Some(namespace)).is_err());
         }
-    }
-
-    /// Matches the permissive metadata parser in pre-namespace binaries.
-    #[derive(Debug, Deserialize, PartialEq)]
-    struct LegacyDuckLakeTableName {
-        schema: String,
-        table: String,
     }
 
     #[test]

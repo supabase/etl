@@ -1,3 +1,7 @@
+//! End-to-end replication from PostgreSQL to BigQuery. These tests read
+//! destination data and metadata across copy, CDC, schema changes, and
+//! pipeline restarts.
+
 use std::{
     num::{NonZeroU16, NonZeroU64},
     str::FromStr,

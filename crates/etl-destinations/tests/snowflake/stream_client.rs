@@ -1,3 +1,5 @@
+//! Snowpipe Streaming client tests for channel lifecycle, offsets, and fencing.
+
 use std::sync::Arc;
 
 use etl::{
@@ -11,7 +13,7 @@ use etl_destinations::snowflake::{
 };
 use tokio::time::Duration;
 
-use super::common::{build_auth, poll_stream_offset, with_table_cleanup};
+use crate::snowflake::common::{build_auth, poll_stream_offset, with_table_cleanup};
 
 fn build_clients(
     config: &Config,

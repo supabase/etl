@@ -1,3 +1,7 @@
+//! End-to-end replication from PostgreSQL to ClickHouse. Shared cases
+//! exercise both engines through copy, CDC, and schema changes. Recovery
+//! cases cover restart, recopy, and replay.
+
 use std::time::Duration;
 
 use etl::{
@@ -48,20 +52,6 @@ const ALL_TYPES_PROJECTION: &str = concat!(
 
 const ALL_TYPES_TABLE: &str = "test_all__types__encoding";
 
-/// A current-state row with `id` + `value`, shared across streaming tests.
-#[derive(clickhouse::Row, serde::Deserialize, Debug)]
-struct IdValueRow {
-    id: i64,
-    value: String,
-}
-
-/// A current-state row with `id` + `amount` for the type-change resync test.
-#[derive(clickhouse::Row, serde::Deserialize, Debug)]
-struct IdAmountRow {
-    id: i64,
-    amount: i64,
-}
-
 /// Projection + table name + ORDER BY that drive `current_state_query` for each
 /// streaming test.
 const ID_VALUE_PROJECTION: &str = "id, value";
@@ -86,34 +76,40 @@ const DATE_2024_01_15_DAYS: i32 = 19737;
 /// Microseconds from epoch for `2024-01-15 12:00:00 UTC`.
 const TS_2024_01_15_12_00_US: i64 = 1_705_320_000_000_000;
 
-/// Tests that all supported Postgres column types round-trip correctly through
-/// the ClickHouse RowBinary encoding.
+/// Signed day offset from the Unix epoch to ClickHouse `Date32`'s minimum
+/// representable date, `1900-01-01`.
 ///
-/// # GIVEN
+/// Python: `(date(1900, 1, 1) - date(1970, 1, 1)).days` = -25567.
+const DATE32_MIN_DAYS_FROM_UNIX_EPOCH: i32 = -25567;
+
+/// Signed day offset from the Unix epoch to ClickHouse `Date32`'s maximum
+/// representable date, `2299-12-31`.
 ///
-/// A Postgres table covering every supported column type -- scalars (integers,
-/// floats, numeric, boolean, text, varchar, date, timestamp, timestamptz, time,
-/// interval, jsonb, json, bytea, inet, cidr, macaddr, uuid) and array columns
-/// (`integer[]`, `text[]`). Two rows are inserted before the pipeline starts:
+/// Python: `(date(2299, 12, 31) - date(1970, 1, 1)).days` = 120529.
+const DATE32_MAX_DAYS_FROM_UNIX_EPOCH: i32 = 120529;
+
+const DEFAULT_IDENTITY_PROJECTION: &str = "id, text_col";
+const DEFAULT_IDENTITY_TABLE: &str = "test_default__identity__delete";
+
+/// A current-state row with `id` + `value`, shared across streaming tests.
+#[derive(clickhouse::Row, serde::Deserialize, Debug)]
+struct IdValueRow {
+    id: i64,
+    value: String,
+}
+
+/// A current-state row with `id` + `amount` for the type-change resync test.
+#[derive(clickhouse::Row, serde::Deserialize, Debug)]
+struct IdAmountRow {
+    id: i64,
+    amount: i64,
+}
+
+/// Copies all supported source column types through RowBinary.
 ///
-/// 1. Positive/typical values with **empty** arrays.
-/// 2. Boundary values (min-ints, negative floats) with **non-empty** arrays.
-///
-/// # WHEN
-///
-/// The pipeline runs initial table copy from Postgres to ClickHouse.
-///
-/// # THEN
-///
-/// Every column round-trips correctly:
-/// - Scalars match their inserted values exactly (floats within epsilon).
-/// - Empty arrays remain empty; non-empty arrays preserve elements.
-/// - Both rows have `cdc_operation = "INSERT"`.
-///
-/// # Regression
-///
-/// Row 2's non-empty arrays specifically catch array-length encoding bugs that
-/// can misalign the remaining RowBinary column data.
+/// An unexpected array null marker looks like a zero length for an empty
+/// array. The second row's nonempty arrays expose the resulting column
+/// misalignment.
 #[tokio::test(flavor = "multi_thread")]
 async fn all_types_table_copy_merge_tree() {
     all_types_table_copy_inner(ClickHouseEngine::MergeTree).await;
@@ -171,9 +167,7 @@ async fn all_types_table_copy_inner(engine: ClickHouseEngine) {
     let publication_name = "test_pub_clickhouse";
     database.create_publication(publication_name, std::slice::from_ref(&table_name)).await.unwrap();
 
-    // Row 1: empty arrays.  With the old encoding bug, this accidentally
-    //        produced valid RowBinary because `0x00` (null-indicator) ==
-    //        varint(0) == empty array.
+    // An empty array masks an extra zero-valued null marker.
     database
         .run_sql(&format!(
             r#"INSERT INTO {table} (
@@ -201,10 +195,8 @@ async fn all_types_table_copy_inner(engine: ClickHouseEngine) {
         .await
         .unwrap();
 
-    // Row 2: NON-EMPTY arrays.  With the old encoding bug, this row caused
-    //        ClickHouse to fail with "Cannot read all data" because the extra
-    //        null-indicator byte caused the entire RowBinary stream to be
-    //        mis-aligned after the array column.
+    // Nonempty arrays expose a misplaced null marker by shifting the following
+    // columns.
     database
         .run_sql(&format!(
             r#"INSERT INTO {table} (
@@ -256,7 +248,6 @@ async fn all_types_table_copy_inner(engine: ClickHouseEngine) {
 
     assert_eq!(rows.len(), 2, "expected 2 rows in ClickHouse");
 
-    // Row 1: positive/typical values, empty arrays.
     let r1 = &rows[0];
     assert_eq!(r1.id, 1);
     assert_eq!(r1.smallint_col, 42);
@@ -1153,33 +1144,8 @@ async fn replay_after_apply_worker_retry_waits_for_in_flight_insert_merge_tree()
     );
 }
 
-/// Tests that edge-case values survive the Postgres -> ClickHouse pipeline
-/// without data loss or corruption.
-///
-/// # GIVEN
-///
-/// A Postgres table with nullable scalar columns and non-nullable array
-/// columns, populated with four rows that exercise encoding boundary
-/// conditions:
-///
-/// 1. **All NULLs** -- nullable scalars are NULL, arrays are empty.
-/// 2. **NULL elements inside arrays** -- `{1, NULL, 3}`, `{'a', NULL, 'c'}`.
-/// 3. **Empty strings** -- a present-but-empty text value next to a NULL
-///    integer, plus single-element arrays (varint length = 1).
-/// 4. **Multi-byte UTF-8** -- emoji and CJK characters, verifying that the
-///    RowBinary varint encodes byte length (not character count) correctly.
-///
-/// # WHEN
-///
-/// The pipeline runs initial table copy from Postgres to ClickHouse.
-///
-/// # THEN
-///
-/// Every row in ClickHouse exactly matches what was inserted into Postgres:
-/// - SQL NULLs remain NULL (not empty string, not zero).
-/// - Empty strings remain empty strings (not NULL).
-/// - Array elements preserve their position, including interior NULLs.
-/// - Multi-byte text round-trips byte-for-byte.
+/// Copies NULL scalars, empty strings, and arrays with interior NULLs.
+/// Multibyte text exercises RowBinary's byte-length prefixes.
 #[tokio::test(flavor = "multi_thread")]
 async fn boundary_values_table_copy_merge_tree() {
     boundary_values_table_copy_inner(ClickHouseEngine::MergeTree).await;
@@ -1286,14 +1252,12 @@ async fn boundary_values_table_copy_inner(engine: ClickHouseEngine) {
     let rows: Vec<BoundaryValuesRow> = clickhouse_db.query(&query).await;
     assert_eq!(rows.len(), 4, "expected 4 rows in ClickHouse");
 
-    // Row 1: NULL scalars stay NULL, empty arrays stay empty.
     let r = &rows[0];
     assert_eq!(r.nullable_text, None, "NULL text must not become empty string");
     assert_eq!(r.nullable_int, None, "NULL int must not become zero");
     assert!(r.int_array_col.is_empty());
     assert!(r.text_array_col.is_empty());
 
-    // Row 2: interior NULLs preserved in position.
     let r = &rows[1];
     assert_eq!(r.nullable_text.as_deref(), Some("present"));
     assert_eq!(r.nullable_int, Some(42));
@@ -1308,7 +1272,6 @@ async fn boundary_values_table_copy_inner(engine: ClickHouseEngine) {
         "interior NULL in text array must be preserved"
     );
 
-    // Row 3: empty string is distinct from NULL.
     let r = &rows[2];
     assert_eq!(
         r.nullable_text.as_deref(),
@@ -1319,7 +1282,6 @@ async fn boundary_values_table_copy_inner(engine: ClickHouseEngine) {
     assert_eq!(r.int_array_col, vec![Some(99)], "single-element array");
     assert_eq!(r.text_array_col, vec![Some("only".to_owned())], "single-element array");
 
-    // Row 4: multi-byte UTF-8 preserved byte-for-byte.
     let r = &rows[3];
     assert_eq!(
         r.nullable_text.as_deref(),
@@ -1334,39 +1296,8 @@ async fn boundary_values_table_copy_inner(engine: ClickHouseEngine) {
     );
 }
 
-/// Signed day offset from the Unix epoch to ClickHouse `Date32`'s minimum
-/// representable date, `1900-01-01`.
-///
-/// Python: `(date(1900, 1, 1) - date(1970, 1, 1)).days` = -25567.
-const DATE32_MIN_DAYS_FROM_UNIX_EPOCH: i32 = -25567;
-
-/// Signed day offset from the Unix epoch to ClickHouse `Date32`'s maximum
-/// representable date, `2299-12-31`.
-///
-/// Python: `(date(2299, 12, 31) - date(1970, 1, 1)).days` = 120529.
-const DATE32_MAX_DAYS_FROM_UNIX_EPOCH: i32 = 120529;
-
-/// Tests that Postgres `date` values outside the Unix epoch (pre-1970 and
-/// far-future) round-trip through ClickHouse `Date32` as signed day offsets,
-/// rather than being silently clamped as the previous `Date` (UInt16) mapping
-/// would have done.
-///
-/// # GIVEN
-///
-/// A Postgres table with a single non-null `date` column populated with the
-/// `Date32` boundary values: `1900-01-01` (minimum), `1969-12-31` (just before
-/// epoch), `1970-01-01` (epoch), `2024-01-15` (typical), and `2299-12-31`
-/// (maximum).
-///
-/// # WHEN
-///
-/// The pipeline copies the rows to ClickHouse.
-///
-/// # THEN
-///
-/// Each `date_col` lands in ClickHouse as the matching signed day offset:
-/// negative for pre-1970 dates, zero at the epoch, and a large positive value
-/// for the far-future date. No value is clamped.
+/// Checks signed day offsets at the `Date32` boundaries.
+/// The pre-epoch rows expose clamping by an unsigned date encoding.
 #[tokio::test(flavor = "multi_thread")]
 async fn pre_1970_and_far_future_dates_round_trip_merge_tree() {
     pre_1970_and_far_future_dates_round_trip_inner(ClickHouseEngine::MergeTree).await;
@@ -1442,29 +1373,8 @@ async fn pre_1970_and_far_future_dates_round_trip_inner(engine: ClickHouseEngine
     );
 }
 
-/// Tests that DELETE events are streamed to ClickHouse after initial table
-/// copy.
-///
-/// # GIVEN
-///
-/// A Postgres table with `REPLICA IDENTITY FULL` (so Postgres sends all column
-/// values in DELETE events, not just the primary key), populated with two rows:
-///
-/// 1. `id=1, value='keep_me'` -- will remain untouched.
-/// 2. `id=2, value='delete_me'` -- will be deleted after table copy.
-///
-/// # WHEN
-///
-/// The pipeline copies both rows, then a `DELETE ... WHERE id = 2` is issued
-/// against Postgres.
-///
-/// # THEN
-///
-/// ClickHouse contains three rows (append-only CDC):
-/// - Two `INSERT` rows from the initial table copy (`cdc_lsn = 0`).
-/// - One `DELETE` row for `id=2` with the old row data preserved and a positive
-///   LSN.
-/// - The `id=1` row has no corresponding `DELETE`.
+/// A delete under `REPLICA IDENTITY FULL` removes the copied row from
+/// current state while preserving the other key.
 #[tokio::test(flavor = "multi_thread")]
 async fn deletes_are_streamed_to_clickhouse_merge_tree() {
     deletes_are_streamed_to_clickhouse_inner(ClickHouseEngine::MergeTree).await;
@@ -1965,25 +1875,7 @@ async fn intermediate_flush_preserves_all_rows_inner(engine: ClickHouseEngine) {
     }
 }
 
-/// Tests that CDC events for multiple tables in the same publication are
-/// written correctly to separate ClickHouse tables.
-///
-/// # GIVEN
-///
-/// Two Postgres tables in the same publication, each with one pre-existing row:
-/// - `multi_a` with `(id=1, value='init_a')`
-/// - `multi_b` with `(id=1, value='init_b')`
-///
-/// # WHEN
-///
-/// The pipeline copies both tables, then one new row is inserted into each
-/// Postgres table (`'streamed_a'` and `'streamed_b'`).
-///
-/// # THEN
-///
-/// Each ClickHouse table contains exactly two rows:
-/// - One from table copy (`cdc_lsn = 0`)
-/// - One from CDC streaming (`cdc_lsn > 0`)
+/// Tables in one publication keep their copied and streamed rows separate.
 #[tokio::test(flavor = "multi_thread")]
 async fn multiple_tables_receive_independent_writes_merge_tree() {
     multiple_tables_receive_independent_writes_inner(ClickHouseEngine::MergeTree).await;
@@ -2099,34 +1991,9 @@ struct DefaultIdentityRow {
     text_col: String,
 }
 
-const DEFAULT_IDENTITY_PROJECTION: &str = "id, text_col";
-const DEFAULT_IDENTITY_TABLE: &str = "test_default__identity__delete";
-
-/// Tests that a DELETE under default replica identity (PK only) produces a
-/// tombstone row with the correct PK and zero-value defaults for every
-/// supported column type.
-///
-/// # GIVEN
-///
-/// A wide Postgres table with **default replica identity** (not FULL) covering:
-/// - Non-nullable scalars: smallint, integer, bigint, real, double, numeric,
-///   boolean, text, varchar, date, timestamp, timestamptz, time, jsonb, bytea,
-///   uuid
-/// - Nullable scalars: text, integer
-/// - Non-nullable arrays with nullable elements: integer[], text[]
-/// Two rows inserted and copied to ClickHouse.
-///
-/// # WHEN
-///
-/// Row `id=2` is deleted in Postgres, and a new row (`id=3`) is inserted.
-///
-/// # THEN
-///
-/// The DELETE tombstone has:
-/// - Correct PK (`id=2`)
-/// - Non-nullable scalars filled with type-appropriate zero values
-/// - Nullable scalars filled with NULL
-/// - Arrays filled with empty arrays
+/// A key-only delete removes the targeted row from current state.
+/// The wide table exercises tombstone encoding when the old non-key
+/// column values are unavailable.
 #[tokio::test(flavor = "multi_thread")]
 async fn delete_with_default_replica_identity_merge_tree() {
     delete_with_default_replica_identity_inner(ClickHouseEngine::MergeTree).await;
@@ -2174,7 +2041,7 @@ async fn delete_with_default_replica_identity_inner(engine: ClickHouseEngine) {
         .await
         .unwrap();
 
-    // Deliberately NOT setting REPLICA IDENTITY FULL -- default (PK only).
+    // Default replica identity sends only the key for deletes.
 
     let publication_name = "test_pub_ch_default_ident";
     database.create_publication(publication_name, std::slice::from_ref(&table_name)).await.unwrap();
@@ -2275,23 +2142,8 @@ async fn delete_with_default_replica_identity_inner(engine: ClickHouseEngine) {
     assert_eq!((rows[1].id, rows[1].text_col.as_str()), (3, "after"));
 }
 
-/// Tests that a large table copy (1024 rows) completes without data loss or
-/// corruption.
-///
-/// # GIVEN
-///
-/// A Postgres table with 1024 rows, each with a unique value derived from its
-/// row number.
-///
-/// # WHEN
-///
-/// The pipeline runs initial table copy from Postgres to ClickHouse.
-///
-/// # THEN
-///
-/// All 1024 rows arrive in ClickHouse. A sample of rows at known positions
-/// (first, last, powers of two, and a few interior points) are spot-checked for
-/// correct id and value.
+/// Copies 1,024 rows and checks IDs and values at the boundaries and
+/// representative positions throughout the result.
 #[tokio::test(flavor = "multi_thread")]
 async fn exclusive_large_batch_table_copy_merge_tree() {
     exclusive_large_batch_table_copy_inner(ClickHouseEngine::MergeTree).await;
@@ -2355,7 +2207,6 @@ async fn exclusive_large_batch_table_copy_inner(engine: ClickHouseEngine) {
     let rows: Vec<IdValueRow> = clickhouse_db.query(&query).await;
     assert_eq!(rows.len(), row_count, "all 1024 rows must arrive");
 
-    // Spot-check: first, last, powers of two, and a few interior points.
     let sample_ids: &[usize] = &[1, 2, 4, 8, 16, 32, 64, 100, 128, 256, 500, 512, 750, 1000, 1024];
     for &id in sample_ids {
         let r = &rows[id - 1];
@@ -2385,25 +2236,8 @@ struct DefaultedSchemaRow {
     active: Option<bool>,
 }
 
-/// Tests that ALTER TABLE ADD COLUMN in Postgres propagates to ClickHouse and
-/// subsequent inserts include the new column.
-///
-/// # GIVEN
-///
-/// A Postgres table with columns (id serial PK, name text not null, age integer
-/// not null) and one row ('Alice', 25), copied to ClickHouse.
-///
-/// # WHEN
-///
-/// A nullable `email text` column and a `score integer NOT NULL DEFAULT 0`
-/// column are added in Postgres, and a row ('Bob', 30, 'bob@example.com', 7) is
-/// inserted with the new schema.
-///
-/// # THEN
-///
-/// The ClickHouse table includes the added columns. Alice's row has NULL for
-/// `email` and the destination add-time default for `score`. Bob's row has
-/// 'bob@example.com' and 7.
+/// Adding columns preserves the add-time defaults for rows copied before
+/// DDL and streams the explicit values from later inserts.
 #[tokio::test(flavor = "multi_thread")]
 async fn schema_change_add_column_merge_tree() {
     schema_change_add_column_inner(ClickHouseEngine::MergeTree).await;
@@ -2549,7 +2383,6 @@ async fn schema_change_add_column_inner(engine: ClickHouseEngine) {
     assert_eq!(rows[0].email, None);
     assert_eq!(rows[0].score, 0);
 
-    // Bob: post-change row, added columns present.
     assert_eq!(rows[1].id, 2);
     assert_eq!(rows[1].name, "Bob");
     assert_eq!(rows[1].age, 30);
@@ -2858,32 +2691,10 @@ struct StaleReplayRow {
     email: Option<String>,
 }
 
-/// Tests that a stale relation event replayed after a restart is rejected
-/// instead of rewinding the destination schema.
+/// A stale relation replay must preserve the newer ClickHouse schema.
 ///
-/// # GIVEN
-///
-/// A Postgres table (id, name) copied to ClickHouse, then `ADD COLUMN email`
-/// and one streamed row carrying data in the new column, so the destination
-/// applied the newer schema snapshot and holds data in `email`.
-///
-/// # WHEN
-///
-/// A fresh destination built on the same store (simulating a process restart
-/// that replays from an older LSN) receives a relation event carrying the
-/// retained pre-change schema snapshot.
-///
-/// # THEN
-///
-/// The write fails with `ErrorKind::DestinationSchemaRewind`, no reverse DDL
-/// runs (the `email` column and its data survive), and destination metadata
-/// still points at the newer snapshot.
-///
-/// # Regression
-///
-/// Without the rewind guard, the destination diffed the applied schema against
-/// the stale one and executed `DROP COLUMN email`, physically deleting the
-/// newer column data before the newer relation event re-added it as empty.
+/// Without the rewind guard, diffing against the stale snapshot can drop
+/// a newer column and destroy its data.
 #[tokio::test(flavor = "multi_thread")]
 async fn stale_relation_replay_rejected_merge_tree() {
     stale_relation_replay_rejected_inner(ClickHouseEngine::MergeTree).await;
@@ -2947,7 +2758,6 @@ async fn stale_relation_replay_rejected_inner(engine: ClickHouseEngine) {
         initial_metadata.replication_mask().clone(),
     );
 
-    // Add a column and stream one row that carries data in it.
     let event_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Relation, table_id, 1),

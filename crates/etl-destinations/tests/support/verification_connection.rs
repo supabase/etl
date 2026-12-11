@@ -1,3 +1,5 @@
+//! Scratch DuckDB connections for checking DuckLake test catalogs.
+
 use duckdb::{Config, Connection};
 
 /// Opens a scratch connection for attaching the DuckLake catalog in tests.

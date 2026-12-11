@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+//! Typed ClickHouse query results and engine-aware current-state reads
+//! for destination assertions.
+
 use etl_config::shared::ClickHouseEngine;
 
 /// A row read back from the ClickHouse `all_types_encoding` test table.
@@ -95,10 +98,9 @@ pub(crate) fn current_state_query(
     }
 }
 
-/// SQL to force a `ReplacingMergeTree` table to drop tombstoned rows. The
-/// `SETTINGS` clause enables the (still experimental, as of CH 25.x) merges-
-/// with-cleanup feature for this query only, without requiring it to be enabled
-/// server-wide.
+/// Builds the query that asks ClickHouse to remove tombstoned rows.
+/// The query requests cleanup for servers that expose it as an experimental
+/// setting.
 pub(crate) fn optimize_final_cleanup_sql(table: &str) -> String {
     format!(
         "OPTIMIZE TABLE \"{table}\" FINAL CLEANUP SETTINGS \

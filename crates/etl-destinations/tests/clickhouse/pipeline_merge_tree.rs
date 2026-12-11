@@ -1,7 +1,5 @@
-//! MergeTree-only integration tests. These verify event-log semantics
-//! (`cdc_operation` + `cdc_lsn` + `cdc_tx_ordinal`) on the MergeTree engine;
-//! the parameterized spine in `pipeline.rs` covers current-state behavior on
-//! both engines.
+//! MergeTree keeps an event log. These tests check ordering across commits
+//! and within a transaction that changes a primary key.
 
 use etl::{
     event::EventType,
@@ -19,6 +17,12 @@ use etl_telemetry::tracing::init_test_tracing;
 
 use crate::support::{clickhouse::current_state_query, crypto::install_crypto_provider};
 
+const TX_ORDER_SELECT: &str = concat!(
+    "select id, value, cdc_operation, cdc_lsn, cdc_tx_ordinal ",
+    "from \"test_tx__order\" ",
+    "order by id, cdc_lsn, cdc_tx_ordinal",
+);
+
 /// MergeTree event-log row with source CDC ordering metadata.
 #[derive(clickhouse::Row, serde::Deserialize, Debug)]
 struct EventLogRow {
@@ -29,17 +33,14 @@ struct EventLogRow {
     cdc_tx_ordinal: u64,
 }
 
-const TX_ORDER_SELECT: &str = concat!(
-    "select id, value, cdc_operation, cdc_lsn, cdc_tx_ordinal ",
-    "from \"test_tx__order\" ",
-    "order by id, cdc_lsn, cdc_tx_ordinal",
-);
+/// Current user row projected from MergeTree event history.
+#[derive(clickhouse::Row, serde::Deserialize, Debug)]
+struct CurrentRow {
+    id: i64,
+    value: String,
+}
 
-/// MergeTree-only: verifies that updates from separately committed transactions
-/// arrive with strictly increasing `cdc_lsn` matching Postgres commit order.
-///
-/// ReplacingMergeTree collapses the event log under `FINAL`, so this ordering
-/// check has no analog on the ReplacingMergeTree side.
+/// Updates from separate transactions arrive in PostgreSQL commit order.
 #[tokio::test(flavor = "multi_thread")]
 async fn sequential_transactions_preserve_commit_order_merge_tree() {
     init_test_tracing();
@@ -134,13 +135,6 @@ async fn sequential_transactions_preserve_commit_order_merge_tree() {
     assert_eq!(rows[2].value, "update_b");
     assert_eq!(rows[2].cdc_operation, "UPDATE");
     assert!(rows[2].cdc_lsn > rows[1].cdc_lsn, "update_b must have a higher LSN than update_a");
-}
-
-/// Current user row projected from MergeTree event history.
-#[derive(clickhouse::Row, serde::Deserialize, Debug)]
-struct CurrentRow {
-    id: i64,
-    value: String,
 }
 
 /// MergeTree preserves same-transaction order when primary-key changes move a

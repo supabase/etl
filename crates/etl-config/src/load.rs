@@ -247,6 +247,9 @@ fn find_configuration_file(
 
 #[cfg(test)]
 mod tests {
+    //! Configuration discovery, format loading, and credential-safe
+    //! diagnostics.
+
     use std::{
         fs,
         sync::{Mutex, OnceLock},
@@ -257,6 +260,91 @@ mod tests {
 
     use super::*;
 
+    /// Mutex to serialize tests that modify environment variables or current
+    /// directory.
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    struct ApplicationConfig {
+        /// Application name.
+        name: String,
+        /// Storage mode configuration.
+        mode: StorageMode,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum StorageMode {
+        Memory,
+        Disk { path: String, max_size: u64 },
+    }
+
+    impl Config for ApplicationConfig {
+        const LIST_PARSE_KEYS: &'static [&'static str] = &[];
+    }
+
+    fn create_mock_config() -> ApplicationConfig {
+        ApplicationConfig {
+            name: "test-app".to_owned(),
+            mode: StorageMode::Disk { path: "/tmp/data".to_owned(), max_size: 1024 },
+        }
+    }
+
+    fn test_roundtrip_with_extension(extension: &str) {
+        let _guard = env_lock().lock().unwrap();
+
+        let temp_dir = TempDir::new().unwrap();
+        let config_dir = temp_dir.path().join("configuration");
+        fs::create_dir(&config_dir).unwrap();
+
+        let original_config = create_mock_config();
+
+        let base_file = config_dir.join(format!("base.{extension}"));
+        let base_content = match extension {
+            "json" => "{}",
+            "yaml" | "yml" => "",
+            _ => panic!("Unsupported extension: {extension}"),
+        };
+        fs::write(&base_file, base_content).unwrap();
+
+        let env_file = config_dir.join(format!("prod.{extension}"));
+        let env_content = match extension {
+            "json" => serde_json::to_string_pretty(&original_config).unwrap(),
+            "yaml" | "yml" => {
+                // The config crate expects a mapping key for the variant.
+                // serde_yaml serializes the variant as a YAML tag.
+                format!(
+                    "name: \"{}\"\nmode:\n  disk:\n    path: \"{}\"\n    max_size: {}\n",
+                    original_config.name,
+                    match &original_config.mode {
+                        StorageMode::Disk { path, .. } => path.as_str(),
+                        _ => panic!("Expected Disk variant"),
+                    },
+                    match &original_config.mode {
+                        StorageMode::Disk { max_size, .. } => max_size,
+                        _ => panic!("Expected Disk variant"),
+                    }
+                )
+            }
+            _ => panic!("Unsupported extension: {extension}"),
+        };
+        fs::write(&env_file, env_content).unwrap();
+
+        unsafe {
+            std::env::remove_var("APP_CONFIG_DIR");
+            std::env::set_var("APP_ENVIRONMENT", "prod");
+        }
+        std::env::set_current_dir(temp_dir.path()).unwrap();
+
+        let loaded_config: ApplicationConfig = load_config().unwrap();
+
+        assert_eq!(loaded_config, original_config);
+    }
+
+    /// Also verifies fallback to ./configuration when APP_CONFIG_DIR is unset.
     /// Malformed secret fields cannot reach debug output or an error source
     /// chain.
     #[test]
@@ -350,91 +438,6 @@ mod tests {
         }
     }
 
-    /// Mutex to serialize tests that modify environment variables or current
-    /// directory.
-    fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
-
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    struct ApplicationConfig {
-        /// Application name.
-        name: String,
-        /// Storage mode configuration.
-        mode: StorageMode,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-    #[serde(rename_all = "snake_case")]
-    enum StorageMode {
-        Memory,
-        Disk { path: String, max_size: u64 },
-    }
-
-    impl Config for ApplicationConfig {
-        const LIST_PARSE_KEYS: &'static [&'static str] = &[];
-    }
-
-    fn create_mock_config() -> ApplicationConfig {
-        ApplicationConfig {
-            name: "test-app".to_owned(),
-            mode: StorageMode::Disk { path: "/tmp/data".to_owned(), max_size: 1024 },
-        }
-    }
-
-    fn test_roundtrip_with_extension(extension: &str) {
-        let _guard = env_lock().lock().unwrap();
-
-        let temp_dir = TempDir::new().unwrap();
-        let config_dir = temp_dir.path().join("configuration");
-        fs::create_dir(&config_dir).unwrap();
-
-        let original_config = create_mock_config();
-
-        let base_file = config_dir.join(format!("base.{extension}"));
-        let base_content = match extension {
-            "json" => "{}",
-            "yaml" | "yml" => "",
-            _ => panic!("Unsupported extension: {extension}"),
-        };
-        fs::write(&base_file, base_content).unwrap();
-
-        let env_file = config_dir.join(format!("prod.{extension}"));
-        let env_content = match extension {
-            "json" => serde_json::to_string_pretty(&original_config).unwrap(),
-            "yaml" | "yml" => {
-                // The config crate expects a mapping key for the variant.
-                // serde_yaml serializes the variant as a YAML tag.
-                format!(
-                    "name: \"{}\"\nmode:\n  disk:\n    path: \"{}\"\n    max_size: {}\n",
-                    original_config.name,
-                    match &original_config.mode {
-                        StorageMode::Disk { path, .. } => path.as_str(),
-                        _ => panic!("Expected Disk variant"),
-                    },
-                    match &original_config.mode {
-                        StorageMode::Disk { max_size, .. } => max_size,
-                        _ => panic!("Expected Disk variant"),
-                    }
-                )
-            }
-            _ => panic!("Unsupported extension: {extension}"),
-        };
-        fs::write(&env_file, env_content).unwrap();
-
-        unsafe {
-            std::env::remove_var("APP_CONFIG_DIR");
-            std::env::set_var("APP_ENVIRONMENT", "prod");
-        }
-        std::env::set_current_dir(temp_dir.path()).unwrap();
-
-        let loaded_config: ApplicationConfig = load_config().unwrap();
-
-        assert_eq!(loaded_config, original_config);
-    }
-
-    /// Also verifies fallback to ./configuration when APP_CONFIG_DIR is unset.
     #[test]
     fn roundtrip_json() {
         test_roundtrip_with_extension("json");
