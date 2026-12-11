@@ -25,7 +25,7 @@ use etl_telemetry::{metrics::init_metrics_handle, tracing::init_test_tracing};
 use pg_escape::quote_identifier;
 use tokio_postgres::types::Type;
 
-use crate::support::pipeline::SyncedPipeline;
+use crate::synced_pipeline::SyncedPipeline;
 
 fn get_last_relation_event(events: &[Event], table_id: TableId) -> &Event {
     events
@@ -1096,7 +1096,6 @@ async fn pipeline_recovers_after_multiple_schema_changes_and_restart() {
         r.replicated_table_schema.inner().snapshot_id
     );
 
-    // Verify cleanup across restarts retained only the current schema.
     let table_schemas = store.table_schema_snapshots().await;
     let snapshots = table_schemas.get(&table_id).unwrap();
     assert_only_schema_snapshot(
@@ -1159,7 +1158,6 @@ async fn partitioned_table_schema_change_updates_relation_message() {
 
     parent_sync_complete_notify.notified().await;
 
-    // Wait for the Relation event (schema change) and Insert event.
     let events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Relation, parent_table_id, 1),
@@ -1195,11 +1193,9 @@ async fn partitioned_table_schema_change_updates_relation_message() {
     let events = destination.get_events().await;
     let grouped = group_events_by_type_and_table_id(&events);
 
-    // Verify we received exactly 1 Relation event for the parent table.
     assert_eq!(grouped.get(&(EventType::Relation, parent_table_id)).unwrap().len(), 1);
     assert_eq!(grouped.get(&(EventType::Insert, parent_table_id)).unwrap().len(), 1);
 
-    // Verify the Relation event has the updated schema with the new column.
     let Event::Relation(r) = get_last_relation_event(&events, parent_table_id) else {
         panic!("expected relation event");
     };
@@ -1213,7 +1209,6 @@ async fn partitioned_table_schema_change_updates_relation_message() {
         ],
     );
 
-    // Verify the Insert event has 4 columns.
     let Event::Insert(i) = get_last_insert_event(&events, parent_table_id) else {
         panic!("expected insert event");
     };
@@ -1223,7 +1218,6 @@ async fn partitioned_table_schema_change_updates_relation_message() {
         r.replicated_table_schema.inner().snapshot_id
     );
 
-    // Verify cleanup retained the current schema.
     let table_schemas = state_store.table_schema_snapshots().await;
     let snapshots = table_schemas.get(&parent_table_id).unwrap();
     assert_only_schema_snapshot(
@@ -1435,9 +1429,7 @@ async fn uncaptured_column_swap_stops_replication_before_writing_rows() {
             String::new()
         };
 
-        // WHEN: col_a and col_b are swapped, optionally after widening the
-        // earlier column, while DDL capture fails open, then a row is
-        // inserted. Renaming a helper makes capture fail open.
+        // Rename the helper so DDL capture fails open during the column swap.
         database
             .run_sql(
                 "alter function etl.describe_table_publication_columns(oid, text) rename to \
@@ -1471,8 +1463,6 @@ async fn uncaptured_column_swap_stops_replication_before_writing_rows() {
             .await
             .unwrap();
 
-        // THEN: replication fails with CorruptedTableSchema before writing the
-        // inserted row.
         let error = wait_for_pipeline_error(&pipeline).await;
 
         assert_eq!(error.kind(), ErrorKind::CorruptedTableSchema, "widen: {widen_earlier_column}");
@@ -1509,8 +1499,7 @@ async fn uncaptured_primary_key_change_stops_replication_before_writing_rows() {
         .unwrap()
         .get(0);
 
-    // WHEN: the key becomes `(id, region)` while DDL capture fails open, then
-    // two rows that share an `id` are inserted.
+    // Rename the helper so DDL capture fails open during the key change.
     client
         .batch_execute(&format!(
             "alter function etl.describe_table_publication_columns(oid, text) rename to \
@@ -1524,8 +1513,6 @@ async fn uncaptured_primary_key_change_stops_replication_before_writing_rows() {
         .await
         .unwrap();
 
-    // THEN: replication fails with CorruptedTableSchema before writing either
-    // row.
     let error = wait_for_pipeline_error(&pipeline).await;
 
     assert_eq!(error.kind(), ErrorKind::CorruptedTableSchema);

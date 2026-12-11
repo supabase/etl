@@ -333,7 +333,6 @@ async fn assert_drop_table_for_copy_recovers(
 async fn destination_shutdown_error_is_returned_by_shutdown_and_wait() {
     init_test_tracing();
 
-    // GIVEN: a healthy pipeline whose destination fails on shutdown
     let database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
 
@@ -362,10 +361,8 @@ async fn destination_shutdown_error_is_returned_by_shutdown_and_wait() {
 
     users_sync_complete_notify.notified().await;
 
-    // WHEN: the pipeline shuts down
     let result = pipeline.shutdown_and_wait().await;
 
-    // THEN: the injected shutdown error surfaces and shutdown was invoked
     let err = result.unwrap_err();
     assert!(err.kinds().contains(&ErrorKind::DestinationQueryFailed));
     assert!(destination.shutdown_called().await);
@@ -399,6 +396,7 @@ async fn apply_retry_reselects_relation_snapshots_after_ambiguous_write() {
         store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
     let source_network_failures = pipeline.subscribe_source_network_failures();
     pipeline.start().await.unwrap();
+
     users_sync_complete_notify.notified().await;
 
     // The inner destination applies the transaction, but the apply worker sees
@@ -527,7 +525,6 @@ async fn drop_table_for_copy_failure_after_write_keeps_table_restartable_until_r
 async fn shutdown_drains_pending_write_events_before_destination_shutdown() {
     init_test_tracing();
 
-    // GIVEN: a streaming pipeline whose next write_events response is held
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let table_id = database_schema.users_schema().id;
@@ -557,19 +554,15 @@ async fn shutdown_drains_pending_write_events_before_destination_shutdown() {
 
     hold.wait_reached().await;
 
-    // WHEN: the pipeline shuts down while the write response is withheld
     let mut shutdown_task = tokio::spawn(pipeline.shutdown_and_wait());
 
-    // THEN: shutdown waits on the pending response instead of proceeding
     if let Ok(result) = tokio::time::timeout(Duration::from_secs(2), &mut shutdown_task).await {
         panic!("shutdown completed while the write response was withheld: {result:?}");
     }
     assert!(!destination.shutdown_called().await);
 
-    // WHEN: the held response is released
     hold.release_ok();
 
-    // THEN: shutdown completes and the write was acknowledged before it
     shutdown_task.await.unwrap().unwrap();
     assert!(destination.shutdown_called().await);
 
@@ -582,8 +575,6 @@ async fn shutdown_drains_pending_write_events_before_destination_shutdown() {
 async fn shutdown_without_drain_abandons_pending_write_events() {
     init_test_tracing();
 
-    // GIVEN: a streaming pipeline with draining disabled whose next
-    // write_events response is held, and a second row buffered behind it
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let table_id = database_schema.users_schema().id;
@@ -644,12 +635,10 @@ async fn shutdown_without_drain_abandons_pending_write_events() {
     .await
     .unwrap();
 
-    // WHEN: the pipeline shuts down while the write response is withheld
     let shutdown_task = tokio::spawn(pipeline.shutdown_and_wait());
 
-    // THEN: shutdown reaches destination teardown without waiting on the
-    // response, and only stays blocked there because the wrapper's own
-    // shutdown drains its held task
+    // The wrapper drains its own held task during destination teardown,
+    // so shutdown stays pending even though the pipeline stopped waiting.
     tokio::time::timeout(DEFAULT_NOTIFY_TIMEOUT, async {
         while !destination.shutdown_called().await {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -659,11 +648,8 @@ async fn shutdown_without_drain_abandons_pending_write_events() {
     .unwrap();
     assert!(!shutdown_task.is_finished());
 
-    // WHEN: the held response is released
     hold.release_ok();
 
-    // THEN: shutdown completes, the buffered second row was never dispatched,
-    // and the slot confirms neither row, so both replay on the next start
     shutdown_task.await.unwrap().unwrap();
 
     let events = destination.get_events().await;
@@ -678,7 +664,6 @@ async fn shutdown_without_drain_abandons_pending_write_events() {
 async fn apply_disconnect_with_write_released_before_reconnect_recovers_without_loss() {
     init_test_tracing();
 
-    // GIVEN: a streaming pipeline whose next write_events response is held
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let table_id = database_schema.users_schema().id;
@@ -710,8 +695,6 @@ async fn apply_disconnect_with_write_released_before_reconnect_recovers_without_
 
     hold.wait_reached().await;
 
-    // WHEN: the apply connection dies and the response releases before
-    // reconnect
     let client = database.client.as_ref().unwrap();
     let (_, active_pid) = replication_slot_state(client, &apply_slot_name).await;
     let old_pid = active_pid.expect("apply walsender should be active");
@@ -736,7 +719,6 @@ async fn apply_disconnect_with_write_released_before_reconnect_recovers_without_
             .is_some()
     );
 
-    // THEN: streaming continues without loss, replaying the insert at most once
     let second_insert_notify = destination
         .notify_on_events(move |events| {
             table_insert_commit_lsns(events, table_id)
@@ -766,7 +748,6 @@ async fn apply_disconnect_with_write_released_before_reconnect_recovers_without_
 async fn apply_worker_survives_more_outages_than_retry_attempts() {
     init_test_tracing();
 
-    // GIVEN: a streaming pipeline allowed two timed retries
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let users = database_schema.users_schema();
@@ -792,7 +773,6 @@ async fn apply_worker_survives_more_outages_than_retry_attempts() {
 
     sync_done.notified().await;
 
-    // WHEN: three outages each follow durable progress
     let mut last_commit_lsn = PgLsn::from(0);
     for outage in 1..=3 {
         let client = database.client.as_ref().unwrap();
@@ -801,8 +781,8 @@ async fn apply_worker_survives_more_outages_than_retry_attempts() {
             panic!("apply walsender should be active before outage {outage}: {terminated:?}");
         };
 
-        // THEN: the worker reconnects after every outage. One retry delay is
-        // 1 s, so a worker that stopped retrying shows up as no reconnect.
+        // One retry delay is 1 s. The reconnect deadline detects a worker
+        // that stopped retrying.
         let reconnected =
             wait_for_new_walsender(client, &apply_slot_name, pid, Duration::from_secs(30))
                 .await
@@ -838,7 +818,6 @@ async fn apply_worker_survives_more_outages_than_retry_attempts() {
 async fn apply_worker_stops_when_retries_make_no_progress() {
     init_test_tracing();
 
-    // GIVEN: a streaming pipeline allowed two timed retries
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let users = database_schema.users_schema();
@@ -860,8 +839,7 @@ async fn apply_worker_stops_when_retries_make_no_progress() {
 
     sync_done.notified().await;
 
-    // WHEN: every write fails with a retryable error for the first attempt and
-    // both retries
+    // Reject the initial attempt and both retries.
     for _ in 0..3 {
         destination
             .inject_fault(
@@ -873,7 +851,6 @@ async fn apply_worker_stops_when_retries_make_no_progress() {
 
     insert_users_data(&mut database, &users.name, 1..=1).await;
 
-    // THEN: the worker stops instead of retrying forever
     let error = wait_for_pipeline_error(&pipeline).await;
     assert_eq!(error.kind(), ErrorKind::DestinationTimeout);
 }
@@ -912,6 +889,7 @@ async fn shutdown_deadline_abandons_pending_write_without_checkpointing() {
     .build();
     let copied = store.notify_on_table_sync_complete(table_id).await;
     pipeline.start().await.unwrap();
+
     copied.notified().await;
     let hold = destination.hold_next(FaultyOp::WriteEvents).await;
     insert_users_data(&mut database, &schema.users_schema().name, 1..=1).await;

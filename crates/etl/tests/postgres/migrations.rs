@@ -39,7 +39,7 @@ use tokio::{time::timeout, try_join};
 use tokio_postgres::{Client, types::PgLsn};
 use uuid::Uuid;
 
-use crate::support::role::with_test_role;
+use crate::role::with_test_role;
 
 const DEFAULT_DATABASE_HOST: &str = "localhost";
 const DEFAULT_DATABASE_USERNAME: &str = "postgres";
@@ -1334,8 +1334,6 @@ async fn source_upgrade_from_main_preserves_queued_identity_messages() {
         replica_identity_index_attnums: Vec<i32>,
     }
 
-    // GIVEN: a database on the previous source migration with a published table
-    // and slot.
     let database = spawn_unmigrated_database().await;
     let mut connection = migration_connection(&database.config).await;
     source_migrator()
@@ -1365,7 +1363,7 @@ async fn source_upgrade_from_main_preserves_queued_identity_messages() {
     let slot_name = test_slot_name("identity_upgrade");
     let slot = replication_client.create_slot(&slot_name, &Default::default()).await.unwrap();
 
-    // WHEN: DDL runs before and after upgrading the source migrations.
+    // Queue payloads on both sides of the migration in the same slot.
     client
         .batch_execute(
             "alter table public.upgrade_identity replica identity using index \
@@ -1384,8 +1382,8 @@ async fn source_upgrade_from_main_preserves_queued_identity_messages() {
         .await
         .unwrap();
 
-    // THEN: queued legacy and upgraded payloads both decode cleanly, including
-    // legacy identity fields.
+    // Read the queued payloads through the legacy identity shape to exercise
+    // compatibility with the previous decoder.
     let (stream, _) = replication_client
         .start_logical_replication("upgrade_pub", &slot_name, slot.consistent_point, None)
         .await
@@ -1427,8 +1425,6 @@ async fn source_upgrade_from_main_preserves_queued_identity_messages() {
 /// event trigger stays disabled.
 #[tokio::test(flavor = "multi_thread")]
 async fn source_upgrade_preserves_disabled_ddl_trigger() {
-    // GIVEN: a pre-upgrade source installation whose DDL event trigger is
-    // disabled.
     let database = spawn_unmigrated_database().await;
     let mut conn = migration_connection(&database.config).await;
     source_migrator().run_to(SOURCE_PRE_ORDERED_DDL_MESSAGES_VERSION, &mut conn).await.unwrap();
@@ -1439,11 +1435,8 @@ async fn source_upgrade_preserves_disabled_ddl_trigger() {
         .await
         .unwrap();
 
-    // WHEN: the latest source migrations are applied.
     run_source_migrations(&database.config).await.unwrap();
 
-    // THEN: the event trigger remains disabled and still points to the replaced
-    // function.
     assert!(
         query_bool(
             &database,
@@ -1460,8 +1453,6 @@ async fn source_upgrade_preserves_disabled_ddl_trigger() {
 /// helpers the upgrade adds.
 #[tokio::test(flavor = "multi_thread")]
 async fn source_upgrade_by_another_role_keeps_capture_working() {
-    // GIVEN: a pre-upgrade ETL schema and trigger owned by a mixed-case
-    // non-superuser role.
     let database = spawn_unmigrated_database().await;
     let mut conn = migration_connection(&database.config).await;
     source_migrator().run_to(SOURCE_PRE_ORDERED_DDL_MESSAGES_VERSION, &mut conn).await.unwrap();
@@ -1500,8 +1491,6 @@ async fn check_upgrade_by_another_role(database: &PgDatabase<Client>, installer:
         .await
         .unwrap();
 
-    // WHEN: a different role runs the source upgrade and table plus publication
-    // DDL execute.
     run_source_migrations(&database.config).await.unwrap();
 
     let mut replication_client =
@@ -1516,8 +1505,6 @@ async fn check_upgrade_by_another_role(database: &PgDatabase<Client>, installer:
         .await
         .unwrap();
 
-    // THEN: the original trigger owner can call the new helpers and both
-    // snapshots are emitted.
     let (stream, _) = replication_client
         .start_logical_replication("upgrade_owner_pub", &slot_name, slot.consistent_point, None)
         .await

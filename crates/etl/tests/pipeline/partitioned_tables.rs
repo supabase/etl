@@ -533,7 +533,6 @@ async fn partitioned_table_copy_replicates_existing_data() {
 
     let _ = pipeline.shutdown_and_wait().await;
 
-    // Verify table schema was discovered correctly.
     let table_schemas = state_store.latest_table_schemas().await;
     assert!(table_schemas.contains_key(&parent_table_id));
 
@@ -541,7 +540,6 @@ async fn partitioned_table_copy_replicates_existing_data() {
     assert_eq!(parent_schema.id, parent_table_id);
     assert_eq!(parent_schema.name, table_name);
 
-    // Verify columns are correctly discovered.
     assert_eq!(parent_schema.column_schemas.len(), 3);
 
     // Check id column (added by default).
@@ -655,7 +653,6 @@ async fn partitioned_table_copy_and_streams_new_data_from_new_partition() {
         .await
         .unwrap();
 
-    // Wait for CDC to deliver the new row.
     let inserts_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, parent_table_id, 1)])
         .await;
@@ -856,6 +853,7 @@ async fn partition_drop_does_not_emit_delete_or_truncate() {
         state_store.notify_on_table_sync_complete(parent_table_id).await;
 
     pipeline.start().await.unwrap();
+
     parent_sync_complete_notify.notified().await;
 
     let events_before = destination.get_events().await;
@@ -954,7 +952,6 @@ async fn parent_table_truncate_does_emit_truncate_event() {
 
     parent_sync_complete_notify.notified().await;
 
-    // Wait for the parent table truncate to be replicated.
     let truncate_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Truncate, parent_table_id, 1)])
         .await;
@@ -1104,9 +1101,9 @@ async fn partition_detach_with_explicit_publication_does_not_replicate_detached_
         state_store.notify_on_table_sync_complete(parent_table_id).await;
 
     pipeline.start().await.unwrap();
+
     parent_sync_complete_notify.notified().await;
 
-    // Verify initial sync copied both rows.
     let table_rows = destination.get_table_rows().await;
     assert_eq!(table_rows.len(), 1);
     let parent_rows: usize = table_rows.get(&parent_table_id).map_or(0, Vec::len);
@@ -1134,7 +1131,6 @@ async fn partition_detach_with_explicit_publication_does_not_replicate_detached_
         .await
         .unwrap();
 
-    // Wait for the parent table insert to be replicated.
     let inserts_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, parent_table_id, 1)])
         .await;
@@ -1153,7 +1149,6 @@ async fn partition_detach_with_explicit_publication_does_not_replicate_detached_
 
     let _ = pipeline.shutdown_and_wait().await;
 
-    // Verify events
     let events = destination.get_events().await;
     let grouped = group_events_by_type_and_table_id(&events);
 
@@ -1214,14 +1209,13 @@ async fn partition_detach_with_all_tables_publication_does_not_replicate_detache
         state_store.notify_on_table_sync_complete(parent_table_id).await;
 
     pipeline.start().await.unwrap();
+
     parent_sync_complete_notify.notified().await;
 
-    // Verify the initial state. The parent table is the only table tracked.
     let table_states_before = state_store.table_states().await;
     assert!(table_states_before.contains_key(&parent_table_id));
     assert!(!table_states_before.contains_key(&p1_table_id));
 
-    // Detach partition p1.
     let partition_p1_name = format!("{}_{}", table_name.name, "p1");
     let partition_p1_qualified =
         quoted_qualified_table_name(&table_name.schema, &partition_p1_name);
@@ -1234,7 +1228,6 @@ async fn partition_detach_with_all_tables_publication_does_not_replicate_detache
         .await
         .unwrap();
 
-    // Verify catalog state. The detached partition is now a standalone table.
     let inherits_check = database
         .client
         .as_ref()
@@ -1336,14 +1329,13 @@ async fn partition_detach_with_all_tables_publication_does_replicate_detached_in
         state_store.notify_on_table_sync_complete(parent_table_id).await;
 
     pipeline.start().await.unwrap();
+
     parent_sync_complete_notify.notified().await;
 
-    // Verify the initial state. The parent table is the only table tracked.
     let table_states_before = state_store.table_states().await;
     assert!(table_states_before.contains_key(&parent_table_id));
     assert!(!table_states_before.contains_key(&p1_table_id));
 
-    // Detach partition p1.
     let partition_p1_name = format!("{}_{}", table_name.name, "p1");
     let partition_p1_qualified =
         quoted_qualified_table_name(&table_name.schema, &partition_p1_name);
@@ -1365,7 +1357,6 @@ async fn partition_detach_with_all_tables_publication_does_replicate_detached_in
         .await
         .unwrap();
 
-    // Shutdown the pipeline.
     let _ = pipeline.shutdown_and_wait().await;
 
     // Restart the pipeline. It should now discover the detached partition as a
@@ -1383,16 +1374,13 @@ async fn partition_detach_with_all_tables_publication_does_replicate_detached_in
 
     pipeline.start().await.unwrap();
 
-    // Wait for the detached partition to be synced.
     detached_sync_complete_notify.notified().await;
 
     let _ = pipeline.shutdown_and_wait().await;
 
-    // Verify the detached partition was discovered and synced.
     let table_states_after = state_store.table_states().await;
     assert!(table_states_after.contains_key(&p1_table_id));
 
-    // Verify the data from the detached partition was copied.
     let table_rows = destination.get_table_rows().await;
     let parent_rows: usize = table_rows.get(&parent_table_id).map_or(0, Vec::len);
     assert_eq!(parent_rows, 2);
@@ -1453,14 +1441,13 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
         state_store.notify_on_table_sync_complete(parent_table_id).await;
 
     pipeline.start().await.unwrap();
+
     parent_sync_complete_notify.notified().await;
 
-    // Verify initial state.
     let table_states_before = state_store.table_states().await;
     assert!(table_states_before.contains_key(&parent_table_id));
     assert!(!table_states_before.contains_key(&p1_table_id));
 
-    // Detach partition p1.
     let partition_p1_name = format!("{}_{}", table_name.name, "p1");
     let partition_p1_qualified =
         quoted_qualified_table_name(&table_name.schema, &partition_p1_name);
@@ -1473,8 +1460,7 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
         .await
         .unwrap();
 
-    // Verify catalog state. The detached partition should appear in
-    // pg_publication_tables.
+    // An all-tables publication includes the detached table.
     let pub_tables_check = database
         .client
         .as_ref()
@@ -1498,7 +1484,6 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
         .await
         .unwrap();
 
-    // Wait for the parent table insert to be replicated.
     let inserts_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, parent_table_id, 1)])
         .await;
@@ -1520,7 +1505,6 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
     let table_states_after = state_store.table_states().await;
     assert!(table_states_after.contains_key(&parent_table_id));
 
-    // Verify events.
     let events = destination.get_events().await;
     let grouped = group_events_by_type_and_table_id(&events);
 
@@ -1589,14 +1573,13 @@ async fn partition_detach_with_schema_publication_does_replicate_detached_insert
         state_store.notify_on_table_sync_complete(parent_table_id).await;
 
     pipeline.start().await.unwrap();
+
     parent_sync_complete_notify.notified().await;
 
-    // Verify initial state.
     let table_states_before = state_store.table_states().await;
     assert!(table_states_before.contains_key(&parent_table_id));
     assert!(!table_states_before.contains_key(&p1_table_id));
 
-    // Detach partition p1.
     let partition_p1_name = format!("{}_{}", table_name.name, "p1");
     let partition_p1_qualified =
         quoted_qualified_table_name(&table_name.schema, &partition_p1_name);
@@ -1618,7 +1601,6 @@ async fn partition_detach_with_schema_publication_does_replicate_detached_insert
         .await
         .unwrap();
 
-    // Shutdown the pipeline.
     let _ = pipeline.shutdown_and_wait().await;
 
     // Restart the pipeline. It should now discover the detached partition as a
@@ -1636,16 +1618,13 @@ async fn partition_detach_with_schema_publication_does_replicate_detached_insert
 
     pipeline.start().await.unwrap();
 
-    // Wait for the detached partition to be synced.
     detached_sync_complete_notify.notified().await;
 
     let _ = pipeline.shutdown_and_wait().await;
 
-    // Verify the detached partition was discovered and synced.
     let table_states_after = state_store.table_states().await;
     assert!(table_states_after.contains_key(&p1_table_id));
 
-    // Verify the data from the detached partition was copied.
     let table_rows = destination.get_table_rows().await;
     let parent_rows: usize = table_rows.get(&parent_table_id).map_or(0, Vec::len);
     assert_eq!(parent_rows, 2);
@@ -1822,6 +1801,7 @@ async fn keyless_partitioned_root_fails_to_decode_leaf_update() {
     let sync_complete = store.notify_on_table_sync_complete(root_id).await;
 
     pipeline.start().await.unwrap();
+
     sync_complete.notified().await;
 
     // The leaf can identify the row, so PostgreSQL accepts this.

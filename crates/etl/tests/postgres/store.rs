@@ -182,7 +182,6 @@ async fn state_store_operations() {
 
     let store = PostgresStore::new(pipeline_id, database.config.clone()).await.unwrap();
 
-    // Test initial state - should be empty
     let state = store.get_table_state(table_id).await.unwrap();
     assert!(state.is_none());
 
@@ -191,7 +190,6 @@ async fn state_store_operations() {
 
     store.update_table_states(vec![]).await.unwrap();
 
-    // Test updating state
     let init_state = TableState::Init;
     store.update_table_state(table_id, init_state.clone()).await.unwrap();
 
@@ -202,14 +200,12 @@ async fn state_store_operations() {
     assert_eq!(all_states.len(), 1);
     assert_eq!(all_states.get(&table_id), Some(&init_state));
 
-    // Test updating to a different state
     let data_sync_state = TableState::DataSync;
     store.update_table_state(table_id, data_sync_state.clone()).await.unwrap();
 
     let state = store.get_table_state(table_id).await.unwrap();
     assert_eq!(state, Some(data_sync_state.clone()));
 
-    // Test SyncDone state with LSN
     let lsn = "0/1000000".parse::<PgLsn>().unwrap();
     let sync_done_state = TableState::SyncDone { lsn, table_decoding_state: None };
     store.update_table_state(table_id, sync_done_state.clone()).await.unwrap();
@@ -217,7 +213,6 @@ async fn state_store_operations() {
     let state = store.get_table_state(table_id).await.unwrap();
     assert_eq!(state, Some(sync_done_state));
 
-    // Test Errored state with retry policy
     let errored_state = TableState::Errored {
         reason: "Test error".to_owned(),
         solution: Some("Test solution".to_owned()),
@@ -896,14 +891,12 @@ async fn schema_store_operations() {
     let table_schema = create_sample_table_schema();
     let table_id = table_schema.id;
 
-    // Test initial state - should be empty
     let schema = store.get_table_schema(&table_id, SnapshotId::max()).await.unwrap();
     assert!(schema.is_none());
 
     let all_schemas = store.get_table_schemas().await.unwrap();
     assert!(all_schemas.is_empty());
 
-    // Test storing schema
     store.store_table_schema(table_schema.clone()).await.unwrap();
 
     let schema = store.get_table_schema(&table_id, SnapshotId::max()).await.unwrap();
@@ -916,7 +909,6 @@ async fn schema_store_operations() {
     let all_schemas = store.get_table_schemas().await.unwrap();
     assert_eq!(all_schemas.len(), 1);
 
-    // Test storing another schema
     let table_schema2 = create_another_table_schema();
     store.store_table_schema(table_schema2.clone()).await.unwrap();
 
@@ -934,10 +926,8 @@ async fn schema_store_versioning() {
     let store = PostgresStore::new(pipeline_id, database.config.clone()).await.unwrap();
     let mut table_schema = create_sample_table_schema();
 
-    // Store the initial schema at snapshot 0:0.
     store.store_table_schema(table_schema.clone()).await.unwrap();
 
-    // Create a new version with a later composite snapshot ID.
     table_schema.add_column_schema(test_column(
         "updated_at",
         PgType::TIMESTAMPTZ,
@@ -948,7 +938,6 @@ async fn schema_store_versioning() {
     ));
     table_schema.snapshot_id = test_snapshot_id(100u64, 100u64);
 
-    // Store the updated schema as a new version.
     store.store_table_schema(table_schema.clone()).await.unwrap();
 
     // The maximum boundary returns the updated schema.
@@ -966,7 +955,6 @@ async fn schema_store_versioning() {
     assert_eq!(schema.column_schemas.len(), 3);
     assert_eq!(schema.snapshot_id, SnapshotId::initial());
 
-    // The latest version contains the new column.
     let schema =
         store.get_table_schema(&table_schema.id, SnapshotId::max()).await.unwrap().unwrap();
     let updated_at_column = schema.column_schemas.iter().find(|c| c.name == "updated_at");
@@ -1539,7 +1527,6 @@ async fn multiple_pipelines_isolation() {
         let store1 = PostgresStore::new(pipeline_id1, database.config.clone()).await.unwrap();
         let store2 = PostgresStore::new(pipeline_id2, database.config.clone()).await.unwrap();
 
-        // Test state isolation
         let init_state = TableState::Init;
         store1.update_table_state(table_id, init_state.clone()).await.unwrap();
 
@@ -1549,7 +1536,6 @@ async fn multiple_pipelines_isolation() {
         assert_eq!(store1.get_table_state(table_id).await.unwrap(), Some(init_state));
         assert_eq!(store2.get_table_state(table_id).await.unwrap(), Some(data_sync_state));
 
-        // Test schema isolation
         let table_schema1 = create_sample_table_schema();
         let table_schema2 = create_another_table_schema();
 
@@ -1564,7 +1550,6 @@ async fn multiple_pipelines_isolation() {
         assert_eq!(schemas2.len(), 1);
         assert_eq!(schemas2[0].id, table_schema2.id);
 
-        // Test destination table metadata isolation.
         let metadata1 = DestinationTableMetadata::new_applied(
             "pipeline1_table".to_owned(),
             SnapshotId::initial(),
@@ -1596,7 +1581,6 @@ async fn multiple_pipelines_isolation() {
             Some("pipeline2_table".to_owned())
         );
 
-        // Verify isolation persists after loading from database
         let new_store1 = PostgresStore::new(pipeline_id1, database.config.clone()).await.unwrap();
         new_store1.load_cache().await.unwrap();
         assert_eq!(
@@ -1628,7 +1612,6 @@ async fn errored_state_with_different_retry_policies() {
 
     let store = PostgresStore::new(pipeline_id, database.config.clone()).await.unwrap();
 
-    // Test Errored state with NoRetry policy
     let errored_no_retry = TableState::Errored {
         reason: "Fatal error".to_owned(),
         solution: None,
@@ -1640,7 +1623,6 @@ async fn errored_state_with_different_retry_policies() {
     let state = store.get_table_state(table_id).await.unwrap();
     assert_eq!(state, Some(errored_no_retry));
 
-    // Test Errored state with TimedRetry policy
     let next_retry = chrono::Utc::now() + chrono::Duration::minutes(5);
     let errored_timed_retry = TableState::Errored {
         reason: "Temporary error".to_owned(),
@@ -1718,13 +1700,11 @@ async fn delete_table_state_deletes_state_schema_metadata_and_progress_for_table
     let nonexistent_table_id = TableId::new(99999);
     store.delete_table_state(nonexistent_table_id).await.unwrap();
 
-    // Prepare two tables: one we will delete, one we will keep.
     let table_1_schema = create_sample_table_schema();
     let table_1_id = table_1_schema.id;
     let table_2_schema = create_another_table_schema();
     let table_2_id = table_2_schema.id;
 
-    // Populate state, schema, and metadata for both tables.
     store.update_table_state(table_1_id, TableState::Ready).await.unwrap();
     store.update_table_state(table_2_id, TableState::DataSync).await.unwrap();
 
@@ -1759,7 +1739,6 @@ async fn delete_table_state_deletes_state_schema_metadata_and_progress_for_table
         .await
         .unwrap();
 
-    // Sanity check before deleting state.
     assert!(store.get_table_state(table_1_id).await.unwrap().is_some());
     assert!(store.get_table_schema(&table_1_id, SnapshotId::max()).await.unwrap().is_some());
     assert!(store.get_destination_table_metadata(table_1_id).await.unwrap().is_some());
@@ -1771,10 +1750,8 @@ async fn delete_table_state_deletes_state_schema_metadata_and_progress_for_table
             .is_some()
     );
 
-    // Delete table state for table 1.
     store.delete_table_state(table_1_id).await.unwrap();
 
-    // Verify in-memory cache for table 1 has been deleted.
     assert!(store.get_table_state(table_1_id).await.unwrap().is_none());
     assert!(store.get_table_schema(&table_1_id, SnapshotId::max()).await.unwrap().is_none());
     assert!(store.get_destination_table_metadata(table_1_id).await.unwrap().is_none());
@@ -1786,7 +1763,6 @@ async fn delete_table_state_deletes_state_schema_metadata_and_progress_for_table
             .is_none()
     );
 
-    // Verify other table is unaffected.
     assert!(store.get_table_state(table_2_id).await.unwrap().is_some());
     assert!(store.get_table_schema(&table_2_id, SnapshotId::max()).await.unwrap().is_some());
     assert!(store.get_destination_table_metadata(table_2_id).await.unwrap().is_some());
@@ -1802,7 +1778,6 @@ async fn delete_table_state_deletes_state_schema_metadata_and_progress_for_table
     let new_store = PostgresStore::new(pipeline_id, database.config.clone()).await.unwrap();
     new_store.load_cache().await.unwrap();
 
-    // Table 1 should not be present after reload.
     assert!(new_store.get_table_state(table_1_id).await.unwrap().is_none());
     assert!(new_store.get_table_schema(&table_1_id, SnapshotId::max()).await.unwrap().is_none());
     assert!(new_store.get_destination_table_metadata(table_1_id).await.unwrap().is_none());
@@ -1814,7 +1789,6 @@ async fn delete_table_state_deletes_state_schema_metadata_and_progress_for_table
             .is_none()
     );
 
-    // Table 2 should still be present.
     assert!(new_store.get_table_state(table_2_id).await.unwrap().is_some());
     assert!(new_store.get_table_schema(&table_2_id, SnapshotId::max()).await.unwrap().is_some());
     assert!(new_store.get_destination_table_metadata(table_2_id).await.unwrap().is_some());
@@ -2064,10 +2038,8 @@ async fn replication_mask_loads_correctly_from_string_bytea() {
     .await
     .unwrap();
 
-    // Load metadata using the store.
     store.load_cache().await.unwrap();
 
-    // Verify the loaded replication mask matches what was inserted
     let metadata = store
         .get_destination_table_metadata(table_id)
         .await
@@ -2165,27 +2137,19 @@ async fn replication_mask_various_patterns() {
         .await
         .expect("Failed to connect to source database with sqlx");
 
-    // Test various mask patterns
     let test_cases: Vec<(TableId, &str, Vec<u8>)> = vec![
-        // All columns replicated
         (TableId::new(1001), "all_ones", vec![1, 1, 1, 1, 1]),
-        // No columns replicated
         (TableId::new(1002), "all_zeros", vec![0, 0, 0, 0]),
-        // Single column replicated
         (TableId::new(1003), "single_one", vec![1]),
-        // Alternating pattern
         (TableId::new(1004), "alternating", vec![1, 0, 1, 0, 1, 0]),
-        // Large mask (20 columns)
         (
             TableId::new(1005),
             "large",
             vec![1, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 1],
         ),
-        // Empty mask (table with no columns - edge case)
         (TableId::new(1006), "empty", vec![]),
     ];
 
-    // Insert all test cases
     for (table_id, dest_name, mask_bytes) in &test_cases {
         sqlx::query(
             r#"
@@ -2210,10 +2174,8 @@ async fn replication_mask_various_patterns() {
         .unwrap();
     }
 
-    // Load all metadata using the store.
     store.load_cache().await.unwrap();
 
-    // Verify each test case
     for (table_id, dest_name, expected_mask) in &test_cases {
         let metadata = store
             .get_destination_table_metadata(*table_id)
@@ -2241,7 +2203,6 @@ async fn destination_metadata_roundtrip_preserves_composite_snapshot_and_replica
     let pipeline_id = "1";
     let table_id = TableId::new(54321);
 
-    // Store metadata with a composite snapshot ID and a specific mask.
     let original_mask = ReplicationMask::from_bytes(vec![1, 0, 1, 0, 1, 1, 0, 0]);
     let snapshot_id = SnapshotId::new(PgLsn::from(200), PgLsn::from(100));
     let metadata = DestinationTableMetadata::new_applied(
@@ -2253,11 +2214,9 @@ async fn destination_metadata_roundtrip_preserves_composite_snapshot_and_replica
     let store = PostgresStore::new(pipeline_id, database.config.clone()).await.unwrap();
     store.store_destination_table_metadata(table_id, metadata).await.unwrap();
 
-    // Load the metadata through a fresh store.
     let new_store = PostgresStore::new(pipeline_id, database.config.clone()).await.unwrap();
     new_store.load_cache().await.unwrap();
 
-    // The loaded metadata preserves both the mask and composite snapshot ID.
     let loaded_metadata = new_store
         .get_destination_table_metadata(table_id)
         .await
@@ -2316,8 +2275,6 @@ async fn destination_metadata_roundtrip_preserves_previous_logical_endpoint() {
 async fn table_schema_roundtrip_preserves_missing_value_expression() {
     init_test_tracing();
 
-    // GIVEN: a table schema with columns that have and omit
-    // missing_value_expression.
     let database = spawn_source_database().await;
     let pipeline_id = "1";
     let table_id = TableId::new(54323);
@@ -2337,8 +2294,6 @@ async fn table_schema_roundtrip_preserves_missing_value_expression() {
         ],
     );
 
-    // WHEN: the schema is stored and reloaded from PostgresStore into a fresh
-    // cache.
     let store = PostgresStore::new(pipeline_id, database.config.clone()).await.unwrap();
     store.store_table_schema(schema.clone()).await.unwrap();
 
@@ -2347,6 +2302,5 @@ async fn table_schema_roundtrip_preserves_missing_value_expression() {
     let loaded =
         reloaded_store.get_table_schema(&table_id, SnapshotId::initial()).await.unwrap().unwrap();
 
-    // THEN: every column's missing_value_expression matches what was written.
     assert_eq!(*loaded, schema);
 }

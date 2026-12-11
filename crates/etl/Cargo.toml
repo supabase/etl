@@ -54,10 +54,25 @@ etl-postgres = { workspace = true, features = ["tokio", "store", "test-utils"] }
 etl-telemetry = { workspace = true }
 
 [[test]]
-name = "main"
-path = "tests/main.rs"
+name = "pipeline"
+path = "tests/pipeline/main.rs"
+required-features = ["test-utils"]
 
-# Multigres integration coverage in its own cluster.
+[[test]]
+name = "postgres"
+path = "tests/postgres/main.rs"
+required-features = ["test-utils"]
+
+[[test]]
+name = "properties"
+path = "tests/properties/main.rs"
+required-features = ["test-utils"]
+
+[[test]]
+name = "network"
+path = "tests/network/main.rs"
+required-features = ["test-utils"]
+
 [[test]]
 name = "multigres"
 path = "tests/multigres/main.rs"

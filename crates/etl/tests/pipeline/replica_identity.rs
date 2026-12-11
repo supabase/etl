@@ -242,6 +242,7 @@ async fn run_replica_identity_scenario(
     let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
 
     pipeline.start().await.unwrap();
+
     table_sync_complete_notify.notified().await;
 
     let initial_large_text = generate_random_ascii_string(LARGE_TEXT_SIZE_BYTES);

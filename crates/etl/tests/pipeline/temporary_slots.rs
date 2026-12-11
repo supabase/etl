@@ -333,6 +333,7 @@ async fn temporary_pipeline_rejects_stale_state_after_connection_loss() {
     let sync_done = store.notify_on_table_state_type(users.id, TableStateType::SyncDone).await;
 
     pipeline.start().await.unwrap();
+
     sync_done.notified().await;
     let terminated =
         terminate_active_walsender(database.client.as_ref().unwrap(), &slot_name).await.unwrap();
@@ -401,6 +402,7 @@ async fn assert_temporary_restart_resyncs(lose_slot_during_copy: bool) {
         let sync_done = store.notify_on_table_sync_complete(users.id).await;
         let ready = store.notify_on_table_state_type(users.id, TableStateType::Ready).await;
         pipeline.start().await.unwrap();
+
         sync_done.notified().await;
         let delivered = destination
             .wait_for_all_events(vec![EventCondition::TableCount(EventType::Insert, users.id, 4)])
@@ -434,6 +436,7 @@ async fn assert_temporary_restart_resyncs(lose_slot_during_copy: bool) {
     .build();
     let sync_done = store.notify_on_table_sync_complete(users.id).await;
     pipeline.start().await.unwrap();
+
     sync_done.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
@@ -533,6 +536,7 @@ async fn temporary_pipeline_waits_for_an_existing_temporary_slot() {
     .build();
     let sync_done = store.notify_on_table_sync_complete(users.id).await;
     pipeline.start().await.unwrap();
+
     sync_done.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
     assert_eq!(destination.get_table_rows().await.get(&users.id).unwrap().len(), 1);

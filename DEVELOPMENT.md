@@ -356,17 +356,41 @@ installation with `cargo nextest self update --version 0.9.148`.
 
 ### Test organization
 
+Each [ETL integration suite](crates/etl/tests/) has a Cargo test target. Select
+a target with `--test <target>` to build and run that suite on its own.
+
+| Target | Coverage |
+| --- | --- |
+| [`pipeline/`](crates/etl/tests/pipeline/) | End-to-end replication, table synchronization, destination failures, and recovery through a running pipeline. |
+| [`postgres/`](crates/etl/tests/postgres/) | PostgreSQL connections, replication clients and streams, migrations, and persistent store contracts. |
+| [`properties/`](crates/etl/tests/properties/) | Generated value roundtrips, default expressions, and COPY/CDC comparisons. |
+| [`network/`](crates/etl/tests/network/) | Opt-in hostname, address fallback, and TLS tests with the [network lab](scripts/network-tests/). |
+| [`multigres/`](crates/etl/tests/multigres/) | Opt-in replication and failover tests with a dedicated Multigres cluster. |
+
+Run these commands with the local PostgreSQL test services running.
+
+```bash
+cargo nextest run --locked -p etl --all-features --test pipeline
+cargo nextest run --locked -p etl --all-features --test postgres -E 'test(/^migrations::/)'
+cargo nextest run --locked -p etl --all-features --test properties
+```
+
+Use `--lib` for unit tests next to the code they exercise. Generated tests
+that exercise a running pipeline live with their scenarios in `pipeline/`.
+The pipeline, Postgres, and property targets all use the shared Postgres test
+group and the same sharded runner.
+
 `etl::test_utils::store::TestStore` is the in-memory pipeline test store. It
 shares the storage logic of `MemoryStore` and adds notifications, table-state
 history, and one-shot store failures. Use `MemoryStore` for direct coverage of
 the public implementation. Use `PostgresStore` for cold restarts, migrations
 of persisted store data, and other checks that depend on the PostgreSQL store.
 
-Put reusable helpers for unit tests, destination crates, and benchmarks in
-[`crates/etl/src/test_utils`](crates/etl/src/test_utils/). Share fixtures
-specific to the core integration binary through
-[`crates/etl/tests/support`](crates/etl/tests/support/). Put a helper used by
-one test file near the top of that file.
+Put helpers used by unit tests, destination crates, or benchmarks in
+[`crates/etl/src/test_utils`](crates/etl/src/test_utils/). Keep a suite's
+fixtures in its directory. Put fixtures shared by multiple integration
+targets in [`crates/etl/tests/support`](crates/etl/tests/support/). Put a
+file-local helper before the tests that use it.
 
 Register state and destination notifications before the operation that will
 satisfy them. Poll for external database or store conditions that have no

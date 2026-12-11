@@ -24,7 +24,7 @@ use etl_telemetry::tracing::init_test_tracing;
 use tokio::{select, time::interval};
 use tokio_postgres::Client;
 
-use crate::support::read_replica::{
+use crate::replica_replay::{
     READ_REPLICA_POLL_INTERVAL, wait_for_read_replica_replay, wait_for_read_replica_to_catch_up,
 };
 

@@ -193,12 +193,12 @@ Runtime source setup skips migration execution on physical standbys. Apply the
 source migrations on the primary and allow them to replay before starting a
 pipeline against a standby.
 
-The integration tests in [`tests/migrations.rs`](../tests/migrations.rs) cover
+The integration tests in [`tests/postgres/migrations.rs`](../tests/postgres/migrations.rs) cover
 upgrade/rollback compatibility, queued legacy messages, trigger state across
 upgrades, and shared history. With the local Postgres services running:
 
 ```bash
-cargo nextest run --locked -p etl --all-features --test main -E 'test(migrations::)'
+cargo nextest run --locked -p etl --all-features --test postgres -E 'test(migrations::)'
 ```
 
 ## Pipeline identity backfill

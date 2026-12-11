@@ -30,7 +30,7 @@ use tokio_postgres::{
     types::{ToSql, Type},
 };
 
-use crate::support::pg_literals::{
+use crate::pg_literals::{
     bool_literal, box_literal, bytea_literal, date_literal, float4_literal, float8_literal,
     inet_literal, int2_literal, int4_literal, int8_literal, interval_literal, json_literal,
     money_literal, numeric_literal, text_literal, time_literal, timestamp_literal,

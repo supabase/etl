@@ -25,9 +25,22 @@ max-threads = 1
 [test-groups.bigquery-destination]
 max-threads = 1
 
+# Hostname tests change the disposable lab's shared DNS and network state.
+[test-groups.network-lab]
+max-threads = 1
+
 [[profile.default.overrides]]
-filter = "test(exclusive_) | binary_id(etl::main) | (binary_id(etl-destinations::main) & test(/^(bigquery|ducklake)::/) & not test(/^bigquery::destination::/)) | (binary_id(etl-destinations::main) & test(/^clickhouse::pipeline/)) | (binary_id(etl-destinations) & test(/ducklake::core::tests::postgres_backed::/))"
+filter = """
+test(exclusive_) | binary_id(=etl::pipeline) | binary_id(=etl::postgres) | binary_id(=etl::properties) |
+(binary_id(etl-destinations::main) & test(/^(bigquery|ducklake)::/) & not test(/^bigquery::destination::/)) |
+(binary_id(etl-destinations::main) & test(/^clickhouse::pipeline/)) |
+(binary_id(etl-destinations) & test(/ducklake::core::tests::postgres_backed::/))
+"""
 test-group = "shared-pg"
+
+[[profile.default.overrides]]
+filter = "binary_id(=etl::network)"
+test-group = "network-lab"
 
 [[profile.default.overrides]]
 filter = "binary_id(etl-destinations::main) & test(/^bigquery::destination::/)"
@@ -49,7 +62,17 @@ store-failure-output = false
 # The longest tests (about 30 seconds each) start first so none of them begins
 # near the end of the run while the other clusters sit idle.
 [[profile.pg-sharded.overrides]]
-filter = "binary_id(etl::main) & (test(=pipeline_with_faulty_destination::apply_disconnect_at_randomized_positions_converges_without_loss) | test(=pipeline_dirty_restart::postgres_store_dirty_restart_at_randomized_positions_converges_without_recopy) | test(=replication::apply_slot_creation_exempts_lock_timeout) | test(=replication_copy_locks::copy_slot_bounds_writer_ddl_deadlock) | test(=replication::slot_creation_restores_lock_timeout_after_errors))"
+filter = """
+(binary_id(=etl::pipeline) & (
+    test(=destination_faults::apply_disconnect_at_randomized_positions_converges_without_loss) |
+    test(=dirty_restart::postgres_store_dirty_restart_at_randomized_positions_converges_without_recopy)
+)) |
+(binary_id(=etl::postgres) & (
+    test(=replication::client::apply_slot_creation_exempts_lock_timeout) |
+    test(=replication::client::slot_creation_restores_lock_timeout_after_errors) |
+    test(=copy_locks::copy_slot_bounds_writer_ddl_deadlock)
+))
+"""
 priority = 50
 
 # Each crash-replay property runs at least one full pipeline case, about 30

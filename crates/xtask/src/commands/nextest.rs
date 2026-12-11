@@ -21,7 +21,8 @@ use crate::{
 /// `.config/nextest.toml`.
 const SHARED_PG_FILTER: &str =
     "\
-    test(exclusive_) | binary_id(etl::main) | (binary_id(etl-destinations::main) & \
+    test(exclusive_) | binary_id(=etl::pipeline) | binary_id(=etl::postgres) | \
+     binary_id(=etl::properties) | (binary_id(etl-destinations::main) & \
      test(/^(bigquery|ducklake)::/) & not test(/^bigquery::destination::/)) | \
      (binary_id(etl-destinations::main) & test(/^clickhouse::pipeline/)) | \
      (binary_id(etl-destinations) & test(/ducklake::core::tests::postgres_backed::/))";

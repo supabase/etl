@@ -39,7 +39,7 @@ use tokio_postgres::{
 };
 use uuid::Uuid;
 
-use crate::support::pg_literals::{
+use crate::pg_literals::{
     JSON_TREE_MAX_DEPTH, JsonNode, date_literal, inet_literal, interval_literal, json_document,
     json_literal, money_literal, numeric_literal, timetz_literal, timetz_text_literal,
     uuid_literal, varchar_literal,

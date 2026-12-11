@@ -28,7 +28,7 @@ use etl_postgres::{
 use etl_telemetry::tracing::init_test_tracing;
 use tokio_postgres::Client;
 
-use crate::support::{read_replica::wait_for_read_replica_replay, wait::wait_for_pg_condition};
+use crate::{replica_replay::wait_for_read_replica_replay, support::wait::wait_for_pg_condition};
 
 /// Returns whether the test database supports failover-enabled logical slots.
 fn supports_replication_slot_failover(database: &PgDatabase<Client>) -> bool {

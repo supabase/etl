@@ -89,7 +89,7 @@ def main(compose):
             subprocess.run(
                 [*compose, "exec", "-T", "-w", "/work/etl", "-e", "CARGO_TARGET_DIR=/targets/etl",
                  "-e", "NETWORK_WAL_TLS=1", "tester", "cargo", "nextest", "run", "--locked",
-                 "-p", "etl", "-p", "etl-replicator", "--no-default-features", "--test", "main",
+                 "-p", "etl", "-p", "etl-replicator", "--no-default-features", "--test", "network",
                  "--features", "etl/test-utils,etl/failpoints", "--tool-config-file",
                  "network:/work/etl/scripts/network-tests/nextest.toml", "--run-ignored", "only",
                  "--no-tests", "fail", "--success-output", "immediate", "--failure-output", "immediate",

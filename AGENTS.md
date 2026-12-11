@@ -136,10 +136,14 @@ codecs, and store internals private. Public docs live in `site/content/docs`.
   Use `PostgresStore` to test the store itself, PostgreSQL-specific behavior,
   or recovery that reloads persisted state in a fresh store. Explain any
   PostgreSQL store requirement in the test.
-- Keep helpers shared with unit tests, other crates, or benchmarks in
-  [`test_utils`](crates/etl/src/test_utils/). Keep core integration fixtures in
-  [`tests/support`](crates/etl/tests/support/) when several test files use them.
-  Put file-local helpers near the top of the test file.
+- Use the [test target](DEVELOPMENT.md#test-organization) that owns the
+  scenario. Keep shared fixtures beside their suite and use
+  [`tests/support`](crates/etl/tests/support/) for fixtures used by multiple
+  core integration targets. Keep helpers used by unit tests, other crates, or
+  benchmarks in [`test_utils`](crates/etl/src/test_utils/). Put file-local
+  helpers before the tests that use them.
+- Separate setup, operations, waits, and assertions with blank lines.
+  Comments explain why a constraint or ordering matters.
 - Add focused regressions for behavior changes. Test lifecycle boundaries with
   channels or state barriers. Register `TestStore::notify_on_*` and
   `TestDestinationWrapper::wait_for_*` before starting the producer.
