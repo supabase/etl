@@ -17,11 +17,11 @@ use etl::{
     error::{ErrorKind, EtlResult},
     event::{Event, EventType, InsertEvent},
     failpoints::{
-        APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP, APPLY_LOOP_EXPIRE_DURABILITY_FP,
-        APPLY_LOOP_PAUSE_INTAKE_FP, SEND_STATUS_UPDATE_FP, START_TABLE_SYNC_AFTER_FINISHED_COPY_FP,
-        START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP, START_TABLE_SYNC_DURING_DATA_SYNC_FP,
-        STORE_REPLICATION_CHECKPOINT_FP, TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP,
-        TABLE_SYNC_WORKER_BEFORE_STREAMING_FP,
+        APPLY_LOOP_EXPIRE_DURABILITY_FP, APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP,
+        APPLY_LOOP_PAUSE_INTAKE_FP, APPLY_LOOP_SKIP_CHECKPOINT_FP, FEEDBACK_SKIP_STATUS_UPDATE_FP,
+        TABLE_SYNC_AFTER_COPY_BATCH_FP, TABLE_SYNC_AFTER_FINISHED_COPY_FP,
+        TABLE_SYNC_AFTER_SYNC_DONE_WRITE_FP, TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP,
+        TABLE_SYNC_BEFORE_SLOT_CREATION_FP,
     },
     pipeline::{Pipeline, PipelineId},
     schema::{ReplicatedTableSchema, SnapshotId, TableId, TableName, TableSchema},
@@ -508,7 +508,7 @@ async fn run_table_copy_timed_retry_scenario(failpoint: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn table_sync_worker_panic_marks_table_errored() {
     let _scenario = FailScenario::setup();
-    fail::cfg(START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP, "1*panic").unwrap();
+    fail::cfg(TABLE_SYNC_BEFORE_SLOT_CREATION_FP, "1*panic").unwrap();
 
     init_test_tracing();
 
@@ -562,7 +562,7 @@ async fn table_sync_worker_panic_marks_table_errored() {
 #[tokio::test(flavor = "multi_thread")]
 async fn table_copy_fails_after_data_sync_threw_an_error_with_no_retry() {
     let _scenario = FailScenario::setup();
-    fail::cfg(START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP, "1*return(no_retry)").unwrap();
+    fail::cfg(TABLE_SYNC_BEFORE_SLOT_CREATION_FP, "1*return(no_retry)").unwrap();
 
     init_test_tracing();
 
@@ -616,7 +616,7 @@ async fn table_copy_fails_after_data_sync_threw_an_error_with_no_retry() {
 #[tokio::test(flavor = "multi_thread")]
 async fn table_copy_fails_after_timed_retry_exceeded_max_attempts() {
     let _scenario = FailScenario::setup();
-    fail::cfg(START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP, "3*return(timed_retry)").unwrap();
+    fail::cfg(TABLE_SYNC_BEFORE_SLOT_CREATION_FP, "3*return(timed_retry)").unwrap();
     init_test_tracing();
 
     let mut database = spawn_source_database().await;
@@ -672,18 +672,18 @@ async fn table_copy_fails_after_timed_retry_exceeded_max_attempts() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn table_copy_is_consistent_after_data_sync_threw_an_error_with_timed_retry() {
-    run_table_copy_timed_retry_scenario(START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP).await;
+    run_table_copy_timed_retry_scenario(TABLE_SYNC_BEFORE_SLOT_CREATION_FP).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn table_copy_is_consistent_during_data_sync_threw_an_error_with_timed_retry() {
-    run_table_copy_timed_retry_scenario(START_TABLE_SYNC_DURING_DATA_SYNC_FP).await;
+    run_table_copy_timed_retry_scenario(TABLE_SYNC_AFTER_COPY_BATCH_FP).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn table_sync_handover_preserves_decoder_across_post_handoff_noop_ddl() {
     let _scenario = FailScenario::setup();
-    let finished_copy_pause = pause_failpoint(START_TABLE_SYNC_AFTER_FINISHED_COPY_FP);
+    let finished_copy_pause = pause_failpoint(TABLE_SYNC_AFTER_FINISHED_COPY_FP);
 
     init_test_tracing();
 
@@ -997,7 +997,7 @@ async fn tx_ordinals_follow_wal_order_across_table_sync_and_apply_workers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn table_sync_ddl_without_relation_fails_before_persisting_sync_done() {
     let _scenario = FailScenario::setup();
-    let finished_copy_pause = pause_failpoint(START_TABLE_SYNC_AFTER_FINISHED_COPY_FP);
+    let finished_copy_pause = pause_failpoint(TABLE_SYNC_AFTER_FINISHED_COPY_FP);
 
     init_test_tracing();
 
@@ -1073,7 +1073,7 @@ async fn table_sync_ddl_without_relation_fails_before_persisting_sync_done() {
 #[tokio::test(flavor = "multi_thread")]
 async fn table_sync_quiescent_handover_does_not_persist_received_progress() {
     let _scenario = FailScenario::setup();
-    let finished_copy_pause = pause_failpoint(START_TABLE_SYNC_AFTER_FINISHED_COPY_FP);
+    let finished_copy_pause = pause_failpoint(TABLE_SYNC_AFTER_FINISHED_COPY_FP);
 
     init_test_tracing();
 
@@ -1115,7 +1115,7 @@ async fn table_sync_quiescent_handover_does_not_persist_received_progress() {
     // Drop apply checkpoint writes before generating the WAL that will become
     // the handover boundary. The apply loop continues running, but the durable
     // checkpoint cannot reach that future boundary.
-    fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return(apply)").unwrap();
+    fail::cfg(APPLY_LOOP_SKIP_CHECKPOINT_FP, "return(apply)").unwrap();
 
     // Commit one published row at A while the table-sync worker is paused.
     insert_users_data(&mut database, &users_schema.name, 1..=1).await;
@@ -1180,7 +1180,7 @@ async fn table_sync_quiescent_handover_does_not_persist_received_progress() {
         store.get_replication_checkpoint(WorkerType::Apply).await.unwrap();
     assert!(checkpoint_before_unpause.is_none_or(|checkpoint| checkpoint < sync_done_lsn));
 
-    fail::remove(STORE_REPLICATION_CHECKPOINT_FP);
+    fail::remove(APPLY_LOOP_SKIP_CHECKPOINT_FP);
 
     // Generate fresh unrelated WAL after restoring checkpoint writes and wait
     // until the apply worker reports that received progress to PostgreSQL.
@@ -1211,7 +1211,7 @@ async fn table_sync_quiescent_handover_does_not_persist_received_progress() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ready_waits_for_persisted_apply_checkpoint() {
     let _scenario = FailScenario::setup();
-    fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return(apply)").unwrap();
+    fail::cfg(APPLY_LOOP_SKIP_CHECKPOINT_FP, "return(apply)").unwrap();
 
     init_test_tracing();
 
@@ -1265,7 +1265,7 @@ async fn ready_waits_for_persisted_apply_checkpoint() {
     // `SyncDone`, and a later evaluation stores `Ready`.
     let ready_notify = store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
 
-    fail::remove(STORE_REPLICATION_CHECKPOINT_FP);
+    fail::remove(APPLY_LOOP_SKIP_CHECKPOINT_FP);
 
     insert_users_data(&mut database, &users_schema.name, 2..=2).await;
     let target_lsn = database.current_wal_flush_lsn().await.unwrap();
@@ -1486,7 +1486,7 @@ async fn apply_feedback_continues_during_table_sync_catchup() {
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let release_rx = Mutex::new(release_rx);
     let entered = Arc::clone(&catchup_entered);
-    fail::cfg_callback(TABLE_SYNC_WORKER_BEFORE_STREAMING_FP, move || {
+    fail::cfg_callback(TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP, move || {
         entered.notify_one();
         // Let Tokio run other tasks while this synchronous failpoint waits.
         tokio::task::block_in_place(|| {
@@ -1540,7 +1540,7 @@ async fn apply_feedback_continues_during_table_sync_catchup() {
 #[tokio::test(flavor = "multi_thread")]
 async fn table_sync_catchup_error_does_not_block_apply_worker() {
     let _scenario = FailScenario::setup();
-    fail::cfg(TABLE_SYNC_WORKER_BEFORE_STREAMING_FP, "1*return(no_retry)").unwrap();
+    fail::cfg(TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP, "1*return(no_retry)").unwrap();
 
     init_test_tracing();
 
@@ -1635,7 +1635,7 @@ async fn table_sync_catchup_error_does_not_block_apply_worker() {
 #[tokio::test(flavor = "multi_thread")]
 async fn table_sync_catchup_exit_without_final_state_fails_pipeline() {
     let _scenario = FailScenario::setup();
-    fail::cfg(TABLE_SYNC_WORKER_BEFORE_STREAMING_FP, "1*return(timed_retry)->1*return(no_retry)")
+    fail::cfg(TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP, "1*return(timed_retry)->1*return(no_retry)")
         .unwrap();
     init_test_tracing();
 
@@ -1679,7 +1679,7 @@ async fn table_sync_catchup_exit_without_final_state_fails_pipeline() {
 #[tokio::test(flavor = "multi_thread")]
 async fn table_sync_shutdown_cancels_pending_retry() {
     let _scenario = FailScenario::setup();
-    fail::cfg(TABLE_SYNC_WORKER_BEFORE_STREAMING_FP, "return(timed_retry)").unwrap();
+    fail::cfg(TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP, "return(timed_retry)").unwrap();
     init_test_tracing();
 
     let database = spawn_source_database().await;
@@ -1720,7 +1720,7 @@ async fn table_sync_shutdown_cancels_pending_retry() {
 #[tokio::test(flavor = "multi_thread")]
 async fn table_sync_preserves_sync_done_when_its_write_reports_an_error() {
     let _scenario = FailScenario::setup();
-    fail::cfg(TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP, "1*return(timed_retry)").unwrap();
+    fail::cfg(TABLE_SYNC_AFTER_SYNC_DONE_WRITE_FP, "1*return(timed_retry)").unwrap();
     init_test_tracing();
 
     let database = spawn_source_database().await;
@@ -1753,7 +1753,7 @@ async fn table_sync_preserves_sync_done_when_its_write_reports_an_error() {
 #[tokio::test(flavor = "multi_thread")]
 async fn table_sync_drops_slot_when_checkpoint_deletion_fails() {
     let _scenario = FailScenario::setup();
-    let finished_copy_pause = pause_failpoint(START_TABLE_SYNC_AFTER_FINISHED_COPY_FP);
+    let finished_copy_pause = pause_failpoint(TABLE_SYNC_AFTER_FINISHED_COPY_FP);
     init_test_tracing();
 
     let mut database = spawn_source_database().await;
@@ -1843,7 +1843,7 @@ async fn table_sync_drops_slot_when_checkpoint_deletion_fails() {
 #[tokio::test(flavor = "multi_thread")]
 async fn persisted_checkpoint_prevents_replay_when_status_updates_are_skipped() {
     let _scenario = FailScenario::setup();
-    fail::cfg(SEND_STATUS_UPDATE_FP, "return").unwrap();
+    fail::cfg(FEEDBACK_SKIP_STATUS_UPDATE_FP, "return").unwrap();
 
     init_test_tracing();
 
@@ -2037,8 +2037,8 @@ async fn run_schema_replay_scenario(
     transaction_scope: SchemaReplayTransactionScope,
 ) {
     let _scenario = FailScenario::setup();
-    fail::cfg(SEND_STATUS_UPDATE_FP, "return").unwrap();
-    fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return(apply)").unwrap();
+    fail::cfg(FEEDBACK_SKIP_STATUS_UPDATE_FP, "return").unwrap();
+    fail::cfg(APPLY_LOOP_SKIP_CHECKPOINT_FP, "return(apply)").unwrap();
 
     init_test_tracing();
 
@@ -2202,7 +2202,7 @@ async fn run_schema_replay_scenario(
         store.upsert_replication_checkpoint(WorkerType::Apply, restart_lsn).await.unwrap();
     }
 
-    fail::remove(SEND_STATUS_UPDATE_FP);
+    fail::remove(FEEDBACK_SKIP_STATUS_UPDATE_FP);
     destination.clear_events().await;
 
     let mut pipeline = create_pipeline(
@@ -2343,7 +2343,7 @@ async fn schema_snapshots_are_pruned_after_durable_relation_batch() {
 #[tokio::test(flavor = "multi_thread")]
 async fn first_relation_after_restart_retries_schema_cleanup() {
     let _scenario = FailScenario::setup();
-    fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return(apply)").unwrap();
+    fail::cfg(APPLY_LOOP_SKIP_CHECKPOINT_FP, "return(apply)").unwrap();
 
     init_test_tracing();
 
@@ -2404,7 +2404,7 @@ async fn first_relation_after_restart_retries_schema_cleanup() {
         ],
     );
 
-    fail::remove(STORE_REPLICATION_CHECKPOINT_FP);
+    fail::remove(APPLY_LOOP_SKIP_CHECKPOINT_FP);
 
     let mut pipeline =
         create_pipeline(&database.config, pipeline_id, publication, store.clone(), destination);
@@ -2448,7 +2448,7 @@ async fn first_relation_after_restart_retries_schema_cleanup() {
 #[tokio::test(flavor = "multi_thread")]
 async fn publication_schema_snapshots_replay_before_each_table_first_relation() {
     let _scenario = FailScenario::setup();
-    fail::cfg(SEND_STATUS_UPDATE_FP, "return").unwrap();
+    fail::cfg(FEEDBACK_SKIP_STATUS_UPDATE_FP, "return").unwrap();
 
     init_test_tracing();
     let database = spawn_source_database().await;
@@ -2518,7 +2518,7 @@ async fn publication_schema_snapshots_replay_before_each_table_first_relation() 
 
     first_sync_complete_notify.notified().await;
     second_sync_complete_notify.notified().await;
-    fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return").unwrap();
+    fail::cfg(APPLY_LOOP_SKIP_CHECKPOINT_FP, "return").unwrap();
 
     let first_schema_stored_notify = store.notify_on_table_schema_count(first_table_id, 3).await;
     let second_schema_stored_notify = store.notify_on_table_schema_count(second_table_id, 2).await;
@@ -2601,7 +2601,7 @@ async fn publication_schema_snapshots_replay_before_each_table_first_relation() 
     );
     // Isolate the replay phase without clearing stored schemas. Replayed
     // snapshots are de-duplicated by table and snapshot ID.
-    fail::remove(SEND_STATUS_UPDATE_FP);
+    fail::remove(FEEDBACK_SKIP_STATUS_UPDATE_FP);
     destination.clear_events().await;
 
     let mut pipeline = create_pipeline(
@@ -2667,7 +2667,7 @@ async fn publication_schema_snapshots_replay_before_each_table_first_relation() 
 #[tokio::test(flavor = "multi_thread")]
 async fn table_and_publication_schema_changes_replay_after_restart() {
     let _scenario = FailScenario::setup();
-    fail::cfg(SEND_STATUS_UPDATE_FP, "return").unwrap();
+    fail::cfg(FEEDBACK_SKIP_STATUS_UPDATE_FP, "return").unwrap();
 
     init_test_tracing();
     let database = spawn_source_database().await;
@@ -2714,7 +2714,7 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
     pipeline.start().await.unwrap();
 
     table_sync_complete_notify.notified().await;
-    fail::cfg(STORE_REPLICATION_CHECKPOINT_FP, "return").unwrap();
+    fail::cfg(APPLY_LOOP_SKIP_CHECKPOINT_FP, "return").unwrap();
 
     // We expect one relation and insert for the initial state, the physical
     // table change, and the publication-filter change.
@@ -2922,7 +2922,7 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
     // longer need to suppress acks in run 2. Doing so risks wal_sender_timeout
     // firing under slow CI and producing duplicates that invalidate the
     // assertions below.
-    fail::remove(SEND_STATUS_UPDATE_FP);
+    fail::remove(FEEDBACK_SKIP_STATUS_UPDATE_FP);
 
     // Restart the pipeline. PostgreSQL resends the first run because its slot
     // received no progress feedback.
@@ -2961,7 +2961,7 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
 #[tokio::test(flavor = "multi_thread")]
 async fn worker_connections_are_tagged_with_per_worker_application_names() {
     let _scenario = FailScenario::setup();
-    let finished_copy_pause = pause_failpoint(START_TABLE_SYNC_AFTER_FINISHED_COPY_FP);
+    let finished_copy_pause = pause_failpoint(TABLE_SYNC_AFTER_FINISHED_COPY_FP);
 
     init_test_tracing();
 
@@ -3262,7 +3262,7 @@ async fn apply_retry_replays_dispatched_write_without_checkpointing() {
 
     // Failure is injected after dispatch and before completion handling, so
     // releasing the result cannot let the failed attempt checkpoint it.
-    fail::cfg(APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP, "1*return(apply)").unwrap();
+    fail::cfg(APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP, "1*return(apply)").unwrap();
 
     test.insert(1).await;
 
@@ -3304,7 +3304,7 @@ async fn apply_retry_replays_dispatched_write_without_checkpointing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn catchup_retry_recopies_after_dispatched_write() {
     let _scenario = FailScenario::setup();
-    let finished_copy_pause = pause_failpoint(START_TABLE_SYNC_AFTER_FINISHED_COPY_FP);
+    let finished_copy_pause = pause_failpoint(TABLE_SYNC_AFTER_FINISHED_COPY_FP);
     init_test_tracing();
 
     let mut database = spawn_source_database().await;
@@ -3347,7 +3347,7 @@ async fn catchup_retry_recopies_after_dispatched_write() {
     let copied_again =
         store.notify_on_table_state_type(table_id, TableStateType::FinishedCopy).await;
     let synced = store.notify_on_table_sync_complete(table_id).await;
-    fail::cfg(APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP, "1*return(table_sync)").unwrap();
+    fail::cfg(APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP, "1*return(table_sync)").unwrap();
     drop(finished_copy_pause);
 
     let write = writes_rx.recv().await.unwrap();
