@@ -1,3 +1,7 @@
+//! Initial snapshot rows and schema, including parallel copy, publication
+//! filters, and per-table copy selection. Resetting a completed table
+//! replaces its prior destination contents with a fresh copy.
+
 use std::num::NonZeroU64;
 
 use etl::{
@@ -51,7 +55,6 @@ async fn run_table_sync_copy_case<F>(
     let users_table_name = database_schema.users_schema().name.clone();
     let orders_table_name = database_schema.orders_schema().name.clone();
 
-    // We insert a single user and order.
     insert_users_data(&mut database, &users_table_name, 0..=0).await;
     insert_orders_data(&mut database, &orders_table_name, 0..=0).await;
 
@@ -81,7 +84,6 @@ async fn run_table_sync_copy_case<F>(
     users_sync_complete_notify.notified().await;
     orders_sync_complete_notify.notified().await;
 
-    // We wait for the two inserts.
     let events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Insert, users_table_id, 1),
@@ -89,7 +91,6 @@ async fn run_table_sync_copy_case<F>(
         ])
         .await;
 
-    // We insert additional data.
     insert_users_data(&mut database, &users_table_name, 1..=1).await;
     insert_orders_data(&mut database, &orders_table_name, 1..=1).await;
 
@@ -99,7 +100,6 @@ async fn run_table_sync_copy_case<F>(
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // We validate that the table rows are correct.
     let table_rows = destination.get_table_rows().await;
     let users_table_copied_rows = table_rows.get(&users_table_id).map_or(0, Vec::len);
     let orders_table_copied_rows = table_rows.get(&orders_table_id).map_or(0, Vec::len);
@@ -109,7 +109,6 @@ async fn run_table_sync_copy_case<F>(
     // should be created nonetheless.
     assert_eq!(destination.write_table_rows_called().await, 2);
 
-    // We validate that the single insert was received.
     let events = destination.get_events().await;
     let grouped_events = group_events_by_type_and_table_id(&events);
     assert_eq!(grouped_events.get(&(EventType::Insert, users_table_id)).unwrap().len(), 1);
@@ -153,15 +152,11 @@ async fn reset_during_active_copy_is_overwritten_by_active_worker() {
 
     held_write.wait_reached().await;
 
-    // We reset the table state while the write table rows method is blocked.
     store.reset_table_state(table_id).await.unwrap();
 
-    // We release the hold, which causes the system to continue its work and
-    // overrides the `Init` state which was set by the reset.
     held_write.release_ok();
 
-    // The active worker completes the copy and overwrites the stored Init
-    // state.
+    // The still-active worker owns the final state transition.
     table_sync_done_notify.notified().await;
 
     pipeline.shutdown_and_wait().await.unwrap();
@@ -191,7 +186,6 @@ async fn table_copy_replicates_many_rows_with_parallel_connections() {
         .await
         .unwrap();
 
-    // Insert 100k rows using generate_series.
     let total_rows: i64 = 100000;
     let rows_affected = database
         .insert_generate_series(table_name.clone(), &["value"], 1, total_rows, 1)
@@ -237,7 +231,6 @@ async fn table_copy_with_row_filter_and_parallel_connections() {
 
     let database = spawn_source_database().await;
 
-    // Row filters in publications are only available from Postgres 15+.
     if below_version!(database.server_version(), POSTGRES_15) {
         eprintln!("Skipping test: PostgreSQL 15+ required for row filters");
         return;
@@ -257,7 +250,6 @@ async fn table_copy_with_row_filter_and_parallel_connections() {
         .await
         .unwrap();
 
-    // Insert 10000 rows: age 1..=10000.
     let total_rows: i64 = 10000;
     let rows_affected = database
         .insert_generate_series(table_name.clone(), &["age"], 1, total_rows, 1)
@@ -301,7 +293,7 @@ async fn table_copy_with_row_filter_and_parallel_connections() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn table_schema_copy_survives_pipeline_restarts() {
+async fn restart_streams_using_schemas_stored_during_copy() {
     init_test_tracing();
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::Both).await;
@@ -309,7 +301,6 @@ async fn table_schema_copy_survives_pipeline_restarts() {
     let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
-    // We start the pipeline from scratch.
     let pipeline_id = random_pipeline_id();
     let mut pipeline = create_pipeline(
         &database.config,
@@ -338,14 +329,12 @@ async fn table_schema_copy_survives_pipeline_restarts() {
     expected_orders_schema.column_schemas[0].default_expression =
         Some("nextval('test.orders_id_seq'::regclass)".to_owned());
 
-    // We check that the table schemas have been stored.
     let table_schemas = store.latest_table_schemas().await;
     assert_eq!(table_schemas.len(), 2);
     assert_eq!(*table_schemas.get(&expected_users_schema.id).unwrap(), expected_users_schema);
     assert_eq!(*table_schemas.get(&expected_orders_schema.id).unwrap(), expected_orders_schema);
 
-    // We recreate a pipeline, assuming the other one was stopped, using the
-    // same state and destination.
+    // Reuse the store so the second pipeline can restore the schemas from copy.
     let mut pipeline = create_pipeline(
         &database.config,
         pipeline_id.as_str(),
@@ -356,8 +345,6 @@ async fn table_schema_copy_survives_pipeline_restarts() {
 
     pipeline.start().await.unwrap();
 
-    // We wait for two inserts to be processed, one for `users` and one for
-    // `orders`.
     let insert_events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Insert, database_schema.users_schema().id, 1),
@@ -365,7 +352,6 @@ async fn table_schema_copy_survives_pipeline_restarts() {
         ])
         .await;
 
-    // Insert a single row for each table.
     insert_mock_data(
         &mut database,
         &database_schema.users_schema().name,
@@ -380,8 +366,6 @@ async fn table_schema_copy_survives_pipeline_restarts() {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // We check that both inserts were received, and we know that we can receive
-    // them only when the table schemas are available.
     let events = destination.get_events().await;
     let grouped_events = group_events_by_type_and_table_id(&events);
     let users_inserts =
@@ -433,7 +417,6 @@ async fn table_copy_replicates_existing_data() {
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::Both).await;
 
-    // Insert initial test data.
     let rows_inserted = 10;
     insert_mock_data(
         &mut database,
@@ -447,7 +430,6 @@ async fn table_copy_replicates_existing_data() {
     let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
-    // Start pipeline from scratch.
     let pipeline_id = random_pipeline_id();
     let mut pipeline = create_pipeline(
         &database.config,
@@ -457,7 +439,6 @@ async fn table_copy_replicates_existing_data() {
         destination.clone(),
     );
 
-    // Register notifications for table copy completion.
     let users_sync_complete_notify =
         store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
     let orders_sync_complete_notify =
@@ -498,14 +479,12 @@ async fn empty_tables_are_created_at_destination() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
-    // Create an empty table with a primary key.
     let table_name = test_table_name("empty_table");
     let table_id = database
         .create_table(table_name.clone(), true, &[("name", "text"), ("created_at", "timestamp")])
         .await
         .unwrap();
 
-    // Create publication for the table.
     let publication_name = format!("pub_{}", random::<u32>());
     database
         .run_sql(&format!(
@@ -580,7 +559,6 @@ async fn table_sync_drops_destination_table_after_state_reset() {
     let cdc_rows = 2;
     let new_rows_after_reset = 3;
 
-    // Insert initial test data (ids 1-5).
     insert_mock_data(
         &mut database,
         &database_schema.users_schema().name,
@@ -618,7 +596,6 @@ async fn table_sync_drops_destination_table_after_state_reset() {
     users_sync_complete_notify.notified().await;
     orders_sync_complete_notify.notified().await;
 
-    // Insert CDC data (ids 6-7) for both tables.
     let cdc_events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(
@@ -686,12 +663,10 @@ async fn table_sync_drops_destination_table_after_state_reset() {
         )])
         .await;
 
-    // Reset users table state to Init, triggering a fresh table sync.
     store.reset_table_state(database_schema.users_schema().id).await.unwrap();
     users_drop_held.wait_reached().await;
     users_drop_held.release_ok();
 
-    // Insert new users (ids 100-102) after reset.
     for id in 100i64..103i64 {
         database
             .insert_values(

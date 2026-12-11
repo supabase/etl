@@ -1,4 +1,7 @@
-//! Readers and assertions shared by replication client and catalog tests.
+//! Logical message readers shared by the replication tests.
+//!
+//! Counting messages and reading DDL payloads directly lets these cases check
+//! what PostgreSQL emits before the pipeline applies it.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -15,6 +18,7 @@ use tokio_postgres::types::PgLsn;
 
 use crate::replication::MessageCounts;
 
+/// Builds the column schemas described by a captured DDL payload.
 pub(super) fn column_schemas_from_ddl_message(message: &JsonValue) -> Vec<ColumnSchema> {
     let primary_key_positions: HashMap<i32, i32> = message["identity"]["primary_key_attnums"]
         .as_array()
@@ -52,7 +56,9 @@ pub(super) fn column_schemas_from_ddl_message(message: &JsonValue) -> Vec<Column
     columns
 }
 
-pub(super) async fn count_stream_components<F>(
+/// Counts each message kind until the caller's condition holds or the stream
+/// ends.
+pub(super) async fn count_replication_messages<F>(
     stream: ReplicationMessageStream,
     mut should_stop: F,
 ) -> MessageCounts
@@ -95,6 +101,7 @@ where
     counts
 }
 
+/// Reads ETL's DDL payloads, skipping unrelated logical messages.
 pub(super) async fn collect_ddl_messages(
     stream: ReplicationMessageStream,
     expected_count: usize,
@@ -131,9 +138,8 @@ pub(super) async fn collect_ddl_messages(
     messages
 }
 
-/// Starts a feedback-free replication stream after setup has already queued DDL
-/// in `slot_name`, avoiding idle sender timeouts during setup, and collects
-/// `expected_count` DDL messages.
+/// Starts reading after DDL is queued so setup cannot trigger the sender's
+/// idle timeout.
 pub(super) async fn collect_queued_ddl_messages(
     client: &mut PgReplicationClient,
     publication: &str,

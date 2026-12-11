@@ -1,4 +1,7 @@
 //! Logical stream ordering across DDL, DML, and transaction boundaries.
+//!
+//! Commit order determines when schema changes become visible to readers.
+//! Replay must preserve that order and omit rolled-back DDL.
 
 use etl::{
     postgres::client::PgReplicationClient,

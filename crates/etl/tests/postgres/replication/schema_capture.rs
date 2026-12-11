@@ -1,4 +1,7 @@
 //! DDL capture scope, transaction visibility, and configuration.
+//!
+//! Real transactions and concurrent sessions verify which snapshots are emitted
+//! and when other DDL can proceed.
 
 use std::{collections::HashSet, time::Duration};
 
@@ -19,13 +22,13 @@ use tokio_postgres::{Client, IsolationLevel, types::Type};
 use crate::{
     replication::messages::{
         collect_ddl_messages, collect_queued_ddl_messages, column_schemas_from_ddl_message,
-        count_stream_components,
+        count_replication_messages,
     },
     role::with_test_role,
     support::partition::{create_nested_partition_hierarchy, partition_table_name},
 };
 
-async fn check_table_owner_role(database: &PgDatabase<Client>, quoted_role_name: &str) {
+async fn assert_table_owner_ddl_is_captured(database: &PgDatabase<Client>, quoted_role_name: &str) {
     let table_name = test_table_name("ddl_table_owner_role");
     database.create_table(table_name.clone(), true, &[("name", "text not null")]).await.unwrap();
 
@@ -657,7 +660,7 @@ async fn schema_change_messages_allow_alter_table_from_table_owner_role() {
             .expect("system clock should be after unix epoch")
             .as_nanos()
     );
-    with_test_role(database, &role_name, check_table_owner_role).await;
+    with_test_role(database, &role_name, assert_table_owner_ddl_is_captured).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -705,7 +708,7 @@ async fn single_alter_table_statement_with_multiple_subcommands_emits_one_ddl_me
         .await
         .unwrap();
 
-    let counts = count_stream_components(stream, |counts| {
+    let counts = count_replication_messages(stream, |counts| {
         counts.insert_count == 1 && counts.relation_count == 1 && counts.ddl_message_count == 1
     })
     .await;

@@ -1,17 +1,11 @@
-//! Differential properties for portable column default expressions.
+//! PostgreSQL-backed properties for replicated column defaults.
 //!
-//! Destinations receive a column default as the [`DefaultExpression`] that
-//! `parse_default_expression` extracts from `pg_get_expr` output. Postgres
-//! evaluates the same default once during `alter table ... add column` and
-//! stores it for every existing row, so a literal that denotes a different
-//! value silently diverges the destination's pre-existing rows from the
-//! source. Postgres itself is the oracle for every property here.
+//! A parsed default must denote the value PostgreSQL backfills into existing
+//! rows when a column is added.
 //!
-//! The DDL path captures the default inside the user's session through the
-//! `supabase_etl_ddl` logical message, while the bootstrap path reads it in an
-//! ETL-configured session. Both use `etl.describe_table_columns`, which pins
-//! the settings that change `pg_get_expr` output, so both paths must carry a
-//! default that denotes the same value.
+//! Bootstrap and the `supabase_etl_ddl` logical message must agree across
+//! session settings. Both use `etl.describe_table_columns` to pin settings
+//! that affect expression rendering.
 
 use etl::{
     config::PgConnectionOptions,
@@ -141,7 +135,7 @@ impl DescribedColumn {
 
 /// Connections for one property: the user's session that issues DDL and an
 /// ETL-configured session that reads the bootstrap view.
-struct Harness {
+struct DefaultExpressionFixture {
     /// Session issuing DDL under arbitrary settings.
     user: Client,
     /// Session configured exactly like ETL's connections.
@@ -152,7 +146,7 @@ struct Harness {
     _database: PgDatabase<Client>,
 }
 
-impl Harness {
+impl DefaultExpressionFixture {
     /// Creates a migrated database, a publication over the test schema, and a
     /// slot that captures DDL messages.
     async fn new() -> Self {
@@ -656,8 +650,7 @@ fn typed_text_case() -> impl Strategy<Value = DefaultCase> {
 /// Any supported column type with a literal that may change value on store.
 ///
 /// `value_changing_casts` enables explicit casts that change the literal's
-/// value before the column type applies; see
-/// `parsed_default_skips_value_changing_cast`.
+/// value before the column type applies.
 fn default_case(value_changing_casts: bool) -> impl Strategy<Value = DefaultCase> {
     prop_oneof![
         integer_case(),
@@ -703,27 +696,27 @@ fn session_settings() -> impl Strategy<Value = SessionSettings> {
 /// With `ignore_type_modifier`, the literal is read as the unmodified type,
 /// which is how every destination column receives it.
 fn check_literal_denotes_backfill(
-    harness: &Harness,
+    fixture: &DefaultExpressionFixture,
     case: &DefaultCase,
     settings: &SessionSettings,
     ignore_type_modifier: bool,
 ) -> Result<(), TestCaseError> {
     block_on(async {
-        if !harness.add_defaulted_column(case, settings).await {
+        if !fixture.add_defaulted_column(case, settings).await {
             return Ok(());
         }
-        let column = harness.bootstrap_column().await;
+        let column = fixture.bootstrap_column().await;
         let target_type =
             if ignore_type_modifier { &column.typname } else { &column.formatted_type };
-        let Some((variant, mut denoted)) = harness.denoted_value(&column, target_type).await else {
+        let Some((variant, mut denoted)) = fixture.denoted_value(&column, target_type).await else {
             return Ok(());
         };
-        let backfilled = harness.backfilled_value().await.ok_or_else(|| "null".to_owned());
+        let backfilled = fixture.backfilled_value().await.ok_or_else(|| "null".to_owned());
         // `numeric(p,s)` pads to its scale, so `0` and `0.0` are the same
         // value.
         if column.typ == Type::NUMERIC
             && let (Ok(left), Ok(right)) = (&denoted, &backfilled)
-            && harness.numerics_equal(left, right).await
+            && fixture.numerics_equal(left, right).await
         {
             denoted = backfilled.clone();
         }
@@ -743,24 +736,24 @@ fn check_literal_denotes_backfill(
 /// Checks that the DDL message default denotes the same value as the bootstrap
 /// default when the DDL ran under `settings`.
 fn check_ddl_message_matches_bootstrap(
-    harness: &Harness,
+    fixture: &DefaultExpressionFixture,
     case: &DefaultCase,
     settings: &SessionSettings,
 ) -> Result<(), TestCaseError> {
     block_on(async {
-        if !harness.add_defaulted_column(case, settings).await {
+        if !fixture.add_defaulted_column(case, settings).await {
             return Ok(());
         }
         // Always drain the slot, so the next case sees only its own message.
-        let message = harness.ddl_message_column().await;
-        let bootstrap = harness.bootstrap_column().await;
+        let message = fixture.ddl_message_column().await;
+        let bootstrap = fixture.bootstrap_column().await;
         prop_assert_eq!(&message.typ, &bootstrap.typ);
         // ETL renders add-time values itself, so both paths must carry the
         // same literal whatever the user's session settings were.
         prop_assert_eq!(&message.missing_value_expression, &bootstrap.missing_value_expression);
 
-        let message_value = harness.denoted_value(&message, &message.formatted_type).await;
-        let bootstrap_value = harness.denoted_value(&bootstrap, &bootstrap.formatted_type).await;
+        let message_value = fixture.denoted_value(&message, &message.formatted_type).await;
+        let bootstrap_value = fixture.denoted_value(&bootstrap, &bootstrap.formatted_type).await;
         prop_assert_eq!(
             message_value,
             bootstrap_value,
@@ -776,7 +769,7 @@ fn check_ddl_message_matches_bootstrap(
 /// Runs [`check_literal_denotes_backfill`] on fixed cases and panics listing
 /// every counterexample.
 async fn assert_literals_denote_backfill(cases: &[(&str, &str)], ignore_type_modifier: bool) {
-    let harness = Harness::new().await;
+    let fixture = DefaultExpressionFixture::new().await;
     let failures: Vec<_> = cases
         .iter()
         .filter_map(|(column_type, literal)| {
@@ -785,7 +778,7 @@ async fn assert_literals_denote_backfill(cases: &[(&str, &str)], ignore_type_mod
                 literal: (*literal).to_owned(),
             };
             check_literal_denotes_backfill(
-                &harness,
+                &fixture,
                 &case,
                 &SessionSettings::etl(),
                 ignore_type_modifier,
@@ -804,7 +797,7 @@ async fn assert_ddl_messages_match_bootstrap(
     cases: &[(&str, &str)],
     apply: impl Fn(&mut SessionSettings),
 ) {
-    let harness = Harness::new().await;
+    let fixture = DefaultExpressionFixture::new().await;
     let mut settings = SessionSettings::etl();
     apply(&mut settings);
     let failures: Vec<_> = cases
@@ -814,7 +807,7 @@ async fn assert_ddl_messages_match_bootstrap(
                 column_type: (*column_type).to_owned(),
                 literal: (*literal).to_owned(),
             };
-            check_ddl_message_matches_bootstrap(&harness, &case, &settings).err()
+            check_ddl_message_matches_bootstrap(&fixture, &case, &settings).err()
         })
         .collect();
 
@@ -824,29 +817,29 @@ async fn assert_ddl_messages_match_bootstrap(
 #[tokio::test(flavor = "multi_thread")]
 async fn parsed_default_literal_denotes_backfilled_value() {
     init_test_tracing();
-    let harness = Harness::new().await;
+    let fixture = DefaultExpressionFixture::new().await;
 
     // Value-changing casts are covered separately by
     // `parsed_default_literal_denotes_backfilled_value_with_value_changing_casts`.
     run_property("parsed default denotes backfilled value", &default_case(false), |case| {
-        check_literal_denotes_backfill(&harness, case, &SessionSettings::etl(), false)
+        check_literal_denotes_backfill(&fixture, case, &SessionSettings::etl(), false)
     });
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn parsed_default_literal_denotes_backfilled_value_with_value_changing_casts() {
     init_test_tracing();
-    let harness = Harness::new().await;
+    let fixture = DefaultExpressionFixture::new().await;
 
     run_property(
         "parsed default denotes backfill with value-changing casts",
         &default_case(true),
-        |case| check_literal_denotes_backfill(&harness, case, &SessionSettings::etl(), false),
+        |case| check_literal_denotes_backfill(&fixture, case, &SessionSettings::etl(), false),
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn parsed_default_skips_value_changing_cast() {
+async fn value_changing_cast_defaults_match_backfill_when_parsed() {
     init_test_tracing();
 
     // `pg_get_expr` renders these as `'abcdef'::character varying(3)`,
@@ -866,22 +859,21 @@ async fn parsed_default_skips_value_changing_cast() {
 #[tokio::test(flavor = "multi_thread")]
 async fn parsed_default_literal_denotes_backfilled_value_without_type_modifier() {
     init_test_tracing();
-    let harness = Harness::new().await;
+    let fixture = DefaultExpressionFixture::new().await;
 
     run_property(
         "parsed default denotes backfill without modifier",
         &default_case(false),
-        |case| check_literal_denotes_backfill(&harness, case, &SessionSettings::etl(), true),
+        |case| check_literal_denotes_backfill(&fixture, case, &SessionSettings::etl(), true),
     );
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn parsed_default_skips_values_changed_by_type_modifier() {
+async fn type_modified_defaults_match_backfill_when_parsed_without_modifier() {
     init_test_tracing();
 
-    // Destinations map these columns without the modifier, so the parser must
-    // skip defaults that Postgres backfills as `1.24`, `ab   `, `abc` and
-    // `12:00:01`.
+    // Destinations map these columns without the modifier. PostgreSQL
+    // backfills the modified values `1.24`, `ab   `, `abc`, and `12:00:01`.
     assert_literals_denote_backfill(
         &[
             ("numeric(10,2)", "1.239"),
@@ -897,7 +889,7 @@ async fn parsed_default_skips_values_changed_by_type_modifier() {
 #[tokio::test(flavor = "multi_thread")]
 async fn parsed_default_keeps_values_the_type_modifier_preserves() {
     init_test_tracing();
-    let harness = Harness::new().await;
+    let fixture = DefaultExpressionFixture::new().await;
 
     // The backfill properties pass whenever the parser skips a default, so
     // this pins that defaults Postgres stores unchanged still reach
@@ -911,8 +903,8 @@ async fn parsed_default_keeps_values_the_type_modifier_preserves() {
         ("numeric(10,2)", "1.5"),
     ] {
         let case = DefaultCase { column_type: column_type.to_owned(), literal: literal.to_owned() };
-        assert!(harness.add_defaulted_column(&case, &SessionSettings::etl()).await);
-        let column = harness.bootstrap_column().await;
+        assert!(fixture.add_defaulted_column(&case, &SessionSettings::etl()).await);
+        let column = fixture.bootstrap_column().await;
         let parsed = parse_default_expression(
             column.default_expression.as_deref().unwrap(),
             &column.typ,
@@ -926,8 +918,8 @@ async fn parsed_default_keeps_values_the_type_modifier_preserves() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_type_default_denotes_backfilled_text() {
     init_test_tracing();
-    let harness = Harness::new().await;
-    harness
+    let fixture = DefaultExpressionFixture::new().await;
+    fixture
         .user
         .batch_execute(
             "create domain public.d_text as text; create domain public.d_int as integer; create \
@@ -986,12 +978,12 @@ async fn unknown_type_default_denotes_backfilled_text() {
             let case =
                 DefaultCase { column_type: column_type.to_owned(), literal: literal.to_owned() };
             assert!(
-                harness.add_defaulted_column(&case, &settings).await,
+                fixture.add_defaulted_column(&case, &settings).await,
                 "{column_type} {literal}"
             );
-            let backfilled = harness.backfilled_value().await;
-            let message = harness.ddl_message_column().await;
-            let bootstrap = harness.bootstrap_column().await;
+            let backfilled = fixture.backfilled_value().await;
+            let message = fixture.ddl_message_column().await;
+            let bootstrap = fixture.bootstrap_column().await;
 
             for column in [message, bootstrap] {
                 let kept = column.default_expression.as_deref().and_then(|expression| {
@@ -1014,11 +1006,11 @@ async fn unknown_type_default_denotes_backfilled_text() {
 #[tokio::test(flavor = "multi_thread")]
 async fn ddl_message_default_matches_bootstrap_under_any_session_settings() {
     init_test_tracing();
-    let harness = Harness::new().await;
+    let fixture = DefaultExpressionFixture::new().await;
     let strategy = (default_case(false), session_settings());
 
     run_property("ddl message default matches bootstrap", &strategy, |(case, settings)| {
-        check_ddl_message_matches_bootstrap(&harness, case, settings)
+        check_ddl_message_matches_bootstrap(&fixture, case, settings)
     });
 }
 
@@ -1062,7 +1054,7 @@ async fn ddl_message_float_default_is_independent_of_extra_float_digits() {
 #[tokio::test(flavor = "multi_thread")]
 async fn parsed_default_denotes_backfilled_value_under_any_session_settings() {
     init_test_tracing();
-    let harness = Harness::new().await;
+    let fixture = DefaultExpressionFixture::new().await;
     let strategy = (default_case(false), session_settings());
 
     // Postgres evaluates the default in the DDL session, so hidden
@@ -1071,6 +1063,6 @@ async fn parsed_default_denotes_backfilled_value_under_any_session_settings() {
     run_property(
         "parsed default denotes backfill under any session settings",
         &strategy,
-        |(case, settings)| check_literal_denotes_backfill(&harness, case, settings, false),
+        |(case, settings)| check_literal_denotes_backfill(&fixture, case, settings, false),
     );
 }

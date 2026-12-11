@@ -1,4 +1,7 @@
-//! Copy snapshot schemas, defaults, and replica identity metadata.
+//! Table metadata read from copy-slot snapshots.
+//!
+//! These cases cover key order, domain defaults, replica identity, partition-
+//! local metadata, and agreement with captured DDL.
 
 use std::error::Error;
 
@@ -52,7 +55,7 @@ async fn table_schema_identity_parse_error_preserves_source() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn table_schema_copy_across_multiple_connections() {
+async fn new_copy_slot_snapshot_sees_schema_changes() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
@@ -74,6 +77,7 @@ async fn table_schema_copy_across_multiple_connections() {
 
     let (table_1_schema, _) = transaction.get_table_schema_with_identity(table_1_id).await.unwrap();
     transaction.commit().await.unwrap();
+
     assert_eq!(table_1_schema.id, table_1_id);
     assert_eq!(table_1_schema.name, test_table_name("table_1"));
     assert_table_schema_columns(&table_1_schema, &[id_column_schema(), age_schema.clone()]);
@@ -98,6 +102,7 @@ async fn table_schema_copy_across_multiple_connections() {
     let (table_1_schema, _) = transaction.get_table_schema_with_identity(table_1_id).await.unwrap();
     let (table_2_schema, _) = transaction.get_table_schema_with_identity(table_2_id).await.unwrap();
     transaction.commit().await.unwrap();
+
     assert_eq!(table_1_schema.id, table_1_id);
     assert_eq!(table_1_schema.name, test_table_name("table_1"));
     assert_table_schema_columns(

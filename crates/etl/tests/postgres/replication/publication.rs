@@ -1,4 +1,7 @@
 //! Discovery of published tables, columns, and partition identities.
+//!
+//! Catalog discovery and captured DDL must agree on effective relations and
+//! column lists across different publication definitions.
 
 use std::collections::HashSet;
 
@@ -421,7 +424,7 @@ async fn get_publication_table_ids_errors_when_empty() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn publication_creation_and_check() {
+async fn new_publication_is_discoverable_with_its_tables() {
     init_test_tracing();
     let database = spawn_source_database().await;
 

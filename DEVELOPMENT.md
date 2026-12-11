@@ -358,6 +358,9 @@ installation with `cargo nextest self update --version 0.9.148`.
 
 Each [ETL integration suite](crates/etl/tests/) has a Cargo test target. Select
 a target with `--test <target>` to build and run that suite on its own.
+The `[[test]]` entries in [Cargo.toml](crates/etl/Cargo.toml) point to each
+suite's `main.rs`. Register leaf test files there or under a domain's
+`mod.rs`.
 
 | Target | Coverage |
 | --- | --- |
@@ -377,8 +380,18 @@ cargo nextest run --locked -p etl --all-features --test properties
 
 Use `--lib` for unit tests next to the code they exercise. Generated tests
 that exercise a running pipeline live with their scenarios in `pipeline/`.
-The pipeline, Postgres, and property targets all use the shared Postgres test
-group and the same sharded runner.
+Within `pipeline/`, `configuration` completes before opening a source
+connection, `standby` requires a physical replica, and `slot_invalidation`
+changes WAL retention for the source cluster. Select one of these modules
+with a filter such as `--test pipeline -E 'test(/^standby::/)'`. The
+`failpoints` module uses process-local fault injection. Nextest runs each
+case in a separate process to isolate its failpoint state.
+
+Pipeline configuration checks run in the non-Postgres lane. The remaining
+pipeline tests and the Postgres and property suites share the Postgres group
+on one local cluster. The sharded runner isolates concurrent cases in
+different clusters. The `exclusive_` test name prefix opts database-backed
+unit tests into the same group.
 
 `etl::test_utils::store::TestStore` is the in-memory pipeline test store. It
 shares the storage logic of `MemoryStore` and adds notifications, table-state
@@ -390,7 +403,8 @@ Put helpers used by unit tests, destination crates, or benchmarks in
 [`crates/etl/src/test_utils`](crates/etl/src/test_utils/). Keep a suite's
 fixtures in its directory. Put fixtures shared by multiple integration
 targets in [`crates/etl/tests/support`](crates/etl/tests/support/). Put a
-file-local helper before the tests that use it.
+file-local helper before the tests that use it. Give each test module a brief
+module doc that identifies the behavior it covers.
 
 Register state and destination notifications before the operation that will
 satisfy them. Poll for external database or store conditions that have no

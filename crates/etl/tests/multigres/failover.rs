@@ -1,4 +1,8 @@
-//! Pipeline failover tests for Multigres.
+//! Pipeline recovery after a Multigres primary switch.
+//!
+//! The gateway closes the old replication stream during promotion. The
+//! pipeline must resume from the synchronized failover slot and replay the
+//! unacknowledged write without copying the table again.
 
 use etl::{
     error::ErrorKind,
@@ -21,20 +25,20 @@ use etl_postgres::slots::EtlReplicationSlot;
 use etl_telemetry::tracing::init_test_tracing;
 use pg_escape::quote_identifier;
 
-use crate::support::Multigres;
+use crate::cluster::MultigresCluster;
 
 /// Delay before the apply worker reconnects after a primary switch.
 const APPLY_RETRY_DELAY_MS: u64 = 2_000;
+
 /// Number of apply-worker retries allowed during the failover window.
 const APPLY_RETRY_MAX_ATTEMPTS: u16 = 60;
 
-/// Verifies that an ETL pipeline resumes across a Multigres primary switch.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the isolated Multigres failover cluster"]
-async fn pipeline_multigres_failover() {
+async fn pipeline_resumes_after_primary_switch_without_recopying() {
     init_test_tracing();
 
-    let mut multigres = Multigres::new().await;
+    let mut multigres = MultigresCluster::new().await;
     multigres
         .run_sql(&format!("create schema {}", quote_identifier(TEST_DATABASE_SCHEMA)))
         .await
@@ -58,8 +62,6 @@ async fn pipeline_multigres_failover() {
         destination.clone(),
     )
     .with_replication_slot_failover(true)
-    // Multigres tears down the pinned replication stream during a leader change. Retrying in place
-    // must resume the same failover slot and pipeline without another initial copy.
     .with_retry_config(APPLY_RETRY_DELAY_MS, APPLY_RETRY_MAX_ATTEMPTS)
     .build();
 
@@ -69,23 +71,24 @@ async fn pipeline_multigres_failover() {
 
     table_sync_complete.notified().await;
 
-    let primary_insert = destination
+    let primary_insert_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
 
     insert_users_data(&mut multigres, &users_schema.name, 2..=2).await;
     let primary_flush_lsn = multigres.current_wal_flush_lsn().await.unwrap();
-    primary_insert.notified().await;
+
+    primary_insert_notify.notified().await;
 
     multigres.wait_for_synchronized_failover_slot(&apply_slot_name, primary_flush_lsn).await;
 
-    let held_streaming = destination.hold_next(FaultyOp::WriteEvents).await;
+    let held_write = destination.hold_next(FaultyOp::WriteEvents).await;
 
     insert_users_data(&mut multigres, &users_schema.name, 3..=3).await;
 
-    held_streaming.wait_reached().await;
+    held_write.wait_reached().await;
 
-    let failover_insert = destination
+    let replayed_insert_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 2)])
         .await;
 
@@ -93,12 +96,12 @@ async fn pipeline_multigres_failover() {
 
     // The original attempt was not acknowledged. The promoted standby must
     // retransmit it from the synchronized failover slot.
-    held_streaming.release_err(
+    held_write.release_err(
         ErrorKind::DestinationTimeout,
         "Release the unacknowledged primary write after failover",
     );
 
-    failover_insert.notified().await;
+    replayed_insert_notify.notified().await;
 
     pipeline.shutdown_and_wait().await.unwrap();
 

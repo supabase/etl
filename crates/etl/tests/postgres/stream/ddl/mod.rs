@@ -1,4 +1,7 @@
 //! Logical replication and replay of schema changes.
+//!
+//! The shared assertions compare the initial stream with a replay from the same
+//! LSN, including DDL markers and their transaction boundaries.
 
 mod ordering;
 mod publication;

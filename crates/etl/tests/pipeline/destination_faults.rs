@@ -1,3 +1,7 @@
+//! Pipeline recovery from destination failures and apply disconnections.
+//! Controlled faults expose the retry and shutdown boundaries where replay
+//! or a fresh copy may be needed.
+
 use std::time::Duration;
 
 use etl::{
@@ -37,8 +41,8 @@ use tokio_postgres::{Client, types::PgLsn};
 /// Seed rows used by the tests that retry a failed resync drop.
 const RESYNC_INITIAL_ROWS: usize = 2;
 
-/// Destination the walsender roulette property records into.
-type RouletteDestination = TestDestinationWrapper<MemoryDestination<TestStore>>;
+/// Records destination writes around a walsender disconnect.
+type DisconnectTestDestination = TestDestinationWrapper<MemoryDestination<TestStore>>;
 
 /// Returns the current WAL write position of the source.
 async fn current_wal_lsn(client: &Client) -> PgLsn {
@@ -68,9 +72,9 @@ enum WriteResponseTiming {
     ReleaseThenWaitForReconnect,
 }
 
-/// One generated walsender roulette schedule.
+/// One generated workload and walsender disconnect schedule.
 #[derive(Clone, Debug)]
-struct WalsenderRouletteCase {
+struct ApplyDisconnectCase {
     /// Source transactions around the disconnect.
     workload: Workload,
     /// Write-response schedule around the disconnect.
@@ -78,14 +82,14 @@ struct WalsenderRouletteCase {
 }
 
 /// Generates workloads and disconnect schedules.
-fn walsender_roulette_cases() -> impl Strategy<Value = WalsenderRouletteCase> {
+fn walsender_disconnect_cases() -> impl Strategy<Value = ApplyDisconnectCase> {
     let response_timing = prop_oneof![
         Just(WriteResponseTiming::Unheld),
         Just(WriteResponseTiming::ReleaseThenWaitForReconnect),
     ];
 
     (workloads(WorkloadShape::all()), response_timing)
-        .prop_map(|(workload, response_timing)| WalsenderRouletteCase { workload, response_timing })
+        .prop_map(|(workload, response_timing)| ApplyDisconnectCase { workload, response_timing })
 }
 
 /// Terminates the active apply walsender and maps failures.
@@ -130,12 +134,12 @@ async fn wait_for_apply_reconnect(
 
 /// Runs the generated workload and disconnect schedule against a running
 /// pipeline.
-async fn run_roulette_workload(
+async fn run_workload_with_disconnect(
     database: &PgDatabase<Client>,
     tables: &WorkloadTables,
-    destination: &RouletteDestination,
+    destination: &DisconnectTestDestination,
     apply_slot_name: &str,
-    case: &WalsenderRouletteCase,
+    case: &ApplyDisconnectCase,
 ) -> Result<WorkloadHistory, TestCaseError> {
     let client = database.client.as_ref().unwrap();
     let mut runner = WorkloadRunner::new(client, tables);
@@ -191,8 +195,8 @@ async fn run_roulette_workload(
 }
 
 /// Runs one generated workload and fault schedule to convergence.
-async fn run_walsender_roulette_case(
-    case: &WalsenderRouletteCase,
+async fn run_walsender_disconnect_case(
+    case: &ApplyDisconnectCase,
     coverage: &WorkloadCoverage,
 ) -> Result<(), TestCaseError> {
     let database = spawn_source_database().await;
@@ -222,7 +226,7 @@ async fn run_walsender_roulette_case(
         for notification in &sync_complete {
             wait_for_notification(notification, "table synchronization to complete").await?;
         }
-        run_roulette_workload(&database, &tables, &destination, &apply_slot_name, case).await
+        run_workload_with_disconnect(&database, &tables, &destination, &apply_slot_name, case).await
     }
     .await;
 
@@ -859,11 +863,11 @@ async fn apply_worker_stops_when_retries_make_no_progress() {
 async fn apply_disconnect_at_randomized_positions_converges_without_loss() {
     init_test_tracing();
 
-    let strategy = walsender_roulette_cases();
+    let strategy = walsender_disconnect_cases();
     let coverage = WorkloadCoverage::default();
     let property = "walsender roulette";
     run_expensive_property(property, &strategy, |case| {
-        block_on(run_walsender_roulette_case(case, &coverage))
+        block_on(run_walsender_disconnect_case(case, &coverage))
     });
     coverage.report(property);
 }

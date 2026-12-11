@@ -1,4 +1,7 @@
 //! Replication client and catalog integration tests.
+//!
+//! These cases use PostgreSQL slots, snapshots, catalogs, and pgoutput to
+//! exercise the contracts the pipeline relies on.
 
 mod captured_defaults;
 mod client;

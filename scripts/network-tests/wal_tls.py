@@ -93,7 +93,7 @@ def main(compose):
                  "--features", "etl/test-utils,etl/failpoints", "--tool-config-file",
                  "network:/work/etl/scripts/network-tests/nextest.toml", "--run-ignored", "only",
                  "--no-tests", "fail", "--success-output", "immediate", "--failure-output", "immediate",
-                 "-E", "test(=hostname_connections::ipv6_pipeline_and_dns_change)"],
+                 "-E", "test(=hostname_connections::ipv6_pipeline_reconnects_after_dns_change)"],
                 check=True,
             )
         finally:

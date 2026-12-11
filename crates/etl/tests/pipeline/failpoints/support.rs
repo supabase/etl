@@ -1,3 +1,5 @@
+//! Shared failpoint pauses and probes for WAL, schemas, and metrics.
+
 use std::sync::Mutex;
 
 use etl::{

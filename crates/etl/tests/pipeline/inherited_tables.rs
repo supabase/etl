@@ -1,5 +1,5 @@
-//! Verifies that ordinary inheritance preserves table identity during COPY and
-//! CDC.
+//! PostgreSQL inheritance keeps parent and child identities separate during
+//! copy and CDC, even when the publication uses partition-root identity.
 
 use etl::{
     data::{Cell, TableRow, UpdatedTableRow},

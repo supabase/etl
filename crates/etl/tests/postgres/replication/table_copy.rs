@@ -1,4 +1,7 @@
-//! COPY streams, row filters, and CTID partition planning.
+//! COPY streams and CTID partition planning.
+//!
+//! Snapshot workers must drain complete COPY responses, copy every planned row
+//! once, and apply publication row filters.
 
 use std::collections::HashSet;
 
@@ -33,7 +36,7 @@ async fn count_stream_rows(stream: CopyOutStream) -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn table_copy_stream_is_consistent() {
+async fn table_copy_stream_reads_all_rows_from_exported_snapshot() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
@@ -75,7 +78,6 @@ async fn table_copy_stream_is_consistent() {
 
     let rows_count = count_stream_rows(stream).await;
 
-    // Transaction should be committed after the copy stream is exhausted.
     copy_transaction.commit().await.unwrap();
     transaction.commit().await.unwrap();
 
@@ -83,7 +85,7 @@ async fn table_copy_stream_is_consistent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn plan_ctid_partitions_returns_correct_partitions() {
+async fn ctid_plan_uses_open_bounds_within_requested_partition_count() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
@@ -188,7 +190,7 @@ async fn table_copy_planning_estimates_cover_all_requested_tables() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn table_copy_stream_with_ctid_partition() {
+async fn table_copy_ctid_partitions_cover_each_row_once() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
@@ -332,7 +334,7 @@ async fn table_copy_stream_quotes_names_and_respects_row_filter() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn table_copy_stream_no_row_filter() {
+async fn table_copy_stream_reads_all_rows_without_row_filter() {
     init_test_tracing();
     let database = spawn_source_database().await;
     let test_table_name = test_table_name("table_1");
@@ -386,7 +388,6 @@ async fn table_copy_stream_no_row_filter() {
 
     let rows_count = count_stream_rows(stream).await;
 
-    // Transaction should be committed after the copy stream is exhausted.
     copy_transaction.commit().await.unwrap();
     transaction.commit().await.unwrap();
 

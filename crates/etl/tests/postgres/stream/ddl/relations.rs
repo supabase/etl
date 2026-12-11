@@ -1,4 +1,7 @@
 //! Relation messages around table DDL and truncation.
+//!
+//! With warm and cold relation caches, these cases check when pgoutput sends a
+//! fresh Relation message alongside ETL's schema snapshots.
 
 use etl::test_utils::{
     database::{spawn_source_database, test_table_name},

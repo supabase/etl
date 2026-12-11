@@ -1,4 +1,8 @@
-//! Opt-in real-network checks driven by scripts/network-tests.
+//! Hostname connections through real DNS and dual-stack PostgreSQL addresses.
+//!
+//! The network lab can retire an address while keeping the same database
+//! online. These cases cover address fallback, TLS verification, cancellation,
+//! and pipeline reconnection after that endpoint changes.
 
 use std::{
     env::var,
@@ -156,7 +160,7 @@ async fn sqlx_probe(config: &PgConnectionConfig) -> TestResult<(String, i32, boo
 /// state after DNS changes.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the isolated scripts/network-tests fixture"]
-async fn ipv6_pipeline_and_dns_change() -> TestResult {
+async fn ipv6_pipeline_reconnects_after_dns_change() -> TestResult {
     println!("NETWORK_PIPELINE initial_rules={}", control("a").await?);
     assert!(!resolve(ADDRESS_A, false).await?.is_empty());
 
@@ -323,7 +327,7 @@ async fn ipv6_pipeline_and_dns_change() -> TestResult {
 /// behavior.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the isolated scripts/network-tests fixture"]
-async fn tls_and_pin_controls() -> TestResult {
+async fn tls_verifies_hostnames_and_accepts_address_pins() -> TestResult {
     control("a").await?;
     resolve(ADDRESS_A, false).await?;
 

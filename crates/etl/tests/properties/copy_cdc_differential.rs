@@ -1,11 +1,8 @@
-//! Differential property between the two ways a row reaches the codec.
+//! Compares rows decoded from PostgreSQL text COPY and pgoutput.
 //!
-//! Table copy decodes `copy ... to stdout` text rows, while streaming decodes
-//! pgoutput insert tuples. Both carry each value's text output, but COPY adds
-//! its own escaping on top, so a value needing escapes could decode
-//! differently on one path and silently drift between the backfill and CDC.
-//! The property inserts generated rows, reads them back both ways, and
-//! requires both decoded rows to be identical.
+//! Both paths carry PostgreSQL text values. COPY adds its own escaping, so
+//! reading the same inserted rows through both paths catches differences
+//! between backfill and CDC.
 
 use bytes::Bytes;
 use etl::{
@@ -171,7 +168,7 @@ async fn apply_replicator_session_options(client: &Client) {
 
 /// Source-side fixture: the table, the publication, the slot, and the
 /// statements one case runs.
-struct Fixture {
+struct CopyCdcFixture {
     /// Inserts one row; parameter 1 is the row ordinal.
     insert: Statement,
     /// Drains the slot as pgoutput protocol version 1 messages.
@@ -182,7 +179,7 @@ struct Fixture {
     column_schemas: Vec<ColumnSchema>,
 }
 
-impl Fixture {
+impl CopyCdcFixture {
     /// Creates `test.copy_cdc` with the given columns, publishes its inserts,
     /// and creates a temporary pgoutput slot on `client`'s session.
     async fn create(client: &Client, columns: &[Column]) -> Self {
@@ -306,7 +303,7 @@ fn comparable(rows: &[TableRow]) -> Vec<String> {
 /// COPY path and the pgoutput path, returning `(copy_rows, cdc_rows)`.
 fn decode_both_ways(
     client: &Client,
-    fixture: &Fixture,
+    fixture: &CopyCdcFixture,
     rows: &[Vec<ColumnValue>],
 ) -> Result<(Vec<TableRow>, Vec<TableRow>), TestCaseError> {
     let (copy_rows, messages) = block_on(fixture.write_and_read(client, rows))
@@ -344,7 +341,7 @@ async fn copy_and_pgoutput_decode_identical_rows() {
     apply_replicator_session_options(client).await;
 
     let columns = columns();
-    let fixture = Fixture::create(client, &columns).await;
+    let fixture = CopyCdcFixture::create(client, &columns).await;
 
     // Several rows per case amortize the slot round trip.
     let strategy = proptest::collection::vec(row_strategy(&columns), 1..=6);
@@ -382,7 +379,7 @@ async fn bytea_decodes_under_database_default_bytea_output_escape() {
     apply_replicator_session_options(&client).await;
 
     let columns = vec![scalar("by", "bytea", Type::BYTEA, || bytea_literal().boxed())];
-    let fixture = Fixture::create(&client, &columns).await;
+    let fixture = CopyCdcFixture::create(&client, &columns).await;
 
     let rows = vec![vec![ColumnValue::Scalar(Some("\\x00ff5c".to_owned()))]];
     let (copy_decoded, cdc_decoded) = decode_both_ways(&client, &fixture, &rows).unwrap();

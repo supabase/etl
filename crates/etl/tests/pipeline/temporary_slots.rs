@@ -1,4 +1,6 @@
-//! Temporary-slot lifecycle and recovery boundaries.
+//! Lifecycle and cleanup of session-owned replication slots. A replacement
+//! slot cannot replay the old slot's WAL range, so restart with retained
+//! state must discard the old checkpoint and copy the tables again.
 
 use std::time::{Duration, Instant};
 
@@ -46,6 +48,118 @@ async fn slot_is_temporary(database: &PgDatabase<Client>, slot_name: &str) -> Op
         .await
         .unwrap()
         .map(|row| row.get(0))
+}
+
+/// Restarts with retained state after either a clean stop or slot loss during
+/// copy, checking that a deleted source row is removed by a fresh copy.
+async fn assert_temporary_restart_resyncs(lose_slot_during_copy: bool) {
+    init_test_tracing();
+    let mut database = spawn_source_database().await;
+    let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
+    let users = schema.users_schema();
+    insert_users_data(&mut database, &users.name, 1..=3).await;
+    let pipeline_id = random_pipeline_id();
+    let apply_slot: String = EtlReplicationSlot::for_apply_worker(&pipeline_id).try_into().unwrap();
+    let copy_slot: String =
+        EtlReplicationSlot::for_table_sync_worker(&pipeline_id, users.id).try_into().unwrap();
+    let store = TestStore::new();
+    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
+    let mut pipeline = PipelineBuilder::new(
+        database.config.clone(),
+        pipeline_id.as_str(),
+        schema.publication_name(),
+        store.clone(),
+        destination.clone(),
+    )
+    .with_replication_slot_persistence(ReplicationSlotPersistence::Temporary)
+    .build();
+
+    if lose_slot_during_copy {
+        let held_copy = destination.hold_next(FaultyOp::WriteTableRows).await;
+        pipeline.start().await.unwrap();
+        held_copy.wait_reached().await;
+        let terminated = terminate_active_walsender(database.client.as_ref().unwrap(), &apply_slot)
+            .await
+            .unwrap();
+        assert!(matches!(terminated, WalsenderTermination::Terminated { .. }));
+        let error = wait_for_pipeline_error(&pipeline).await;
+        assert_eq!(error.kind(), ErrorKind::ReplicationSlotInvalidated);
+        assert_eq!(
+            store.table_states().await.get(&users.id).unwrap().as_type(),
+            TableStateType::DataSync
+        );
+
+        // wait() returned on the apply error without joining table-sync
+        // workers. Observe their session cleanup before releasing the old
+        // response or starting another run against the same store.
+        wait_for_pg_condition("temporary copy slot cleanup", || async {
+            Ok(slot_is_temporary(&database, &copy_slot).await.is_none())
+        })
+        .await;
+        held_copy.release_ok();
+        insert_users_data(&mut database, &users.name, 4..=4).await;
+    } else {
+        let sync_done = store.notify_on_table_sync_complete(users.id).await;
+        let ready = store.notify_on_table_state_type(users.id, TableStateType::Ready).await;
+        pipeline.start().await.unwrap();
+
+        sync_done.notified().await;
+        let delivered = destination
+            .wait_for_all_events(vec![EventCondition::TableCount(EventType::Insert, users.id, 4)])
+            .await;
+        insert_users_data(&mut database, &users.name, 4..=4).await;
+        ready.notified().await;
+        delivered.notified().await;
+        pipeline.shutdown_and_wait().await.unwrap();
+    }
+
+    wait_for_pg_condition("temporary pipeline slot cleanup", || async {
+        Ok(slot_is_temporary(&database, &apply_slot).await.is_none()
+            && slot_is_temporary(&database, &copy_slot).await.is_none())
+    })
+    .await;
+    assert!(!destination.was_table_dropped_for_copy(users.id).await);
+    database.delete_values(users.name.clone(), &["name"], &["'user_1'"], "and").await.unwrap();
+    insert_users_data(&mut database, &users.name, 5..=5).await;
+
+    // A checkpoint from the old slot must not survive startup resync.
+    let stale_checkpoint = PgLsn::from(u64::MAX);
+    store.upsert_replication_checkpoint(WorkerType::Apply, stale_checkpoint).await.unwrap();
+    let mut pipeline = PipelineBuilder::new(
+        database.config.clone(),
+        pipeline_id.as_str(),
+        schema.publication_name(),
+        store.clone(),
+        destination.clone(),
+    )
+    .with_replication_slot_persistence(ReplicationSlotPersistence::Temporary)
+    .build();
+    let sync_done = store.notify_on_table_sync_complete(users.id).await;
+    pipeline.start().await.unwrap();
+
+    sync_done.notified().await;
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    assert!(destination.was_table_dropped_for_copy(users.id).await);
+    let mut rows = destination.get_table_rows().await.remove(&users.id).unwrap();
+    rows.sort_by_key(|row| match row.values()[0] {
+        Cell::I64(id) => id,
+        _ => unreachable!("Users primary keys are int8"),
+    });
+    let expected = (2..=5)
+        .map(|id| {
+            TableRow::new(vec![
+                Cell::I64(i64::from(id)),
+                Cell::String(format!("user_{id}")),
+                Cell::I32(id),
+            ])
+        })
+        .collect::<Vec<_>>();
+    assert_table_rows_equal_ignoring_size(&rows, &expected);
+    assert_ne!(
+        store.get_replication_checkpoint(WorkerType::Apply).await.unwrap(),
+        Some(stale_checkpoint)
+    );
 }
 
 /// Cleanup isolates opaque IDs with shared prefixes and respects database
@@ -348,118 +462,6 @@ async fn temporary_pipeline_rejects_stale_state_after_connection_loss() {
         Ok(slot_is_temporary(&database, &slot_name).await.is_none())
     })
     .await;
-}
-
-/// Restarts with retained state after either a clean stop or slot loss during
-/// copy, checking that a deleted source row is removed by a fresh copy.
-async fn assert_temporary_restart_resyncs(lose_slot_during_copy: bool) {
-    init_test_tracing();
-    let mut database = spawn_source_database().await;
-    let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-    let users = schema.users_schema();
-    insert_users_data(&mut database, &users.name, 1..=3).await;
-    let pipeline_id = random_pipeline_id();
-    let apply_slot: String = EtlReplicationSlot::for_apply_worker(&pipeline_id).try_into().unwrap();
-    let copy_slot: String =
-        EtlReplicationSlot::for_table_sync_worker(&pipeline_id, users.id).try_into().unwrap();
-    let store = TestStore::new();
-    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
-    let mut pipeline = PipelineBuilder::new(
-        database.config.clone(),
-        pipeline_id.as_str(),
-        schema.publication_name(),
-        store.clone(),
-        destination.clone(),
-    )
-    .with_replication_slot_persistence(ReplicationSlotPersistence::Temporary)
-    .build();
-
-    if lose_slot_during_copy {
-        let held_copy = destination.hold_next(FaultyOp::WriteTableRows).await;
-        pipeline.start().await.unwrap();
-        held_copy.wait_reached().await;
-        let terminated = terminate_active_walsender(database.client.as_ref().unwrap(), &apply_slot)
-            .await
-            .unwrap();
-        assert!(matches!(terminated, WalsenderTermination::Terminated { .. }));
-        let error = wait_for_pipeline_error(&pipeline).await;
-        assert_eq!(error.kind(), ErrorKind::ReplicationSlotInvalidated);
-        assert_eq!(
-            store.table_states().await.get(&users.id).unwrap().as_type(),
-            TableStateType::DataSync
-        );
-
-        // wait() returned on the apply error without joining table-sync
-        // workers. Observe their session cleanup before releasing the old
-        // response or starting another run against the same store.
-        wait_for_pg_condition("temporary copy slot cleanup", || async {
-            Ok(slot_is_temporary(&database, &copy_slot).await.is_none())
-        })
-        .await;
-        held_copy.release_ok();
-        insert_users_data(&mut database, &users.name, 4..=4).await;
-    } else {
-        let sync_done = store.notify_on_table_sync_complete(users.id).await;
-        let ready = store.notify_on_table_state_type(users.id, TableStateType::Ready).await;
-        pipeline.start().await.unwrap();
-
-        sync_done.notified().await;
-        let delivered = destination
-            .wait_for_all_events(vec![EventCondition::TableCount(EventType::Insert, users.id, 4)])
-            .await;
-        insert_users_data(&mut database, &users.name, 4..=4).await;
-        ready.notified().await;
-        delivered.notified().await;
-        pipeline.shutdown_and_wait().await.unwrap();
-    }
-
-    wait_for_pg_condition("temporary pipeline slot cleanup", || async {
-        Ok(slot_is_temporary(&database, &apply_slot).await.is_none()
-            && slot_is_temporary(&database, &copy_slot).await.is_none())
-    })
-    .await;
-    assert!(!destination.was_table_dropped_for_copy(users.id).await);
-    database.delete_values(users.name.clone(), &["name"], &["'user_1'"], "and").await.unwrap();
-    insert_users_data(&mut database, &users.name, 5..=5).await;
-
-    // A checkpoint from the old slot must not survive startup resync.
-    let stale_checkpoint = PgLsn::from(u64::MAX);
-    store.upsert_replication_checkpoint(WorkerType::Apply, stale_checkpoint).await.unwrap();
-    let mut pipeline = PipelineBuilder::new(
-        database.config.clone(),
-        pipeline_id.as_str(),
-        schema.publication_name(),
-        store.clone(),
-        destination.clone(),
-    )
-    .with_replication_slot_persistence(ReplicationSlotPersistence::Temporary)
-    .build();
-    let sync_done = store.notify_on_table_sync_complete(users.id).await;
-    pipeline.start().await.unwrap();
-
-    sync_done.notified().await;
-    pipeline.shutdown_and_wait().await.unwrap();
-
-    assert!(destination.was_table_dropped_for_copy(users.id).await);
-    let mut rows = destination.get_table_rows().await.remove(&users.id).unwrap();
-    rows.sort_by_key(|row| match row.values()[0] {
-        Cell::I64(id) => id,
-        _ => unreachable!("Users primary keys are int8"),
-    });
-    let expected = (2..=5)
-        .map(|id| {
-            TableRow::new(vec![
-                Cell::I64(i64::from(id)),
-                Cell::String(format!("user_{id}")),
-                Cell::I32(id),
-            ])
-        })
-        .collect::<Vec<_>>();
-    assert_table_rows_equal_ignoring_size(&rows, &expected);
-    assert_ne!(
-        store.get_replication_checkpoint(WorkerType::Apply).await.unwrap(),
-        Some(stale_checkpoint)
-    );
 }
 
 /// A clean restart reuses the store and destination while rebuilding data.

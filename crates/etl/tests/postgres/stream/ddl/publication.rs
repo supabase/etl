@@ -1,4 +1,7 @@
-//! Logical stream snapshots for publication and partition membership changes.
+//! Schema snapshots for publication changes in logical replication.
+//!
+//! The cases cover column lists, effective partition identities, and which
+//! publication commands emit a schema snapshot.
 
 use etl::{
     schema::TableName,

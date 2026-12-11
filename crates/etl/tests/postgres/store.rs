@@ -1,7 +1,8 @@
-//! Cache agreement across writes and interrupted transactions. Cancellation
-//! tests wait for server lock barriers before aborting tasks. Direct SQL
-//! changes inject faults; external writers to a healthy store remain
-//! unsupported.
+//! Persistence and cache recovery in the PostgreSQL store.
+//!
+//! Cancellation cases wait for server-side lock barriers before aborting tasks.
+//! Direct SQL injects failures and legacy rows. During normal operation the
+//! store owns writes.
 
 #![cfg(feature = "test-utils")]
 
@@ -92,7 +93,8 @@ fn test_snapshot_id(commit_lsn: u64, message_lsn: u64) -> SnapshotId {
     SnapshotId::new(PgLsn::from(commit_lsn), PgLsn::from(message_lsn))
 }
 
-/// Creates a test column schema with sensible defaults.
+/// Builds a column with an explicit type modifier and optional primary key
+/// membership.
 fn test_column(
     name: &str,
     typ: PgType,
@@ -173,7 +175,7 @@ async fn schema_prune_query_count(pool: &sqlx::PgPool) -> i64 {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn state_store_operations() {
+async fn table_state_store_returns_latest_update() {
     init_test_tracing();
 
     let database = spawn_source_database().await;
@@ -881,7 +883,7 @@ async fn schema_store_upsert_replaces_columns_atomically_in_batches() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn schema_store_operations() {
+async fn schema_store_reads_stored_schemas() {
     init_test_tracing();
 
     let database = spawn_source_database().await;
@@ -917,7 +919,7 @@ async fn schema_store_operations() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn schema_store_versioning() {
+async fn schema_store_reads_schema_at_requested_snapshot() {
     init_test_tracing();
 
     let database = spawn_source_database().await;
@@ -940,14 +942,12 @@ async fn schema_store_versioning() {
 
     store.store_table_schema(table_schema.clone()).await.unwrap();
 
-    // The maximum boundary returns the updated schema.
     let schema = store.get_table_schema(&table_schema.id, SnapshotId::max()).await.unwrap();
     assert!(schema.is_some());
     let schema = schema.unwrap();
     assert_eq!(schema.column_schemas.len(), 4);
     assert_eq!(schema.snapshot_id, test_snapshot_id(100u64, 100u64));
 
-    // An earlier composite boundary returns the initial schema.
     let schema =
         store.get_table_schema(&table_schema.id, test_snapshot_id(50u64, 50u64)).await.unwrap();
     assert!(schema.is_some());
@@ -1516,7 +1516,7 @@ async fn schema_store_lifecycle_changes_invalidate_prune_boundaries() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn multiple_pipelines_isolation() {
+async fn table_state_schema_and_metadata_are_isolated_by_pipeline() {
     init_test_tracing();
 
     for pipeline_id2 in ["03dg2o5teb2eucxr9ggh3uie6", "00150"] {
@@ -1696,7 +1696,6 @@ async fn delete_table_state_deletes_state_schema_metadata_and_progress_for_table
 
     let store = PostgresStore::new(pipeline_id, database.config.clone()).await.unwrap();
 
-    // Test idempotency: deleting state for a non-existent table should succeed.
     let nonexistent_table_id = TableId::new(99999);
     store.delete_table_state(nonexistent_table_id).await.unwrap();
 
@@ -1774,7 +1773,6 @@ async fn delete_table_state_deletes_state_schema_metadata_and_progress_for_table
             .is_some()
     );
 
-    // Create a new store instance and load from DB to ensure persistence.
     let new_store = PostgresStore::new(pipeline_id, database.config.clone()).await.unwrap();
     new_store.load_cache().await.unwrap();
 
@@ -1810,8 +1808,6 @@ async fn prepare_table_state_for_copy_preserves_state_and_deletes_copy_data() {
 
     let store = PostgresStore::new(pipeline_id, database.config.clone()).await.unwrap();
 
-    // Test idempotency: preparing copy state for a non-existent table should
-    // succeed.
     let nonexistent_table_id = TableId::new(99999);
     store.prepare_table_state_for_copy(nonexistent_table_id).await.unwrap();
 
@@ -2000,7 +1996,7 @@ async fn reset_table_states_for_resync_resets_states_and_apply_checkpoint_only()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn replication_mask_loads_correctly_from_string_bytea() {
+async fn legacy_replication_mask_becomes_previous_mask_on_schema_change() {
     init_test_tracing();
 
     let database = spawn_source_database().await;
@@ -2012,9 +2008,7 @@ async fn replication_mask_loads_correctly_from_string_bytea() {
         .await
         .expect("Failed to connect to source database with sqlx");
 
-    // Manually insert a row with a specific replication mask bytea. The mask
-    // [1, 0, 1, 1, 0] represents columns: replicated, not replicated,
-    // replicated, replicated, not replicated.
+    // Seed a legacy metadata row without a previous replication mask.
     let expected_mask_bytes: Vec<u8> = vec![1, 0, 1, 1, 0];
 
     sqlx::query(
@@ -2126,7 +2120,7 @@ async fn destination_metadata_loads_creating_and_rejects_incomplete_applying() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn replication_mask_various_patterns() {
+async fn destination_replication_masks_reload_from_bytea() {
     init_test_tracing();
 
     let database = spawn_source_database().await;

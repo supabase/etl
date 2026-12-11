@@ -31,7 +31,9 @@ max-threads = 1
 
 [[profile.default.overrides]]
 filter = """
-test(exclusive_) | binary_id(=etl::pipeline) | binary_id(=etl::postgres) | binary_id(=etl::properties) |
+test(/(?:^|::)exclusive_[^:]*$/) |
+(binary_id(=etl::pipeline) & not test(/^configuration::/)) |
+binary_id(=etl::postgres) | binary_id(=etl::properties) |
 (binary_id(etl-destinations::main) & test(/^(bigquery|ducklake)::/) & not test(/^bigquery::destination::/)) |
 (binary_id(etl-destinations::main) & test(/^clickhouse::pipeline/)) |
 (binary_id(etl-destinations) & test(/ducklake::core::tests::postgres_backed::/))

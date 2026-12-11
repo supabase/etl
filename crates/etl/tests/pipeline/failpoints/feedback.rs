@@ -1,3 +1,8 @@
+//! Replication feedback while apply is stalled or restarting.
+//!
+//! These cases check sender liveness and verify that resuming from a
+//! checkpoint neither skips an open transaction nor replays checkpointed work.
+
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -358,7 +363,6 @@ async fn persisted_checkpoint_prevents_replay_when_status_updates_are_skipped() 
         replication_slot_state(database.client.as_ref().unwrap(), &apply_slot_name).await;
     assert!(confirmed_flush_lsn < persisted_checkpoint_lsn);
 
-    // We check the expected events after the first two inserts.
     let events = destination.get_events().await;
     let grouped_events = group_events_by_type_and_table_id(&events);
     let inserts = grouped_events.get(&(EventType::Insert, table_id)).unwrap();
@@ -378,8 +382,6 @@ async fn persisted_checkpoint_prevents_replay_when_status_updates_are_skipped() 
         destination.clone(),
     );
 
-    // We wait until 4 inserts have been reached, the previous ones + the
-    // current ones.
     let new_inserts_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 4)])
         .await;
@@ -392,7 +394,6 @@ async fn persisted_checkpoint_prevents_replay_when_status_updates_are_skipped() 
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // We check the expected events after all the inserts.
     let events = destination.get_events().await;
     let grouped_events = group_events_by_type_and_table_id(&events);
     let inserts = grouped_events.get(&(EventType::Insert, table_id)).unwrap();

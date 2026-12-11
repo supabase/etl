@@ -1,11 +1,6 @@
-//! Crash properties for the initial table sync.
-//!
-//! The other crash properties fault only after every table finished syncing.
-//! Here the pipeline crashes while a table copy or the following catchup is
-//! in flight, with transactions committing during the copy. After a restart
-//! the pipeline must recopy or resume as needed and converge to the source:
-//! no lost rows, no rows applied twice, and a copy never mixed with events it
-//! already contains.
+//! Crash recovery during initial copy or catchup. Generated transactions
+//! commit across the copy boundary, so restarting from a fresh PostgreSQL
+//! store must recopy or resume without losing or applying rows twice.
 
 use std::time::Duration;
 

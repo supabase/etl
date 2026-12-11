@@ -1,3 +1,8 @@
+//! Cluster-wide role fixtures for migration and DDL capture tests.
+//!
+//! Database objects can depend on the test role, so database cleanup precedes
+//! role cleanup.
+
 use std::panic::{AssertUnwindSafe, resume_unwind};
 
 use etl_postgres::tokio::test_utils::PgDatabase;

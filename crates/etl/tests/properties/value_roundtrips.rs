@@ -1,19 +1,13 @@
-//! Differential roundtrip properties for the Postgres text codec.
+//! PostgreSQL-backed roundtrip properties for the text and COPY codecs.
 //!
-//! Each property generates typed values, has a real Postgres render them in the
-//! text format that replication tuples and COPY carry, parses that text with
-//! the production codec, and asserts the parsed cell equals the value Postgres
-//! stores. Postgres itself is the oracle, so these properties catch silent
-//! value corruption, not just parser panics.
+//! PostgreSQL renders generated typed values in the formats used by
+//! replication and COPY. The decoded cells must match the source values.
 //!
-//! Every property runs new random cases until a wall-clock budget elapses,
-//! using the shared runner in `etl::test_utils::property`. See that module for
-//! the `PROPERTY_TEST_BUDGET_SECS` budget knob and the `PROPERTY_TEST_SEED`
-//! failure replay knob.
+//! See [`run_property`](etl::test_utils::property::run_property) for the
+//! `PROPERTY_TEST_BUDGET_SECS` and `PROPERTY_TEST_SEED` controls.
 //!
-//! These properties cover ordinary finite temporal values. Special temporal
-//! values are covered by the replication-stream boundary matrix. Finite values
-//! beyond chrono's range and multidimensional arrays remain unsupported.
+//! Temporal generators stay within chrono's supported finite range. The
+//! replication-stream boundary tests cover special temporal values.
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 use etl::{
@@ -45,14 +39,9 @@ use crate::pg_literals::{
     uuid_literal, varchar_literal,
 };
 
-/// Fetches the single text column the statement returns.
-fn query_text(
-    client: &Client,
-    statement: &Statement,
-    params: &[&(dyn ToSql + Sync)],
-) -> Result<String, TestCaseError> {
-    query_texts(client, statement, params).map(|mut texts| texts.remove(0))
-}
+/// Deepest container nesting `serde_json` decodes under its default recursion
+/// limit of 128.
+const SERDE_JSON_MAX_DEPTH: usize = 127;
 
 /// Fetches all text columns of the single row the statement returns.
 fn query_texts(
@@ -63,6 +52,15 @@ fn query_texts(
     block_on(client.query_one(statement, params))
         .map(|row| (0..row.len()).map(|index| row.get(index)).collect())
         .map_err(|err| TestCaseError::fail(format!("postgres query failed: {err}")))
+}
+
+/// Fetches the single text column the statement returns.
+fn query_text(
+    client: &Client,
+    statement: &Statement,
+    params: &[&(dyn ToSql + Sync)],
+) -> Result<String, TestCaseError> {
+    query_texts(client, statement, params).map(|mut texts| texts.remove(0))
 }
 
 /// Parses one rendered text value and asserts it equals the expected cell.
@@ -77,6 +75,226 @@ fn assert_parses_to(typ: &Type, rendered: &str, expected: &Cell) -> Result<(), T
 /// Nullable-element arrays of Postgres `text` values.
 fn pg_text_array() -> impl Strategy<Value = Vec<Option<String>>> {
     proptest::collection::vec(option::of(pg_text()), 0..=8)
+}
+
+/// Formats an int8 array literal with an explicit lower bound, e.g.
+/// `[0:1]={7,8}`.
+fn shifted_bounds_literal(lower: i16, values: &[Option<i64>]) -> String {
+    let upper = i32::from(lower) + values.len() as i32 - 1;
+    let elements =
+        values.iter().map(|v| v.map_or("NULL".to_owned(), |v| v.to_string())).collect::<Vec<_>>();
+
+    format!("[{lower}:{upper}]={{{}}}", elements.join(","))
+}
+
+/// Ordinary finite dates over the four-digit ISO year range.
+fn pg_date() -> impl Strategy<Value = NaiveDate> {
+    let min = NaiveDate::from_ymd_opt(1, 1, 1).unwrap().num_days_from_ce();
+    let max = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap().num_days_from_ce();
+
+    (min..=max).prop_map(|days| NaiveDate::from_num_days_from_ce_opt(days).unwrap())
+}
+
+/// JSON documents whose text form is stable through jsonb normalization: no
+/// floats (jsonb canonicalizes numeric text) and no NUL escapes (jsonb rejects
+/// them).
+fn jsonb_value() -> impl Strategy<Value = serde_json::Value> {
+    let leaf = prop_oneof![
+        Just(serde_json::Value::Null),
+        any::<bool>().prop_map(serde_json::Value::from),
+        any::<i64>().prop_map(serde_json::Value::from),
+        pg_text().prop_map(serde_json::Value::from),
+    ];
+
+    leaf.prop_recursive(3, 24, 6, |inner| {
+        prop_oneof![
+            proptest::collection::vec(inner.clone(), 0..=6).prop_map(serde_json::Value::from),
+            proptest::collection::btree_map(pg_text(), inner, 0..=6)
+                .prop_map(|map| serde_json::Value::Object(map.into_iter().collect())),
+        ]
+    })
+}
+
+/// Enum labels valid for `create type ... as enum`: 1 to 63 bytes, no NUL.
+fn enum_label() -> impl Strategy<Value = String> {
+    any::<String>().prop_filter("enum labels are 1-63 bytes without NUL", |s| {
+        !s.is_empty() && s.len() <= 63 && !s.contains('\0')
+    })
+}
+
+/// Builds the enum and enum-array [`Type`]s the replication path would
+/// construct from the catalog for a custom enum.
+fn enum_types(labels: Vec<String>, oid: u32, array_oid: u32) -> (Type, Type) {
+    let element = Type::new("prop_enum".to_owned(), oid, Kind::Enum(labels), "test".to_owned());
+    let array = Type::new(
+        "_prop_enum".to_owned(),
+        array_oid,
+        Kind::Array(element.clone()),
+        "test".to_owned(),
+    );
+
+    (element, array)
+}
+
+/// Reads the single COPY text row the table currently holds.
+async fn copy_single_row(client: &Client, query: &str) -> Result<Vec<u8>, tokio_postgres::Error> {
+    let stream = client.copy_out(query).await?;
+    let mut bytes = Vec::new();
+    futures::pin_mut!(stream);
+    while let Some(chunk) = stream.next().await {
+        bytes.extend_from_slice(&chunk?);
+    }
+
+    Ok(bytes)
+}
+
+/// Statements that render one `text` parameter as `json` and as `jsonb`.
+struct JsonRenderStatements {
+    /// Renders the parameter through `json`, which keeps the input text.
+    json: Statement,
+    /// Renders the parameter through `jsonb`, which normalizes it.
+    jsonb: Statement,
+}
+
+impl JsonRenderStatements {
+    /// Prepares both statements on `client`.
+    async fn prepare(client: &Client) -> Self {
+        Self {
+            json: client.prepare("select ($1::text::json)::text").await.unwrap(),
+            jsonb: client.prepare("select ($1::text::jsonb)::text").await.unwrap(),
+        }
+    }
+}
+
+/// Asserts that Postgres's `typ` rendering of a document decodes to a
+/// [`Cell::Json`] with the document's `jsonb` meaning.
+fn assert_json_decodes(
+    typ: &Type,
+    rendered: &str,
+    document: &JsonNode,
+) -> Result<(), TestCaseError> {
+    let cell = parse_text_cell(typ, rendered)
+        .map_err(|err| TestCaseError::fail(format!("codec rejected {typ} {rendered:?}: {err}")))?;
+    let Cell::Json(value) = &cell else {
+        return Err(TestCaseError::fail(format!("expected json cell, got {cell:?}")));
+    };
+
+    prop_assert!(document.matches(value), "{typ} {rendered:?} decoded to {value}");
+    Ok(())
+}
+
+/// Checks that `document`, rendered with `whitespace`, decodes from its `json`
+/// output and (when `jsonb` accepts it) from its `jsonb` output to the same
+/// `jsonb` meaning.
+///
+/// `json` output is the input text verbatim, so it carries duplicate keys,
+/// escapes, whitespace, and number spellings that `jsonb` output normalizes
+/// away. Documents with NUL are checked through `json` only because `jsonb`
+/// rejects `\u0000`.
+fn check_json_document(
+    client: &Client,
+    statements: &JsonRenderStatements,
+    document: &JsonNode,
+    whitespace: &str,
+) -> Result<(), TestCaseError> {
+    let text = document.to_text(whitespace);
+
+    let json = query_text(client, &statements.json, &[&text])?;
+    assert_json_decodes(&Type::JSON, &json, document)?;
+
+    if !document.contains_nul() {
+        let jsonb = query_text(client, &statements.jsonb, &[&text])?;
+        assert_json_decodes(&Type::JSONB, &jsonb, document)?;
+    }
+
+    Ok(())
+}
+
+/// Converts an array cell into one optional [`Cell`] per element, so arrays
+/// of every element type compare uniformly against element-wise parses.
+fn array_cell_elements(array: ArrayCell) -> Vec<Option<Cell>> {
+    /// Wraps each present element with its scalar [`Cell`] constructor.
+    fn wrap<T>(values: Vec<Option<T>>, cell: fn(T) -> Cell) -> Vec<Option<Cell>> {
+        values.into_iter().map(|value| value.map(cell)).collect()
+    }
+
+    match array {
+        ArrayCell::Bool(values) => wrap(values, Cell::Bool),
+        ArrayCell::String(values) => wrap(values, Cell::String),
+        ArrayCell::I16(values) => wrap(values, Cell::I16),
+        ArrayCell::I32(values) => wrap(values, Cell::I32),
+        ArrayCell::U32(values) => wrap(values, Cell::U32),
+        ArrayCell::I64(values) => wrap(values, Cell::I64),
+        ArrayCell::F32(values) => wrap(values, Cell::F32),
+        ArrayCell::F64(values) => wrap(values, Cell::F64),
+        ArrayCell::Numeric(values) => wrap(values, Cell::Numeric),
+        ArrayCell::Date(values) => wrap(values, Cell::Date),
+        ArrayCell::Time(values) => wrap(values, Cell::Time),
+        ArrayCell::TimeTz(values) => wrap(values, Cell::TimeTz),
+        ArrayCell::Timestamp(values) => wrap(values, Cell::Timestamp),
+        ArrayCell::TimestampTz(values) => wrap(values, Cell::TimestampTz),
+        ArrayCell::Uuid(values) => wrap(values, Cell::Uuid),
+        ArrayCell::Json(values) => wrap(values, Cell::Json),
+        ArrayCell::Bytes(values) => wrap(values, Cell::Bytes),
+    }
+}
+
+/// Checks the array element law for `sql_type`: parsing a `T[]` value's text
+/// with `array_type` equals parsing each element's own output text with
+/// `element_type`, NULL elements mapping to `None`.
+///
+/// Postgres supplies both the array text and the element texts, so no
+/// hand-written expected values are involved. Elements are rendered with
+/// `format('%s', e)`, which calls the type's output function exactly as
+/// `array_out` does per element; `e::text` is not equivalent because types
+/// such as `inet` and `bool` have dedicated text casts that render
+/// differently.
+async fn check_array_element_law(
+    sql_type: &str,
+    element_type: Type,
+    array_type: Type,
+    element: impl Strategy<Value = String>,
+) {
+    init_test_tracing();
+
+    let database = spawn_source_database().await;
+    let client = database.client.as_ref().unwrap();
+    let render = client
+        .prepare(&format!(
+            "select a::text, array(select case when u.e is null then null else format('%s', u.e) \
+             end from unnest(a) with ordinality as u(e, n) order by u.n) from (select \
+             $1::text[]::{sql_type}[] as a) as input"
+        ))
+        .await
+        .unwrap();
+
+    let strategy = proptest::collection::vec(option::of(element), 0..=6);
+    run_property(&format!("{sql_type}[] element law"), &strategy, |elements| {
+        let row = block_on(client.query_one(&render, &[elements]))
+            .map_err(|err| TestCaseError::fail(format!("postgres query failed: {err}")))?;
+        let array_text: String = row.get(0);
+        let element_texts: Vec<Option<String>> = row.get(1);
+
+        let cell = parse_text_cell(&array_type, &array_text)
+            .map_err(|err| TestCaseError::fail(format!("codec rejected {array_text:?}: {err}")))?;
+        let Cell::Array(array) = cell else {
+            return Err(TestCaseError::fail(format!("expected array cell, got {cell:?}")));
+        };
+
+        let mut expected = Vec::with_capacity(element_texts.len());
+        for text in &element_texts {
+            let element = match text {
+                Some(text) => Some(parse_text_cell(&element_type, text).map_err(|err| {
+                    TestCaseError::fail(format!("codec rejected element {text:?}: {err}"))
+                })?),
+                None => None,
+            };
+            expected.push(element);
+        }
+
+        prop_assert_eq!(array_cell_elements(array), expected, "array text {:?}", array_text);
+        Ok(())
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -112,16 +330,6 @@ async fn int8_array_values_roundtrip_through_text_codec() {
     });
 }
 
-/// Formats an int8 array literal with an explicit lower bound, e.g.
-/// `[0:1]={7,8}`.
-fn shifted_bounds_literal(lower: i16, values: &[Option<i64>]) -> String {
-    let upper = i32::from(lower) + values.len() as i32 - 1;
-    let elements =
-        values.iter().map(|v| v.map_or("NULL".to_owned(), |v| v.to_string())).collect::<Vec<_>>();
-
-    format!("[{lower}:{upper}]={{{}}}", elements.join(","))
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn shifted_lower_bound_arrays_roundtrip_through_text_codec() {
     init_test_tracing();
@@ -150,10 +358,7 @@ async fn multidimensional_arrays_are_rejected_by_text_codec() {
     let client = database.client.as_ref().unwrap();
     let render = client.prepare("select (array[$1::text[], $2::text[]])::text").await.unwrap();
 
-    // `ArrayCell` is one-dimensional, so the codec cannot represent a
-    // multidimensional value. It must reject the rendered text loudly instead
-    // of flattening or corrupting elements; this property pins
-    // reject-not-corrupt until real support exists.
+    // `ArrayCell` can only represent a single dimension.
     let strategy = (1usize..=4).prop_flat_map(|cols| {
         (
             proptest::collection::vec(option::of(pg_text()), cols..=cols),
@@ -287,14 +492,6 @@ async fn numeric_values_roundtrip_through_text_codec() {
     });
 }
 
-/// Ordinary finite dates over the four-digit ISO year range.
-fn pg_date() -> impl Strategy<Value = NaiveDate> {
-    let min = NaiveDate::from_ymd_opt(1, 1, 1).unwrap().num_days_from_ce();
-    let max = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap().num_days_from_ce();
-
-    (min..=max).prop_map(|days| NaiveDate::from_num_days_from_ce_opt(days).unwrap())
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn date_values_roundtrip_through_text_codec() {
     init_test_tracing();
@@ -406,26 +603,6 @@ async fn timetz_values_roundtrip_through_text_codec() {
     });
 }
 
-/// JSON documents whose text form is stable through jsonb normalization: no
-/// floats (jsonb canonicalizes numeric text) and no NUL escapes (jsonb rejects
-/// them).
-fn jsonb_value() -> impl Strategy<Value = serde_json::Value> {
-    let leaf = prop_oneof![
-        Just(serde_json::Value::Null),
-        any::<bool>().prop_map(serde_json::Value::from),
-        any::<i64>().prop_map(serde_json::Value::from),
-        pg_text().prop_map(serde_json::Value::from),
-    ];
-
-    leaf.prop_recursive(3, 24, 6, |inner| {
-        prop_oneof![
-            proptest::collection::vec(inner.clone(), 0..=6).prop_map(serde_json::Value::from),
-            proptest::collection::btree_map(pg_text(), inner, 0..=6)
-                .prop_map(|map| serde_json::Value::Object(map.into_iter().collect())),
-        ]
-    })
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn jsonb_values_roundtrip_through_text_codec() {
     init_test_tracing();
@@ -463,27 +640,6 @@ async fn bytea_array_values_roundtrip_through_text_codec() {
             &Cell::Array(ArrayCell::Bytes(values.clone())),
         )
     });
-}
-
-/// Enum labels valid for `create type ... as enum`: 1 to 63 bytes, no NUL.
-fn enum_label() -> impl Strategy<Value = String> {
-    any::<String>().prop_filter("enum labels are 1-63 bytes without NUL", |s| {
-        !s.is_empty() && s.len() <= 63 && !s.contains('\0')
-    })
-}
-
-/// Builds the enum and enum-array [`Type`]s the replication path would
-/// construct from the catalog for a custom enum.
-fn enum_types(labels: Vec<String>, oid: u32, array_oid: u32) -> (Type, Type) {
-    let element = Type::new("prop_enum".to_owned(), oid, Kind::Enum(labels), "test".to_owned());
-    let array = Type::new(
-        "_prop_enum".to_owned(),
-        array_oid,
-        Kind::Array(element.clone()),
-        "test".to_owned(),
-    );
-
-    (element, array)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -549,18 +705,6 @@ async fn enum_values_roundtrip_through_text_codec() {
         assert_parses_to(&enum_type, &rendered_scalar, &Cell::String(scalar))?;
         assert_parses_to(&enum_array_type, &rendered_array, &Cell::Array(ArrayCell::String(array)))
     });
-}
-
-/// Reads the single COPY text row the table currently holds.
-async fn copy_single_row(client: &Client, query: &str) -> Result<Vec<u8>, tokio_postgres::Error> {
-    let stream = client.copy_out(query).await?;
-    let mut bytes = Vec::new();
-    futures::pin_mut!(stream);
-    while let Some(chunk) = stream.next().await {
-        bytes.extend_from_slice(&chunk?);
-    }
-
-    Ok(bytes)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -668,72 +812,6 @@ async fn copy_rows_roundtrip_through_copy_codec() {
     });
 }
 
-/// Deepest container nesting `serde_json` decodes under its default recursion
-/// limit of 128.
-const SERDE_JSON_MAX_DEPTH: usize = 127;
-
-/// Statements that render one `text` parameter as `json` and as `jsonb`.
-struct JsonRenderStatements {
-    /// Renders the parameter through `json`, which keeps the input text.
-    json: Statement,
-    /// Renders the parameter through `jsonb`, which normalizes it.
-    jsonb: Statement,
-}
-
-impl JsonRenderStatements {
-    /// Prepares both statements on `client`.
-    async fn prepare(client: &Client) -> Self {
-        Self {
-            json: client.prepare("select ($1::text::json)::text").await.unwrap(),
-            jsonb: client.prepare("select ($1::text::jsonb)::text").await.unwrap(),
-        }
-    }
-}
-
-/// Asserts that Postgres's `typ` rendering of a document decodes to a
-/// [`Cell::Json`] with the document's `jsonb` meaning.
-fn assert_json_decodes(
-    typ: &Type,
-    rendered: &str,
-    document: &JsonNode,
-) -> Result<(), TestCaseError> {
-    let cell = parse_text_cell(typ, rendered)
-        .map_err(|err| TestCaseError::fail(format!("codec rejected {typ} {rendered:?}: {err}")))?;
-    let Cell::Json(value) = &cell else {
-        return Err(TestCaseError::fail(format!("expected json cell, got {cell:?}")));
-    };
-
-    prop_assert!(document.matches(value), "{typ} {rendered:?} decoded to {value}");
-    Ok(())
-}
-
-/// Checks that `document`, rendered with `whitespace`, decodes from its `json`
-/// output and (when `jsonb` accepts it) from its `jsonb` output to the same
-/// `jsonb` meaning.
-///
-/// `json` output is the input text verbatim, so it carries duplicate keys,
-/// escapes, whitespace, and number spellings that `jsonb` output normalizes
-/// away. Documents with NUL are checked through `json` only because `jsonb`
-/// rejects `\u0000`.
-fn check_json_document(
-    client: &Client,
-    statements: &JsonRenderStatements,
-    document: &JsonNode,
-    whitespace: &str,
-) -> Result<(), TestCaseError> {
-    let text = document.to_text(whitespace);
-
-    let json = query_text(client, &statements.json, &[&text])?;
-    assert_json_decodes(&Type::JSON, &json, document)?;
-
-    if !document.contains_nul() {
-        let jsonb = query_text(client, &statements.jsonb, &[&text])?;
-        assert_json_decodes(&Type::JSONB, &jsonb, document)?;
-    }
-
-    Ok(())
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn json_and_jsonb_values_decode_to_their_jsonb_meaning() {
     init_test_tracing();
@@ -790,93 +868,6 @@ async fn json_nested_past_serde_recursion_limit_is_an_unsupported_source_value()
         let error = parse_text_cell(&typ, &rendered).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::UnsupportedSourceValue, "{typ}");
     }
-}
-
-/// Converts an array cell into one optional [`Cell`] per element, so arrays
-/// of every element type compare uniformly against element-wise parses.
-fn array_cell_elements(array: ArrayCell) -> Vec<Option<Cell>> {
-    /// Wraps each present element with its scalar [`Cell`] constructor.
-    fn wrap<T>(values: Vec<Option<T>>, cell: fn(T) -> Cell) -> Vec<Option<Cell>> {
-        values.into_iter().map(|value| value.map(cell)).collect()
-    }
-
-    match array {
-        ArrayCell::Bool(values) => wrap(values, Cell::Bool),
-        ArrayCell::String(values) => wrap(values, Cell::String),
-        ArrayCell::I16(values) => wrap(values, Cell::I16),
-        ArrayCell::I32(values) => wrap(values, Cell::I32),
-        ArrayCell::U32(values) => wrap(values, Cell::U32),
-        ArrayCell::I64(values) => wrap(values, Cell::I64),
-        ArrayCell::F32(values) => wrap(values, Cell::F32),
-        ArrayCell::F64(values) => wrap(values, Cell::F64),
-        ArrayCell::Numeric(values) => wrap(values, Cell::Numeric),
-        ArrayCell::Date(values) => wrap(values, Cell::Date),
-        ArrayCell::Time(values) => wrap(values, Cell::Time),
-        ArrayCell::TimeTz(values) => wrap(values, Cell::TimeTz),
-        ArrayCell::Timestamp(values) => wrap(values, Cell::Timestamp),
-        ArrayCell::TimestampTz(values) => wrap(values, Cell::TimestampTz),
-        ArrayCell::Uuid(values) => wrap(values, Cell::Uuid),
-        ArrayCell::Json(values) => wrap(values, Cell::Json),
-        ArrayCell::Bytes(values) => wrap(values, Cell::Bytes),
-    }
-}
-
-/// Checks the array element law for `sql_type`: parsing a `T[]` value's text
-/// with `array_type` equals parsing each element's own output text with
-/// `element_type`, NULL elements mapping to `None`.
-///
-/// Postgres supplies both the array text and the element texts, so no
-/// hand-written expected values are involved. Elements are rendered with
-/// `format('%s', e)`, which calls the type's output function exactly as
-/// `array_out` does per element; `e::text` is not equivalent because types
-/// such as `inet` and `bool` have dedicated text casts that render
-/// differently.
-async fn check_array_element_law(
-    sql_type: &str,
-    element_type: Type,
-    array_type: Type,
-    element: impl Strategy<Value = String>,
-) {
-    init_test_tracing();
-
-    let database = spawn_source_database().await;
-    let client = database.client.as_ref().unwrap();
-    let render = client
-        .prepare(&format!(
-            "select a::text, array(select case when u.e is null then null else format('%s', u.e) \
-             end from unnest(a) with ordinality as u(e, n) order by u.n) from (select \
-             $1::text[]::{sql_type}[] as a) as input"
-        ))
-        .await
-        .unwrap();
-
-    let strategy = proptest::collection::vec(option::of(element), 0..=6);
-    run_property(&format!("{sql_type}[] element law"), &strategy, |elements| {
-        let row = block_on(client.query_one(&render, &[elements]))
-            .map_err(|err| TestCaseError::fail(format!("postgres query failed: {err}")))?;
-        let array_text: String = row.get(0);
-        let element_texts: Vec<Option<String>> = row.get(1);
-
-        let cell = parse_text_cell(&array_type, &array_text)
-            .map_err(|err| TestCaseError::fail(format!("codec rejected {array_text:?}: {err}")))?;
-        let Cell::Array(array) = cell else {
-            return Err(TestCaseError::fail(format!("expected array cell, got {cell:?}")));
-        };
-
-        let mut expected = Vec::with_capacity(element_texts.len());
-        for text in &element_texts {
-            let element = match text {
-                Some(text) => Some(parse_text_cell(&element_type, text).map_err(|err| {
-                    TestCaseError::fail(format!("codec rejected element {text:?}: {err}"))
-                })?),
-                None => None,
-            };
-            expected.push(element);
-        }
-
-        prop_assert_eq!(array_cell_elements(array), expected, "array text {:?}", array_text);
-        Ok(())
-    });
 }
 
 #[tokio::test(flavor = "multi_thread")]

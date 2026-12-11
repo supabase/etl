@@ -1,4 +1,6 @@
-//! Pipeline consistency, retry, and shutdown under initial-copy locks.
+//! Snapshot consistency and cancellation during initial copy. Concurrent
+//! writes catch up through WAL, while a partition lock conflict forces a
+//! fresh copy from a new snapshot.
 
 use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
 

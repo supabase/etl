@@ -1,4 +1,7 @@
 //! Defaults and missing values in captured schemas.
+//!
+//! DDL payloads must preserve PostgreSQL's rendered defaults without evaluating
+//! them and retain the add-time value needed to reconstruct existing rows.
 
 use etl::{
     postgres::client::PgReplicationClient,
@@ -414,8 +417,7 @@ async fn schema_change_messages_keep_backfill_default_after_heap_rewrite() {
 /// emits the snapshot for columns whose missing values it cannot render.
 #[tokio::test(flavor = "multi_thread")]
 async fn schema_change_messages_do_not_evaluate_custom_missing_value_casts() {
-    // The enum has a raising JSON cast so capture can prove it leaves custom
-    // conversions unevaluated.
+    // This cast raises if capture evaluates it.
     let database = spawn_source_database().await;
     let table_name = test_table_name("ddl_custom_cast");
     database.create_table(table_name.clone(), true, &[("value", "integer")]).await.unwrap();
@@ -453,7 +455,7 @@ async fn schema_change_messages_do_not_evaluate_custom_missing_value_casts() {
         .await
         .unwrap();
 
-    // Verify direct array_to_json would have fired the untrusted cast.
+    // The explicit conversion confirms that the fixture triggers the cast.
     let conversion = database
         .client
         .as_ref()

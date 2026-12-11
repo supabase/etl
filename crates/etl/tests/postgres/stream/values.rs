@@ -1,4 +1,7 @@
 //! PostgreSQL value decoding through COPY and logical replication.
+//!
+//! Both streams use the same scalar, array, and temporal fixtures to check
+//! decoding and range errors.
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
 use etl::{
@@ -261,7 +264,7 @@ fn temporal_parser_cases() -> Vec<TemporalParserCase> {
     ]
 }
 
-async fn create_type_matrix_table_in(
+async fn create_type_matrix_table(
     database: &PgDatabase<Client>,
     test_name: &str,
 ) -> (TableName, TableId) {
@@ -347,7 +350,7 @@ async fn create_type_matrix_table_in(
     (table_name, table_id)
 }
 
-async fn create_single_value_table_in(
+async fn create_single_value_table(
     database: &PgDatabase<Client>,
     test_name: &str,
     data_type: &str,
@@ -931,7 +934,7 @@ fn assert_type_matrix_row(row: &TableRow, column_schemas: &[ColumnSchema]) {
 async fn table_copy_stream_converts_postgres_type_matrix() {
     init_test_tracing();
     let database = spawn_source_database().await;
-    let (table_name, table_id) = create_type_matrix_table_in(&database, "copy_type_matrix").await;
+    let (table_name, table_id) = create_type_matrix_table(&database, "copy_type_matrix").await;
     insert_type_matrix_row(&database, &table_name).await;
 
     let mut client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
@@ -965,7 +968,7 @@ async fn table_copy_stream_converts_postgres_type_matrix() {
 async fn logical_replication_stream_converts_postgres_type_matrix() {
     init_test_tracing();
     let database = spawn_source_database().await;
-    let (table_name, table_id) = create_type_matrix_table_in(&database, "cdc_type_matrix").await;
+    let (table_name, table_id) = create_type_matrix_table(&database, "cdc_type_matrix").await;
     let publication_name = "cdc_type_matrix_pub";
     database.create_publication(publication_name, std::slice::from_ref(&table_name)).await.unwrap();
 
@@ -983,6 +986,7 @@ async fn logical_replication_stream_converts_postgres_type_matrix() {
     insert_type_matrix_row(&database, &table_name).await;
 
     let row = collect_insert_row(stream, &table_schema.column_schemas).await;
+
     assert_type_matrix_row(&row, &table_schema.column_schemas);
 }
 
@@ -994,7 +998,7 @@ async fn table_copy_stream_handles_temporal_boundaries() {
 
     let cases = temporal_parser_cases();
     for (index, case) in cases.iter().enumerate() {
-        let (table_name, table_id) = create_single_value_table_in(
+        let (table_name, table_id) = create_single_value_table(
             &database,
             &format!("copy_unsupported_{index}"),
             case.data_type,
@@ -1040,7 +1044,7 @@ async fn logical_replication_stream_handles_temporal_boundaries() {
 
     let cases = temporal_parser_cases();
     for (index, case) in cases.iter().enumerate() {
-        let (table_name, table_id) = create_single_value_table_in(
+        let (table_name, table_id) = create_single_value_table(
             &database,
             &format!("cdc_unsupported_{index}"),
             case.data_type,

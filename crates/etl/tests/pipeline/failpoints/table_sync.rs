@@ -1,3 +1,8 @@
+//! Table-sync failure recovery and the handoff to the apply worker.
+//!
+//! Failpoints exercise retry policies, decoder continuity, and resource
+//! cleanup at specific worker boundaries.
+
 use std::time::Duration;
 
 use etl::{
@@ -128,13 +133,13 @@ async fn table_sync_worker_panic_marks_table_errored() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn table_copy_fails_after_data_sync_threw_an_error_with_no_retry() {
+async fn table_sync_stops_after_non_retryable_failure_before_slot_creation() {
     assert_table_sync_failure_before_slot_creation("1*return(no_retry)", TableRetryPolicy::NoRetry)
         .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn table_copy_fails_after_timed_retry_exceeded_max_attempts() {
+async fn table_sync_requires_manual_retry_after_exhausting_timed_retries() {
     let _scenario = FailScenario::setup();
     fail::cfg(TABLE_SYNC_BEFORE_SLOT_CREATION_FP, "3*return(timed_retry)").unwrap();
     init_test_tracing();
@@ -191,12 +196,12 @@ async fn table_copy_fails_after_timed_retry_exceeded_max_attempts() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn table_copy_is_consistent_after_data_sync_threw_an_error_with_timed_retry() {
+async fn table_copy_recovers_from_failure_before_slot_creation() {
     run_table_copy_timed_retry_scenario(TABLE_SYNC_BEFORE_SLOT_CREATION_FP).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn table_copy_is_consistent_during_data_sync_threw_an_error_with_timed_retry() {
+async fn table_copy_recovers_from_failure_after_copy_batch() {
     run_table_copy_timed_retry_scenario(TABLE_SYNC_AFTER_COPY_BATCH_FP).await;
 }
 
@@ -296,11 +301,6 @@ async fn table_sync_handover_preserves_decoder_across_post_handoff_noop_ddl() {
 
     schema_stored_notify.notified().await;
 
-    // The apply connection already saw and skipped its copy of the relation
-    // used by table sync. Because the no-op DDL does not invalidate that
-    // connection's relation cache, pgoutput sends no protocol relation. Apply
-    // still emits a destination schema barrier before decoding the row with the
-    // SyncDone masks and the pending schema snapshot.
     let post_handover_notify = destination
         .wait_for_all_events(vec![EventCondition::TableCount(
             EventType::Insert,

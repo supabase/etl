@@ -1,3 +1,6 @@
+//! Apply recovery after losing a slot or the replication connection.
+//! Each case manipulates the apply slot or connection for its test database.
+
 use std::time::Duration;
 
 use etl::{
@@ -11,10 +14,9 @@ use etl::{
             wait_for_new_walsender,
         },
         event::{EventCondition, group_events_by_type_and_table_id},
-        faults::FaultyOp,
         memory_destination::MemoryDestination,
         notify::DEFAULT_NOTIFY_TIMEOUT,
-        pipeline::{PipelineBuilder, create_pipeline, random_pipeline_id, wait_for_pipeline_error},
+        pipeline::{create_pipeline, random_pipeline_id},
         store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
         test_schema::{
@@ -23,64 +25,11 @@ use etl::{
         },
     },
 };
-use etl_config::shared::InvalidatedSlotBehavior;
 use etl_postgres::{slots::EtlReplicationSlot, tokio::test_utils::ReplicationSlotState};
 use etl_telemetry::tracing::init_test_tracing;
 use pg_escape::{quote_identifier, quote_literal};
 use tokio::time::sleep;
 use tokio_postgres::types::PgLsn;
-
-/// Verifies that invalidating a table-sync slot during an active copy aborts
-/// the copy and persists a manually retryable table error.
-// Serialized via nextest test-group "shared-pg" (mutates cluster-wide WAL settings).
-#[tokio::test(flavor = "multi_thread")]
-async fn exclusive_table_copy_fails_when_slot_invalidated() {
-    init_test_tracing();
-
-    let mut database = spawn_source_database().await;
-    let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-    let users_schema = database_schema.users_schema();
-    let table_id = users_schema.id;
-    insert_users_data(&mut database, &users_schema.name, 1..=3).await;
-
-    let store = TestStore::new();
-    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
-    let held_write = destination.hold_next(FaultyOp::WriteTableRows).await;
-
-    let pipeline_id = random_pipeline_id();
-    let slot_name: String =
-        EtlReplicationSlot::for_table_sync_worker(&pipeline_id, table_id).try_into().unwrap();
-    let mut pipeline = PipelineBuilder::new(
-        database.config.clone(),
-        pipeline_id.as_str(),
-        database_schema.publication_name(),
-        store.clone(),
-        destination,
-    )
-    .with_table_sync_monitor_refresh_interval_ms(100)
-    .build();
-
-    let errored = store.notify_on_table_state_type(table_id, TableStateType::Errored).await;
-
-    pipeline.start().await.unwrap();
-
-    held_write.wait_reached().await;
-
-    database.invalidate_slot(&slot_name).await.unwrap();
-
-    errored.notified().await;
-
-    held_write.release_ok();
-
-    pipeline.shutdown_and_wait().await.unwrap();
-
-    let state = store.get_table_state(table_id).await.unwrap().unwrap();
-    let TableState::Errored { retry_policy, source_err, .. } = state else {
-        panic!("table copy should be marked errored after its slot is invalidated");
-    };
-    assert!(matches!(retry_policy, TableRetryPolicy::ManualRetry));
-    assert_eq!(source_err.kind(), ErrorKind::ReplicationSlotInvalidated);
-}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pipeline_recreates_missing_apply_slot_with_mixed_table_states() {
@@ -164,8 +113,6 @@ async fn pipeline_recreates_missing_apply_slot_with_mixed_table_states() {
     assert!(!table_schemas.contains_key(&init_table_id));
     assert!(!table_schemas.contains_key(&errored_table_id));
 
-    // Verify that the replication slot for the apply worker exists and is
-    // inactive.
     database.wait_for_slot_inactive(&apply_slot_name).await;
 
     let slot_state = database.get_replication_slot_state(&apply_slot_name).await.unwrap();
@@ -263,152 +210,6 @@ async fn pipeline_recreates_missing_apply_slot_with_mixed_table_states() {
         .unwrap()
         .expect("the recreated apply worker should persist its new checkpoint");
     assert_ne!(persisted_checkpoint_lsn, stale_checkpoint);
-}
-
-// Serialized via nextest test-group "shared-pg" (shares the source PG cluster).
-#[tokio::test(flavor = "multi_thread")]
-async fn exclusive_pipeline_fails_when_slot_invalidated_with_error_behavior() {
-    init_test_tracing();
-
-    let database = spawn_source_database().await;
-    let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-
-    let store = TestStore::new();
-    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
-
-    let pipeline_id = random_pipeline_id();
-
-    let apply_slot_name: String =
-        EtlReplicationSlot::for_apply_worker(&pipeline_id).try_into().unwrap();
-
-    // Create pipeline with default Error behavior for invalidated slots.
-    let mut pipeline = PipelineBuilder::new(
-        database.config.clone(),
-        pipeline_id.as_str(),
-        database_schema.publication_name(),
-        store.clone(),
-        destination.clone(),
-    )
-    .with_invalidated_slot_behavior(InvalidatedSlotBehavior::Error)
-    .build();
-
-    // Wait for initial sync to complete before invalidating the inactive slot.
-    let table_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
-
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
-
-    pipeline.shutdown_and_wait().await.unwrap();
-
-    database.wait_for_slot_inactive(&apply_slot_name).await;
-
-    // Invalidate the slot.
-    database.invalidate_slot(&apply_slot_name).await.unwrap();
-
-    // Restart the pipeline, it should fail because the slot is invalidated and
-    // error behavior is configured.
-    let mut pipeline = PipelineBuilder::new(
-        database.config.clone(),
-        pipeline_id.as_str(),
-        database_schema.publication_name(),
-        store.clone(),
-        destination.clone(),
-    )
-    .with_invalidated_slot_behavior(InvalidatedSlotBehavior::Error)
-    .build();
-
-    pipeline.start().await.unwrap();
-
-    // Requesting shutdown here could cancel worker initialization before it
-    // checks the invalidated apply slot. Wait for the failure itself instead.
-    let err = wait_for_pipeline_error(&pipeline).await;
-    assert!(err.kinds().contains(&ErrorKind::ReplicationSlotInvalidated));
-}
-
-// Serialized via nextest test-group "shared-pg" (shares the source PG cluster).
-#[tokio::test(flavor = "multi_thread")]
-async fn exclusive_pipeline_recovers_when_slot_invalidated_with_recreate_behavior() {
-    init_test_tracing();
-
-    let mut database = spawn_source_database().await;
-    let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-
-    insert_users_data(&mut database, &database_schema.users_schema().name, 1..=5).await;
-
-    let store = TestStore::new();
-    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
-
-    let pipeline_id = random_pipeline_id();
-
-    let apply_slot_name: String =
-        EtlReplicationSlot::for_apply_worker(&pipeline_id).try_into().unwrap();
-
-    // Create pipeline with Recreate behavior for invalidated slots.
-    let mut pipeline = PipelineBuilder::new(
-        database.config.clone(),
-        pipeline_id.as_str(),
-        database_schema.publication_name(),
-        store.clone(),
-        destination.clone(),
-    )
-    .with_invalidated_slot_behavior(InvalidatedSlotBehavior::Recreate)
-    .build();
-
-    let table_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
-
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
-
-    pipeline.shutdown_and_wait().await.unwrap();
-
-    // Validate that we have users data.
-    let table_rows = destination.get_table_rows().await;
-    let users_table_copied_rows =
-        table_rows.get(&database_schema.users_schema().id).map_or(0, Vec::len);
-    assert_eq!(users_table_copied_rows, 5);
-
-    database.wait_for_slot_inactive(&apply_slot_name).await;
-
-    // Invalidate the slot.
-    database.invalidate_slot(&apply_slot_name).await.unwrap();
-
-    let slot_state = database.get_replication_slot_state(&apply_slot_name).await.unwrap();
-    assert_eq!(slot_state, Some(ReplicationSlotState::Invalidated));
-
-    // Restart the pipeline using the same store, this simulates a real restart
-    // where state persists. The pipeline should detect the invalidated slot,
-    // recreate it, and reset all table states to Init.
-    let mut pipeline = PipelineBuilder::new(
-        database.config.clone(),
-        pipeline_id.as_str(),
-        database_schema.publication_name(),
-        store.clone(),
-        destination.clone(),
-    )
-    .with_invalidated_slot_behavior(InvalidatedSlotBehavior::Recreate)
-    .build();
-
-    let table_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
-
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
-
-    // Validate that we have users data.
-    let table_rows = destination.get_table_rows().await;
-    let users_table_copied_rows =
-        table_rows.get(&database_schema.users_schema().id).map_or(0, Vec::len);
-    assert_eq!(users_table_copied_rows, 5);
-
-    let slot_state = database.get_replication_slot_state(&apply_slot_name).await.unwrap();
-    assert_eq!(slot_state, Some(ReplicationSlotState::Active));
-
-    pipeline.shutdown_and_wait().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

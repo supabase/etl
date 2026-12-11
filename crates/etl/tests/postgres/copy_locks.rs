@@ -1,4 +1,7 @@
-//! Schema and lock regressions for initial copying.
+//! Locks and catalog snapshots for initial copy.
+//!
+//! Concurrent PostgreSQL sessions exercise lock acquisition before the slot
+//! snapshot, writes during copy, and lock release when DDL forces a retry.
 
 use std::time::Duration;
 
@@ -34,7 +37,7 @@ fn postgres_error_code(error: &EtlError) -> &SqlState {
 }
 
 /// Waits until slot creation is blocked on the chosen old writer.
-async fn wait_for_writer(client: &Client, transaction_id: &str) {
+async fn wait_for_slot_to_block_on_writer(client: &Client, transaction_id: &str) {
     timeout(Duration::from_secs(10), async {
         loop {
             let row = client
@@ -58,7 +61,7 @@ async fn wait_for_writer(client: &Client, transaction_id: &str) {
 }
 
 /// Collects a COPY response so assertions cover the actual snapshot rows.
-async fn copy_bytes(stream: CopyOutStream) -> Vec<u8> {
+async fn collect_copy_bytes(stream: CopyOutStream) -> Vec<u8> {
     tokio::pin!(stream);
     let mut bytes = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -104,6 +107,7 @@ async fn assert_copy_locks_precede_snapshot_and_allow_writes(
         observer.batch_execute("rollback").await.unwrap();
         database.run_sql("commit").await.unwrap();
     };
+
     let (created, ()) =
         tokio::join!(parent.create_table_copy_slot(&slot_name, table_id, &config), release_writer);
 
@@ -128,7 +132,7 @@ async fn assert_copy_locks_precede_snapshot_and_allow_writes(
         )
         .await
         .unwrap();
-    assert_eq!(copy_bytes(stream).await, b"1\t10\n");
+    assert_eq!(collect_copy_bytes(stream).await, b"1\t10\n");
 
     child_transaction.commit().await.unwrap();
     transaction.commit().await.unwrap();
@@ -184,7 +188,7 @@ async fn copy_worker_rejects_queued_ddl_and_releases_locks() {
         )
         .await
         .unwrap();
-    assert_eq!(copy_bytes(first_stream).await, b"1\t\\N\n");
+    assert_eq!(collect_copy_bytes(first_stream).await, b"1\t\\N\n");
 
     let finish_copy = async {
         wait_for_table_lock(observer, table_id, "AccessExclusiveLock", false).await;
@@ -219,7 +223,7 @@ async fn copy_worker_rejects_queued_ddl_and_releases_locks() {
             )
             .await
             .unwrap();
-        assert_eq!(copy_bytes(stream).await, b"1\t\\N\n");
+        assert_eq!(collect_copy_bytes(stream).await, b"1\t\\N\n");
 
         first_tx.commit().await.unwrap();
 
@@ -397,7 +401,7 @@ async fn copy_slot_bounds_writer_ddl_deadlock() {
         // Start DDL only once the slot is waiting for this writer. Otherwise
         // the DDL's own XID can enter the slot's initial wait set and turn this
         // application-level cycle into a PostgreSQL-detectable deadlock.
-        wait_for_writer(&observer, &transaction_id).await;
+        wait_for_slot_to_block_on_writer(&observer, &transaction_id).await;
 
         observer.batch_execute("alter table test.copied add column extra int").await.unwrap();
         client.batch_execute("commit").await.unwrap();
@@ -539,7 +543,7 @@ async fn copy_publication_metadata_uses_snapshot() {
         )
         .await
         .unwrap();
-    assert_eq!(copy_bytes(stream).await, b"2\t20\n");
+    assert_eq!(collect_copy_bytes(stream).await, b"2\t20\n");
 
     child_tx.commit().await.unwrap();
     transaction.commit().await.unwrap();

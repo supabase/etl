@@ -1,11 +1,13 @@
+//! Creation and upgrade of failover-enabled slots on a PostgreSQL primary.
+//!
+//! PostgreSQL 17 introduced the failover slot option. These cases check that
+//! ETL sets it on new slots and upgrades an existing apply slot in place.
+
 use etl::{
     event::EventType,
     store::TableStateType,
     test_utils::{
-        database::{
-            local_pg_read_replica_connection_config, spawn_source_database,
-            wait_for_replication_slot_flush_lsn,
-        },
+        database::spawn_source_database,
         event::{EventCondition, group_events_by_type_and_table_id},
         faults::FaultyOp,
         memory_destination::MemoryDestination,
@@ -18,20 +20,15 @@ use etl::{
         },
     },
 };
-use etl_config::shared::{PgConnectionConfig, TableSyncCopyConfig};
+use etl_config::shared::TableSyncCopyConfig;
 use etl_postgres::{
-    below_version,
-    slots::EtlReplicationSlot,
-    tokio::test_utils::{PgDatabase, try_connect_to_pg_database},
-    version::POSTGRES_17,
+    below_version, slots::EtlReplicationSlot, tokio::test_utils::PgDatabase, version::POSTGRES_17,
 };
 use etl_telemetry::tracing::init_test_tracing;
 use tokio_postgres::Client;
 
-use crate::{replica_replay::wait_for_read_replica_replay, support::wait::wait_for_pg_condition};
-
 /// Returns whether the test database supports failover-enabled logical slots.
-fn supports_replication_slot_failover(database: &PgDatabase<Client>) -> bool {
+pub(super) fn supports_replication_slot_failover(database: &PgDatabase<Client>) -> bool {
     if below_version!(database.server_version(), POSTGRES_17) {
         eprintln!("Skipping test: PostgreSQL 17+ required for failover replication slots");
         false
@@ -51,65 +48,6 @@ async fn replication_slot_failover(database: &PgDatabase<Client>, slot_name: &st
         .await
         .unwrap()
         .map(|row| row.get(0))
-}
-
-/// Returns whether a synchronized failover slot is promotion-ready.
-async fn synchronized_failover_slot_is_ready(
-    replica_config: &PgConnectionConfig,
-    slot_name: &str,
-) -> Result<bool, tokio_postgres::Error> {
-    let Ok((client, _)) = try_connect_to_pg_database(replica_config).await else {
-        return Ok(false);
-    };
-    let row = client
-        .query_opt(
-            "select failover, synced, temporary, invalidation_reason from pg_replication_slots \
-             where slot_name = $1",
-            &[&slot_name],
-        )
-        .await?;
-
-    let Some(row) = row else {
-        return Ok(false);
-    };
-
-    let failover: bool = row.get(0);
-    let synced: bool = row.get(1);
-    let temporary: bool = row.get(2);
-    let invalidation_reason: Option<String> = row.get(3);
-
-    Ok(failover && synced && !temporary && invalidation_reason.is_none())
-}
-
-/// Waits until the read replica has a promotion-ready copy of `slot_name`.
-async fn wait_for_synchronized_failover_slot(
-    database: &PgDatabase<Client>,
-    replica_config: &PgConnectionConfig,
-    slot_name: &str,
-) {
-    // Advance the logical slot through a fresh running-xacts snapshot before
-    // asking the standby to build its synchronized slot. This keeps the primary
-    // slot's catalog horizon from falling behind the standby's.
-    let synchronization_lsn = database.log_standby_snapshot().await.unwrap();
-    wait_for_replication_slot_flush_lsn(
-        database.client.as_ref().unwrap(),
-        slot_name,
-        synchronization_lsn,
-    )
-    .await;
-    wait_for_read_replica_replay(replica_config, synchronization_lsn).await;
-
-    // Wake the slot-sync worker so the test does not depend on its adaptive
-    // idle backoff, which can otherwise add up to one minute.
-    let (replica_client, _) = try_connect_to_pg_database(replica_config).await.unwrap();
-    let config_reloaded: bool =
-        replica_client.query_one("select pg_reload_conf()", &[]).await.unwrap().get(0);
-    assert!(config_reloaded);
-
-    wait_for_pg_condition("failover slot synchronization", || {
-        synchronized_failover_slot_is_ready(replica_config, slot_name)
-    })
-    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -253,56 +191,4 @@ async fn pipeline_enables_failover_on_an_existing_apply_slot() {
     let insert_events = grouped_events.get(&(EventType::Insert, table_id)).unwrap();
     let expected_events = build_expected_users_inserts(1, &users_schema, vec![("user_1", 1)]);
     assert_events_equal(insert_events, &expected_events);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn pipeline_failover_slot_is_synced_to_read_replica() {
-    init_test_tracing();
-
-    let mut database = spawn_source_database().await;
-    if !supports_replication_slot_failover(&database) {
-        return;
-    }
-
-    let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-    let users_schema = database_schema.users_schema();
-    let table_id = users_schema.id;
-    let store = TestStore::new();
-    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
-    let pipeline_id = random_pipeline_id();
-    let apply_slot_name: String =
-        EtlReplicationSlot::for_apply_worker(&pipeline_id).try_into().unwrap();
-    let mut pipeline = PipelineBuilder::new(
-        database.config.clone(),
-        pipeline_id.as_str(),
-        database_schema.publication_name(),
-        store.clone(),
-        destination.clone(),
-    )
-    .with_table_sync_copy_config(TableSyncCopyConfig::SkipAllTables)
-    .with_replication_slot_failover(true)
-    .build();
-
-    let sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-    let ready_notify = store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
-
-    pipeline.start().await.unwrap();
-
-    sync_complete_notify.notified().await;
-
-    let insert_notify = destination
-        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
-        .await;
-
-    insert_users_data(&mut database, &users_schema.name, 1..=1).await;
-
-    ready_notify.notified().await;
-    insert_notify.notified().await;
-
-    let replica_config = local_pg_read_replica_connection_config(&database.config);
-    wait_for_synchronized_failover_slot(&database, &replica_config, &apply_slot_name).await;
-
-    pipeline.shutdown_and_wait().await.unwrap();
-
-    assert!(synchronized_failover_slot_is_ready(&replica_config, &apply_slot_name).await.unwrap());
 }

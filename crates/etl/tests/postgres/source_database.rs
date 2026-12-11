@@ -1,3 +1,8 @@
+//! Database ownership for source test fixtures.
+//!
+//! A duplicate session shares the fixture while the creating handle retains
+//! responsibility for dropping the disposable database.
+
 use etl::test_utils::database::spawn_source_database;
 use etl_postgres::tokio::test_utils::PgDatabase;
 
@@ -25,5 +30,6 @@ async fn duplicate_source_connection_leaves_database_cleanup_to_creator() {
         )
         .await
         .unwrap();
+
     assert!(!row.get::<_, bool>(0), "Creator left the test database behind");
 }

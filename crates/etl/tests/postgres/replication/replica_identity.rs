@@ -1,4 +1,7 @@
-//! Raw pgoutput tuples for each replica identity mode.
+//! Raw pgoutput tuples for PostgreSQL replica identity modes.
+//!
+//! The cases exercise which key columns and old row values reach the decoding
+//! layer, including unchanged TOAST markers.
 
 use std::time::Duration;
 
@@ -16,6 +19,7 @@ use pg_escape::{quote_identifier, quote_literal};
 use postgres_replication::protocol::{LogicalReplicationMessage, ReplicationMessage};
 use tokio::{pin, time::timeout};
 
+/// Large enough to exercise PostgreSQL's external TOAST storage.
 const REPLICA_IDENTITY_LARGE_TEXT_SIZE_BYTES: usize = 8192;
 
 const REPLICA_IDENTITY_INITIAL_ID: i64 = 1;
@@ -291,7 +295,7 @@ async fn run_raw_replica_identity_scenario(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn pgoutput_default_replica_identity_uses_replica_identity_not_primary_key() {
+async fn pgoutput_default_replica_identity_emits_primary_key_tuples() {
     let result = run_raw_replica_identity_scenario(ReplicaIdentityMode::Default).await;
 
     assert_eq!(

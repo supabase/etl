@@ -1,3 +1,6 @@
+//! The handover from initial copy to apply-owned streaming. A table can
+//! finish sync before it receives the first change needed for readiness.
+
 use etl::{
     event::EventType,
     store::{StateStore, TableState, TableStateType},
@@ -25,7 +28,6 @@ async fn table_copy_and_sync_streams_new_data() {
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::Both).await;
 
-    // Insert initial test data.
     let rows_inserted = 10;
     insert_mock_data(
         &mut database,
@@ -39,7 +41,6 @@ async fn table_copy_and_sync_streams_new_data() {
     let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
-    // Start pipeline from scratch.
     let pipeline_id = random_pipeline_id();
     let mut pipeline = create_pipeline(
         &database.config,
@@ -49,7 +50,6 @@ async fn table_copy_and_sync_streams_new_data() {
         destination.clone(),
     );
 
-    // Register copy-completion and steady-state notifications before startup.
     let users_sync_complete_notify =
         store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
     let orders_sync_complete_notify =
@@ -66,7 +66,6 @@ async fn table_copy_and_sync_streams_new_data() {
     users_sync_complete_notify.notified().await;
     orders_sync_complete_notify.notified().await;
 
-    // Insert additional data to test streaming.
     insert_mock_data(
         &mut database,
         &database_schema.users_schema().name,
@@ -75,10 +74,10 @@ async fn table_copy_and_sync_streams_new_data() {
         true,
     )
     .await;
+
     users_ready_notify.notified().await;
     orders_ready_notify.notified().await;
 
-    // We wait for all the inserts to be received.
     let events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Insert, database_schema.users_schema().id, 4),
@@ -86,7 +85,7 @@ async fn table_copy_and_sync_streams_new_data() {
         ])
         .await;
 
-    // Insert more data to test apply worker processing.
+    // After Ready, the apply worker owns all subsequent rows.
     insert_mock_data(
         &mut database,
         &database_schema.users_schema().name,
@@ -111,12 +110,8 @@ async fn table_copy_and_sync_streams_new_data() {
         get_users_age_sum_from_rows(&destination, database_schema.users_schema().id).await;
     assert_eq!(age_sum, expected_age_sum);
 
-    // Get all the events that were produced to the destination and assert them
-    // individually by table since the only thing we are guaranteed is that the
-    // order of operations is preserved within the same table but not across
-    // tables given the asynchronous nature of the pipeline (e.g., we could
-    // start streaming earlier on a table for data which was inserted after
-    // another table which was modified before this one)
+    // Check order per table because each table can finish its copy
+    // independently.
     let events = destination.get_events().await;
     let grouped_events = group_events_by_type_and_table_id(&events);
     let users_inserts =
@@ -124,7 +119,6 @@ async fn table_copy_and_sync_streams_new_data() {
     let orders_inserts =
         grouped_events.get(&(EventType::Insert, database_schema.orders_schema().id)).unwrap();
 
-    // Build expected events for verification
     let expected_users_inserts = build_expected_users_inserts(
         11,
         &database_schema.users_schema(),
@@ -151,7 +145,7 @@ async fn table_copy_and_sync_streams_new_data() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn table_sync_streams_new_data_with_batch_timeout_expired() {
+async fn cdc_flushes_partial_batch_after_fill_timeout() {
     init_test_tracing();
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
@@ -159,10 +153,9 @@ async fn table_sync_streams_new_data_with_batch_timeout_expired() {
     let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
-    // Start pipeline from scratch.
     let pipeline_id = random_pipeline_id();
-    // We set a batch of 1000 elements to check if after 1000ms we still get the
-    // batch which is < 1000 elements.
+    // The inserts stay below the byte limit, so the fill timeout must send
+    // them.
     let batch_config = BatchConfig {
         max_fill_ms: 1000,
         memory_budget_ratio: 0.2,
@@ -177,7 +170,6 @@ async fn table_sync_streams_new_data_with_batch_timeout_expired() {
         batch_config,
     );
 
-    // Register copy-completion and steady-state notifications before startup.
     let users_sync_complete_notify =
         store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
     let users_ready_notify = store
@@ -197,7 +189,6 @@ async fn table_sync_streams_new_data_with_batch_timeout_expired() {
         )])
         .await;
 
-    // Insert additional data to test streaming.
     insert_users_data(&mut database, &database_schema.users_schema().name, 1..=rows_inserted).await;
 
     events_notify.notified().await;
@@ -209,7 +200,6 @@ async fn table_sync_streams_new_data_with_batch_timeout_expired() {
     let grouped_events = group_events_by_type_and_table_id(&events);
     let users_inserts =
         grouped_events.get(&(EventType::Insert, database_schema.users_schema().id)).unwrap();
-    // Build expected events for verification
     let expected_users_inserts = build_expected_users_inserts(
         1,
         &database_schema.users_schema(),
@@ -219,7 +209,7 @@ async fn table_sync_streams_new_data_with_batch_timeout_expired() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn table_sync_no_event_handover_waits_for_first_dml_before_ready() {
+async fn idle_table_moves_from_sync_done_to_ready_on_first_dml() {
     init_test_tracing();
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
@@ -254,6 +244,7 @@ async fn table_sync_no_event_handover_waits_for_first_dml_before_ready() {
     let first_streamed_row_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
+
     insert_users_data(&mut database, &users_schema.name, 1..=1).await;
 
     first_streamed_row_notify.notified().await;

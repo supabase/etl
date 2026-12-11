@@ -1,4 +1,7 @@
-//! Replication connections, slots, and source errors.
+//! Replication client connections, slot lifecycle, and error mapping.
+//!
+//! Real PostgreSQL sessions exercise TLS, slot persistence, and failures
+//! reported by the replication protocol.
 
 use std::{error::Error, time::Duration};
 
@@ -27,7 +30,9 @@ use tokio_postgres::{
     types::ToSql,
 };
 
-use crate::{replication::messages::count_stream_components, support::wait::wait_for_pg_condition};
+use crate::{
+    replication::messages::count_replication_messages, support::wait::wait_for_pg_condition,
+};
 
 /// Requires SCRAM channel binding when TLS is configured and rejects it without
 /// TLS.
@@ -66,7 +71,7 @@ async fn replication_channel_binding_requires_tls() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn replication_client_creates_slot() {
+async fn permanent_slot_flush_lsn_starts_at_consistent_point() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
@@ -352,7 +357,7 @@ async fn source_privilege_errors_report_permission_denied() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn start_logical_replication() {
+async fn logical_replication_replays_inserts_without_feedback() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
@@ -378,18 +383,21 @@ async fn start_logical_replication() {
         .start_logical_replication("my_publication", &slot_name, slot.consistent_point, None)
         .await
         .unwrap();
-    let counts = count_stream_components(stream, |counts| counts.insert_count == 10).await;
+
+    let counts = count_replication_messages(stream, |counts| counts.insert_count == 10).await;
+
     assert_eq!(counts.insert_count, 10);
 
-    // Reopen the slot at the same LSN to verify that it replays the original
-    // rows.
+    // Without feedback, the next session can replay the same WAL.
     let parent_client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
 
     let (stream, _) = parent_client
         .start_logical_replication("my_publication", &slot_name, slot.consistent_point, None)
         .await
         .unwrap();
-    let counts = count_stream_components(stream, |counts| counts.insert_count == 10).await;
+
+    let counts = count_replication_messages(stream, |counts| counts.insert_count == 10).await;
+
     assert_eq!(counts.insert_count, 10);
 }
 
@@ -433,7 +441,8 @@ async fn get_slot_state_returns_error_for_nonexistent_slot() {
     assert_eq!(result.unwrap_err().kind(), ErrorKind::ReplicationSlotNotFound);
 }
 
-// Serialized via nextest test-group "shared-pg" (shares the source PG cluster).
+// Slot invalidation changes cluster-wide WAL settings, so nextest runs this
+// case in the shared-pg group.
 #[tokio::test(flavor = "multi_thread")]
 async fn exclusive_get_slot_state_returns_invalidated_for_lost_slot() {
     init_test_tracing();

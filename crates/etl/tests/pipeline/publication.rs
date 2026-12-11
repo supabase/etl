@@ -1,3 +1,7 @@
+//! Publication membership and filters define the rows and columns the
+//! pipeline can replicate. Filter changes can affect a running pipeline,
+//! while table discovery is reconciled at startup.
+
 use etl::{
     data::{Cell, OldTableRow, TableRow, UpdatedTableRow},
     event::{Event, EventType},
@@ -191,7 +195,7 @@ async fn pipeline_respects_publication_table_exclusions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn publication_changes_are_correctly_handled() {
+async fn restart_discovers_new_tables_and_cleans_up_dropped_table_state() {
     init_test_tracing();
 
     let database = spawn_source_database().await;
@@ -201,7 +205,6 @@ async fn publication_changes_are_correctly_handled() {
         return;
     }
 
-    // Create two tables in the test schema and a publication for that schema.
     let table_1 = test_table_name("table_1");
     let table_1_id =
         database.create_table(table_1.clone(), true, &[("value", "int4 not null")]).await.unwrap();
@@ -246,7 +249,6 @@ async fn publication_changes_are_correctly_handled() {
 
     inserts_notify.notified().await;
 
-    // Drop table_2 so it's no longer part of the publication.
     database
         .client
         .as_ref()
@@ -255,13 +257,9 @@ async fn publication_changes_are_correctly_handled() {
         .await
         .unwrap();
 
-    // Shutdown pipeline after the table was dropped. We do this to show that
-    // the dropping of a table doesn't cause issues with the pipeline since the
-    // change is picked up on pipeline restart.
+    // Dropping the published table must still permit a clean shutdown.
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // The destination should have the insert event for each original table
-    // before the restart.
     let events = destination.get_events().await;
     let grouped = group_events_by_type_and_table_id(&events);
     let table_1_inserts = grouped.get(&(EventType::Insert, table_1_id)).cloned().unwrap();
@@ -269,12 +267,10 @@ async fn publication_changes_are_correctly_handled() {
     let table_2_inserts = grouped.get(&(EventType::Insert, table_2_id)).cloned().unwrap();
     assert_eq!(table_2_inserts.len(), 1);
 
-    // Create table_3 which is going to be added to the publication.
     let table_3 = test_table_name("table_3");
     let table_3_id =
         database.create_table(table_3.clone(), true, &[("value", "int4 not null")]).await.unwrap();
 
-    // Restart pipeline; it should detect table_2 is gone and purge its state
     let mut pipeline = create_pipeline(
         &database.config,
         pipeline_id.as_str(),
@@ -317,7 +313,6 @@ async fn publication_changes_are_correctly_handled() {
     let slot_state = database.get_replication_slot_state(&table_2_slot_name).await.unwrap();
     assert_eq!(slot_state, None);
 
-    // The destination should have the new event for table_1 and table_3.
     let events = destination.get_events().await;
     let grouped = group_events_by_type_and_table_id(&events);
     let table_1_inserts = grouped.get(&(EventType::Insert, table_1_id)).cloned().unwrap();
@@ -337,7 +332,6 @@ async fn publication_for_all_tables_in_schema_ignores_new_tables_until_restart()
         return;
     }
 
-    // Create first table and insert one row.
     let table_1 = test_table_name("table_1");
     let table_1_id =
         database.create_table(table_1.clone(), true, &[("name", "text not null")]).await.unwrap();
@@ -398,7 +392,6 @@ async fn publication_for_all_tables_in_schema_ignores_new_tables_until_restart()
 
     marker_notify.notified().await;
 
-    // Shutdown and verify no errors occurred.
     pipeline.shutdown_and_wait().await.unwrap();
 
     let table_schemas = store.latest_table_schemas().await;
@@ -413,7 +406,6 @@ async fn publication_for_all_tables_in_schema_ignores_new_tables_until_restart()
     let insert_events = grouped_events.get(&(EventType::Insert, table_1_id)).unwrap();
     assert_eq!(insert_events.len(), 2);
 
-    // We restart the pipeline and verify that the new table is now processed.
     let mut pipeline = create_pipeline(
         &database.config,
         pipeline_id.as_str(),
@@ -439,7 +431,6 @@ async fn publication_for_all_tables_in_schema_ignores_new_tables_until_restart()
     insert_events_notify.notified().await;
     table_ready_notify.notified().await;
 
-    // Shutdown and verify no errors occurred.
     pipeline.shutdown_and_wait().await.unwrap();
 
     let table_schemas = store.latest_table_schemas().await;
@@ -460,7 +451,6 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
     init_test_tracing();
     let database = spawn_source_database().await;
 
-    // Column filters in publication are only available from Postgres 15+.
     if below_version!(database.server_version(), POSTGRES_15) {
         eprintln!("Skipping test: PostgreSQL 15+ required for column filters");
         return;
@@ -481,7 +471,6 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
         .await
         .unwrap();
 
-    // Create publication with only a subset of columns.
     let publication_name = "test_pub".to_owned();
     database
         .run_sql(&format!(
@@ -519,7 +508,6 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
         ])
         .await;
 
-    // Insert test data with all columns (including email and phone).
     database
         .run_sql(&format!(
             "insert into {} (name, age, email, phone) values ('Alice', 25, 'alice@example.com', \
@@ -532,7 +520,6 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
     insert_events_notify.notified().await;
     table_ready_notify.notified().await;
 
-    // Add email column to publication -> (id, name, age, email).
     database
         .run_sql(&format!(
             "alter publication {publication_name} set table {} (id, name, age, email)",
@@ -559,7 +546,6 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
 
     insert_notify.notified().await;
 
-    // Remove age column from publication -> (id, name, email).
     database
         .run_sql(&format!(
             "alter publication {publication_name} set table {} (id, name, email)",

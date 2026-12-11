@@ -1,4 +1,6 @@
-//! Pipeline fixtures shared by the core integration tests.
+//! A one-table pipeline fixture for schema and feedback tests. It starts
+//! with an empty source and waits for initial synchronization before
+//! returning control to the test.
 
 use etl::{
     pipeline::{Pipeline, PipelineId},

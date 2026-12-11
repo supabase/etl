@@ -1,3 +1,7 @@
+//! Destination acknowledgements during initial table copy. Copy writes and
+//! destination resets must remain cancellable, and accepted batches must
+//! cross the terminal durability barrier before table sync advances.
+
 use std::{num::NonZeroU64, sync::Arc};
 
 use etl::{
@@ -549,7 +553,6 @@ async fn table_copy_waits_for_durable_terminal_barrier_after_accepted_write() {
 
     pipeline.start().await.unwrap();
 
-    // The destination now holds the terminal barrier result.
     barrier_reached_notify.notified().await;
 
     // Copy observation must outlive source commit and include the durability
@@ -567,8 +570,8 @@ async fn table_copy_waits_for_durable_terminal_barrier_after_accepted_write() {
         Some(TableStateType::DataSync)
     );
 
-    // Confirming the terminal barrier unlocks normal table-state progression.
     destination.complete_barrier(DestinationWriteStatus::Durable).await;
+
     table_sync_complete_notify.notified().await;
 
     pipeline.shutdown_and_wait().await.unwrap();

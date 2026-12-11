@@ -1,3 +1,8 @@
+//! Checkpoint and feedback boundaries while destination writes are pending.
+//!
+//! Controlled acknowledgments let these tests track which commits become
+//! durable during catchup, idle barriers, retries, and shutdown.
+
 use std::{
     num::NonZeroU64,
     sync::{Arc, Mutex},
@@ -454,7 +459,6 @@ async fn table_sync_quiescent_handover_does_not_persist_received_progress() {
     // checkpoint cannot reach that future boundary.
     fail::cfg(APPLY_LOOP_SKIP_CHECKPOINT_FP, "return(apply)").unwrap();
 
-    // Commit one published row at A while the table-sync worker is paused.
     insert_users_data(&mut database, &users_schema.name, 1..=1).await;
 
     other_database
@@ -472,8 +476,8 @@ async fn table_sync_quiescent_handover_does_not_persist_received_progress() {
 
     drop(finished_copy_pause);
 
-    // Accepted(A) must be followed by the empty barrier because no event batch
-    // exists at the later catchup target T to settle A's durability debt.
+    // The keepalive advances the catchup target without an event batch, so
+    // the accepted commit needs an empty barrier to become durable.
     let (accepted_commit_end_lsn, barrier_result) =
         tokio::time::timeout(Duration::from_secs(30), async {
             let Some(DeferredEventsWrite::Batch { commit_end_lsn, result, .. }) =

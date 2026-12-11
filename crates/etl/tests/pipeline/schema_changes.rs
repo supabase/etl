@@ -1,5 +1,9 @@
 #![cfg(feature = "test-utils")]
 
+//! Schema snapshot capture, replay, and pruning during DDL and CDC. The
+//! destination must see the right relation before its rows and stop if a
+//! required schema change was never captured.
+
 use etl::{
     data::{ArrayCell, Cell, Date},
     error::ErrorKind,
@@ -596,8 +600,8 @@ async fn alter_table_without_dml_stores_schema_snapshot() {
         &[("id", Type::INT8), ("name", Type::TEXT), ("age", Type::INT4), ("email", Type::TEXT)],
     );
 
-    // We take the relation events count after we applied the schema change so
-    // that we can use that for the next assertion.
+    // Count the relations before the next DML to distinguish DDL from the row's
+    // relation.
     let events_before_restart = destination.get_events().await;
     let grouped_events_before_restart = group_events_by_type_and_table_id(&events_before_restart);
     let relation_count_before_restart =
@@ -916,7 +920,6 @@ async fn pipeline_recovers_after_multiple_schema_changes_and_restart() {
     )
     .await;
 
-    // Add column + insert, then restart.
     let ready_notify = store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
     let events_notify = destination
         .wait_for_events(vec![
@@ -945,7 +948,6 @@ async fn pipeline_recovers_after_multiple_schema_changes_and_restart() {
     events_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // Rename column + change type + insert, then restart.
     let mut pipeline = create_pipeline(
         &database.config,
         &pipeline_id,
@@ -990,7 +992,6 @@ async fn pipeline_recovers_after_multiple_schema_changes_and_restart() {
     events_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // Drop column + insert, then restart.
     let mut pipeline = create_pipeline(
         &database.config,
         &pipeline_id,
@@ -1024,7 +1025,6 @@ async fn pipeline_recovers_after_multiple_schema_changes_and_restart() {
     events_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    // Add another column + rename existing + insert, then verify.
     let mut pipeline = create_pipeline(
         &database.config,
         pipeline_id,
@@ -1122,7 +1122,6 @@ async fn partitioned_table_schema_change_updates_relation_message() {
     let (parent_table_id, _partition_table_ids) =
         create_partitioned_table(&database, table_name.clone(), &partition_specs).await.unwrap();
 
-    // Insert initial data into partitions.
     database
         .run_sql(&format!(
             "insert into {} (data, partition_key) values ('event1', 50), ('event2', 150)",
@@ -1165,7 +1164,6 @@ async fn partitioned_table_schema_change_updates_relation_message() {
         ])
         .await;
 
-    // Add a new column to the partitioned table.
     database
         .alter_table(
             table_name.clone(),
@@ -1177,7 +1175,6 @@ async fn partitioned_table_schema_change_updates_relation_message() {
         .await
         .unwrap();
 
-    // Insert a row with the new column into one of the partitions.
     database
         .run_sql(&format!(
             "insert into {} (data, partition_key, category) values ('event3', 75, 'test_category')",

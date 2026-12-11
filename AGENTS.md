@@ -140,8 +140,11 @@ codecs, and store internals private. Public docs live in `site/content/docs`.
   scenario. Keep shared fixtures beside their suite and use
   [`tests/support`](crates/etl/tests/support/) for fixtures used by multiple
   core integration targets. Keep helpers used by unit tests, other crates, or
-  benchmarks in [`test_utils`](crates/etl/src/test_utils/). Put file-local
-  helpers before the tests that use them.
+  benchmarks in [`test_utils`](crates/etl/src/test_utils/).
+- Give test modules a brief module doc describing their coverage. Put
+  imports, constants, and file-local helpers ahead of the test cases. Name
+  each case for the behavior it exercises. Group cases that share a
+  specialized fixture so they can be selected together.
 - Separate setup, operations, waits, and assertions with blank lines.
   Comments explain why a constraint or ordering matters.
 - Add focused regressions for behavior changes. Test lifecycle boundaries with

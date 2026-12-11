@@ -1,3 +1,7 @@
+//! Crash recovery after initial table sync. Generated workloads vary whether
+//! the last write was acknowledged. Reopening the PostgreSQL store must
+//! restore the checkpoint and converge without recopying tables.
+
 use etl::{
     pipeline::PipelineId,
     store::{PostgresStore, StateStore, TableStateType},

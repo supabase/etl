@@ -1,3 +1,7 @@
+//! Partition publication identity determines which tables and rows reach the
+//! destination. These tests cover copy filters, nested hierarchies, and how
+//! CDC handles partition DDL and membership changes.
+
 use std::{collections::HashMap, time::Duration};
 
 use etl::{
@@ -30,6 +34,7 @@ fn quoted_qualified_table_name(schema: &str, table: &str) -> String {
     TableName::new(schema.to_owned(), table.to_owned()).as_quoted_identifier()
 }
 
+/// Chooses which relation in the nested hierarchy the publication names.
 #[derive(Clone, Copy)]
 enum PublishedPartitionTarget {
     Top,
@@ -169,6 +174,7 @@ async fn assert_selective_partition_initial_copy_case(
     }
 }
 
+/// Checks copy and CDC table IDs for one publication depth and identity mode.
 async fn assert_nested_partition_pipeline_case(
     test_name: &str,
     published_partition_target: PublishedPartitionTarget,
@@ -292,8 +298,6 @@ async fn assert_nested_partition_pipeline_case(
         assert_eq!(inserts.len(), expected_count);
     }
 
-    // We check the table rows again just to validate that no new ones were
-    // added.
     let table_rows = destination.get_table_rows().await;
     assert_table_row_counts(&table_rows, &expected_copy_counts);
 }
@@ -523,7 +527,6 @@ async fn partitioned_table_copy_replicates_existing_data() {
         destination.clone(),
     );
 
-    // Register notification for initial copy completion.
     let parent_sync_complete_notify =
         state_store.notify_on_table_sync_complete(parent_table_id).await;
 
@@ -542,21 +545,18 @@ async fn partitioned_table_copy_replicates_existing_data() {
 
     assert_eq!(parent_schema.column_schemas.len(), 3);
 
-    // Check id column (added by default).
     let id_column = &parent_schema.column_schemas[0];
     assert_eq!(id_column.name, "id");
     assert_eq!(id_column.typ, Type::INT8);
     assert!(!id_column.nullable);
     assert!(id_column.primary_key());
 
-    // Check data column.
     let data_column = &parent_schema.column_schemas[1];
     assert_eq!(data_column.name, "data");
     assert_eq!(data_column.typ, Type::TEXT);
     assert!(!data_column.nullable);
     assert!(!data_column.primary_key());
 
-    // Check partition_key column.
     let partition_key_column = &parent_schema.column_schemas[2];
     assert_eq!(partition_key_column.name, "partition_key");
     assert_eq!(partition_key_column.typ, Type::INT4);
@@ -595,7 +595,7 @@ async fn selective_partition_initial_copy_uses_leaf_table_id() {
 /// Tests that CDC streams inserts to partitions created after pipeline startup.
 /// New partitions are automatically included without publication changes.
 #[tokio::test(flavor = "multi_thread")]
-async fn partitioned_table_copy_and_streams_new_data_from_new_partition() {
+async fn partitioned_table_streams_new_partition_after_copy() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
@@ -633,7 +633,6 @@ async fn partitioned_table_copy_and_streams_new_data_from_new_partition() {
         destination.clone(),
     );
 
-    // Register notification for initial copy completion.
     let parent_sync_complete_notify =
         state_store.notify_on_table_sync_complete(parent_table_id).await;
 
@@ -863,7 +862,6 @@ async fn partition_drop_does_not_emit_delete_or_truncate() {
     let truncate_count_before =
         grouped_before.get(&(EventType::Truncate, parent_table_id)).map_or(0, Vec::len);
 
-    // Detach and drop one child partition (DDL should not generate DML events).
     let partition_p1_name = format!("{}_{}", table_name.name, "p1");
     let partition_p1_qualified =
         quoted_qualified_table_name(&table_name.schema, &partition_p1_name);
@@ -906,10 +904,9 @@ async fn partition_drop_does_not_emit_delete_or_truncate() {
     assert_eq!(truncate_count_after, truncate_count_before);
 }
 
-/// Tests that issuing a TRUNCATE at the parent table level does emit a TRUNCATE
-/// event in the replication stream.
+/// Truncating the published root emits a truncate event for that root.
 #[tokio::test(flavor = "multi_thread")]
-async fn parent_table_truncate_does_emit_truncate_event() {
+async fn partition_root_truncate_is_replicated() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
@@ -956,7 +953,6 @@ async fn parent_table_truncate_does_emit_truncate_event() {
         .wait_for_events(vec![EventCondition::TableCount(EventType::Truncate, parent_table_id, 1)])
         .await;
 
-    // We truncate the parent table.
     database
         .run_sql(&format!("truncate table {}", table_name.as_quoted_identifier(),))
         .await
@@ -974,10 +970,9 @@ async fn parent_table_truncate_does_emit_truncate_event() {
     assert_eq!(truncate_count, 1);
 }
 
-/// Tests that issuing a TRUNCATE at the child table level does NOT emit a
-/// TRUNCATE event in the replication stream.
+/// A leaf's truncate must preserve rows in other leaves of the published root.
 #[tokio::test(flavor = "multi_thread")]
-async fn child_table_truncate_does_not_emit_truncate_event() {
+async fn partition_leaf_truncate_is_ignored_when_published_via_root() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
@@ -1020,7 +1015,6 @@ async fn child_table_truncate_does_not_emit_truncate_event() {
 
     parent_sync_complete_notify.notified().await;
 
-    // We truncate the child table.
     let partition_p1_name = format!("{}_{}", table_name.name, "p1");
     let partition_p1_qualified =
         quoted_qualified_table_name(&table_name.schema, &partition_p1_name);
@@ -1069,7 +1063,6 @@ async fn partition_detach_with_explicit_publication_does_not_replicate_detached_
 
     let p1_table_id = partition_table_ids[0];
 
-    // Insert initial data into both partitions.
     database
         .run_sql(&format!(
             "insert into {} (data, partition_key) values ('event1', 50), ('event2', 150)",
@@ -1078,7 +1071,6 @@ async fn partition_detach_with_explicit_publication_does_not_replicate_detached_
         .await
         .unwrap();
 
-    // Create explicit publication for parent table only.
     let publication_name = "test_partitioned_pub_detach".to_owned();
     database
         .create_publication(&publication_name, std::slice::from_ref(&table_name))
@@ -1109,7 +1101,6 @@ async fn partition_detach_with_explicit_publication_does_not_replicate_detached_
     let parent_rows: usize = table_rows.get(&parent_table_id).map_or(0, Vec::len);
     assert_eq!(parent_rows, 2);
 
-    // Detach partition p1 from parent.
     let partition_p1_name = format!("{}_{}", table_name.name, "p1");
     let partition_p1_qualified =
         quoted_qualified_table_name(&table_name.schema, &partition_p1_name);
@@ -1122,7 +1113,6 @@ async fn partition_detach_with_explicit_publication_does_not_replicate_detached_
         .await
         .unwrap();
 
-    // Insert into the detached partition (should NOT be replicated).
     database
         .run_sql(&format!(
             "insert into {partition_p1_qualified} (data, partition_key) values ('detached_event', \
@@ -1135,8 +1125,6 @@ async fn partition_detach_with_explicit_publication_does_not_replicate_detached_
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, parent_table_id, 1)])
         .await;
 
-    // Insert into the parent table (should be replicated to remaining partition
-    // p2).
     database
         .run_sql(&format!(
             "insert into {} (data, partition_key) values ('parent_event', 125)",
@@ -1152,12 +1140,10 @@ async fn partition_detach_with_explicit_publication_does_not_replicate_detached_
     let events = destination.get_events().await;
     let grouped = group_events_by_type_and_table_id(&events);
 
-    // Parent table should have 1 insert event (the insert after detachment).
     let parent_inserts =
         grouped.get(&(EventType::Insert, parent_table_id)).cloned().unwrap_or_default();
     assert_eq!(parent_inserts.len(), 1);
 
-    // Detached partition should have NO insert events.
     let detached_inserts =
         grouped.get(&(EventType::Insert, p1_table_id)).cloned().unwrap_or_default();
     assert_eq!(detached_inserts.len(), 0);
@@ -1180,7 +1166,6 @@ async fn partition_detach_with_all_tables_publication_does_not_replicate_detache
 
     let p1_table_id = partition_table_ids[0];
 
-    // Insert initial data.
     database
         .run_sql(&format!(
             "insert into {} (data, partition_key) values ('event1', 50), ('event2', 150)",
@@ -1189,7 +1174,6 @@ async fn partition_detach_with_all_tables_publication_does_not_replicate_detache
         .await
         .unwrap();
 
-    // Create FOR ALL TABLES publication.
     let publication_name = "test_all_tables_pub_detach".to_owned();
     database.create_publication_for_all(&publication_name, None).await.unwrap();
 
@@ -1238,8 +1222,8 @@ async fn partition_detach_with_all_tables_publication_does_not_replicate_detache
     let inherits_count: i64 = inherits_check[0].get("cnt");
     assert_eq!(inherits_count, 0);
 
-    // Check pg_publication_tables. With FOR ALL TABLES, the detached partition
-    // should appear.
+    // Catalog membership changes before the running pipeline rediscovers the
+    // table.
     let pub_tables_check = database
         .client
         .as_ref()
@@ -1254,7 +1238,6 @@ async fn partition_detach_with_all_tables_publication_does_not_replicate_detache
     let pub_tables_count: i64 = pub_tables_check[0].get("cnt");
     assert_eq!(pub_tables_count, 1);
 
-    // Insert into detached partition.
     database
         .run_sql(&format!(
             "insert into {partition_p1_qualified} (data, partition_key) values ('detached_event', \
@@ -1263,19 +1246,11 @@ async fn partition_detach_with_all_tables_publication_does_not_replicate_detache
         .await
         .unwrap();
 
-    // Note: The running pipeline won't automatically discover the detached
-    // partition without re-scanning for new tables. This is expected behavior,
-    // the table discovery happens at pipeline start or explicit refresh.
-
     let _ = pipeline.shutdown_and_wait().await;
 
-    // The pipeline state should still only track the parent table (not the
-    // detached partition) because it hasn't re-scanned for new tables.
     let table_states_after = state_store.table_states().await;
     assert!(table_states_after.contains_key(&parent_table_id));
 
-    // The detached partition insert should NOT be replicated in this pipeline
-    // run because the pipeline hasn't discovered it as a new table.
     let events = destination.get_events().await;
     let grouped = group_events_by_type_and_table_id(&events);
     let detached_inserts =
@@ -1287,7 +1262,7 @@ async fn partition_detach_with_all_tables_publication_does_not_replicate_detache
 /// restart. With FOR ALL TABLES publication, the detached partition is
 /// re-discovered during table scanning at startup and its data is replicated.
 #[tokio::test(flavor = "multi_thread")]
-async fn partition_detach_with_all_tables_publication_does_replicate_detached_inserts_on_restart() {
+async fn all_tables_publication_copies_detached_partition_after_restart() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
@@ -1299,7 +1274,6 @@ async fn partition_detach_with_all_tables_publication_does_replicate_detached_in
 
     let p1_table_id = partition_table_ids[0];
 
-    // Insert initial data.
     database
         .run_sql(&format!(
             "insert into {} (data, partition_key) values ('event1', 50), ('event2', 150)",
@@ -1308,7 +1282,6 @@ async fn partition_detach_with_all_tables_publication_does_replicate_detached_in
         .await
         .unwrap();
 
-    // Create FOR ALL TABLES publication.
     let publication_name = "test_all_tables_restart".to_owned();
     database.create_publication_for_all(&publication_name, None).await.unwrap();
 
@@ -1324,7 +1297,6 @@ async fn partition_detach_with_all_tables_publication_does_replicate_detached_in
         destination.clone(),
     );
 
-    // Register notification for initial copy completion.
     let parent_sync_complete_notify =
         state_store.notify_on_table_sync_complete(parent_table_id).await;
 
@@ -1348,7 +1320,6 @@ async fn partition_detach_with_all_tables_publication_does_replicate_detached_in
         .await
         .unwrap();
 
-    // Insert into detached partition (while pipeline is stopped).
     database
         .run_sql(&format!(
             "insert into {partition_p1_qualified} (data, partition_key) values ('detached_event', \
@@ -1359,8 +1330,6 @@ async fn partition_detach_with_all_tables_publication_does_replicate_detached_in
 
     let _ = pipeline.shutdown_and_wait().await;
 
-    // Restart the pipeline. It should now discover the detached partition as a
-    // new table.
     let mut pipeline = create_pipeline(
         &database.config,
         pipeline_id.as_str(),
@@ -1388,18 +1357,14 @@ async fn partition_detach_with_all_tables_publication_does_replicate_detached_in
     assert_eq!(detached_rows, 2);
 }
 
-/// Tests that detached partitions are not automatically discovered with FOR
-/// TABLES IN SCHEMA publication. Similar to FOR ALL TABLES, the detached
-/// partition appears in pg_publication_tables but is not automatically
-/// discovered by the running pipeline without restart. Requires PostgreSQL 15+
-/// for FOR TABLES IN SCHEMA support.
+/// A detached partition in the published schema becomes a standalone table in
+/// the publication catalog. The pipeline tracks only the root until it
+/// rediscovers tables on restart.
 #[tokio::test(flavor = "multi_thread")]
 async fn partition_detach_with_schema_publication_does_not_replicate_detached_inserts() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
-    // Skip test if PostgreSQL version is < 15 (FOR TABLES IN SCHEMA requires
-    // 15+).
     if below_version!(database.server_version(), POSTGRES_15) {
         eprintln!("Skipping test: PostgreSQL 15+ required for FOR TABLES IN SCHEMA");
         return;
@@ -1421,7 +1386,6 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
         .await
         .unwrap();
 
-    // Create FOR TABLES IN SCHEMA publication.
     let publication_name = "test_schema_pub_detach".to_owned();
     database.create_publication_for_all(&publication_name, Some(&table_name.schema)).await.unwrap();
 
@@ -1460,7 +1424,6 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
         .await
         .unwrap();
 
-    // An all-tables publication includes the detached table.
     let pub_tables_check = database
         .client
         .as_ref()
@@ -1475,7 +1438,6 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
     let pub_tables_count: i64 = pub_tables_check[0].get("cnt");
     assert_eq!(pub_tables_count, 1);
 
-    // Insert into detached partition.
     database
         .run_sql(&format!(
             "insert into {partition_p1_qualified} (data, partition_key) values ('detached_event', \
@@ -1488,7 +1450,6 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, parent_table_id, 1)])
         .await;
 
-    // Insert into parent table (should be replicated).
     database
         .run_sql(&format!(
             "insert into {} (data, partition_key) values ('parent_event', 125)",
@@ -1501,20 +1462,16 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
 
     let _ = pipeline.shutdown_and_wait().await;
 
-    // The pipeline state should still only track the parent table.
     let table_states_after = state_store.table_states().await;
     assert!(table_states_after.contains_key(&parent_table_id));
 
     let events = destination.get_events().await;
     let grouped = group_events_by_type_and_table_id(&events);
 
-    // Parent table should have 1 insert event.
     let parent_inserts =
         grouped.get(&(EventType::Insert, parent_table_id)).cloned().unwrap_or_default();
     assert_eq!(parent_inserts.len(), 1);
 
-    // Detached partition inserts should NOT be replicated without table
-    // re-discovery.
     let detached_inserts =
         grouped.get(&(EventType::Insert, p1_table_id)).cloned().unwrap_or_default();
     assert_eq!(detached_inserts.len(), 0);
@@ -1525,12 +1482,10 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
 /// partition in the same schema should be discovered and its data replicated.
 /// Requires PostgreSQL 15+ for FOR TABLES IN SCHEMA support.
 #[tokio::test(flavor = "multi_thread")]
-async fn partition_detach_with_schema_publication_does_replicate_detached_inserts_on_restart() {
+async fn schema_publication_copies_detached_partition_after_restart() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
-    // Skip test if PostgreSQL version is < 15 (FOR TABLES IN SCHEMA requires
-    // 15+).
     if below_version!(database.server_version(), POSTGRES_15) {
         eprintln!("Skipping test: PostgreSQL 15+ required for FOR TABLES IN SCHEMA");
         return;
@@ -1552,7 +1507,6 @@ async fn partition_detach_with_schema_publication_does_replicate_detached_insert
         .await
         .unwrap();
 
-    // Create FOR TABLES IN SCHEMA publication.
     let publication_name = "test_schema_pub_restart".to_owned();
     database.create_publication_for_all(&publication_name, Some(&table_name.schema)).await.unwrap();
 
@@ -1568,7 +1522,6 @@ async fn partition_detach_with_schema_publication_does_replicate_detached_insert
         destination.clone(),
     );
 
-    // Register notification for initial copy completion.
     let parent_sync_complete_notify =
         state_store.notify_on_table_sync_complete(parent_table_id).await;
 
@@ -1592,7 +1545,6 @@ async fn partition_detach_with_schema_publication_does_replicate_detached_insert
         .await
         .unwrap();
 
-    // Insert into detached partition (while pipeline is still running).
     database
         .run_sql(&format!(
             "insert into {partition_p1_qualified} (data, partition_key) values ('detached_event', \
@@ -1603,8 +1555,6 @@ async fn partition_detach_with_schema_publication_does_replicate_detached_insert
 
     let _ = pipeline.shutdown_and_wait().await;
 
-    // Restart the pipeline. It should now discover the detached partition as a
-    // new table.
     let mut pipeline = create_pipeline(
         &database.config,
         pipeline_id.as_str(),

@@ -1,3 +1,7 @@
+//! Update and delete shapes emitted under each PostgreSQL replica identity.
+//! Composite keys and unchanged TOAST values distinguish key-only, partial,
+//! and full row images at the destination.
+
 use etl::{
     data::{Cell, OldTableRow, PartialTableRow, TableRow, UpdatedTableRow},
     event::{DeleteEvent, Event, EventType, UpdateEvent},

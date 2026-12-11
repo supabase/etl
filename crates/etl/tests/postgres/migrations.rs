@@ -1,3 +1,9 @@
+//! Source and PostgreSQL store migrations.
+//!
+//! Earlier versions exercise upgrades and rollbacks with existing schemas,
+//! persisted progress, and queued WAL. Fresh databases exercise startup,
+//! readiness, and concurrent schema creation.
+
 use std::{
     collections::BTreeSet,
     num::{NonZeroU16, NonZeroU64},
@@ -213,6 +219,72 @@ fn pipeline_config(pg_connection: PgConnectionConfig) -> PipelineConfig {
     }
 }
 
+async fn assert_ddl_capture_after_cross_role_upgrade(
+    database: &PgDatabase<Client>,
+    installer: &str,
+) {
+    let alter_function_owner = quote_literal(&format!("alter function %s owner to {installer}"));
+    let client = database.client.as_ref().unwrap();
+    client
+        .batch_execute(&format!(
+            "alter schema etl owner to {installer};
+             do $do$
+             declare v_function pg_catalog.regprocedure;
+             begin
+                 for v_function in
+                     select p.oid::pg_catalog.regprocedure from pg_catalog.pg_proc p
+                     where p.pronamespace = 'etl'::pg_catalog.regnamespace
+                 loop
+                     execute pg_catalog.format({alter_function_owner}, v_function);
+                 end loop;
+             end
+             $do$;
+             create table public.upgrade_owner (id integer primary key);
+             create publication upgrade_owner_pub for table public.upgrade_owner"
+        ))
+        .await
+        .unwrap();
+
+    run_source_migrations(&database.config).await.unwrap();
+
+    let mut replication_client =
+        PgReplicationClient::connect(database.config.clone()).await.unwrap();
+    let slot_name = test_slot_name("owner_upgrade");
+    let slot = replication_client.create_slot(&slot_name, &Default::default()).await.unwrap();
+    client
+        .batch_execute(
+            "alter table public.upgrade_owner add column value integer;
+             alter publication upgrade_owner_pub set (publish = 'insert')",
+        )
+        .await
+        .unwrap();
+
+    let (stream, _) = replication_client
+        .start_logical_replication("upgrade_owner_pub", &slot_name, slot.consistent_point, None)
+        .await
+        .unwrap();
+
+    tokio::pin!(stream);
+    let mut messages = Vec::<serde_json::Value>::new();
+    while messages.len() < 2 {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let ReplicationMessage::XLogData(event) = event
+            && let LogicalReplicationMessage::Message(message) = event.data()
+            && message.prefix().unwrap() == "supabase_etl_ddl"
+        {
+            messages.push(serde_json::from_slice(message.content()).unwrap());
+        }
+    }
+
+    assert_eq!(messages[0]["command_tag"], "ALTER TABLE");
+    assert_eq!(messages[1]["command_tag"], "ALTER PUBLICATION");
+    assert_eq!(messages[1]["publication_name"], "upgrade_owner_pub");
+}
+
 #[test]
 fn split_migration_sets_are_reversible() {
     assert_migration_set_is_reversible("postgres_store", postgres_store_migrator());
@@ -258,7 +330,7 @@ async fn pipeline_start_runs_source_migrations_without_postgres_store_tables() {
 /// A reachable server rejecting startup credentials must keep its ordinary
 /// authentication error.
 #[tokio::test]
-async fn source_network_failure_excludes_rejected_credentials() {
+async fn source_authentication_rejections_are_not_dial_failures() {
     let database = spawn_unmigrated_database().await;
     let mut config = database.config.clone();
     config.username = "nonexistent_source_test_role".to_owned();
@@ -1319,7 +1391,7 @@ async fn postgres_store_schema_storage_down_migration_keeps_destination_snapshot
 /// Fresh installations of the previous source migration set can retain WAL
 /// through an upgrade, including payloads readable by the previous decoder.
 #[tokio::test(flavor = "multi_thread")]
-async fn source_upgrade_from_main_preserves_queued_identity_messages() {
+async fn source_upgrade_preserves_queued_legacy_identity_messages() {
     /// The required identity fields read by the previous decoder.
     #[derive(serde::Deserialize)]
     struct LegacyIdentity {
@@ -1448,9 +1520,8 @@ async fn source_upgrade_preserves_disabled_ddl_trigger() {
     );
 }
 
-/// An upgrade run by a different role keeps capture working: the replaced
-/// trigger function keeps its original owner, who must be able to call the
-/// helpers the upgrade adds.
+/// The original trigger owner needs permission to call helpers installed by
+/// the role that runs the upgrade.
 #[tokio::test(flavor = "multi_thread")]
 async fn source_upgrade_by_another_role_keeps_capture_working() {
     let database = spawn_unmigrated_database().await;
@@ -1465,68 +1536,7 @@ async fn source_upgrade_by_another_role_keeps_capture_working() {
             .expect("system clock should be after unix epoch")
             .as_nanos()
     );
-    with_test_role(database, &installer, check_upgrade_by_another_role).await;
-}
-
-async fn check_upgrade_by_another_role(database: &PgDatabase<Client>, installer: &str) {
-    let alter_function_owner = quote_literal(&format!("alter function %s owner to {installer}"));
-    let client = database.client.as_ref().unwrap();
-    client
-        .batch_execute(&format!(
-            "alter schema etl owner to {installer};
-             do $do$
-             declare v_function pg_catalog.regprocedure;
-             begin
-                 for v_function in
-                     select p.oid::pg_catalog.regprocedure from pg_catalog.pg_proc p
-                     where p.pronamespace = 'etl'::pg_catalog.regnamespace
-                 loop
-                     execute pg_catalog.format({alter_function_owner}, v_function);
-                 end loop;
-             end
-             $do$;
-             create table public.upgrade_owner (id integer primary key);
-             create publication upgrade_owner_pub for table public.upgrade_owner"
-        ))
-        .await
-        .unwrap();
-
-    run_source_migrations(&database.config).await.unwrap();
-
-    let mut replication_client =
-        PgReplicationClient::connect(database.config.clone()).await.unwrap();
-    let slot_name = test_slot_name("owner_upgrade");
-    let slot = replication_client.create_slot(&slot_name, &Default::default()).await.unwrap();
-    client
-        .batch_execute(
-            "alter table public.upgrade_owner add column value integer;
-             alter publication upgrade_owner_pub set (publish = 'insert')",
-        )
-        .await
-        .unwrap();
-
-    let (stream, _) = replication_client
-        .start_logical_replication("upgrade_owner_pub", &slot_name, slot.consistent_point, None)
-        .await
-        .unwrap();
-    tokio::pin!(stream);
-    let mut messages = Vec::<serde_json::Value>::new();
-    while messages.len() < 2 {
-        let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        if let ReplicationMessage::XLogData(event) = event
-            && let LogicalReplicationMessage::Message(message) = event.data()
-            && message.prefix().unwrap() == "supabase_etl_ddl"
-        {
-            messages.push(serde_json::from_slice(message.content()).unwrap());
-        }
-    }
-    assert_eq!(messages[0]["command_tag"], "ALTER TABLE");
-    assert_eq!(messages[1]["command_tag"], "ALTER PUBLICATION");
-    assert_eq!(messages[1]["publication_name"], "upgrade_owner_pub");
+    with_test_role(database, &installer, assert_ddl_capture_after_cross_role_upgrade).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1718,7 +1728,7 @@ async fn describe_table_schema_pins_etl_connection_output_settings() {
         .await
         .unwrap()
         .get(0);
-    // Postgres stores canonical setting names, such as `DateStyle`.
+    // PostgreSQL stores canonical setting names, such as `DateStyle`.
     let pinned: BTreeSet<(String, String)> = config
         .iter()
         .map(|setting| {
@@ -1750,7 +1760,7 @@ async fn describe_table_schema_pins_etl_connection_output_settings() {
 
 /// One-shot upgrades preserve legacy progress without starting replication.
 #[tokio::test(flavor = "multi_thread")]
-async fn migration_only_upgrades_stopped_sources() {
+async fn migration_only_upgrades_without_starting_replication() {
     let database = spawn_unmigrated_database().await;
     let mut conn = migration_connection(&database.config).await;
     postgres_store_migrator()

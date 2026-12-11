@@ -1,3 +1,9 @@
+//! Schema snapshot ordering and retention during WAL replay.
+//!
+//! Replay must decode rows against the table and publication schemas in
+//! effect when their WAL was written. Cleanup must retain snapshots until
+//! the replay checkpoint covers them.
+
 use etl::{
     data::Cell,
     event::{Event, EventType, InsertEvent},
@@ -869,7 +875,6 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
         ])
         .await;
 
-    // State 1: Insert with all 4 columns (id, name, age, email).
     database
         .run_sql(&format!(
             "insert into {} (name, age, email) values ('Alice', 25, 'alice@example.com')",
@@ -878,7 +883,6 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
         .await
         .unwrap();
 
-    // State 2: Add a physical column, then insert with the expanded schema.
     database
         .run_sql(&format!(
             "alter table {} add column status text not null default 'pending'",
@@ -896,7 +900,6 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
         .await
         .unwrap();
 
-    // State 3: Keep the physical schema but remove age from the publication.
     database
         .run_sql(&format!(
             "alter publication {publication_name} set table {} (id, name, email, status)",
@@ -916,7 +919,6 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
 
     events_notify.notified().await;
 
-    // Helper to verify events after each run.
     let verify_events = |events: &[Event], table_id: TableId| {
         let grouped = group_events_by_type_and_table_id(events);
 
@@ -1052,18 +1054,12 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
     let initial_events = collect_table_events(&events, table_id);
     let initial_table_schema_snapshots = table_schemas_snapshots.clone();
 
-    // Discard the first run's events before collecting the replay.
     destination.clear_events().await;
 
-    // Remove the failpoint now that run 1 has shut down. Run 1 never acked
-    // progress, so the slot still holds all of run 1's WAL for replay; we no
-    // longer need to suppress acks in run 2. Doing so risks wal_sender_timeout
-    // firing under slow CI and producing duplicates that invalidate the
-    // assertions below.
+    // The slot still holds the first run's WAL because feedback was disabled.
+    // Restore feedback during replay to avoid a sender timeout and duplicates.
     fail::remove(FEEDBACK_SKIP_STATUS_UPDATE_FP);
 
-    // Restart the pipeline. PostgreSQL resends the first run because its slot
-    // received no progress feedback.
     let mut pipeline = create_pipeline(
         &database.config,
         pipeline_id.as_str(),
