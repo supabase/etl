@@ -14,8 +14,8 @@ use etl::{
         faults::FaultyOp,
         memory_destination::MemoryDestination,
         notify::DEFAULT_NOTIFY_TIMEOUT,
-        notifying_store::NotifyingStore,
         pipeline::{PipelineBuilder, create_pipeline, random_pipeline_id},
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
         test_schema::{TableSelection, insert_users_data, setup_test_database_schema},
     },
@@ -51,7 +51,7 @@ async fn copy_converges_with_concurrent_writers() {
         .unwrap();
     let table_id: TableId =
         client.query_one("select 'test.copied'::regclass::oid", &[]).await.unwrap().get(0);
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let mut holds = Vec::new();
     for _ in 0..4 {
@@ -184,7 +184,7 @@ async fn copy_retries_queued_partition_ddl() {
     let later_id: TableId = row.get(1);
 
     let (ddl_client, _) = connect_to_pg_database(&database.config).await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let mut pipeline = PipelineBuilder::new(
         database.config.clone(),
@@ -233,7 +233,7 @@ async fn copy_retries_queued_partition_ddl() {
     // history while the fresh attempt waits for the destination drop.
     retry_drop.wait_reached().await;
 
-    let history = store.get_table_state_history(table_id).await;
+    let history = store.table_state_history(table_id).await;
     assert!(matches!(
         history.as_slice(),
         [
@@ -274,7 +274,7 @@ async fn table_copy_shutdown_interrupts_stalled_write_and_restarts() {
         let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
         let table_id = schema.users_schema().id;
         insert_users_data(&mut database, &schema.users_schema().name, 1..=row_count).await;
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
         let write_hold = destination.hold_next(FaultyOp::WriteTableRows).await;
         let pipeline_id = random_pipeline_id();

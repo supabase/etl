@@ -9,11 +9,11 @@ use etl::{
         database::{spawn_source_database, test_table_name},
         event::{EventCondition, group_events_by_type_and_table_id},
         memory_destination::MemoryDestination,
-        notifying_store::NotifyingStore,
         pipeline::{
             PipelineBuilder, create_pipeline, create_pipeline_with_table_sync_copy_config,
             random_pipeline_id,
         },
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
         test_schema::create_partitioned_table,
     },
@@ -107,7 +107,7 @@ async fn assert_selective_partition_initial_copy_case(
             )
         };
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -151,7 +151,7 @@ async fn assert_selective_partition_initial_copy_case(
     inserts_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
-    let table_states = state_store.get_table_states().await;
+    let table_states = state_store.table_states().await;
     assert_eq!(table_states.len(), expected_copy_counts.len());
     for (table_id, _) in &expected_copy_counts {
         assert!(table_states.contains_key(table_id));
@@ -222,7 +222,7 @@ async fn assert_nested_partition_pipeline_case(
     };
     let expected_cdc_counts = expected_copy_counts.clone();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -245,7 +245,7 @@ async fn assert_nested_partition_pipeline_case(
         notify.notified().await;
     }
 
-    let table_states = state_store.get_table_states().await;
+    let table_states = state_store.table_states().await;
     assert_eq!(table_states.len(), expected_copy_counts.len());
     for (table_id, _) in &expected_copy_counts {
         assert!(table_states.contains_key(table_id));
@@ -347,7 +347,7 @@ async fn assert_nested_partition_pipeline_row_filter_case(
         .await
         .unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -412,7 +412,7 @@ async fn assert_partition_identity_filters(publish_via_partition_root: bool) {
         .unwrap();
 
     let table_id = if publish_via_partition_root { root_id } else { leaf_ids[0] };
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let mut pipeline = create_pipeline(
         &database.config,
@@ -511,7 +511,7 @@ async fn partitioned_table_copy_replicates_existing_data() {
         .await
         .unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -534,7 +534,7 @@ async fn partitioned_table_copy_replicates_existing_data() {
     let _ = pipeline.shutdown_and_wait().await;
 
     // Verify table schema was discovered correctly.
-    let table_schemas = state_store.get_latest_table_schemas().await;
+    let table_schemas = state_store.latest_table_schemas().await;
     assert!(table_schemas.contains_key(&parent_table_id));
 
     let parent_schema = &table_schemas[&parent_table_id];
@@ -569,7 +569,7 @@ async fn partitioned_table_copy_replicates_existing_data() {
     let total_rows: usize = table_rows.values().map(Vec::len).sum();
     assert_eq!(total_rows, 3);
 
-    let table_states = state_store.get_table_states().await;
+    let table_states = state_store.table_states().await;
     assert!(table_states.contains_key(&parent_table_id));
     assert_eq!(table_states.len(), 1);
 
@@ -623,7 +623,7 @@ async fn partitioned_table_copy_and_streams_new_data_from_new_partition() {
         .await
         .unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -717,7 +717,7 @@ async fn new_partition_with_leaf_identity_is_discovered_after_restart() {
         .await
         .unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -785,7 +785,7 @@ async fn new_partition_with_leaf_identity_is_discovered_after_restart() {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    assert!(!state_store.get_table_states().await.contains_key(&new_partition_table_id));
+    assert!(!state_store.table_states().await.contains_key(&new_partition_table_id));
     let events = destination.get_events().await;
     let grouped = group_events_by_type_and_table_id(&events);
     assert!(!grouped.contains_key(&(EventType::Insert, new_partition_table_id)));
@@ -807,7 +807,7 @@ async fn new_partition_with_leaf_identity_is_discovered_after_restart() {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    assert!(state_store.get_table_states().await.contains_key(&new_partition_table_id));
+    assert!(state_store.table_states().await.contains_key(&new_partition_table_id));
     let table_rows = destination.get_table_rows().await;
     assert_eq!(table_rows.get(&new_partition_table_id).unwrap().len(), 1);
 }
@@ -840,7 +840,7 @@ async fn partition_drop_does_not_emit_delete_or_truncate() {
         .await
         .unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -935,7 +935,7 @@ async fn parent_table_truncate_does_emit_truncate_event() {
         .await
         .unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -1004,7 +1004,7 @@ async fn child_table_truncate_does_not_emit_truncate_event() {
         .await
         .unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -1088,7 +1088,7 @@ async fn partition_detach_with_explicit_publication_does_not_replicate_detached_
         .await
         .unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -1198,7 +1198,7 @@ async fn partition_detach_with_all_tables_publication_does_not_replicate_detache
     let publication_name = "test_all_tables_pub_detach".to_owned();
     database.create_publication_for_all(&publication_name, None).await.unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -1217,7 +1217,7 @@ async fn partition_detach_with_all_tables_publication_does_not_replicate_detache
     parent_sync_complete_notify.notified().await;
 
     // Verify the initial state. The parent table is the only table tracked.
-    let table_states_before = state_store.get_table_states().await;
+    let table_states_before = state_store.table_states().await;
     assert!(table_states_before.contains_key(&parent_table_id));
     assert!(!table_states_before.contains_key(&p1_table_id));
 
@@ -1278,7 +1278,7 @@ async fn partition_detach_with_all_tables_publication_does_not_replicate_detache
 
     // The pipeline state should still only track the parent table (not the
     // detached partition) because it hasn't re-scanned for new tables.
-    let table_states_after = state_store.get_table_states().await;
+    let table_states_after = state_store.table_states().await;
     assert!(table_states_after.contains_key(&parent_table_id));
 
     // The detached partition insert should NOT be replicated in this pipeline
@@ -1319,7 +1319,7 @@ async fn partition_detach_with_all_tables_publication_does_replicate_detached_in
     let publication_name = "test_all_tables_restart".to_owned();
     database.create_publication_for_all(&publication_name, None).await.unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -1339,7 +1339,7 @@ async fn partition_detach_with_all_tables_publication_does_replicate_detached_in
     parent_sync_complete_notify.notified().await;
 
     // Verify the initial state. The parent table is the only table tracked.
-    let table_states_before = state_store.get_table_states().await;
+    let table_states_before = state_store.table_states().await;
     assert!(table_states_before.contains_key(&parent_table_id));
     assert!(!table_states_before.contains_key(&p1_table_id));
 
@@ -1389,7 +1389,7 @@ async fn partition_detach_with_all_tables_publication_does_replicate_detached_in
     let _ = pipeline.shutdown_and_wait().await;
 
     // Verify the detached partition was discovered and synced.
-    let table_states_after = state_store.get_table_states().await;
+    let table_states_after = state_store.table_states().await;
     assert!(table_states_after.contains_key(&p1_table_id));
 
     // Verify the data from the detached partition was copied.
@@ -1437,7 +1437,7 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
     let publication_name = "test_schema_pub_detach".to_owned();
     database.create_publication_for_all(&publication_name, Some(&table_name.schema)).await.unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -1456,7 +1456,7 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
     parent_sync_complete_notify.notified().await;
 
     // Verify initial state.
-    let table_states_before = state_store.get_table_states().await;
+    let table_states_before = state_store.table_states().await;
     assert!(table_states_before.contains_key(&parent_table_id));
     assert!(!table_states_before.contains_key(&p1_table_id));
 
@@ -1517,7 +1517,7 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
     let _ = pipeline.shutdown_and_wait().await;
 
     // The pipeline state should still only track the parent table.
-    let table_states_after = state_store.get_table_states().await;
+    let table_states_after = state_store.table_states().await;
     assert!(table_states_after.contains_key(&parent_table_id));
 
     // Verify events.
@@ -1572,7 +1572,7 @@ async fn partition_detach_with_schema_publication_does_replicate_detached_insert
     let publication_name = "test_schema_pub_restart".to_owned();
     database.create_publication_for_all(&publication_name, Some(&table_name.schema)).await.unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -1592,7 +1592,7 @@ async fn partition_detach_with_schema_publication_does_replicate_detached_insert
     parent_sync_complete_notify.notified().await;
 
     // Verify initial state.
-    let table_states_before = state_store.get_table_states().await;
+    let table_states_before = state_store.table_states().await;
     assert!(table_states_before.contains_key(&parent_table_id));
     assert!(!table_states_before.contains_key(&p1_table_id));
 
@@ -1642,7 +1642,7 @@ async fn partition_detach_with_schema_publication_does_replicate_detached_insert
     let _ = pipeline.shutdown_and_wait().await;
 
     // Verify the detached partition was discovered and synced.
-    let table_states_after = state_store.get_table_states().await;
+    let table_states_after = state_store.table_states().await;
     assert!(table_states_after.contains_key(&p1_table_id));
 
     // Verify the data from the detached partition was copied.
@@ -1808,7 +1808,7 @@ async fn keyless_partitioned_root_fails_to_decode_leaf_update() {
     let root_id: TableId =
         client.query_one("select 'test.decode_root'::regclass::oid", &[]).await.unwrap().get(0);
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let pipeline_id = random_pipeline_id();
     let mut pipeline = create_pipeline(

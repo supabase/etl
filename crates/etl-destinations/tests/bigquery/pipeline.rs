@@ -13,8 +13,8 @@ use etl::{
     test_utils::{
         database::{spawn_source_database, test_table_name},
         event::EventCondition,
-        notifying_store::NotifyingStore,
         pipeline::{create_pipeline, create_pipeline_with_batch_config, random_pipeline_id},
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
         test_schema::{TableSelection, insert_mock_data, setup_test_database_schema},
     },
@@ -116,7 +116,7 @@ async fn pipeline_creates_partitioned_and_clustered_tables_without_reconfiguring
         .unwrap();
 
     let bigquery_database = setup_bigquery_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let initial_options = pipeline_table_options(
         users_schema.id,
@@ -242,7 +242,7 @@ async fn table_copy_and_streaming_with_restart() {
     )
     .await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
@@ -370,7 +370,7 @@ async fn table_copy_reset_drops_destination_table_before_recopy() {
     let bigquery_database = setup_bigquery_database().await;
     let users_schema = database_schema.users_schema();
     let orders_schema = database_schema.orders_schema();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
 
     database
@@ -497,7 +497,7 @@ async fn table_insert_update_delete() {
 
     let bigquery_database = setup_bigquery_database().await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
@@ -612,7 +612,7 @@ async fn table_subsequent_updates() {
 
     let bigquery_database = setup_bigquery_database().await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
@@ -709,7 +709,7 @@ async fn table_primary_key_update_rewrites_row() {
 
     let bigquery_database = setup_bigquery_database().await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
@@ -824,7 +824,7 @@ async fn table_full_replica_identity_update_preserves_unchanged_toasted_columns(
         .await
         .unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
@@ -927,7 +927,7 @@ async fn table_truncate_with_batching() {
     // fresh version and cleans up the legacy table after switching the view.
     bigquery_database.create_table("test_users_1", &[("age", "integer")]).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let table_options = pipeline_table_options(
         database_schema.users_schema().id,
@@ -1082,7 +1082,7 @@ async fn table_nullable_scalar_columns() {
         .await
         .unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
@@ -1284,7 +1284,7 @@ async fn table_non_nullable_scalar_columns() {
         .await
         .unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
@@ -1527,7 +1527,7 @@ async fn table_non_nullable_array_columns() {
         .await
         .unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
@@ -1803,7 +1803,7 @@ async fn literal_defaults_preserve_unicode_and_numeric_values() {
         database.run_sql(&statement).await.unwrap();
     }
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
@@ -2000,7 +2000,7 @@ async fn schema_change_add_column_defaults() {
         .await
         .unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
@@ -2150,7 +2150,7 @@ async fn publication_mask_adds_nullable_columns_with_future_only_defaults() {
         .await
         .unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
@@ -2273,7 +2273,7 @@ async fn schema_change_tolerates_nullability_and_default_divergence() {
         .await
         .unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
@@ -2448,7 +2448,7 @@ async fn schema_change_applies_rename_cycle_and_same_name_replacement() {
         .await
         .unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;

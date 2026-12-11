@@ -55,11 +55,11 @@ use etl::{
             write_events as write_events_via_trait, write_table_rows as write_table_rows_via_trait,
             write_table_rows_with_batch_id,
         },
-        notifying_store::NotifyingStore,
         property::{
             any_f32, any_f64, block_on, f32_matches, f64_matches, opt_f32_matches, opt_f64_matches,
             pg_text, pg_time, run_property,
         },
+        store::TestStore,
     },
 };
 use etl_config::shared::ClickHouseEngine;
@@ -1233,7 +1233,7 @@ fn test_snapshot_id(commit_lsn: u64, message_lsn: u64) -> SnapshotId {
 
 /// Stores one schema version whose `status` column has the supplied default.
 async fn store_status_default_schema(
-    store: &NotifyingStore,
+    store: &TestStore,
     table_id: TableId,
     table_name: &TableName,
     snapshot_id: SnapshotId,
@@ -1878,7 +1878,7 @@ async fn default_changes_keep_values_of_rows_older_than_the_column() {
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let table_id = TableId::new(4245);
     let table_name = TableName::new("public".to_owned(), "tickets".to_owned());
     let initial = ReplicatedTableSchema::all(
@@ -2593,7 +2593,7 @@ async fn schema_change_recovery_rejects_stale_snapshot_merge_tree() {
     install_crypto_provider();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
 
     let table_id = TableId::new(4242);
     let table_schema = Arc::new(TableSchema::with_snapshot_id(
@@ -2646,7 +2646,7 @@ async fn schema_change_recovery_rejects_mismatched_mask_merge_tree() {
     install_crypto_provider();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let table_id = TableId::new(4245);
     let table_schema = Arc::new(TableSchema::with_snapshot_id(
         table_id,
@@ -2693,7 +2693,7 @@ async fn schema_change_recovery_replays_interrupted_diff_merge_tree() {
     install_crypto_provider();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
 
     let table_id = TableId::new(4243);
     let table_name = TableName::new("public".to_owned(), "recovery_replay".to_owned());
@@ -2787,7 +2787,7 @@ async fn schema_change_recovery_replays_interrupted_mask_contraction_merge_tree(
     install_crypto_provider();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
 
     let table_id = TableId::new(4244);
     let table_name = TableName::new("public".to_owned(), "recovery_mask_contraction".to_owned());
@@ -3229,8 +3229,8 @@ async fn drop_table_for_copy_waits_for_admitted_write() {
 /// Two replicated source tables after swapping names by rename.
 struct RenameSwap {
     clickhouse_db: ClickHouseTestDatabase,
-    store: NotifyingStore,
-    destination: ClickHouseDestination<NotifyingStore>,
+    store: TestStore,
+    destination: ClickHouseDestination<TestStore>,
     replacement_id: TableId,
     /// The replacement's schema under its new name, `orders`.
     replacement_renamed: ReplicatedTableSchema,
@@ -3245,7 +3245,7 @@ async fn replicate_and_swap_orders_by_rename() -> RenameSwap {
     init_test_tracing();
     install_crypto_provider();
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let public = |table: &str| TableName::new("public".to_owned(), table.to_owned());
     let archived_id = TableId::new(4247);
     let replacement_id = TableId::new(4248);

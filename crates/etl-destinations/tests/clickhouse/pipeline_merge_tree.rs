@@ -8,8 +8,8 @@ use etl::{
     test_utils::{
         database::{spawn_source_database, test_table_name},
         event::EventCondition,
-        notifying_store::NotifyingStore,
         pipeline::{create_pipeline, random_pipeline_id},
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
     },
 };
@@ -70,7 +70,7 @@ async fn sequential_transactions_preserve_commit_order_merge_tree() {
         .expect("Failed to insert initial tx_order row");
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db
@@ -176,7 +176,7 @@ async fn same_transaction_primary_key_change_preserves_order_merge_tree() {
         .expect("Failed to insert initial same_tx_pk_change row");
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db
             .build_destination_with_engine(store.clone(), ClickHouseEngine::MergeTree)

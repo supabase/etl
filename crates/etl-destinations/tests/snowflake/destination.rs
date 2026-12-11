@@ -24,7 +24,7 @@ use etl::{
             drop_table_for_copy, write_events as invoke_write_events,
             write_table_rows as invoke_write_table_rows,
         },
-        notifying_store::NotifyingStore,
+        store::TestStore,
     },
 };
 use etl_destinations::snowflake::{
@@ -50,7 +50,7 @@ fn test_snapshot_id(commit_lsn: u64, message_lsn: u64) -> SnapshotId {
 }
 
 type SnowflakeTestDestination = Destination<
-    NotifyingStore,
+    TestStore,
     AuthManager<HttpExchanger>,
     RestStreamClient<AuthManager<HttpExchanger>>,
 >;
@@ -147,7 +147,7 @@ struct TestHarness {
     destination: SnowflakeTestDestination,
     sql: SqlClient<AuthManager<HttpExchanger>>,
     config: Config,
-    store: NotifyingStore,
+    store: TestStore,
 }
 
 impl TestHarness {
@@ -163,7 +163,7 @@ impl TestHarness {
             Arc::clone(&auth),
             reqwest::Client::new(),
         );
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
 
         let client = Client::new(Arc::clone(&auth), pipeline_id);
         let destination = Destination::new(client, store.clone());
@@ -669,7 +669,7 @@ async fn assert_lost_append_response_recovery(recovery_outage: bool) {
             config.schema().to_owned(),
             "1".into(),
         );
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let destination = Destination::new(client, store.clone());
         let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
         let sf_table = snowflake_table_name("public", &src_table);

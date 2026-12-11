@@ -7,26 +7,14 @@ use etl_config::shared::{
     BatchConfig, InvalidatedSlotBehavior, MemoryBackpressureConfig, PgConnectionConfig,
     PipelineConfig, ReplicationSlotConfig, ReplicationSlotPersistence, TableSyncCopyConfig,
 };
-use etl_postgres::tokio::test_utils::PgDatabase;
-use rand::{
-    distr::{Alphanumeric, SampleString},
-    random,
-};
-use tokio_postgres::Client;
+use rand::distr::{Alphanumeric, SampleString};
 use uuid::Uuid;
 
 use crate::{
     destination::PipelineDestination,
     error::EtlError,
     pipeline::{Pipeline, PipelineId},
-    schema::{TableId, TableName},
     store::PipelineStore,
-    test_utils::{
-        database::{spawn_source_database, test_table_name},
-        memory_destination::MemoryDestination,
-        notifying_store::NotifyingStore,
-        test_destination_wrapper::TestDestinationWrapper,
-    },
 };
 
 /// Maximum time for an expected terminal failure to finish the pipeline.
@@ -286,11 +274,7 @@ where
     }
 }
 
-/// Creates a pipeline with default test configuration.
-///
-/// This is a convenience wrapper around `PipelineBuilder` that creates a
-/// pipeline with standard test defaults: small batch size (1), short timeouts
-/// (1000ms), and minimal retry attempts (2).
+/// Creates a pipeline with the defaults from [`PipelineBuilder::new`].
 pub fn create_pipeline<S, D>(
     pg_connection_config: &PgConnectionConfig,
     pipeline_id: impl Into<PipelineId>,
@@ -366,51 +350,4 @@ where
     )
     .with_table_sync_copy_config(table_sync_copy)
     .build()
-}
-
-/// Creates an empty published table and waits for its pipeline to reach
-/// [`crate::replication::state::TableStateType::SyncDone`].
-pub async fn create_database_and_sync_done_pipeline_with_table(
-    table_suffix: &str,
-    columns: &[(&str, &str)],
-) -> (
-    PgDatabase<Client>,
-    TableName,
-    TableId,
-    NotifyingStore,
-    TestDestinationWrapper<MemoryDestination<NotifyingStore>>,
-    Pipeline<NotifyingStore, TestDestinationWrapper<MemoryDestination<NotifyingStore>>>,
-    PipelineId,
-    String,
-) {
-    let database = spawn_source_database().await;
-
-    let table_name = test_table_name(table_suffix);
-    let table_id = database.create_table(table_name.clone(), true, columns).await.unwrap();
-
-    let publication_name = format!("pub_{}", random::<u32>());
-    database
-        .create_publication(&publication_name, std::slice::from_ref(&table_name))
-        .await
-        .unwrap();
-
-    let store = NotifyingStore::new();
-    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
-
-    let pipeline_id: PipelineId = random_pipeline_id().into();
-    let mut pipeline = create_pipeline(
-        &database.config,
-        pipeline_id.clone(),
-        publication_name.clone(),
-        store.clone(),
-        destination.clone(),
-    );
-
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
-
-    (database, table_name, table_id, store, destination, pipeline, pipeline_id, publication_name)
 }

@@ -347,21 +347,56 @@ ClickHouse tests also need `TESTS_CLICKHOUSE_URL`, `TESTS_CLICKHOUSE_USER`, and
 `TESTS_BIGQUERY_SA_KEY_PATH`.
 
 Debug a failing test with `ENABLE_TRACING=1` and a focused `RUST_LOG`.
-Parser fuzz targets live in `fuzz/`. The nightly `Fuzz` workflow fuzzes each
-target for two minutes, and every CI run replays the committed `fuzz/corpus/`
-seeds once.
-
-Property tests run generated cases until a wall-clock budget elapses: 2 seconds
-for cheap properties and 32 seconds for expensive ones. `PROPERTY_TEST_BUDGET_SECS`
-overrides the budget for every property, and `PROPERTY_TEST_SEED` replays the
-failing chunk a property reports. The nightly `Property tests` workflow runs the
-full suite with a 300-second budget; dispatch it manually to choose another.
 
 Use cargo-nextest 0.9.148 or newer; CI pins 0.9.148. The repository requires
 this version to include the [capture-pipe inheritance fix](https://github.com/nextest-rs/nextest/pull/3553)
 that prevents false `LEAK` reports during parallel test runs on macOS. The Nix
 development shell supplies the same version. Outside Nix, upgrade an existing
 installation with `cargo nextest self update --version 0.9.148`.
+
+### Test organization
+
+`etl::test_utils::store::TestStore` is the in-memory pipeline test store. It
+shares the storage logic of `MemoryStore` and adds notifications, table-state
+history, and one-shot store failures. Use `MemoryStore` for direct coverage of
+the public implementation. Use `PostgresStore` for cold restarts, migrations
+of persisted store data, and other checks that depend on the PostgreSQL store.
+
+Put reusable helpers for unit tests, destination crates, and benchmarks in
+[`crates/etl/src/test_utils`](crates/etl/src/test_utils/). Share fixtures
+specific to the core integration binary through
+[`crates/etl/tests/support`](crates/etl/tests/support/). Put a helper used by
+one test file near the top of that file.
+
+Register state and destination notifications before the operation that will
+satisfy them. Poll for external database or store conditions that have no
+notification. Separate setup, pipeline startup, waits, and assertions with
+blank lines. Document the reason for ordering or synchronization when it matters
+to the test.
+
+### Properties, fuzzing, and proofs
+
+Keep generators specific to a property with that property. Share Postgres
+value generators and roundtrip comparisons through
+[`etl::test_utils::property`](crates/etl/src/test_utils/property/).
+The shared runner budgets two seconds for cheap cases and 32 seconds for
+expensive cases by default. Override the budget with `PROPERTY_TEST_BUDGET_SECS`
+and replay a reported failing chunk with `PROPERTY_TEST_SEED`. The nightly
+property workflow uses a 300-second budget and accepts an override when
+dispatched manually. [Property workflow](.github/workflows/property-tests.yml)
+
+Keep libFuzzer entrypoints in [`fuzz/fuzz_targets`](fuzz/fuzz_targets/).
+They call the feature-gated adapters in
+[`etl::fuzzing`](crates/etl/src/fuzzing.rs), which exercise private codecs.
+Each target has a corresponding directory in [`fuzz/corpus`](fuzz/corpus/).
+CI replays the checked-in corpus once per change. The nightly fuzz workflow
+explores inputs for two minutes per target. [Fuzz workflow](.github/workflows/fuzz.yml)
+
+Keep Kani proofs in a `verification.rs` file beside the module they verify,
+enabled with `#[cfg(kani)]`. The proof workflow pins Kani and runs the harnesses
+by owning crate. [Kani workflow](.github/workflows/kani.yml)
+
+### Sharded execution
 
 CI builds one nextest archive for the Postgres compatibility matrix and
 Multigres; coverage uses a separate instrumented build. Every Postgres and

@@ -7,8 +7,8 @@ use etl::{
         },
         event::EventCondition,
         memory_destination::MemoryDestination,
-        notifying_store::NotifyingStore,
         pipeline::{create_pipeline, random_pipeline_id},
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
         test_schema::{TableSelection, insert_users_data, setup_test_database_schema},
     },
@@ -150,7 +150,7 @@ async fn pipeline_replicates_table_copy_and_cdc_from_read_replica() {
     wait_for_read_replica_to_catch_up(&primary, &replica_config).await;
     assert_read_replica(&replica_config).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let pipeline_id = random_pipeline_id();
     let mut pipeline = create_pipeline(
@@ -216,7 +216,7 @@ async fn pipeline_advances_read_replica_slot_on_idle_keepalive() {
     wait_for_read_replica_to_catch_up(&primary, &replica_config).await;
     assert_read_replica(&replica_config).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let pipeline_id = random_pipeline_id();
     let mut pipeline = create_pipeline(

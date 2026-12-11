@@ -9,8 +9,8 @@ use etl::{
         event::{EventCondition, group_events_by_type_and_table_id},
         faults::FaultyOp,
         memory_destination::MemoryDestination,
-        notifying_store::NotifyingStore,
         pipeline::{PipelineBuilder, random_pipeline_id},
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
         test_schema::{
             TableSelection, assert_events_equal, build_expected_users_inserts, insert_users_data,
@@ -28,7 +28,7 @@ use etl_postgres::{
 use etl_telemetry::tracing::init_test_tracing;
 use tokio_postgres::Client;
 
-use crate::support::read_replica::{wait_for_read_replica_replay, wait_until};
+use crate::support::{read_replica::wait_for_read_replica_replay, wait::wait_for_pg_condition};
 
 /// Returns whether the test database supports failover-enabled logical slots.
 fn supports_replication_slot_failover(database: &PgDatabase<Client>) -> bool {
@@ -106,7 +106,7 @@ async fn wait_for_synchronized_failover_slot(
         replica_client.query_one("select pg_reload_conf()", &[]).await.unwrap().get(0);
     assert!(config_reloaded);
 
-    wait_until("failover slot synchronization", || {
+    wait_for_pg_condition("failover slot synchronization", || {
         synchronized_failover_slot_is_ready(replica_config, slot_name)
     })
     .await;
@@ -126,7 +126,7 @@ async fn pipeline_creates_failover_apply_and_table_sync_slots() {
     let table_id = users_schema.id;
     insert_users_data(&mut database, &users_schema.name, 1..=1).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let pipeline_id = random_pipeline_id();
     let mut pipeline = PipelineBuilder::new(
@@ -213,7 +213,7 @@ async fn pipeline_enables_failover_on_an_existing_apply_slot() {
     replication_client.create_slot(&apply_slot_name, &Default::default()).await.unwrap();
     assert_eq!(replication_slot_failover(&database, &apply_slot_name).await, Some(false));
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let mut pipeline = PipelineBuilder::new(
         database.config.clone(),
@@ -267,7 +267,7 @@ async fn pipeline_failover_slot_is_synced_to_read_replica() {
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let users_schema = database_schema.users_schema();
     let table_id = users_schema.id;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let pipeline_id = random_pipeline_id();
     let apply_slot_name: String =

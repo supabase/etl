@@ -1,10 +1,7 @@
 //! Shared synchronization helpers for integration tests that use the physical
 //! read replica.
 
-use std::{
-    future::Future,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use etl_config::shared::PgConnectionConfig;
 use etl_postgres::tokio::test_utils::{PgDatabase, try_connect_to_pg_database};
@@ -152,26 +149,4 @@ pub(crate) async fn wait_for_read_replica_to_catch_up(
     wait_for_read_replica_replay(replica_config, target_lsn).await;
 
     target_lsn
-}
-
-/// Waits until an asynchronous PostgreSQL condition becomes true.
-pub(crate) async fn wait_until<F, Fut>(description: &str, mut condition: F)
-where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<bool, tokio_postgres::Error>>,
-{
-    let deadline = Instant::now() + READ_REPLICA_WAIT_TIMEOUT;
-
-    loop {
-        if condition().await.unwrap() {
-            return;
-        }
-
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {description} after {READ_REPLICA_WAIT_TIMEOUT:?}",
-        );
-
-        sleep(READ_REPLICA_POLL_INTERVAL).await;
-    }
 }

@@ -1,12 +1,9 @@
 //! Fault injection primitives for destination test wrappers.
 //!
-//! Destinations report through two channels: the method return value (dispatch)
-//! and the async result handle (completion). Faults target either channel:
-//! [`FaultAction::Reject`] refuses work before the inner destination runs,
-//! while the response actions let the inner destination run and then fail,
-//! hold, or delay what the apply loop observes. Faults are queued FIFO per
-//! operation and consumed one per call; an empty queue means fully transparent
-//! behavior.
+//! Dispatch faults reject or hold an operation before the inner destination
+//! runs. Response faults let the inner destination run and then fail, hold, or
+//! delay what the apply loop observes. Each operation consumes its faults in
+//! the order they were registered.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -65,6 +62,9 @@ pub enum FaultAction {
     /// The destination refuses the work; the method returns `Err` and the inner
     /// destination never runs.
     Reject(InjectedError),
+    /// Blocks the call before the inner destination runs, until the paired
+    /// [`HoldHandle`] releases it.
+    HoldDispatch(HoldGate),
     /// The inner destination does the work, then reports failure.
     ///
     /// This models the lost-response ambiguity: the destination applied the
@@ -90,19 +90,22 @@ impl FaultAction {
         Self::FailAfterWrite(InjectedError::new(kind, message))
     }
 
-    /// Creates a hold action and the handle that releases it.
+    /// Creates a dispatch hold and the handle that releases it.
+    pub fn hold_dispatch() -> (Self, HoldHandle) {
+        let (gate, handle) = HoldGate::pair();
+
+        (Self::HoldDispatch(gate), handle)
+    }
+
+    /// Creates a response hold and the handle that releases it.
     ///
     /// Unlike [`FaultAction::RespondSlowly`], a hold is indefinite and
     /// test-controlled: the handle observes when the operation is held and
     /// chooses the outcome on release.
     pub fn hold() -> (Self, HoldHandle) {
-        let (reached_tx, reached_rx) = watch::channel(false);
-        let (release_tx, release_rx) = oneshot::channel();
+        let (gate, handle) = HoldGate::pair();
 
-        let action = Self::HoldResponse(HoldGate { reached_tx, release_rx });
-        let handle = HoldHandle { reached_rx: Mutex::new(reached_rx), release_tx };
-
-        (action, handle)
+        (Self::HoldResponse(gate), handle)
     }
 }
 
@@ -113,7 +116,7 @@ enum Release {
     Err(InjectedError),
 }
 
-/// Wrapper-side half of a hold: blocks an async result until released.
+/// Wrapper-side half of a hold.
 #[derive(Debug)]
 pub struct HoldGate {
     reached_tx: watch::Sender<bool>,
@@ -121,6 +124,15 @@ pub struct HoldGate {
 }
 
 impl HoldGate {
+    fn pair() -> (Self, HoldHandle) {
+        let (reached_tx, reached_rx) = watch::channel(false);
+        let (release_tx, release_rx) = oneshot::channel();
+        let gate = Self { reached_tx, release_rx };
+        let handle = HoldHandle { reached_rx: Mutex::new(reached_rx), release_tx };
+
+        (gate, handle)
+    }
+
     /// Holds `inner_result` until the paired handle releases it.
     ///
     /// On [`HoldHandle::release_ok`] the inner destination's captured result
@@ -142,7 +154,7 @@ impl HoldGate {
     }
 }
 
-/// Test-side half of a hold: observes and releases a held async result.
+/// Test-side half of a hold for a destination operation.
 #[derive(Debug)]
 pub struct HoldHandle {
     reached_rx: Mutex<watch::Receiver<bool>>,
@@ -150,8 +162,7 @@ pub struct HoldHandle {
 }
 
 impl HoldHandle {
-    /// Waits until the held operation has completed on the inner destination
-    /// and its result is being withheld.
+    /// Waits until the operation reaches its dispatch or response hold.
     ///
     /// # Panics
     ///
@@ -166,13 +177,12 @@ impl HoldHandle {
             .expect("hold gate dropped before the hold point was reached");
     }
 
-    /// Releases the held result, passing the inner destination's captured
-    /// result through unchanged.
+    /// Allows dispatch to proceed or releases the captured response.
     pub fn release_ok(self) {
         let _ = self.release_tx.send(Release::Ok);
     }
 
-    /// Releases the held result, replacing it with an injected error.
+    /// Rejects the dispatch or replaces the captured response with an error.
     pub fn release_err(self, kind: ErrorKind, message: impl Into<String>) {
         let _ = self.release_tx.send(Release::Err(InjectedError::new(kind, message)));
     }
@@ -191,6 +201,10 @@ pub async fn apply_response_fault<T>(
         Some(FaultAction::Reject(injected) | FaultAction::FailAfterWrite(injected)) => {
             Err(injected.to_etl_error())
         }
+        Some(FaultAction::HoldDispatch(_)) => Err(etl_error!(
+            ErrorKind::InvalidState,
+            "Dispatch hold reached the destination response phase"
+        )),
         Some(FaultAction::HoldResponse(gate)) => gate.apply(inner_result).await,
         Some(FaultAction::RespondSlowly(duration)) => {
             sleep(duration).await;

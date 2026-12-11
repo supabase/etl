@@ -18,10 +18,10 @@ use etl::{
     test_utils::{
         database::{spawn_source_database, test_table_name},
         event::EventCondition,
-        notifying_store::NotifyingStore,
         pipeline::{
             PipelineBuilder, create_pipeline, create_pipeline_with_batch_config, random_pipeline_id,
         },
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
         test_schema::{TableSelection, insert_mock_data, setup_test_database_schema},
     },
@@ -86,7 +86,7 @@ async fn assert_failed_copy_releases_session(
         .unwrap();
 
     let lake = create_test_lake("failed_copy_session").await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = DuckLakeDestination::builder(
         lake.catalog_url.clone(),
         lake.data_url.clone(),
@@ -457,8 +457,8 @@ fn query_ddl_type_row(conn: &Connection, table_name: &DuckLakeTableName) -> DdlT
 async fn build_destination(
     catalog_url: &Url,
     data_url: &Url,
-    store: NotifyingStore,
-) -> TestDestinationWrapper<DuckLakeDestination<NotifyingStore>> {
+    store: TestStore,
+) -> TestDestinationWrapper<DuckLakeDestination<TestStore>> {
     let raw_destination = DuckLakeDestination::new(
         catalog_url.clone(),
         data_url.clone(),
@@ -499,7 +499,7 @@ async fn table_copy_and_streaming_with_restart() {
     )
     .await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
 
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
@@ -640,7 +640,7 @@ async fn table_copy_preserves_identical_oversized_rows_across_batches() {
     let catalog_url = lake.catalog_url.clone();
     let data_url = lake.data_url.clone();
     let ducklake_table_name = table_name_to_ducklake_table_name(&source_table_name).unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
     let mut pipeline = create_pipeline_with_batch_config(
         &database.config,
@@ -683,7 +683,7 @@ async fn table_copy_reset_drops_destination_table_before_recopy() {
 
     let users_schema = database_schema.users_schema();
     let users_table_name = table_name_to_ducklake_table_name(&users_schema.name).unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
 
     database
@@ -784,7 +784,7 @@ async fn table_copy_and_streaming_without_restart() {
     )
     .await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
 
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
@@ -862,7 +862,7 @@ async fn table_insert_update_delete() {
     let users_table_name =
         table_name_to_ducklake_table_name(&database_schema.users_schema().name).unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let users_sync_complete_notify =
         store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
@@ -990,7 +990,7 @@ async fn cdc_streaming_with_truncate() {
     let orders_table_name =
         table_name_to_ducklake_table_name(&database_schema.orders_schema().name).unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
 
@@ -1103,7 +1103,7 @@ async fn schema_change_add_column() {
     let catalog_url = lake.catalog_url.clone();
     let data_url = lake.data_url.clone();
     let ducklake_table_name = table_name_to_ducklake_table_name(&table_name).unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
     let mut pipeline = create_pipeline(
@@ -1191,7 +1191,7 @@ async fn ddl_defaults_preserve_existing_rows_and_future_defaults() {
     let publication = "ordered_ddl_defaults_pub";
     database.create_publication(publication, std::slice::from_ref(&table_name)).await.unwrap();
     let lake = create_test_lake("ordered_ddl_defaults").await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = build_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
     let mut pipeline = create_pipeline(
         &database.config,
@@ -1294,7 +1294,7 @@ async fn case_only_rename_keeps_canonical_ducklake_column() {
     let catalog_url = lake.catalog_url.clone();
     let data_url = lake.data_url.clone();
     let ducklake_table_name = table_name_to_ducklake_table_name(&table_name).unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
     let mut pipeline = create_pipeline(
         &database.config,
@@ -1385,7 +1385,7 @@ async fn publication_mask_adds_existing_defaulted_column_without_backfill() {
     let catalog_url = lake.catalog_url.clone();
     let data_url = lake.data_url.clone();
     let ducklake_table_name = table_name_to_ducklake_table_name(&table_name).unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
     let mut pipeline = create_pipeline(
@@ -1463,7 +1463,7 @@ async fn schema_change_is_visible_to_already_open_connection() {
     let catalog_url = lake.catalog_url.clone();
     let data_url = lake.data_url.clone();
     let ducklake_table_name = table_name_to_ducklake_table_name(&table_name).unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
     let mut pipeline = create_pipeline(
@@ -1543,7 +1543,7 @@ async fn schema_change_ordered_name_reuse() {
     let catalog_url = lake.catalog_url.clone();
     let data_url = lake.data_url.clone();
     let ducklake_table_name = table_name_to_ducklake_table_name(&table_name).unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
     let mut pipeline = create_pipeline(
@@ -1667,7 +1667,7 @@ async fn schema_change_then_update_and_delete() {
     let catalog_url = lake.catalog_url.clone();
     let data_url = lake.data_url.clone();
     let ducklake_table_name = table_name_to_ducklake_table_name(&table_name).unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
     let mut pipeline = create_pipeline(
@@ -1766,7 +1766,7 @@ async fn schema_change_handles_generated_column_rotation() {
     let catalog_url = lake.catalog_url.clone();
     let data_url = lake.data_url.clone();
     let ducklake_table_name = table_name_to_ducklake_table_name(&table_name).unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
     let mut pipeline = create_pipeline(
@@ -1904,7 +1904,7 @@ async fn schema_change_handles_generated_column_types() {
     let catalog_url = lake.catalog_url.clone();
     let data_url = lake.data_url.clone();
     let ducklake_table_name = table_name_to_ducklake_table_name(&table_name).unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
     let mut pipeline = create_pipeline(
@@ -2108,7 +2108,7 @@ async fn special_temporal_values_survive_copy_and_cdc() {
         .unwrap();
 
     let lake = create_test_lake("special_temporal_values").await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let synced = store.notify_on_table_sync_complete(table_id).await;
     let destination = build_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
     let mut pipeline = create_pipeline(

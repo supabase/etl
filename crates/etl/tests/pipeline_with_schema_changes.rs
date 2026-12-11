@@ -10,15 +10,12 @@ use etl::{
         database::{spawn_source_database, test_table_name},
         event::{EventCondition, group_events_by_type_and_table_id},
         memory_destination::MemoryDestination,
-        notifying_store::NotifyingStore,
-        pipeline::{
-            create_database_and_sync_done_pipeline_with_table, create_pipeline, random_pipeline_id,
-            wait_for_pipeline_error,
-        },
+        pipeline::{create_pipeline, random_pipeline_id, wait_for_pipeline_error},
         schema::{
             assert_replicated_schema_column_names_types, assert_schema_snapshots_ordering,
             assert_table_schema_column_names_types,
         },
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
         test_schema::create_partitioned_table,
     },
@@ -27,6 +24,8 @@ use etl_postgres::tokio::test_utils::TableModification;
 use etl_telemetry::{metrics::init_metrics_handle, tracing::init_test_tracing};
 use pg_escape::quote_identifier;
 use tokio_postgres::types::Type;
+
+use crate::support::pipeline::SyncedPipeline;
 
 fn get_last_relation_event(events: &[Event], table_id: TableId) -> &Event {
     events
@@ -161,8 +160,8 @@ async fn run_relation_schema_change(change: RelationSchemaChange) {
         RelationSchemaChange::ChangeColumnDefault => "schema_change_default",
         RelationSchemaChange::ChangeColumnNullability => "schema_change_nullability",
     };
-    let (database, table_name, table_id, store, destination, pipeline, _pipeline_id, _publication) =
-        create_database_and_sync_done_pipeline_with_table(
+    let SyncedPipeline { database, table_name, table_id, store, destination, pipeline, .. } =
+        SyncedPipeline::start(
             table_suffix,
             &[("name", "text not null"), ("age", "integer not null")],
         )
@@ -311,7 +310,7 @@ async fn run_relation_schema_change(change: RelationSchemaChange) {
         _ => {}
     }
 
-    let table_schemas = store.get_table_schemas().await;
+    let table_schemas = store.table_schema_snapshots().await;
     let snapshots = table_schemas.get(&table_id).unwrap();
     let stored_schema = assert_only_schema_snapshot(snapshots, &expected_columns);
     let stored_age = stored_schema.column_schemas.iter().find(|column| column.name == "age");
@@ -364,8 +363,8 @@ async fn relation_message_updates_when_column_nullability_changes() {
 async fn relationless_noop_schema_changes_reuse_previous_relation_masks() {
     init_test_tracing();
 
-    let (database, table_name, table_id, store, destination, pipeline, _, _) =
-        create_database_and_sync_done_pipeline_with_table(
+    let SyncedPipeline { database, table_name, table_id, store, destination, pipeline, .. } =
+        SyncedPipeline::start(
             "relationless_noop_schema_changes",
             &[("name", "text not null"), ("age", "integer")],
         )
@@ -541,7 +540,7 @@ async fn relationless_noop_schema_changes_reuse_previous_relation_masks() {
         assert_eq!(schema.identity_mask(), initial.identity_mask());
     }
 
-    let table_schemas = store.get_table_schemas().await;
+    let table_schemas = store.table_schema_snapshots().await;
     let snapshots = table_schemas.get(&table_id).unwrap();
     let (_, newest_table_schema) =
         snapshots.iter().max_by_key(|(snapshot_id, _)| *snapshot_id).unwrap();
@@ -552,12 +551,20 @@ async fn relationless_noop_schema_changes_reuse_previous_relation_masks() {
 async fn alter_table_without_dml_stores_schema_snapshot() {
     init_test_tracing();
 
-    let (database, table_name, table_id, store, destination, pipeline, pipeline_id, publication) =
-        create_database_and_sync_done_pipeline_with_table(
-            "schema_add_column_no_dml",
-            &[("name", "text not null"), ("age", "integer not null")],
-        )
-        .await;
+    let SyncedPipeline {
+        database,
+        table_name,
+        table_id,
+        store,
+        destination,
+        pipeline,
+        pipeline_id,
+        publication,
+    } = SyncedPipeline::start(
+        "schema_add_column_no_dml",
+        &[("name", "text not null"), ("age", "integer not null")],
+    )
+    .await;
 
     let schema_stored_notify = store.notify_on_table_schema_count(table_id, 2).await;
 
@@ -576,7 +583,7 @@ async fn alter_table_without_dml_stores_schema_snapshot() {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
-    let table_schemas = store.get_table_schemas().await;
+    let table_schemas = store.table_schema_snapshots().await;
     let snapshots = table_schemas.get(&table_id).unwrap();
     assert_eq!(snapshots.len(), 2);
     assert_schema_snapshots_ordering(snapshots, true);
@@ -664,7 +671,7 @@ async fn alter_table_without_dml_stores_schema_snapshot() {
         relation.replicated_table_schema.inner().snapshot_id
     );
 
-    let table_schemas = store.get_table_schemas().await;
+    let table_schemas = store.table_schema_snapshots().await;
     let snapshots = table_schemas.get(&table_id).unwrap();
     assert_only_schema_snapshot(
         snapshots,
@@ -677,12 +684,8 @@ async fn alter_table_without_dml_stores_schema_snapshot() {
 async fn default_expressions_round_trip_through_schema_changes_and_defaulted_insert() {
     init_test_tracing();
 
-    let (database, table_name, table_id, store, destination, pipeline, _pipeline_id, _publication) =
-        create_database_and_sync_done_pipeline_with_table(
-            "schema_default_shapes",
-            &[("name", "text not null")],
-        )
-        .await;
+    let SyncedPipeline { database, table_name, table_id, store, destination, pipeline, .. } =
+        SyncedPipeline::start("schema_default_shapes", &[("name", "text not null")]).await;
 
     let ready_notify = store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
     let events_notify = destination
@@ -852,7 +855,7 @@ async fn default_expressions_round_trip_through_schema_changes_and_defaulted_ins
         relation.replicated_table_schema.inner().snapshot_id
     );
 
-    let table_schemas = store.get_table_schemas().await;
+    let table_schemas = store.table_schema_snapshots().await;
     let snapshots = table_schemas.get(&table_id).unwrap();
     let schema = assert_only_schema_snapshot(
         snapshots,
@@ -898,12 +901,20 @@ async fn default_expressions_round_trip_through_schema_changes_and_defaulted_ins
 async fn pipeline_recovers_after_multiple_schema_changes_and_restart() {
     init_test_tracing();
 
-    let (database, table_name, table_id, store, destination, pipeline, pipeline_id, publication) =
-        create_database_and_sync_done_pipeline_with_table(
-            "schema_multi_change_restart",
-            &[("name", "text not null"), ("age", "integer not null"), ("status", "text not null")],
-        )
-        .await;
+    let SyncedPipeline {
+        database,
+        table_name,
+        table_id,
+        store,
+        destination,
+        pipeline,
+        pipeline_id,
+        publication,
+    } = SyncedPipeline::start(
+        "schema_multi_change_restart",
+        &[("name", "text not null"), ("age", "integer not null"), ("status", "text not null")],
+    )
+    .await;
 
     // Add column + insert, then restart.
     let ready_notify = store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
@@ -1086,7 +1097,7 @@ async fn pipeline_recovers_after_multiple_schema_changes_and_restart() {
     );
 
     // Verify cleanup across restarts retained only the current schema.
-    let table_schemas = store.get_table_schemas().await;
+    let table_schemas = store.table_schema_snapshots().await;
     let snapshots = table_schemas.get(&table_id).unwrap();
     assert_only_schema_snapshot(
         snapshots,
@@ -1127,7 +1138,7 @@ async fn partitioned_table_schema_change_updates_relation_message() {
         .await
         .unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -1213,7 +1224,7 @@ async fn partitioned_table_schema_change_updates_relation_message() {
     );
 
     // Verify cleanup retained the current schema.
-    let table_schemas = state_store.get_table_schemas().await;
+    let table_schemas = state_store.table_schema_snapshots().await;
     let snapshots = table_schemas.get(&parent_table_id).unwrap();
     assert_only_schema_snapshot(
         snapshots,
@@ -1239,12 +1250,18 @@ async fn ddl_metric_labels_preserve_supported_tags_and_bound_unknown_tags() {
 
     init_test_tracing();
     let metrics_handle = init_metrics_handle().unwrap();
-    let (mut database, table_name, table_id, store, destination, pipeline, _, publication_name) =
-        create_database_and_sync_done_pipeline_with_table(
-            "ddl_metric_labels",
-            &[("value", "integer not null")],
-        )
-        .await;
+
+    let SyncedPipeline {
+        mut database,
+        table_name,
+        table_id,
+        store,
+        destination,
+        pipeline,
+        publication: publication_name,
+        ..
+    } = SyncedPipeline::start("ddl_metric_labels", &[("value", "integer not null")]).await;
+
     let ready = store.notify_on_table_state_type(table_id, TableStateType::Ready).await;
 
     // A new supported trigger tag must also be added to the metric mapping.
@@ -1404,14 +1421,13 @@ async fn uncaptured_column_swap_stops_replication_before_writing_rows() {
     init_test_tracing();
 
     for widen_earlier_column in [false, true] {
-        // GIVEN: a synced pipeline replicating a table whose swapped columns
-        // follow a varchar column.
-        let (database, table_name, table_id, _store, destination, pipeline, _pipeline_id, _pub) =
-            create_database_and_sync_done_pipeline_with_table(
+        let SyncedPipeline { database, table_name, table_id, destination, pipeline, .. } =
+            SyncedPipeline::start(
                 "uncaptured_swap",
                 &[("label", "varchar(10)"), ("col_a", "integer"), ("col_b", "integer")],
             )
             .await;
+
         let table = table_name.as_quoted_identifier();
         let widen = if widen_earlier_column {
             format!("alter table {table} alter column label type varchar(20);")
@@ -1478,13 +1494,9 @@ async fn uncaptured_column_swap_stops_replication_before_writing_rows() {
 async fn uncaptured_primary_key_change_stops_replication_before_writing_rows() {
     init_test_tracing();
 
-    // GIVEN: a synced pipeline replicating a table keyed on `id`.
-    let (database, table_name, table_id, _store, destination, pipeline, _pipeline_id, _pub) =
-        create_database_and_sync_done_pipeline_with_table(
-            "uncaptured_key",
-            &[("region", "text not null")],
-        )
-        .await;
+    let SyncedPipeline { database, table_name, table_id, destination, pipeline, .. } =
+        SyncedPipeline::start("uncaptured_key", &[("region", "text not null")]).await;
+
     let table = table_name.as_quoted_identifier();
     let client = database.client.as_ref().unwrap();
     let primary_key: String = client

@@ -11,7 +11,7 @@ use etl::{
     pipeline::Pipeline,
     schema::TableId,
     store::TableStateType,
-    test_utils::{notify::TimedNotify, notifying_store::NotifyingStore},
+    test_utils::{notify::TimedNotify, store::TestStore},
 };
 #[cfg(feature = "ducklake")]
 use etl_config::shared::DuckLakeWriterConfig;
@@ -183,7 +183,7 @@ async fn run(args: RunArgs) -> Result<()> {
     let total_started = Instant::now();
     run_etl_migrations(&args.pg).await?;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination_started = Instant::now();
     let destination =
         BenchDestination::new(&args.destination, &args.pipeline_id, store.clone()).await?;
@@ -407,7 +407,7 @@ struct TableCopyNotifications {
 
 /// Registers completion and error notifications before table copy starts.
 async fn register_table_copy_notifications(
-    store: &NotifyingStore,
+    store: &TestStore,
     table_ids: &[u32],
 ) -> Vec<TableCopyNotifications> {
     let mut notifications = Vec::with_capacity(table_ids.len());

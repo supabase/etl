@@ -1,9 +1,5 @@
-//! Testing utilities for Postgres logical replication systems.
-//!
-//! Provides a complete testing framework for complex ETL scenarios involving
-//! Postgres logical replication, multiple workers, and various destination
-//! systems. Handles test database setup, replication slot management, worker
-//! lifecycle coordination, and data consistency validation.
+//! Shared fixtures and assertions for ETL unit tests, integration tests, and
+//! benchmarks.
 
 // Gated like `property` because generated workloads need `proptest`.
 #[cfg(feature = "test-utils")]
@@ -15,7 +11,6 @@ pub mod faults;
 pub mod materialize;
 pub mod memory_destination;
 pub mod notify;
-pub mod notifying_store;
 pub mod pipeline;
 // Gated on the feature alone (not `cfg(test)`) because the runner needs the
 // optional `proptest` dependency that only the `test-utils` feature enables.

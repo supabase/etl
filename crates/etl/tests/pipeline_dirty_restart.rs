@@ -12,9 +12,8 @@ use etl::{
         database::spawn_source_database,
         faults::FaultyOp,
         memory_destination::MemoryDestination,
-        notifying_store::NotifyingStore,
         property::{block_on, run_expensive_property},
-        store::{wait_for_table_state_type, wait_for_table_sync_complete},
+        store::{TestStore, wait_for_table_state_type, wait_for_table_sync_complete},
         test_destination_wrapper::TestDestinationWrapper,
     },
 };
@@ -60,7 +59,7 @@ async fn run_dirty_restart_case(
     let tables = create_workload_tables(&database, &case.workload).await;
     let table_ids = *tables.ids();
 
-    let destination_store = NotifyingStore::new();
+    let destination_store = TestStore::new();
     let memory_destination = MemoryDestination::new(destination_store);
     let first_destination = TestDestinationWrapper::wrap(memory_destination.clone());
     let pipeline_id: PipelineId = etl::test_utils::pipeline::random_pipeline_id().into();

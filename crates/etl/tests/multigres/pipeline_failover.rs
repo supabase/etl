@@ -8,8 +8,8 @@ use etl::{
         event::{EventCondition, group_events_by_type_and_table_id},
         faults::FaultyOp,
         memory_destination::MemoryDestination,
-        notifying_store::NotifyingStore,
         pipeline::{PipelineBuilder, random_pipeline_id},
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
         test_schema::{
             TableSelection, assert_events_equal, build_expected_users_inserts, insert_users_data,
@@ -48,7 +48,7 @@ async fn pipeline_multigres_failover() {
     let apply_slot_name: String =
         EtlReplicationSlot::for_apply_worker(&pipeline_id).try_into().unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let mut pipeline = PipelineBuilder::new(
         multigres.config.clone(),
