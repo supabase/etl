@@ -1,14 +1,17 @@
 use std::{collections::HashMap, time::Duration};
 
 use etl::{
-    data::{Cell, TableRow},
+    data::{Cell, OldTableRow, TableRow, UpdatedTableRow},
     error::ErrorKind,
-    event::{Event, EventType},
+    event::{Event, EventType, UpdateEvent},
+    pipeline::Pipeline,
     schema::{TableId, TableName},
+    store::{StateStore, TableRetryPolicy, TableState, TableStateType},
     test_utils::{
         database::{spawn_source_database, test_table_name},
         event::{EventCondition, group_events_by_type_and_table_id},
         memory_destination::MemoryDestination,
+        notify::TimedNotify,
         notifying_store::NotifyingStore,
         pipeline::{
             PipelineBuilder, create_pipeline, create_pipeline_with_table_sync_copy_config,
@@ -19,12 +22,31 @@ use etl::{
     },
 };
 use etl_config::shared::TableSyncCopyConfig;
-use etl_postgres::{below_version, version::POSTGRES_15};
+use etl_postgres::{below_version, tokio::test_utils::PgDatabase, version::POSTGRES_15};
 use etl_telemetry::tracing::init_test_tracing;
 use pg_escape::quote_identifier;
-use tokio_postgres::types::Type;
+use tokio_postgres::{Client, types::Type};
 
 use crate::support::partition::{create_nested_partition_hierarchy, partition_table_name};
+
+/// Upper bound for waits that a correct build satisfies in seconds, so a red
+/// run fails quickly instead of waiting for the default notification timeout.
+const KEYLESS_ROOT_WAIT: Duration = Duration::from_secs(60);
+
+/// Window in which a notification that must not fire is given the chance to.
+const KEYLESS_ROOT_QUIET_WINDOW: Duration = Duration::from_secs(5);
+
+/// Decode-root setup from the issue: keyless root, `FULL` leaf, one row.
+const DECODE_ROOT_SETUP: &str = "create table test.decode_root (id integer, value text not null)
+         partition by range (id);
+     create table test.decode_leaf partition of test.decode_root
+         for values from (0) to (1000);
+     alter table test.decode_leaf replica identity full;
+     insert into test.decode_root values (1, 'before');";
+
+/// Primary-key table that shares a publication with a rejected root.
+const PLAIN_TABLE_SETUP: &str = "create table test.plain_t (id integer primary key, v text);
+     insert into test.plain_t values (1, 'a');";
 
 fn quoted_qualified_table_name(schema: &str, table: &str) -> String {
     TableName::new(schema.to_owned(), table.to_owned()).as_quoted_identifier()
@@ -1774,63 +1796,501 @@ async fn nested_pipeline_leaf_with_partition_root_respects_row_filter_during_ser
     .await;
 }
 
-/// A keyless partitioned root published via the root cannot decode an update
-/// its leaf accepts, and the apply worker stops the pipeline.
+type KeylessRootPipeline =
+    Pipeline<NotifyingStore, TestDestinationWrapper<MemoryDestination<NotifyingStore>>>;
+
+/// Source database, store and destination shared by a pipeline and its
+/// restarts.
+struct KeylessRootRun {
+    database: PgDatabase<Client>,
+    store: NotifyingStore,
+    destination: TestDestinationWrapper<MemoryDestination<NotifyingStore>>,
+    pipeline_id: String,
+    publication: String,
+    root_id: TableId,
+    extra_id: Option<TableId>,
+}
+
+impl KeylessRootRun {
+    fn client(&self) -> &Client {
+        self.database.client.as_ref().unwrap()
+    }
+
+    /// Builds a pipeline over the shared store and destination.
+    ///
+    /// Every pipeline uses the same pipeline id, so a restart reuses the
+    /// slots of the previous run.
+    fn new_pipeline(&self) -> KeylessRootPipeline {
+        create_pipeline(
+            &self.database.config,
+            self.pipeline_id.as_str(),
+            self.publication.clone(),
+            self.store.clone(),
+            self.destination.clone(),
+        )
+    }
+
+    /// Checks that the root is `Errored` with a manual retry and a replica
+    /// identity error that names the expected tables.
+    async fn assert_root_rejected(&self, detail_fragments: &[&str]) {
+        let state = self.store.get_table_state(self.root_id).await.unwrap().unwrap();
+        let TableState::Errored { retry_policy, source_err, .. } = state else {
+            panic!("keyless root should be errored, got {state:?}");
+        };
+        assert!(matches!(retry_policy, TableRetryPolicy::ManualRetry));
+        assert_eq!(source_err.kind(), ErrorKind::SourceReplicaIdentityError);
+        let detail = source_err.detail().expect("rejection should carry details");
+        for fragment in detail_fragments {
+            assert!(detail.contains(fragment), "detail {detail:?} should contain {fragment:?}");
+        }
+    }
+
+    /// Asserts the root never completed table sync and left no rows.
+    async fn assert_root_never_synced(&self) {
+        let history = self.store.get_table_state_history(self.root_id).await;
+        assert!(
+            history.iter().all(|state| !state.as_type().has_completed_table_sync()),
+            "root should never have completed table sync, history {history:?}"
+        );
+        let rows = self.destination.get_table_rows().await;
+        assert_eq!(rows.get(&self.root_id).map_or(0, Vec::len), 0);
+    }
+
+    /// Asserts that no streamed event carries the rejected root.
+    async fn assert_no_root_events(&self) {
+        let events = self.destination.get_events().await;
+        let grouped = group_events_by_type_and_table_id(&events);
+        assert!(grouped.keys().all(|(_, table_id)| *table_id != self.root_id));
+    }
+}
+
+async fn table_oid(client: &Client, qualified_name: &str) -> TableId {
+    client
+        .query_one("select $1::text::regclass::oid", &[&qualified_name])
+        .await
+        .unwrap()
+        .get::<_, TableId>(0)
+}
+
+/// Creates the source objects and returns the run without starting a pipeline,
+/// so the caller registers notifications before the producer starts.
 ///
-/// PostgreSQL enforces the leaf's replica identity, so the `UPDATE` succeeds
-/// and pgoutput emits it against the root. ETL resolves identity from the
-/// published relation, which is the root, so the identity mask is empty and the
-/// arriving key image has no column to map onto.
-///
-/// This drives the real PostgreSQL setup rather than constructing the mask
-/// directly, which is what the codec unit test does. The timeout is only a
-/// safeguard: the assertion is on the error the pipeline returns.
-#[tokio::test(flavor = "multi_thread")]
-async fn keyless_partitioned_root_fails_to_decode_leaf_update() {
+/// `setup_sql` must create `publication` and `root`.
+async fn run_keyless_root_pipeline(
+    setup_sql: &str,
+    publication: &str,
+    root: &str,
+    extra_table: Option<&str>,
+) -> KeylessRootRun {
     init_test_tracing();
 
     let database = spawn_source_database().await;
     let client = database.client.as_ref().unwrap();
-    client
-        .batch_execute(
-            "create table test.decode_root (id integer, value text not null)
-                 partition by range (id);
-             create table test.decode_leaf partition of test.decode_root
-                 for values from (0) to (1000);
-             alter table test.decode_leaf replica identity full;
-             create publication decode_pub for table test.decode_root
-                 with (publish_via_partition_root = true);
-             insert into test.decode_root values (1, 'before');",
-        )
-        .await
-        .unwrap();
+    client.batch_execute(setup_sql).await.unwrap();
 
-    let root_id: TableId =
-        client.query_one("select 'test.decode_root'::regclass::oid", &[]).await.unwrap().get(0);
+    let root_id = table_oid(client, root).await;
+    let extra_id = match extra_table {
+        Some(table) => Some(table_oid(client, table).await),
+        None => None,
+    };
 
     let store = NotifyingStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
-    let pipeline_id = random_pipeline_id();
-    let mut pipeline = create_pipeline(
-        &database.config,
-        pipeline_id.as_str(),
-        "decode_pub".to_owned(),
-        store.clone(),
-        destination.clone(),
+
+    KeylessRootRun {
+        database,
+        store,
+        destination,
+        pipeline_id: random_pipeline_id(),
+        publication: publication.to_owned(),
+        root_id,
+        extra_id,
+    }
+}
+
+/// Runs the issue setup plus a primary-key table in the same publication.
+async fn run_decode_root_with_plain_table() -> KeylessRootRun {
+    let setup = format!(
+        "{DECODE_ROOT_SETUP} {PLAIN_TABLE_SETUP}
+         create publication decode_pub for table test.decode_root, test.plain_t
+             with (publish_via_partition_root = true);"
     );
 
-    let sync_complete = store.notify_on_table_sync_complete(root_id).await;
+    run_keyless_root_pipeline(&setup, "decode_pub", "test.decode_root", Some("test.plain_t")).await
+}
+
+fn update_events_for(events: &[Event], table_id: TableId) -> Vec<&UpdateEvent> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Update(update) if update.replicated_table_schema.id() == table_id => {
+                Some(update)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn id_value_row(id: i32, value: &str) -> TableRow {
+    TableRow::new(vec![Cell::I32(id), Cell::String(value.to_owned())])
+}
+
+/// Asserts a notification stays silent for [`KEYLESS_ROOT_QUIET_WINDOW`].
+async fn assert_not_notified(notify: &TimedNotify) {
+    let fired = tokio::time::timeout(
+        KEYLESS_ROOT_QUIET_WINDOW,
+        notify.wait_for(KEYLESS_ROOT_QUIET_WINDOW + Duration::from_secs(5)).notified(),
+    )
+    .await;
+
+    assert!(fired.is_err(), "notification should not have fired");
+}
+
+/// Runs a rejection case with no extra table: the root must reach `Errored`
+/// with a replica identity error and never complete table sync.
+async fn assert_root_rejected_case(
+    setup_sql: &str,
+    publication: &str,
+    root: &str,
+    detail_fragments: &[&str],
+) {
+    let run = run_keyless_root_pipeline(setup_sql, publication, root, None).await;
+    let mut pipeline = run.new_pipeline();
+
+    let errored = run.store.notify_on_table_state_type(run.root_id, TableStateType::Errored).await;
+    pipeline.start().await.unwrap();
+    errored.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    run.assert_root_rejected(detail_fragments).await;
+    run.assert_root_never_synced().await;
+}
+
+/// A keyless partitioned root published via the root is rejected at table
+/// sync, and later changes to it do not stop the apply worker.
+///
+/// PostgreSQL enforces the leaf's replica identity, so an `UPDATE` through
+/// the root succeeds and pgoutput emits it against the root. ETL resolves
+/// identity from the published relation, which is the root, so the identity
+/// mask is empty and the key image has no column to map onto.
+#[tokio::test(flavor = "multi_thread")]
+async fn keyless_partitioned_root_with_identity_leaf_is_rejected_before_ready() {
+    let run = run_decode_root_with_plain_table().await;
+    let plain_id = run.extra_id.unwrap();
+    let mut pipeline = run.new_pipeline();
+
+    let errored = run.store.notify_on_table_state_type(run.root_id, TableStateType::Errored).await;
+    let root_synced = run.store.notify_on_table_sync_complete(run.root_id).await;
+    let plain_synced = run.store.notify_on_table_sync_complete(plain_id).await;
 
     pipeline.start().await.unwrap();
-    sync_complete.notified().await;
+    errored.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+    plain_synced.wait_for(KEYLESS_ROOT_WAIT).notified().await;
 
-    // The leaf can identify the row, so PostgreSQL accepts this.
+    // The leaf could identify these rows, so PostgreSQL accepts them. They
+    // are the changes that used to crash the apply worker.
+    let plain_update = run
+        .destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Update, plain_id, 1)])
+        .await;
+    let client = run.client();
     client.batch_execute("update test.decode_root set value = 'after' where id = 1").await.unwrap();
-
-    let error = tokio::time::timeout(Duration::from_secs(60), pipeline.wait())
+    client.batch_execute("delete from test.decode_root where id = 1").await.unwrap();
+    client
+        .batch_execute(
+            "insert into test.plain_t values (2, 'b');
+             update test.plain_t set v = 'x' where id = 2;",
+        )
         .await
-        .expect("pipeline should fail to decode the update instead of hanging")
-        .unwrap_err();
+        .unwrap();
+    plain_update.wait_for(KEYLESS_ROOT_WAIT).notified().await;
 
-    assert_eq!(error.kind(), ErrorKind::ConversionError);
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    run.assert_root_rejected(&["test.decode_root", "decode_leaf"]).await;
+    run.assert_root_never_synced().await;
+    assert_not_notified(&root_synced).await;
+    run.assert_no_root_events().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keyless_root_rejection_does_not_stop_other_tables() {
+    let run = run_decode_root_with_plain_table().await;
+    let plain_id = run.extra_id.unwrap();
+    let mut pipeline = run.new_pipeline();
+
+    let errored = run.store.notify_on_table_state_type(run.root_id, TableStateType::Errored).await;
+    let plain_synced = run.store.notify_on_table_sync_complete(plain_id).await;
+
+    pipeline.start().await.unwrap();
+    errored.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+    plain_synced.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    let plain_update = run
+        .destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Update, plain_id, 1)])
+        .await;
+    run.client().batch_execute("update test.plain_t set v = 'x' where id = 1").await.unwrap();
+    plain_update.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let events = run.destination.get_events().await;
+    assert_eq!(update_events_for(&events, plain_id).len(), 1);
+    run.assert_no_root_events().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keyless_root_without_leaf_identity_still_syncs() {
+    let setup = "create table test.decode_root (id integer, value text not null)
+             partition by range (id);
+         create table test.decode_leaf partition of test.decode_root
+             for values from (0) to (1000);
+         create publication decode_pub for table test.decode_root
+             with (publish_via_partition_root = true);
+         insert into test.decode_root values (1, 'before');";
+    let run = run_keyless_root_pipeline(setup, "decode_pub", "test.decode_root", None).await;
+    let mut pipeline = run.new_pipeline();
+
+    let synced = run.store.notify_on_table_sync_complete(run.root_id).await;
+    pipeline.start().await.unwrap();
+    synced.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    let insert = run
+        .destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, run.root_id, 1)])
+        .await;
+    run.client()
+        .batch_execute("insert into test.decode_root values (2, 'streamed')")
+        .await
+        .unwrap();
+    insert.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let rows = run.destination.get_table_rows().await;
+    assert_eq!(rows.get(&run.root_id).map_or(0, Vec::len), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keyless_root_with_leaf_identity_and_insert_only_publication_still_syncs() {
+    let setup = "create table test.decode_root (id integer, value text not null)
+             partition by range (id);
+         create table test.decode_leaf partition of test.decode_root
+             for values from (0) to (1000);
+         alter table test.decode_leaf replica identity full;
+         create publication decode_pub for table test.decode_root
+             with (publish = 'insert', publish_via_partition_root = true);
+         insert into test.decode_root values (1, 'before');";
+    let run = run_keyless_root_pipeline(setup, "decode_pub", "test.decode_root", None).await;
+    let mut pipeline = run.new_pipeline();
+
+    let synced = run.store.notify_on_table_sync_complete(run.root_id).await;
+    pipeline.start().await.unwrap();
+    synced.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    let insert = run
+        .destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, run.root_id, 1)])
+        .await;
+    run.client()
+        .batch_execute("insert into test.decode_root values (2, 'streamed')")
+        .await
+        .unwrap();
+    insert.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let rows = run.destination.get_table_rows().await;
+    assert_eq!(rows.get(&run.root_id).map_or(0, Vec::len), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_root_with_full_leaf_replicates_updates_with_full_old_row() {
+    let setup = "create table test.decode_root (id integer, value text not null)
+             partition by range (id);
+         create table test.decode_leaf partition of test.decode_root
+             for values from (0) to (1000);
+         alter table test.decode_root replica identity full;
+         alter table test.decode_leaf replica identity full;
+         create publication decode_pub for table test.decode_root
+             with (publish_via_partition_root = true);
+         insert into test.decode_root values (1, 'before');";
+    let run = run_keyless_root_pipeline(setup, "decode_pub", "test.decode_root", None).await;
+    let mut pipeline = run.new_pipeline();
+
+    let synced = run.store.notify_on_table_sync_complete(run.root_id).await;
+    pipeline.start().await.unwrap();
+    synced.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    let update = run
+        .destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Update, run.root_id, 1)])
+        .await;
+    run.client()
+        .batch_execute("update test.decode_root set value = 'after' where id = 1")
+        .await
+        .unwrap();
+    update.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let events = run.destination.get_events().await;
+    let updates = update_events_for(&events, run.root_id);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].old_table_row, Some(OldTableRow::Full(id_value_row(1, "before"))));
+    assert_eq!(updates[0].updated_table_row, UpdatedTableRow::Full(id_value_row(1, "after")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pk_root_with_full_leaf_replicates_updates() {
+    let setup = "create table test.pk_root (id integer primary key, value text not null)
+             partition by range (id);
+         create table test.pk_leaf partition of test.pk_root
+             for values from (0) to (1000);
+         alter table test.pk_leaf replica identity full;
+         create publication pk_pub for table test.pk_root
+             with (publish_via_partition_root = true);
+         insert into test.pk_root values (1, 'before');";
+    let run = run_keyless_root_pipeline(setup, "pk_pub", "test.pk_root", None).await;
+    let mut pipeline = run.new_pipeline();
+
+    let synced = run.store.notify_on_table_sync_complete(run.root_id).await;
+    pipeline.start().await.unwrap();
+    synced.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    let update = run
+        .destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Update, run.root_id, 1)])
+        .await;
+    run.client()
+        .batch_execute("update test.pk_root set value = 'after' where id = 1")
+        .await
+        .unwrap();
+    update.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let events = run.destination.get_events().await;
+    let updates = update_events_for(&events, run.root_id);
+    assert_eq!(updates.len(), 1);
+    // The leaf is `FULL` but the root's primary key mask selects `id`, so the
+    // old side decodes as a key image holding only `id`.
+    assert_eq!(updates[0].old_table_row, Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(1)]))));
+    assert_eq!(updates[0].updated_table_row, UpdatedTableRow::Full(id_value_row(1, "after")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_keyless_root_with_identity_leaf_is_rejected() {
+    let setup = "create table test.n_top (id int, v text not null) partition by range (id);
+         create table test.n_mid partition of test.n_top
+             for values from (0) to (1000) partition by range (id);
+         create table test.n_leaf partition of test.n_mid for values from (0) to (1000);
+         alter table test.n_leaf replica identity full;
+         create publication nested_pub for table test.n_top
+             with (publish_via_partition_root = true);
+         insert into test.n_top values (1, 'before');";
+
+    assert_root_rejected_case(setup, "nested_pub", "test.n_top", &["test.n_top", "n_leaf"]).await;
+}
+
+/// A leaf with its own primary key is rejected too: the key image is emitted
+/// against the keyless root, which has no identity columns to map it onto.
+#[tokio::test(flavor = "multi_thread")]
+async fn keyless_root_with_pk_leaf_is_rejected() {
+    let setup = "create table test.pkl_root (id int, v text not null) partition by range (id);
+         create table test.pkl_leaf partition of test.pkl_root for values from (0) to (1000);
+         alter table test.pkl_leaf add primary key (id);
+         create publication pkl_pub for table test.pkl_root
+             with (publish_via_partition_root = true);
+         insert into test.pkl_root values (1, 'before');";
+
+    assert_root_rejected_case(setup, "pkl_pub", "test.pkl_root", &["test.pkl_root", "pkl_leaf"])
+        .await;
+}
+
+/// After the source is remediated and the rejected table state is rolled
+/// back, the resync succeeds even though the first attempt left its table
+/// sync slot behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn keyless_root_resync_after_remediation_succeeds() {
+    let setup = format!(
+        "{DECODE_ROOT_SETUP}
+         create publication decode_pub for table test.decode_root
+             with (publish_via_partition_root = true);"
+    );
+    let run = run_keyless_root_pipeline(&setup, "decode_pub", "test.decode_root", None).await;
+    let mut pipeline = run.new_pipeline();
+
+    let errored = run.store.notify_on_table_state_type(run.root_id, TableStateType::Errored).await;
+    pipeline.start().await.unwrap();
+    errored.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    run.client()
+        .batch_execute(
+            "alter table test.decode_root replica identity full;
+             alter table test.decode_leaf replica identity full;",
+        )
+        .await
+        .unwrap();
+    run.store.rollback_table_state(run.root_id).await.unwrap();
+
+    let mut pipeline = run.new_pipeline();
+    let synced = run.store.notify_on_table_sync_complete(run.root_id).await;
+    pipeline.start().await.unwrap();
+    synced.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    let update = run
+        .destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Update, run.root_id, 1)])
+        .await;
+    run.client()
+        .batch_execute("update test.decode_root set value = 'after' where id = 1")
+        .await
+        .unwrap();
+    update.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let events = run.destination.get_events().await;
+    let updates = update_events_for(&events, run.root_id);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].old_table_row, Some(OldTableRow::Full(id_value_row(1, "before"))));
+    assert_eq!(updates[0].updated_table_row, UpdatedTableRow::Full(id_value_row(1, "after")));
+}
+
+/// A rejected root is `Errored` with a manual retry policy, so a restart
+/// does not resync it.
+#[tokio::test(flavor = "multi_thread")]
+async fn keyless_root_errored_stays_errored_after_restart() {
+    let run = run_decode_root_with_plain_table().await;
+    let plain_id = run.extra_id.unwrap();
+    let mut pipeline = run.new_pipeline();
+
+    let errored = run.store.notify_on_table_state_type(run.root_id, TableStateType::Errored).await;
+    let plain_synced = run.store.notify_on_table_sync_complete(plain_id).await;
+    pipeline.start().await.unwrap();
+    errored.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+    plain_synced.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let mut pipeline = run.new_pipeline();
+    let root_synced = run.store.notify_on_table_sync_complete(run.root_id).await;
+    // The plain table is already synced, so an update on it is the barrier
+    // that proves the restarted apply worker is running.
+    let plain_update = run
+        .destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Update, plain_id, 1)])
+        .await;
+    pipeline.start().await.unwrap();
+    run.client().batch_execute("update test.plain_t set v = 'x' where id = 1").await.unwrap();
+    plain_update.wait_for(KEYLESS_ROOT_WAIT).notified().await;
+
+    assert_not_notified(&root_synced).await;
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    run.assert_root_rejected(&["test.decode_root"]).await;
+    run.assert_root_never_synced().await;
 }

@@ -210,6 +210,20 @@ impl IdentityMessage {
         }
     }
 
+    /// Returns whether PostgreSQL can identify an old row for this table:
+    /// `FULL` always, `DEFAULT` and `USING INDEX` only with identity attnums,
+    /// `NOTHING` and unknown never.
+    ///
+    /// The primary key is deliberately not a fallback: a `DEFAULT` table with
+    /// its own primary key already reports it in `replica_identity_attnums`.
+    pub(crate) fn has_row_identity(&self) -> bool {
+        match self.relreplident.as_str() {
+            "f" => true,
+            "d" | "i" => !self.replica_identity_attnums.is_empty(),
+            _ => false,
+        }
+    }
+
     /// Builds an identity mask from ordered attribute numbers.
     ///
     /// Initial schema metadata describes the source table identity, which can
@@ -1239,9 +1253,16 @@ fn normalize_key_tuple_to_row(
 
     if identity_column_count == 0 {
         bail!(
-            ErrorKind::ConversionError,
-            "Replica-identity tuple missing key columns",
-            "Key-image row was received for a table without replicated replica-identity columns"
+            ErrorKind::SourceReplicaIdentityError,
+            "Key image received for a table without replica identity columns",
+            format!(
+                "Table '{}' has no replica identity columns but received a key image. This \
+                 usually happens when a partitioned root published via the root has a leaf whose \
+                 identity changed, or a leaf that was attached, after the table was synced. Give \
+                 the root a primary key, set the root and every leaf to REPLICA IDENTITY FULL, or \
+                 publish with publish_via_partition_root = false, then resynchronize the table.",
+                replicated_table_schema.name()
+            )
         );
     }
 
@@ -2003,6 +2024,24 @@ mod tests {
     }
 
     #[test]
+    fn has_row_identity_matches_replica_identity_mode() {
+        let identity = |relreplident: &str, replica_identity_attnums: Vec<i32>| IdentityMessage {
+            primary_key_attnums: vec![],
+            primary_key_condeferrable: false,
+            relreplident: relreplident.to_owned(),
+            replica_identity_attnums,
+        };
+
+        assert!(identity("f", vec![]).has_row_identity());
+        assert!(!identity("d", vec![]).has_row_identity());
+        assert!(identity("d", vec![1]).has_row_identity());
+        assert!(!identity("i", vec![]).has_row_identity());
+        assert!(identity("i", vec![2]).has_row_identity());
+        assert!(!identity("n", vec![1]).has_row_identity());
+        assert!(!identity("x", vec![1]).has_row_identity());
+    }
+
+    #[test]
     fn convert_tuple_to_row_rejects_missing_non_nullable_columns_for_full_rows() {
         let column_schemas = [
             ColumnSchema::new("id".to_owned(), Type::INT8, -1, 1, false).with_primary_key(1),
@@ -2093,11 +2132,11 @@ mod tests {
 
     #[test]
     fn normalize_key_tuple_to_row_rejects_a_schema_without_identity_columns() {
-        // This is the failure behind #1118. A keyless partitioned root
-        // published with `publish_via_partition_root` yields an empty identity
-        // mask, while PostgreSQL enforces the leaf's replica identity, accepts
-        // the update, and emits a key image against the root. There is no
-        // column to map that image onto.
+        // Residual guard for late leaf changes. Table sync rejects a keyless
+        // partitioned root up front (#1118), but a root that was already Ready
+        // can still receive key images when a leaf's replica identity changes
+        // or a leaf is attached afterwards. The root's identity mask is empty,
+        // so there is no column to map the image onto.
         let table_schema = Arc::new(TableSchema::new(
             TableId::new(1),
             TableName::new("public".to_owned(), "part_root".to_owned()),
@@ -2116,7 +2155,8 @@ mod tests {
 
         let error = normalize_key_tuple_to_row(&replicated_table_schema, &tuple_data).unwrap_err();
 
-        assert_eq!(error.kind(), ErrorKind::ConversionError);
+        assert_eq!(error.kind(), ErrorKind::SourceReplicaIdentityError);
+        assert!(error.detail().unwrap().contains("public.part_root"));
     }
 
     #[test]

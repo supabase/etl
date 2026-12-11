@@ -93,8 +93,9 @@ fn manual_solution(kind: ErrorKind) -> &'static str {
             "Change the affected Postgres table's replica identity as the error describes, then \
              resynchronize the table, because changes already in the replication stream keep the \
              old identity. For partial update rows, run ALTER TABLE ... REPLICA IDENTITY FULL; on \
-             a partitioned table, also run it on each partition. Otherwise, use REPLICA IDENTITY \
-             DEFAULT with a primary key, or USING INDEX when the destination supports it."
+             a partitioned table published via the root, also run it on the root and on each \
+             partition. Otherwise, use REPLICA IDENTITY DEFAULT with a primary key, or USING INDEX \
+             when the destination supports it."
         }
         ErrorKind::NullValuesNotSupportedInArrayInDestination => {
             "Remove NULL values from array columns in the Postgres tables."
@@ -218,6 +219,15 @@ mod tests {
 
         assert_eq!(policy.retry_directive(), RetryDirective::Manual);
         assert!(policy.solution().is_some());
+    }
+
+    #[test]
+    fn source_replica_identity_solution_mentions_partitioned_root() {
+        let error = EtlError::from((ErrorKind::SourceReplicaIdentityError, "Replica identity"));
+
+        let policy = build_error_handling_policy(&error);
+
+        assert!(policy.solution().unwrap().contains("root"));
     }
 
     /// Missing permissions get their own guidance, distinct from rejected

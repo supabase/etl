@@ -45,6 +45,16 @@ fn table_copy_relations_cte(table_id: TableId) -> String {
     )
 }
 
+/// Keeps the leaf names whose identity snapshot can identify an old row.
+///
+/// Rows arrive in leaf oid order and the result preserves that order.
+fn leaf_names_with_identity(rows: Vec<(TableName, IdentityMessage)>) -> Vec<TableName> {
+    rows.into_iter()
+        .filter(|(_, identity)| identity.has_row_identity())
+        .map(|(table_name, _)| table_name)
+        .collect()
+}
+
 /// Builds a `COPY ... TO STDOUT` query for a physical table's ctid range.
 ///
 /// The query excludes inherited descendants because each ctid range belongs to
@@ -428,6 +438,75 @@ impl<'a> PgReplicationTransactionCore<'a> {
         Ok(leaves)
     }
 
+    /// Returns whether the publication publishes updates or deletes.
+    ///
+    /// Insert-only publications never use identity data, so a missing
+    /// replica identity cannot affect them. An unknown publication returns
+    /// `false`.
+    async fn publication_publishes_row_changes(&self, publication_name: &str) -> EtlResult<bool> {
+        let query = format!(
+            "select pubupdate or pubdelete as publishes_row_changes
+             from pg_catalog.pg_publication
+             where pubname = {}",
+            quote_literal(publication_name),
+        );
+
+        for msg in self.transaction.simple_query(&query).await? {
+            if let SimpleQueryMessage::Row(row) = msg {
+                // The simple protocol returns booleans as `t` or `f` text.
+                return Ok(row.try_get("publishes_row_changes")? == Some("t"));
+            }
+        }
+
+        Ok(false)
+    }
+
+    /// Returns the names of heap leaf partitions that have a row identity.
+    ///
+    /// Names are in ascending leaf oid order. Partitioned levels, foreign
+    /// tables and detach-pending leaves are ignored, so this never raises the
+    /// non-heap error of [`Self::get_leaf_partitions`].
+    async fn get_leaf_partitions_with_row_identity(
+        &self,
+        table_id: TableId,
+    ) -> EtlResult<Vec<TableName>> {
+        let query = format!(
+            "{}
+             select
+                 n.nspname as schema_name,
+                 c.relname as table_name,
+                 etl.describe_table_identity(c.oid)::pg_catalog.text as identity
+             from copy_relations r
+             join pg_catalog.pg_class c on c.oid = r.oid
+             join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+             where c.relkind = 'r' and c.oid != {table_id}
+             order by c.oid",
+            table_copy_relations_cte(table_id),
+        );
+
+        let mut leaves = Vec::new();
+        for msg in self.transaction.simple_query(&query).await? {
+            if let SimpleQueryMessage::Row(row) = msg {
+                let schema_name = get_row_value::<String>(&row, "schema_name", "pg_namespace")?;
+                let table_name = get_row_value::<String>(&row, "table_name", "pg_class")?;
+                let identity_json = get_row_value::<String>(&row, "identity", "etl")?;
+                let identity: IdentityMessage =
+                    serde_json::from_str(&identity_json).map_err(|err| {
+                        etl_error!(
+                            ErrorKind::DeserializationError,
+                            "Invalid table identity snapshot",
+                            format!("Failed to parse describe_table_identity payload for leaf partition {schema_name}.{table_name} of table {table_id}"),
+                            source: err
+                        )
+                    })?;
+
+                leaves.push((TableName::new(schema_name, table_name), identity));
+            }
+        }
+
+        Ok(leaf_names_with_identity(leaves))
+    }
+
     /// Creates a COPY stream for a ctid range from `table_id`.
     ///
     /// `table_id` is the physical table to copy from. `filter_table_id` is the
@@ -779,6 +858,29 @@ impl<'a> PgReplicationTransaction<'a> {
         self.core.get_leaf_partitions(table_id).await
     }
 
+    /// Returns whether the publication publishes updates or deletes.
+    ///
+    /// Insert-only publications never use identity data. An unknown
+    /// publication returns `false`.
+    pub(crate) async fn publication_publishes_row_changes(
+        &self,
+        publication_name: &str,
+    ) -> EtlResult<bool> {
+        self.core.publication_publishes_row_changes(publication_name).await
+    }
+
+    /// Returns the names of heap leaf partitions under a table that have a row
+    /// identity, in ascending leaf oid order.
+    ///
+    /// Partitioned levels, foreign tables and detach-pending leaves are
+    /// ignored. A table without descendants returns an empty vector.
+    pub(crate) async fn get_leaf_partitions_with_row_identity(
+        &self,
+        table_id: TableId,
+    ) -> EtlResult<Vec<TableName>> {
+        self.core.get_leaf_partitions_with_row_identity(table_id).await
+    }
+
     /// Creates a new child connection that can import this transaction's
     /// snapshot.
     ///
@@ -908,9 +1010,39 @@ impl<'a> PgChildReplicationTransaction<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CtidPartition, TableCopyPlanningEstimate, build_ctid_copy_query, ctid_partition_block_range,
+        CtidPartition, TableCopyPlanningEstimate, build_ctid_copy_query,
+        ctid_partition_block_range, leaf_names_with_identity,
     };
-    use crate::schema::TableName;
+    use crate::{postgres::codec::IdentityMessage, schema::TableName};
+
+    #[test]
+    fn leaf_names_with_identity_keeps_only_leaves_with_identity() {
+        let leaf = |name: &str, relreplident: &str, replica_identity_attnums: Vec<i32>| {
+            (
+                TableName::new("public".to_owned(), name.to_owned()),
+                IdentityMessage {
+                    primary_key_attnums: vec![],
+                    primary_key_condeferrable: false,
+                    relreplident: relreplident.to_owned(),
+                    replica_identity_attnums,
+                },
+            )
+        };
+
+        let names = leaf_names_with_identity(vec![
+            leaf("leaf_full", "f", vec![]),
+            leaf("leaf_keyless", "d", vec![]),
+            leaf("leaf_pk", "d", vec![1]),
+        ]);
+
+        assert_eq!(
+            names,
+            vec![
+                TableName::new("public".to_owned(), "leaf_full".to_owned()),
+                TableName::new("public".to_owned(), "leaf_pk".to_owned()),
+            ]
+        );
+    }
 
     #[test]
     fn build_ctid_copy_query_quotes_mixed_case_table_names() {

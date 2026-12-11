@@ -254,7 +254,8 @@ or table resynchronization; deploying a new replicator alone does not rewrite it
   `SourceReplicaIdentityError` instead of losing those values. Before copying
   a table that can emit such updates, ETL logs a warning with the columns and
   the `alter table ... replica identity full;` statement to run; on a
-  partitioned table, also run it on each partition. If replication already
+  partitioned table published via the root, also run it on the root and on each
+  partition. If replication already
   stopped, run the statement from the error, then resynchronize the table.
 - PostgreSQL arrays containing `NULL` elements are not supported.
 - BigQuery stores a top-level PostgreSQL `NULL` array as an empty array, so the
@@ -338,7 +339,8 @@ destination. Drop the conflicting object or use another database.
   `SourceReplicaIdentityError` instead of writing `NULL`. Before copying a
   table that can emit such updates, ETL logs a warning with the columns and
   the `alter table ... replica identity full;` statement to run; on a
-  partitioned table, also run it on each partition. If replication already
+  partitioned table published via the root, also run it on the root and on each
+  partition. If replication already
   stopped, run the statement from the error, then resynchronize the table.
 - `MergeTree` keeps an append-only event log; current state needs a `limit 1 by`
   query over `cdc_lsn` and `cdc_tx_ordinal`.
