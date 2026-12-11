@@ -22,9 +22,9 @@ use etl::{
         faults::{FaultAction, FaultyOp},
         memory_destination::MemoryDestination,
         notify::DEFAULT_NOTIFY_TIMEOUT,
-        notifying_store::NotifyingStore,
         pipeline::{PipelineBuilder, create_pipeline, random_pipeline_id, wait_for_pipeline_error},
         property::{block_on, run_expensive_property},
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
         test_schema::{TableSelection, insert_users_data, setup_test_database_schema},
     },
@@ -38,7 +38,7 @@ use tokio_postgres::{Client, types::PgLsn};
 const RESYNC_INITIAL_ROWS: usize = 2;
 
 /// Destination the walsender roulette property records into.
-type RouletteDestination = TestDestinationWrapper<MemoryDestination<NotifyingStore>>;
+type RouletteDestination = TestDestinationWrapper<MemoryDestination<TestStore>>;
 
 /// Returns the current WAL write position of the source.
 async fn current_wal_lsn(client: &Client) -> PgLsn {
@@ -198,7 +198,7 @@ async fn run_walsender_roulette_case(
     let database = spawn_source_database().await;
     let tables = create_workload_tables(&database, &case.workload).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let pipeline_id = random_pipeline_id();
     let apply_slot_name: String =
@@ -254,6 +254,81 @@ async fn run_walsender_roulette_case(
     )
 }
 
+/// Verifies a failed resync drop keeps ETL state available for the retry.
+async fn assert_drop_table_for_copy_recovers(
+    fault: FaultAction,
+    expected_rows_after_failure: Option<usize>,
+) {
+    init_test_tracing();
+
+    let mut database = spawn_source_database().await;
+    let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
+    let users = schema.users_schema();
+    insert_users_data(&mut database, &users.name, 1..=RESYNC_INITIAL_ROWS).await;
+
+    let store = TestStore::new();
+    let memory_destination = MemoryDestination::new(store.clone());
+    let destination = TestDestinationWrapper::wrap(memory_destination.clone());
+    let mut pipeline = create_pipeline(
+        &database.config,
+        random_pipeline_id(),
+        schema.publication_name(),
+        store.clone(),
+        destination.clone(),
+    );
+
+    let sync_complete = store.notify_on_table_sync_complete(users.id).await;
+    let ready = store.notify_on_table_state_type(users.id, TableStateType::Ready).await;
+
+    pipeline.start().await.unwrap();
+
+    sync_complete.notified().await;
+
+    database
+        .run_sql(&format!(
+            "update {} set age = age where id = 1",
+            users.name.as_quoted_identifier()
+        ))
+        .await
+        .unwrap();
+
+    ready.notified().await;
+
+    destination.inject_fault(FaultyOp::DropTableForCopy, fault).await;
+    let (hold, retry) = FaultAction::hold_dispatch();
+    destination.inject_fault(FaultyOp::DropTableForCopy, hold).await;
+
+    let recopy_complete = store.notify_on_table_sync_complete(users.id).await;
+
+    store.reset_table_state(users.id).await.unwrap();
+
+    // Inspect the failed drop while the retry is held before changing the
+    // destination.
+    retry.wait_reached().await;
+
+    let history = store.table_state_history(users.id).await;
+    assert!(history.iter().any(|state| matches!(
+        state,
+        TableState::Errored { retry_policy: TableRetryPolicy::TimedRetry { .. }, .. }
+    )));
+    assert!(!destination.was_table_dropped_for_copy(users.id).await);
+    assert!(store.latest_table_schemas().await.contains_key(&users.id));
+    assert_eq!(
+        memory_destination.table_rows().await.get(&users.id).map(Vec::len),
+        expected_rows_after_failure
+    );
+
+    retry.release_ok();
+
+    recopy_complete.notified().await;
+
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    assert!(destination.was_table_dropped_for_copy(users.id).await);
+    let table_rows = destination.get_table_rows().await;
+    assert_eq!(table_rows.get(&users.id).unwrap().len(), RESYNC_INITIAL_ROWS);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn destination_shutdown_error_is_returned_by_shutdown_and_wait() {
     init_test_tracing();
@@ -262,7 +337,7 @@ async fn destination_shutdown_error_is_returned_by_shutdown_and_wait() {
     let database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     destination
         .inject_fault(
@@ -305,7 +380,7 @@ async fn apply_retry_reselects_relation_snapshots_after_ambiguous_write() {
     let users_schema = database_schema.users_schema();
     let table_id = users_schema.id;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -432,76 +507,6 @@ async fn apply_retry_reselects_relation_snapshots_after_ambiguous_write() {
     );
 }
 
-/// Verifies a failed resync drop keeps ETL state available for the retry.
-async fn assert_drop_table_for_copy_recovers(
-    fault: FaultAction,
-    expected_rows_after_failure: Option<usize>,
-) {
-    init_test_tracing();
-
-    let mut database = spawn_source_database().await;
-    let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-    let users = schema.users_schema();
-    insert_users_data(&mut database, &users.name, 1..=RESYNC_INITIAL_ROWS).await;
-
-    let store = NotifyingStore::new();
-    let memory_destination = MemoryDestination::new(store.clone());
-    let destination = TestDestinationWrapper::wrap(memory_destination.clone());
-    let mut pipeline = create_pipeline(
-        &database.config,
-        random_pipeline_id(),
-        schema.publication_name(),
-        store.clone(),
-        destination.clone(),
-    );
-    let sync_complete = store.notify_on_table_sync_complete(users.id).await;
-    let ready = store.notify_on_table_state_type(users.id, TableStateType::Ready).await;
-
-    pipeline.start().await.unwrap();
-
-    sync_complete.notified().await;
-    database
-        .run_sql(&format!(
-            "update {} set age = age where id = 1",
-            users.name.as_quoted_identifier()
-        ))
-        .await
-        .unwrap();
-    ready.notified().await;
-
-    destination.inject_fault(FaultyOp::DropTableForCopy, fault).await;
-    let (hold, retry) = FaultAction::hold_dispatch();
-    destination.inject_fault(FaultyOp::DropTableForCopy, hold).await;
-    let recopy_complete = store.notify_on_table_sync_complete(users.id).await;
-
-    store.reset_table_state(users.id).await.unwrap();
-
-    // Inspect the failed drop while the retry is held before changing the
-    // destination.
-    retry.wait_reached().await;
-
-    let history = store.get_table_state_history(users.id).await;
-    assert!(history.iter().any(|state| matches!(
-        state,
-        TableState::Errored { retry_policy: TableRetryPolicy::TimedRetry { .. }, .. }
-    )));
-    assert!(!destination.was_table_dropped_for_copy(users.id).await);
-    assert!(store.get_latest_table_schemas().await.contains_key(&users.id));
-    assert_eq!(
-        memory_destination.table_rows().await.get(&users.id).map(Vec::len),
-        expected_rows_after_failure
-    );
-
-    retry.release_ok();
-    recopy_complete.notified().await;
-
-    pipeline.shutdown_and_wait().await.unwrap();
-
-    assert!(destination.was_table_dropped_for_copy(users.id).await);
-    let table_rows = destination.get_table_rows().await;
-    assert_eq!(table_rows.get(&users.id).unwrap().len(), RESYNC_INITIAL_ROWS);
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn drop_table_for_copy_rejection_keeps_table_restartable_until_retry() {
     let fault =
@@ -527,7 +532,7 @@ async fn shutdown_drains_pending_write_events_before_destination_shutdown() {
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let table_id = database_schema.users_schema().id;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let memory_destination = MemoryDestination::new(store.clone());
     let destination = TestDestinationWrapper::wrap(memory_destination.clone());
 
@@ -583,7 +588,7 @@ async fn shutdown_without_drain_abandons_pending_write_events() {
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let table_id = database_schema.users_schema().id;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let memory_destination = MemoryDestination::new(store.clone());
     let destination = TestDestinationWrapper::wrap(memory_destination.clone());
 
@@ -678,7 +683,7 @@ async fn apply_disconnect_with_write_released_before_reconnect_recovers_without_
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let table_id = database_schema.users_schema().id;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let memory_destination = MemoryDestination::new(store.clone());
     let destination = TestDestinationWrapper::wrap(memory_destination.clone());
 
@@ -766,7 +771,7 @@ async fn apply_worker_survives_more_outages_than_retry_attempts() {
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let users = database_schema.users_schema();
     let table_id = users.id;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let pipeline_id = random_pipeline_id();
     let apply_slot_name: String =
@@ -837,7 +842,7 @@ async fn apply_worker_stops_when_retries_make_no_progress() {
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let users = database_schema.users_schema();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let mut pipeline = PipelineBuilder::new(
         database.config.clone(),
@@ -893,7 +898,7 @@ async fn shutdown_deadline_abandons_pending_write_without_checkpointing() {
     let mut database = spawn_source_database().await;
     let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
     let table_id = schema.users_schema().id;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let pipeline_id = random_pipeline_id();
     let mut pipeline = PipelineBuilder::new(

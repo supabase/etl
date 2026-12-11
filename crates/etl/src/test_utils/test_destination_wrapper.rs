@@ -45,7 +45,6 @@ struct Inner<D> {
 
 impl<D> Inner<D> {
     fn check_conditions(&mut self) {
-        // Check event conditions.
         let events = &self.events;
         self.event_notifications.retain(|(condition, notify)| {
             let should_retain = !condition(events);
@@ -56,7 +55,6 @@ impl<D> Inner<D> {
         });
 
         let table_rows = &self.table_rows;
-        // Check conditions spanning streaming events and table-copy rows.
         self.all_event_notifications.retain(|(condition, notify)| {
             let should_retain = !condition(events, table_rows);
             if !should_retain {
@@ -67,23 +65,14 @@ impl<D> Inner<D> {
     }
 }
 
-/// Test wrapper for [`Destination`] implementations that tracks all operations.
+/// Test wrapper that records destination operations for assertions.
 ///
-/// [`TestDestinationWrapper`] wraps any destination implementation and records
-/// all rows, events, truncations, and shutdown calls flowing through it. This
-/// enables test assertions on pipeline behavior without requiring complex
-/// destination setup.
+/// For writes, the wrapper sends the response before updating its history.
+/// When a response fault hides a successful write, inspect the inner
+/// destination to see what it applied. Script faults per operation with
+/// [`Self::inject_fault`].
 ///
-/// Notification helpers only observe writes that happen after registration.
-/// Register the returned [`TimedNotify`] before starting the producer that is
-/// expected to satisfy it.
-///
-/// Faults from [`crate::test_utils::faults`] can be scripted per operation
-/// through [`TestDestinationWrapper::inject_fault`]. The wrapper records what
-/// was acknowledged to the apply loop: on an injected failure after write the
-/// inner destination has applied the write but the wrapper does not record it,
-/// so ground truth for what the destination actually holds is read from the
-/// inner destination directly.
+/// Register notifications before the write that should satisfy them.
 #[derive(Clone)]
 pub struct TestDestinationWrapper<D> {
     inner: Arc<RwLock<Inner<D>>>,
@@ -105,10 +94,7 @@ impl<D: fmt::Debug> fmt::Debug for TestDestinationWrapper<D> {
 }
 
 impl<D> TestDestinationWrapper<D> {
-    /// Creates a new test wrapper around any destination implementation.
-    ///
-    /// The wrapper forwards every operation to the wrapped destination and
-    /// keeps an in-memory history for assertions.
+    /// Wraps a destination with an empty operation history.
     pub fn wrap(destination: D) -> Self {
         let inner = Inner {
             wrapped_destination: destination,
@@ -238,8 +224,8 @@ impl<D> TestDestinationWrapper<D> {
         self.faults.inject(op, action).await;
     }
 
-    /// Holds the next call of the given operation and returns the handle that
-    /// observes and releases it.
+    /// Holds the next response for this operation after the inner destination
+    /// runs.
     pub async fn hold_next(&self, op: FaultyOp) -> HoldHandle {
         let (action, handle) = FaultAction::hold();
         self.faults.inject(op, action).await;
@@ -303,8 +289,6 @@ where
         let (wrapped_drop_result, pending_drop_result) = DropTableForCopyResult::new(());
         destination.drop_table_for_copy(replicated_table_schema, wrapped_drop_result).await?;
 
-        // We send the result back before doing the internal checks for this
-        // utility, to avoid checking before the apply loop received the result.
         let result = apply_response_fault(fault, pending_drop_result.await.into_result()).await;
         let should_record_drop = result.is_ok();
         async_result.send(result);
@@ -360,8 +344,6 @@ where
             )
             .await?;
 
-        // We send the result back before doing the internal checks for this
-        // utility, to avoid checking before the apply loop received the result.
         let result = apply_response_fault(fault, pending_flush_result.await.into_result()).await;
         let should_record_table_rows = result.is_ok();
         async_result.send(result);
@@ -405,22 +387,11 @@ where
             });
         destination.write_events(events.clone(), durability, wrapped_flush_result).await?;
 
-        // We spawn a task to handle the result, this way the wrapper behaves
-        // like a transparent layer that doesn't block on the result of the
-        // inner destination, effectively exhibiting the fully asynchronous
-        // behavior that a destination could have.
-        //
-        // For the other destination methods with async result this is not
-        // needed since the methods on the outside block on the result right
-        // after calling the method, so it's not needed to simulate asynchronous
-        // work to make the code continue and do something else in the
-        // meanwhile.
+        // Forward stream results in a task so dispatch can return while the
+        // inner destination is still writing.
         let inner = Arc::clone(&self.inner);
         self.tasks
             .spawn_with(move || async move {
-                // We send the result back before doing the internal checks for
-                // this utility, to avoid checking before the apply loop
-                // received the result.
                 let result =
                     apply_response_fault(fault, pending_flush_result.await.into_result()).await;
                 let should_record_events = result.is_ok();

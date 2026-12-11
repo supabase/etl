@@ -997,7 +997,7 @@ mod tests {
         event::{RelationEvent, TruncateEvent},
         schema::{IdentityMask, PgLsn, ReplicationMask, SnapshotId, TableName, TableSchema, Type},
         store::{SchemaStore, StateStore, TableRetryPolicy, TableState},
-        test_utils::notifying_store::NotifyingStore,
+        test_utils::store::TestStore,
     };
 
     use super::*;
@@ -1024,8 +1024,8 @@ mod tests {
 
     /// Builds a destination whose HTTP clients must remain unused.
     fn test_destination() -> (
-        Destination<NotifyingStore, UnusedTokenProvider, RestStreamClient<UnusedTokenProvider>>,
-        NotifyingStore,
+        Destination<TestStore, UnusedTokenProvider, RestStreamClient<UnusedTokenProvider>>,
+        TestStore,
     ) {
         let config = Config::new("example-account", "test-user", "test-db", "test-schema").unwrap();
         let auth = Arc::new(UnusedTokenProvider);
@@ -1041,7 +1041,7 @@ mod tests {
             config.schema().to_owned(),
             "1".into(),
         );
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let destination = Destination::new(client, store.clone());
 
         (destination, store)
@@ -1050,8 +1050,8 @@ mod tests {
     /// Creates a real destination client whose HTTP requests stay on localhost.
     fn local_destination(
         url: &str,
-        store: NotifyingStore,
-    ) -> Destination<NotifyingStore, CountingTokenProvider, RestStreamClient<CountingTokenProvider>>
+        store: TestStore,
+    ) -> Destination<TestStore, CountingTokenProvider, RestStreamClient<CountingTokenProvider>>
     {
         let config = Config::new("example-account", "test-user", "test-db", "test-schema")
             .unwrap()
@@ -1191,7 +1191,7 @@ mod tests {
                     json_transition_schemas(Type::TEXT, after_type.clone(), rename);
                 let response = json_transition_columns("TEXT");
                 let (url, server) = serve_sql_responses(vec![response.clone(), response]).await;
-                let store = NotifyingStore::new();
+                let store = TestStore::new();
                 store.store_table_schema(before.inner().clone()).await.unwrap();
                 store.store_table_schema(after.inner().clone()).await.unwrap();
                 let metadata = DestinationTableMetadata::new_applied(
@@ -1237,7 +1237,7 @@ mod tests {
         {
             let (before, after) = json_transition_schemas(before_type, after_type, true);
             let (url, server) = serve_sql_responses(vec![json_transition_columns("VARIANT")]).await;
-            let destination = local_destination(&url, NotifyingStore::new());
+            let destination = local_destination(&url, TestStore::new());
             let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
 
             destination

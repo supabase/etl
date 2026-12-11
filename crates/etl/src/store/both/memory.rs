@@ -18,8 +18,8 @@ use crate::{
 
 /// Unsynchronized in-memory store contents and operations.
 ///
-/// Callers supply the lock, so the test notifying store can check its
-/// observers atomically with each update while sharing these semantics.
+/// Callers supply the lock, so the test store can check its observers
+/// atomically with each update while sharing these semantics.
 #[derive(Debug, Default)]
 pub(crate) struct MemoryStoreData {
     /// Current state for each table.

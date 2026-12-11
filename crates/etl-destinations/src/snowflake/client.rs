@@ -1043,7 +1043,7 @@ mod tests {
             IdentityMask, ReplicatedTableSchema, ReplicationMask, TableName, TableSchema, Type,
         },
         store::StateStore,
-        test_utils::{destination::write_events, notifying_store::NotifyingStore},
+        test_utils::{destination::write_events, store::TestStore},
     };
     use serde_json::{Value, json};
 
@@ -1331,7 +1331,7 @@ mod tests {
     /// Replaces only SQL setup with applied metadata and an empty open channel.
     async fn prepare_recording_table(
         client: &Client<UnusedTokenProvider, RecordingStreamClient>,
-        store: &NotifyingStore,
+        store: &TestStore,
         schema: &ReplicatedTableSchema,
         name: String,
     ) {
@@ -1359,14 +1359,14 @@ mod tests {
         tables: u32,
         fail_append: bool,
     ) -> (
-        Destination<NotifyingStore, UnusedTokenProvider, RecordingStreamClient>,
+        Destination<TestStore, UnusedTokenProvider, RecordingStreamClient>,
         Arc<RecordingStreamClient>,
         Vec<ReplicatedTableSchema>,
         Client<UnusedTokenProvider, RecordingStreamClient>,
     ) {
         let stream = Arc::new(RecordingStreamClient { fail_append, ..Default::default() });
         let client = recording_client(Arc::clone(&stream));
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let mut schemas = Vec::new();
         for id in 1..=tables {
             let name = format!("table_{id}");
@@ -1604,7 +1604,7 @@ mod tests {
             // copied into the restarted destination.
             *stream.blocked_status_table.lock().unwrap() = None;
             let restarted_client = recording_client(Arc::clone(&stream));
-            let store = NotifyingStore::new();
+            let store = TestStore::new();
             prepare_recording_table(&restarted_client, &store, schema, "table_1".to_owned()).await;
             let restarted = Destination::new(restarted_client.clone(), store);
             assert_eq!(
@@ -1698,11 +1698,11 @@ mod tests {
     #[derive(Clone)]
     struct ReplayPipelineDestination {
         /// Production Snowflake destination using the controlled transport.
-        destination: Destination<NotifyingStore, UnusedTokenProvider, RecordingStreamClient>,
+        destination: Destination<TestStore, UnusedTokenProvider, RecordingStreamClient>,
         /// Shared channel state for empty-copy setup.
         client: Client<UnusedTokenProvider, RecordingStreamClient>,
         /// Pipeline metadata store.
-        store: NotifyingStore,
+        store: TestStore,
     }
 
     impl etl::destination::Destination for ReplayPipelineDestination {
@@ -1781,7 +1781,7 @@ mod tests {
             .unwrap();
         let publication = "replay_recovery_publication";
         database.create_publication(publication, std::slice::from_ref(&table_name)).await.unwrap();
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let stream = Arc::new(RecordingStreamClient::default());
         let client = recording_client(Arc::clone(&stream));
         let raw = Destination::new(client.clone(), store.clone());

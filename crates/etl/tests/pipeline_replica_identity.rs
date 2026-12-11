@@ -5,8 +5,8 @@ use etl::{
         database::{spawn_source_database, test_table_name},
         event::EventCondition,
         memory_destination::MemoryDestination,
-        notifying_store::NotifyingStore,
         pipeline::{create_pipeline, random_pipeline_id},
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
     },
 };
@@ -221,7 +221,7 @@ async fn run_replica_identity_scenario(
         }
     }
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let publication_name = "test_pub_replica_identity".to_owned();

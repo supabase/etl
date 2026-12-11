@@ -13,9 +13,8 @@ use etl::{
     test_utils::{
         database::{spawn_source_database, test_table_name},
         event::EventCondition,
-        notifying_store::NotifyingStore,
         pipeline::{PipelineBuilder, create_pipeline, random_pipeline_id, wait_for_pipeline_error},
-        store::{wait_for_table_state_type, wait_for_table_sync_complete},
+        store::{TestStore, wait_for_table_state_type, wait_for_table_sync_complete},
         test_destination_wrapper::TestDestinationWrapper,
     },
 };
@@ -236,7 +235,7 @@ async fn all_types_table_copy_inner(engine: ClickHouseEngine) {
 
     // --- WHEN: pipeline copies data to ClickHouse ---
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
 
@@ -356,7 +355,7 @@ async fn updates_are_streamed_to_clickhouse_inner(engine: ClickHouseEngine) {
 
     // WHEN: the pipeline copies data and updates are streamed.
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
@@ -458,7 +457,7 @@ async fn composite_key_changes_inner(engine: ClickHouseEngine, full_identity: bo
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
     );
@@ -573,7 +572,7 @@ async fn deferrable_primary_key_is_rejected_inner(engine: ClickHouseEngine) {
 
     // WHEN: the pipeline copies the table.
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
     let mut pipeline = create_pipeline(
         &database.config,
@@ -643,7 +642,7 @@ async fn primary_key_made_deferrable_is_rejected_inner(engine: ClickHouseEngine)
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
     let copied = store.notify_on_table_sync_complete(table_id).await;
     let mut pipeline = create_pipeline(
@@ -721,7 +720,7 @@ async fn rejected_type_change_recovers_after_resync_inner(engine: ClickHouseEngi
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
     let copied = store.notify_on_table_sync_complete(table_id).await;
@@ -875,7 +874,7 @@ async fn nan_key_changes_inner(engine: ClickHouseEngine, array_keys: bool) {
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
     );
@@ -1001,7 +1000,7 @@ async fn in_flight_write_keeps_streaming_and_shuts_down_cleanly_merge_tree() {
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db
             .build_destination_with_engine(store.clone(), ClickHouseEngine::MergeTree)
@@ -1091,7 +1090,7 @@ async fn replay_after_apply_worker_retry_waits_for_in_flight_insert_merge_tree()
     database.create_publication(publication_name, std::slice::from_ref(&table_name)).await.unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db
             .build_destination_with_engine(store.clone(), ClickHouseEngine::MergeTree)
@@ -1286,7 +1285,7 @@ async fn boundary_values_table_copy_inner(engine: ClickHouseEngine) {
 
     // --- WHEN: pipeline copies data to ClickHouse ---
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
 
@@ -1436,7 +1435,7 @@ async fn pre_1970_and_far_future_dates_round_trip_inner(engine: ClickHouseEngine
 
     // --- WHEN: pipeline copies data to ClickHouse ---
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
 
@@ -1544,7 +1543,7 @@ async fn deletes_are_streamed_to_clickhouse_inner(engine: ClickHouseEngine) {
     // --- WHEN: pipeline copies data and a DELETE is streamed ---
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
@@ -1760,7 +1759,7 @@ async fn table_copy_reset_drops_destination_table_before_recopy_inner(engine: Cl
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let reset_query =
         || current_state_query(engine, RESET_COPY_TABLE, ID_VALUE_PROJECTION, &["id"], "id");
@@ -1868,7 +1867,7 @@ async fn truncate_clears_table_and_accepts_new_inserts_inner(engine: ClickHouseE
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
@@ -1969,7 +1968,7 @@ async fn intermediate_flush_preserves_all_rows_inner(engine: ClickHouseEngine) {
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = clickhouse_db
         .build_destination_with_config(
@@ -2078,7 +2077,7 @@ async fn multiple_tables_receive_independent_writes_inner(engine: ClickHouseEngi
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
@@ -2256,7 +2255,7 @@ async fn delete_with_default_replica_identity_inner(engine: ClickHouseEngine) {
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
@@ -2385,7 +2384,7 @@ async fn exclusive_large_batch_table_copy_inner(engine: ClickHouseEngine) {
     }
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
 
@@ -2500,7 +2499,7 @@ async fn schema_change_add_column_inner(engine: ClickHouseEngine) {
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
@@ -2644,7 +2643,7 @@ async fn schema_change_add_column_defaults_merge_tree() {
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db
@@ -2780,7 +2779,7 @@ async fn schema_change_ordered_name_reuse_inner(engine: ClickHouseEngine) {
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
@@ -2978,7 +2977,7 @@ async fn stale_relation_replay_rejected_inner(engine: ClickHouseEngine) {
         .unwrap();
 
     let clickhouse_db = setup_clickhouse_database().await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,

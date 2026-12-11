@@ -27,8 +27,8 @@ use etl::{
         database::{spawn_source_database, test_table_name},
         destination::{write_events, write_table_rows},
         event::EventCondition,
-        notifying_store::NotifyingStore,
         pipeline::{create_pipeline, random_pipeline_id},
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
     },
 };
@@ -112,8 +112,7 @@ impl StreamClient for CountingStreamClient {
     }
 }
 
-type LargeRowDestination =
-    Destination<NotifyingStore, AuthManager<HttpExchanger>, CountingStreamClient>;
+type LargeRowDestination = Destination<TestStore, AuthManager<HttpExchanger>, CountingStreamClient>;
 
 /// Destination wired through the counting stream client, plus the pieces the
 /// assertions need.
@@ -121,19 +120,19 @@ struct Harness {
     destination: LargeRowDestination,
     stream: Arc<CountingStreamClient>,
     sql: SqlClient<AuthManager<HttpExchanger>>,
-    store: NotifyingStore,
+    store: TestStore,
     database: String,
     schema: String,
 }
 
 impl Harness {
-    fn new(store: NotifyingStore) -> Self {
+    fn new(store: TestStore) -> Self {
         Self::with_pipeline_id(store, "1".into())
     }
 
     /// Constructs a harness with a distinct identity for a real source
     /// pipeline.
-    fn with_pipeline_id(store: NotifyingStore, pipeline_id: PipelineId) -> Self {
+    fn with_pipeline_id(store: TestStore, pipeline_id: PipelineId) -> Self {
         let config = load_test_config().clone_without_credentials();
         let auth = build_auth();
         let http = reqwest::Client::new();
@@ -360,7 +359,7 @@ async fn request_limit_accepts_exactly_four_mebibytes_and_rejects_one_more_byte(
 #[tokio::test]
 #[ignore = "requires Snowflake credentials"]
 async fn multi_frame_request_lands_every_row_in_one_append() {
-    let harness = Harness::new(NotifyingStore::new());
+    let harness = Harness::new(TestStore::new());
     let src_table = unique_source_table();
     let sf_table = snowflake_table_name("public", &src_table);
     let table_id = TableId::new(1301);
@@ -433,7 +432,7 @@ async fn large_rows_survive_copy_insert_and_full_replica_identity_update() {
     .unwrap();
 
     let pipeline_id: PipelineId = random_pipeline_id().into();
-    let harness = Harness::with_pipeline_id(NotifyingStore::new(), pipeline_id.clone());
+    let harness = Harness::with_pipeline_id(TestStore::new(), pipeline_id.clone());
     let sf_table = snowflake_table_name(&name.schema, &name.name);
     with_table_cleanup(&harness.sql, &[&sf_table], || async {
         let destination = TestDestinationWrapper::wrap(harness.destination.clone());
@@ -512,7 +511,7 @@ async fn large_rows_survive_copy_insert_and_full_replica_identity_update() {
 #[tokio::test]
 #[ignore = "requires Snowflake credentials"]
 async fn rejected_row_keeps_the_accepted_prefix_and_replay_skips_committed_rows() {
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let harness = Harness::new(store.clone());
     let src_table = unique_source_table();
     let sf_table = snowflake_table_name("public", &src_table);

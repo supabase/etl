@@ -97,7 +97,7 @@ impl FaultAction {
         (Self::HoldDispatch(gate), handle)
     }
 
-    /// Creates a hold action and the handle that releases it.
+    /// Creates a response hold and the handle that releases it.
     ///
     /// Unlike [`FaultAction::RespondSlowly`], a hold is indefinite and
     /// test-controlled: the handle observes when the operation is held and

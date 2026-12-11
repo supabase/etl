@@ -8,8 +8,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use etl::{
-    pipeline::Pipeline, schema::TableId, store::TableStateType,
-    test_utils::notifying_store::NotifyingStore,
+    pipeline::Pipeline, schema::TableId, store::TableStateType, test_utils::store::TestStore,
 };
 use etl_config::shared::{TableSyncCopyConfig, Validate};
 use etl_telemetry::metrics::init_metrics_handle;
@@ -181,7 +180,7 @@ async fn run(args: RunArgs) -> Result<()> {
     let total_started = Instant::now();
     run_etl_migrations(&args.pg).await?;
     let table_ids = args.table_ids.clone();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination_started = Instant::now();
     let destination =
         BenchDestination::new(&args.destination, &args.pipeline_id, store.clone()).await?;
@@ -478,7 +477,7 @@ struct TableSyncNotifications {
 /// Registers completion and error notifications before table synchronization
 /// starts.
 async fn register_table_sync_notifications(
-    store: &NotifyingStore,
+    store: &TestStore,
     table_ids: &[u32],
 ) -> Vec<TableSyncNotifications> {
     let mut notifications = Vec::with_capacity(table_ids.len());

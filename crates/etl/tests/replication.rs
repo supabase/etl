@@ -47,8 +47,8 @@ use tokio_postgres::{
 
 use crate::support::{
     partition::{create_nested_partition_hierarchy, partition_table_name},
-    read_replica::wait_until,
     role::with_test_role,
+    wait::wait_for_pg_condition,
 };
 
 /// Creates a test column schema with sensible defaults.
@@ -672,6 +672,50 @@ async fn run_raw_replica_identity_scenario(
     RawReplicaIdentityScenarioResult { changes }
 }
 
+/// Checks the columns returned for a publication that selects whole tables.
+async fn assert_publication_replicates_all_columns(table_specification: &str) {
+    init_test_tracing();
+    let database = spawn_source_database().await;
+
+    if below_version!(database.server_version(), POSTGRES_15) {
+        eprintln!("Skipping test: PostgreSQL 15+ required for publication column metadata");
+        return;
+    }
+
+    let table_name = test_table_name("table_1");
+    let table_id = database
+        .create_table(
+            table_name.clone(),
+            true,
+            &[("name", "text"), ("age", "integer"), ("email", "text")],
+        )
+        .await
+        .unwrap();
+    database.run_sql(&format!("alter table {table_name} replica identity full")).await.unwrap();
+
+    let publication_name = "test_pub";
+    database
+        .run_sql(&format!("create publication {publication_name} for {table_specification}"))
+        .await
+        .unwrap();
+
+    let mut parent_client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
+    let (transaction, _) = parent_client
+        .create_table_copy_slot(&test_slot_name("my_slot"), table_id, &Default::default())
+        .await
+        .unwrap();
+    let (table_schema, _) = transaction.get_table_schema_with_identity(table_id).await.unwrap();
+    let replicated_columns = transaction
+        .get_replicated_column_names(table_id, &table_schema, publication_name)
+        .await
+        .unwrap();
+
+    transaction.commit().await.unwrap();
+
+    let expected_columns = ["id", "name", "age", "email"].map(str::to_owned);
+    assert_eq!(replicated_columns, HashSet::from(expected_columns));
+}
+
 /// Requires SCRAM channel binding when TLS is configured and rejects it without
 /// TLS.
 #[tokio::test(flavor = "multi_thread")]
@@ -776,7 +820,7 @@ async fn temporary_slots_are_removed_when_the_creating_session_ends() {
         client.get_slot(&slot_name).await.unwrap();
 
         drop(client);
-        wait_until("temporary slot cleanup", || async {
+        wait_for_pg_condition("temporary slot cleanup", || async {
             let row = database
                 .client
                 .as_ref()
@@ -1711,50 +1755,6 @@ async fn get_replicated_column_names_respects_column_filter() {
     assert!(replicated_columns.contains("name"));
     assert!(replicated_columns.contains("age"));
     assert!(!replicated_columns.contains("email"));
-}
-
-/// Checks the columns returned for a publication that selects whole tables.
-async fn assert_publication_replicates_all_columns(table_specification: &str) {
-    init_test_tracing();
-    let database = spawn_source_database().await;
-
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for publication column metadata");
-        return;
-    }
-
-    let table_name = test_table_name("table_1");
-    let table_id = database
-        .create_table(
-            table_name.clone(),
-            true,
-            &[("name", "text"), ("age", "integer"), ("email", "text")],
-        )
-        .await
-        .unwrap();
-    database.run_sql(&format!("alter table {table_name} replica identity full")).await.unwrap();
-
-    let publication_name = "test_pub";
-    database
-        .run_sql(&format!("create publication {publication_name} for {table_specification}"))
-        .await
-        .unwrap();
-
-    let mut parent_client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
-    let (transaction, _) = parent_client
-        .create_table_copy_slot(&test_slot_name("my_slot"), table_id, &Default::default())
-        .await
-        .unwrap();
-    let (table_schema, _) = transaction.get_table_schema_with_identity(table_id).await.unwrap();
-    let replicated_columns = transaction
-        .get_replicated_column_names(table_id, &table_schema, publication_name)
-        .await
-        .unwrap();
-
-    transaction.commit().await.unwrap();
-
-    let expected_columns = ["id", "name", "age", "email"].map(str::to_owned);
-    assert_eq!(replicated_columns, HashSet::from(expected_columns));
 }
 
 #[tokio::test(flavor = "multi_thread")]

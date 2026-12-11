@@ -547,21 +547,20 @@ mod tests {
         runtime::{BatchMemoryGovernor, TableSyncWorker},
         store::{PostgresStore, StateStore},
         test_utils::{
-            memory_destination::MemoryDestination, notifying_store::NotifyingStore,
-            pipeline::PipelineBuilder,
+            memory_destination::MemoryDestination, pipeline::PipelineBuilder, store::TestStore,
         },
     };
 
     /// Release an ephemeral loopback port so the kernel refuses the source
     /// connection.
-    fn unreachable_source() -> Pipeline<NotifyingStore, MemoryDestination<NotifyingStore>> {
+    fn unreachable_source() -> Pipeline<TestStore, MemoryDestination<TestStore>> {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config = serde_json::from_value(serde_json::json!({
             "host": "localhost", "port": port, "name": "test",
             "username": "test", "tls": {"enabled": false, "trusted_root_certs": ""}
         }))
         .unwrap();
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         PipelineBuilder::new(
             config,
             "1",
@@ -661,7 +660,7 @@ mod tests {
             "password": null, "tls": { "enabled": false, "trusted_root_certs": "" }
         }))
         .unwrap();
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let pipeline = PipelineBuilder::new(
             config,
             "1",

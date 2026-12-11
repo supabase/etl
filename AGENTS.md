@@ -131,14 +131,17 @@ codecs, and store internals private. Public docs live in `site/content/docs`.
 
 ## Integration tests
 
-- Use `MemoryStore` by default in pipeline tests, or `NotifyingStore` when a
-  test needs to observe state changes or inject store failures. Use
-  `PostgresStore` to test the store itself, PostgreSQL-specific behavior, or
-  recovery that reloads persisted state in a fresh store. Explain any
+- Use the in-memory `TestStore` by default in pipeline tests. Use
+  `MemoryStore` when exercising the public in-memory implementation directly.
+  Use `PostgresStore` to test the store itself, PostgreSQL-specific behavior,
+  or recovery that reloads persisted state in a fresh store. Explain any
   PostgreSQL store requirement in the test.
-- Reuse [ETL test helpers](crates/etl/src/test_utils/) and add focused
-  regressions for behavior changes. Test lifecycle boundaries with channels
-  or state barriers. Register `NotifyingStore::notify_on_*` and
+- Keep helpers shared with unit tests, other crates, or benchmarks in
+  [`test_utils`](crates/etl/src/test_utils/). Keep core integration fixtures in
+  [`tests/support`](crates/etl/tests/support/) when several test files use them.
+  Put file-local helpers near the top of the test file.
+- Add focused regressions for behavior changes. Test lifecycle boundaries with
+  channels or state barriers. Register `TestStore::notify_on_*` and
   `TestDestinationWrapper::wait_for_*` before starting the producer.
 - Write to the source, wait for notifications, then call
   `shutdown_and_wait()` before asserting destination state unless the test

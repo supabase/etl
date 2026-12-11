@@ -25,7 +25,7 @@ use etl::{
     error::EtlResult,
     event::Event,
     schema::{ReplicatedTableSchema, TableId},
-    test_utils::notifying_store::NotifyingStore,
+    test_utils::store::TestStore,
 };
 use etl_config::{
     Environment,
@@ -586,16 +586,16 @@ pub enum BenchDestination {
     Null(CountingDestination<NullDestination>),
     /// BigQuery destination variant.
     #[cfg(feature = "bigquery")]
-    BigQuery(Box<CountingDestination<BigQueryDestination<NotifyingStore>>>),
+    BigQuery(Box<CountingDestination<BigQueryDestination<TestStore>>>),
     /// ClickHouse destination variant.
     #[cfg(feature = "clickhouse")]
-    ClickHouse(CountingDestination<ClickHouseDestination<NotifyingStore>>),
+    ClickHouse(CountingDestination<ClickHouseDestination<TestStore>>),
     /// DuckLake destination variant.
     #[cfg(feature = "ducklake")]
-    DuckLake(Box<CountingDestination<DuckLakeDestination<NotifyingStore>>>),
+    DuckLake(Box<CountingDestination<DuckLakeDestination<TestStore>>>),
     /// Snowflake destination variant.
     #[cfg(feature = "snowflake")]
-    Snowflake(CountingDestination<SnowflakeDestination<NotifyingStore>>),
+    Snowflake(CountingDestination<SnowflakeDestination<TestStore>>),
 }
 
 impl BenchDestination {
@@ -619,7 +619,7 @@ impl BenchDestination {
     pub async fn new(
         destination_args: &DestinationArgs,
         pipeline_id: &str,
-        store: NotifyingStore,
+        store: TestStore,
     ) -> Result<Self> {
         match destination_args.destination {
             DestinationType::Null => Ok(Self::Null(CountingDestination::new(NullDestination))),

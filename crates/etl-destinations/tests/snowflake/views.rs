@@ -10,7 +10,7 @@ use etl::{
     store::{SchemaStore, StateStore, TableState, TableStateLifecycleStore},
     test_utils::{
         destination::{drop_table_for_copy, write_events, write_table_rows},
-        notifying_store::NotifyingStore,
+        store::TestStore,
     },
 };
 use etl_destinations::snowflake::{Client, Config, Destination, SqlClient, test_utils::query_rows};
@@ -59,7 +59,7 @@ async fn companion_view_lifecycle_and_ownership() {
         ],
     );
     let schema = ReplicatedTableSchema::all(Arc::new(original.clone()));
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     store.store_table_schema(original).await.unwrap();
     let fresh =
         || Destination::new(Client::new(Arc::clone(&auth), 1178.to_string().into()), store.clone());

@@ -1,10 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fmt,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
 };
 
 use tokio::sync::{Notify, RwLock};
@@ -26,21 +23,20 @@ use crate::{
     test_utils::notify::TimedNotify,
 };
 
-type TableStateTypeCondition = (TableId, TableStateType, Arc<Notify>);
-type TableStateCondition = (TableId, Arc<Notify>, Box<dyn Fn(&TableState) -> bool + Send + Sync>);
+type TableStateCondition =
+    (TableId, Arc<Notify>, Box<dyn FnMut(&TableState) -> bool + Send + Sync>);
 type TableSchemaCountCondition = (TableId, usize, Arc<Notify>);
 type TableSchemaPruneCondition = Arc<Notify>;
 
 /// Store data, observers, and injected failures guarded by one lock.
 ///
-/// Conditions are checked under the same write lock as the update that may
-/// satisfy them, so no state transition is missed.
+/// Conditions observe the state after the full update, before the write lock
+/// is released.
 #[derive(Default)]
 struct Inner {
     data: MemoryStoreData,
     /// Replaced states retained for assertions in transition order.
     table_state_history: HashMap<TableId, Vec<TableState>>,
-    table_state_type_conditions: Vec<TableStateTypeCondition>,
     table_state_conditions: Vec<TableStateCondition>,
     table_schema_count_conditions: Vec<TableSchemaCountCondition>,
     table_schema_prune_conditions: Vec<TableSchemaPruneCondition>,
@@ -51,71 +47,54 @@ struct Inner {
 impl Inner {
     fn check_conditions(&mut self) {
         let table_states = self.data.table_states();
-        self.table_state_type_conditions.retain(|(tid, expected_state, notify)| {
-            if let Some(state) = table_states.get(tid) {
-                let should_retain = *expected_state != state.as_type();
-                if !should_retain {
-                    notify.notify_one();
-                }
-                should_retain
-            } else {
-                true
-            }
-        });
-
-        self.table_state_conditions.retain(|(tid, notify, condition)| {
-            if let Some(state) = table_states.get(tid) {
-                let should_retain = !condition(state);
-                if !should_retain {
-                    notify.notify_one();
-                }
-                should_retain
-            } else {
-                true
-            }
-        });
-
-        self.table_schema_count_conditions.retain(|(tid, expected_count, notify)| {
-            let schemas_count = self.data.table_schema_count(*tid);
-            let should_retain = schemas_count < *expected_count;
-            if !should_retain {
+        self.table_state_conditions.retain_mut(|(table_id, notify, condition)| {
+            let matched = table_states.get(table_id).is_some_and(condition);
+            if matched {
                 notify.notify_one();
             }
-            should_retain
+            !matched
+        });
+
+        self.table_schema_count_conditions.retain(|(table_id, expected_count, notify)| {
+            let matched = self.data.table_schema_count(*table_id) >= *expected_count;
+            if matched {
+                notify.notify_one();
+            }
+            !matched
         });
     }
 }
 
-/// In-memory store that supports notifications and injected store failures.
+/// In-memory store for pipeline tests.
 ///
-/// Store operations use the same data as [`crate::store::MemoryStore`].
+/// Shares storage operations with [`crate::store::MemoryStore`] and adds
+/// notifications, state history, and one-shot failures for tests.
 ///
-/// Notifications only observe operations that happen after registration.
-/// Register the returned [`TimedNotify`] before starting the producer that is
-/// expected to satisfy it.
+/// Register notifications before the operation that should satisfy them.
+/// The returned [`TimedNotify`] bounds the wait.
 #[derive(Clone, Default)]
-pub struct NotifyingStore {
+pub struct TestStore {
     inner: Arc<RwLock<Inner>>,
 }
 
-impl NotifyingStore {
-    /// Creates an empty notifying store.
+impl TestStore {
+    /// Creates an empty test store.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// Returns the current table states.
-    pub async fn get_table_states(&self) -> TableStates {
+    pub async fn table_states(&self) -> TableStates {
         self.inner.read().await.data.table_states()
     }
 
     /// Returns the previously stored states for one table in update order.
-    pub async fn get_table_state_history(&self, table_id: TableId) -> Vec<TableState> {
+    pub async fn table_state_history(&self, table_id: TableId) -> Vec<TableState> {
         self.inner.read().await.table_state_history.get(&table_id).cloned().unwrap_or_default()
     }
 
     /// Returns the latest schema snapshot stored for each table.
-    pub async fn get_latest_table_schemas(&self) -> HashMap<TableId, TableSchema> {
+    pub async fn latest_table_schemas(&self) -> HashMap<TableId, TableSchema> {
         let inner = self.inner.read().await;
 
         let mut table_schemas = HashMap::new();
@@ -134,7 +113,7 @@ impl NotifyingStore {
     }
 
     /// Returns all stored schema snapshots grouped by table.
-    pub async fn get_table_schemas(&self) -> HashMap<TableId, Vec<(SnapshotId, TableSchema)>> {
+    pub async fn table_schema_snapshots(&self) -> HashMap<TableId, Vec<(SnapshotId, TableSchema)>> {
         let inner = self.inner.read().await;
 
         let mut table_schemas: HashMap<TableId, Vec<_>> = HashMap::new();
@@ -148,29 +127,20 @@ impl NotifyingStore {
         table_schemas
     }
 
-    /// Registers a notification that fires when a future state update reaches
-    /// the expected table state type.
-    ///
-    /// Returns a [`TimedNotify`] that will automatically timeout after the
-    /// specified timeout if the expected state is not reached. This prevents
-    /// tests from hanging indefinitely.
+    /// Registers a notification for the first observed update where the table
+    /// has the expected state type.
     pub async fn notify_on_table_state_type(
         &self,
         table_id: TableId,
         expected_state: TableStateType,
     ) -> TimedNotify {
-        let notify = Arc::new(Notify::new());
-        let mut inner = self.inner.write().await;
-        inner.table_state_type_conditions.push((table_id, expected_state, Arc::clone(&notify)));
-
-        TimedNotify::new(notify)
+        self.notify_on_table_state(table_id, move |state| state.as_type() == expected_state).await
     }
 
     /// Registers a notification that fires on the next transition to a state
     /// that completes table synchronization.
     ///
-    /// This matches both [`TableState::SyncDone`] for copied tables and
-    /// [`TableState::Ready`] for tables whose copy was skipped.
+    /// This accepts [`TableState::SyncDone`] and [`TableState::Ready`].
     ///
     /// If the table is already in either state, the notification first waits
     /// for an incomplete state. This allows callers to wait for a resync
@@ -178,21 +148,19 @@ impl NotifyingStore {
     pub async fn notify_on_table_sync_complete(&self, table_id: TableId) -> TimedNotify {
         let notify = Arc::new(Notify::new());
         let mut inner = self.inner.write().await;
-        let starts_incomplete = inner
+        let mut saw_incomplete = inner
             .data
             .table_states()
             .get(&table_id)
             .is_none_or(|state| !state.as_type().has_completed_table_sync());
-        let saw_incomplete = AtomicBool::new(starts_incomplete);
-
         inner.table_state_conditions.push((
             table_id,
             Arc::clone(&notify),
             Box::new(move |state| {
                 if state.as_type().has_completed_table_sync() {
-                    saw_incomplete.load(Ordering::Relaxed)
+                    saw_incomplete
                 } else {
-                    saw_incomplete.store(true, Ordering::Relaxed);
+                    saw_incomplete = true;
                     false
                 }
             }),
@@ -204,12 +172,10 @@ impl NotifyingStore {
     /// Registers a notification that fires when a future state update matches a
     /// custom condition.
     ///
-    /// Returns a [`TimedNotify`] that will automatically timeout after the
-    /// specified timeout if the condition is not met. This prevents tests from
-    /// hanging indefinitely.
+    /// The condition runs while holding the store's write lock.
     pub async fn notify_on_table_state<F>(&self, table_id: TableId, condition: F) -> TimedNotify
     where
-        F: Fn(&TableState) -> bool + Send + Sync + 'static,
+        F: FnMut(&TableState) -> bool + Send + Sync + 'static,
     {
         let notify = Arc::new(Notify::new());
         let mut inner = self.inner.write().await;
@@ -220,10 +186,6 @@ impl NotifyingStore {
 
     /// Registers a notification that fires when a future schema write brings a
     /// table to at least the expected number of stored snapshots.
-    ///
-    /// Returns a [`TimedNotify`] that will automatically timeout after the
-    /// specified timeout if the expected schema count is not reached. This
-    /// prevents tests from hanging indefinitely.
     pub async fn notify_on_table_schema_count(
         &self,
         table_id: TableId,
@@ -236,7 +198,8 @@ impl NotifyingStore {
         TimedNotify::new(notify)
     }
 
-    /// Registers a notification that fires after a future schema prune call.
+    /// Registers a notification for the next prune that removes a schema
+    /// snapshot.
     pub async fn notify_on_table_schema_prune(&self) -> TimedNotify {
         let notify = Arc::new(Notify::new());
         let mut inner = self.inner.write().await;
@@ -245,8 +208,11 @@ impl NotifyingStore {
         TimedNotify::new(notify)
     }
 
-    /// Rejects the next state update containing a matching state for this
-    /// table. The returned notification fires when the update is rejected.
+    /// Rejects the next batch containing a matching state for this table.
+    ///
+    /// The returned notification fires when the batch is rejected.
+    /// The condition runs before any row in the batch is updated. This
+    /// replaces any pending state-update rejection.
     pub async fn reject_next_table_state_update<F>(
         &self,
         table_id: TableId,
@@ -264,6 +230,7 @@ impl NotifyingStore {
 
     /// Rejects the next checkpoint deletion for the specified worker.
     /// The returned notification fires when the deletion is rejected.
+    /// This replaces any pending checkpoint-deletion rejection.
     pub async fn reject_next_checkpoint_deletion(&self, worker_type: WorkerType) -> TimedNotify {
         let rejected = Arc::new(Notify::new());
         self.inner.write().await.checkpoint_deletion_rejection =
@@ -283,19 +250,19 @@ impl NotifyingStore {
     }
 }
 
-impl CachedStore for NotifyingStore {
+impl CachedStore for TestStore {
     async fn load_cache(&self) -> EtlResult<()> {
         Ok(())
     }
 }
 
-impl StateStore for NotifyingStore {
+impl StateStore for TestStore {
     async fn get_table_state(&self, table_id: TableId) -> EtlResult<Option<TableState>> {
         Ok(self.inner.read().await.data.table_state(table_id))
     }
 
     async fn get_table_states(&self) -> EtlResult<TableStates> {
-        Ok(self.get_table_states().await)
+        Ok(self.table_states().await)
     }
 
     async fn update_table_states(&self, updates: Vec<(TableId, TableState)>) -> EtlResult<()> {
@@ -377,7 +344,7 @@ impl StateStore for NotifyingStore {
     }
 }
 
-impl SchemaStore for NotifyingStore {
+impl SchemaStore for TestStore {
     async fn get_table_schema(
         &self,
         table_id: &TableId,
@@ -415,7 +382,7 @@ impl SchemaStore for NotifyingStore {
     }
 }
 
-impl TableStateLifecycleStore for NotifyingStore {
+impl TableStateLifecycleStore for TestStore {
     async fn apply_table_state_operation(&self, operation: TableStateOperation) -> EtlResult<()> {
         let mut inner = self.inner.write().await;
 
@@ -438,9 +405,9 @@ impl TableStateLifecycleStore for NotifyingStore {
     }
 }
 
-impl fmt::Debug for NotifyingStore {
+impl fmt::Debug for TestStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NotifyingStore").finish()
+        f.debug_struct("TestStore").finish()
     }
 }
 
@@ -454,7 +421,7 @@ mod tests {
 
     #[tokio::test]
     async fn table_sync_completion_waits_for_resync_when_already_complete() {
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let table_id = TableId::new(1);
         store.update_table_state(table_id, TableState::Ready).await.unwrap();
 
@@ -464,12 +431,12 @@ mod tests {
         // synchronization.
         store.update_table_state(table_id, TableState::Ready).await.unwrap();
         assert!(sync_complete.inner().notified().now_or_never().is_none());
-        assert_eq!(store.get_table_state_history(table_id).await, [TableState::Ready]);
+        assert_eq!(store.table_state_history(table_id).await, [TableState::Ready]);
 
         store.reset_table_state(table_id).await.unwrap();
         store.update_table_state(table_id, TableState::Ready).await.unwrap();
 
         sync_complete.wait_for(Duration::from_secs(1)).notified().await;
-        assert_eq!(store.get_table_state_history(table_id).await, [TableState::Init]);
+        assert_eq!(store.table_state_history(table_id).await, [TableState::Init]);
     }
 }

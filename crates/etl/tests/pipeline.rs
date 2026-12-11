@@ -23,13 +23,13 @@ use etl::{
         faults::{FaultAction, FaultyOp},
         memory_destination::MemoryDestination,
         notify::{DEFAULT_NOTIFY_TIMEOUT, TimedNotify},
-        notifying_store::NotifyingStore,
         pipeline::{
             PipelineBuilder, create_pipeline, create_pipeline_with_batch_config,
             create_pipeline_with_table_sync_copy_config, random_pipeline_id,
             wait_for_pipeline_error,
         },
         schema::assert_table_schema_columns,
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
         test_schema::{
             TableSelection, assert_events_equal, build_expected_orders_inserts,
@@ -361,7 +361,7 @@ async fn pipeline_rejects_second_start_before_destination_startup() {
     let database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id: PipelineId = "03dg2o5teb2eucxr9ggh3uie6".parse().unwrap();
@@ -403,7 +403,7 @@ async fn pipeline_preserves_shutdown_requested_before_start() {
 
     let database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let mut pipeline = create_pipeline(
         &database.config,
@@ -448,7 +448,7 @@ async fn shutdown_interrupts_worker_slot_creation() {
         } else {
             apply_slot
         };
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
         let mut pipeline = create_pipeline(
             &database.config,
@@ -510,7 +510,7 @@ async fn shutdown_interrupts_worker_slot_creation() {
 async fn cancelled_startup_shuts_down_destination() {
     let database = spawn_source_database().await;
     let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let startup_hold = destination.hold_next(FaultyOp::Startup).await;
     destination
@@ -548,7 +548,7 @@ async fn pipeline_shutdown_calls_destination_shutdown() {
     let database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -582,7 +582,7 @@ async fn pipeline_shutdown_calls_destination_shutdown() {
 async fn pipeline_shutdown_while_waiting_propagates_destination_error() {
     let database = spawn_source_database().await;
     let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let mut pipeline = create_pipeline(
         &database.config,
@@ -618,7 +618,7 @@ async fn pipeline_shutdown_while_waiting_propagates_destination_error() {
 async fn pipeline_failure_returns_without_destination_teardown() {
     let mut database = spawn_source_database().await;
     let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let mut pipeline = create_pipeline(
         &database.config,
@@ -664,7 +664,7 @@ async fn table_copy_errors_when_async_result_is_dropped() {
     let table_id = database_schema.users_schema().id;
     insert_users_data(&mut database, &database_schema.users_schema().name, 1..=1).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let immediate_destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let destination = StalledCopyResultDestination::wrap(
         immediate_destination,
@@ -706,7 +706,7 @@ async fn table_copy_shutdown_interrupts_pending_result_wait() {
     let table_id = database_schema.users_schema().id;
     insert_users_data(&mut database, &database_schema.users_schema().name, 1..=1).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let immediate_destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let destination = StalledCopyResultDestination::wrap(
         immediate_destination,
@@ -744,7 +744,7 @@ async fn drop_table_for_copy_errors_when_async_result_is_dropped() {
     let table_id = database_schema.users_schema().id;
     insert_users_data(&mut database, &database_schema.users_schema().name, 1..=1).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let immediate_destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -805,7 +805,7 @@ async fn drop_table_for_copy_shutdown_interrupts_pending_result_wait() {
     let table_id = database_schema.users_schema().id;
     insert_users_data(&mut database, &database_schema.users_schema().name, 1..=1).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let immediate_destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -868,7 +868,7 @@ async fn reset_during_active_copy_is_overwritten_by_active_worker() {
     let table_id = database_schema.users_schema().id;
     insert_users_data(&mut database, &database_schema.users_schema().name, 1..=1).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let held_write = destination.hold_next(FaultyOp::WriteTableRows).await;
 
@@ -921,7 +921,7 @@ async fn exclusive_table_copy_fails_when_slot_invalidated() {
     let table_id = users_schema.id;
     insert_users_data(&mut database, &users_schema.name, 1..=3).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let held_write = destination.hold_next(FaultyOp::WriteTableRows).await;
 
@@ -969,7 +969,7 @@ async fn pipeline_recreates_missing_apply_slot_with_mixed_table_states() {
 
     insert_users_data(&mut database, &database_schema.users_schema().name, 1..=3).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -1038,7 +1038,7 @@ async fn pipeline_recreates_missing_apply_slot_with_mixed_table_states() {
     assert_eq!(table_rows[&database_schema.users_schema().id].len(), 3);
     assert_eq!(store.get_table_state(init_table_id).await.unwrap(), None);
     assert_eq!(store.get_table_state(errored_table_id).await.unwrap(), None);
-    let table_schemas = store.get_table_schemas().await;
+    let table_schemas = store.table_schema_snapshots().await;
     assert!(!table_schemas.contains_key(&init_table_id));
     assert!(!table_schemas.contains_key(&errored_table_id));
 
@@ -1151,7 +1151,7 @@ async fn exclusive_pipeline_fails_when_slot_invalidated_with_error_behavior() {
     let database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -1217,7 +1217,7 @@ async fn exclusive_pipeline_recovers_when_slot_invalidated_with_recreate_behavio
     // Insert some initial data.
     insert_users_data(&mut database, &database_schema.users_schema().name, 1..=5).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -1324,7 +1324,7 @@ async fn table_copy_replicates_many_rows_with_parallel_connections() {
         .unwrap();
     assert_eq!(rows_affected, total_rows as u64);
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     // Create a pipeline with many parallel copy connections.
@@ -1372,7 +1372,7 @@ async fn table_copy_waits_for_durable_terminal_barrier_after_accepted_write() {
     // later batch Durable. The terminal barrier must still be required.
     insert_users_data(&mut database, &table_name, 0..=2).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let immediate_destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let destination = DeferredCopyDestination::wrap(immediate_destination);
 
@@ -1411,7 +1411,7 @@ async fn table_copy_waits_for_durable_terminal_barrier_after_accepted_write() {
     // A later Durable batch must not advance the table while the terminal
     // barrier remains pending.
     assert!(destination.nonempty_writes().await >= 2);
-    let table_states = store.get_table_states().await;
+    let table_states = store.table_states().await;
     assert_eq!(
         table_states.get(&table_id).map(TableState::as_type),
         Some(TableStateType::DataSync)
@@ -1463,7 +1463,7 @@ async fn table_copy_with_row_filter_and_parallel_connections() {
     // Only rows with age >= 18 should be replicated (18..=10000 = 9983 rows).
     let expected_rows = (total_rows - 18 + 1) as usize;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     // Create a pipeline with parallel copy connections.
@@ -1504,7 +1504,7 @@ async fn table_schema_copy_survives_pipeline_restarts() {
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::Both).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     // We start the pipeline from scratch.
@@ -1538,7 +1538,7 @@ async fn table_schema_copy_survives_pipeline_restarts() {
         Some("nextval('test.orders_id_seq'::regclass)".to_owned());
 
     // We check that the table schemas have been stored.
-    let table_schemas = store.get_latest_table_schemas().await;
+    let table_schemas = store.latest_table_schemas().await;
     assert_eq!(table_schemas.len(), 2);
     assert_eq!(*table_schemas.get(&expected_users_schema.id).unwrap(), expected_users_schema);
     assert_eq!(*table_schemas.get(&expected_orders_schema.id).unwrap(), expected_orders_schema);
@@ -1619,7 +1619,7 @@ async fn publication_row_filter_changes_apply_without_restart() {
         .await
         .unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let mut pipeline = create_pipeline(
         &database.config,
@@ -1718,7 +1718,7 @@ async fn pipeline_respects_publication_table_exclusions() {
     database.insert_values(published_in_public.clone(), &["value"], &[&2]).await.unwrap();
     database.insert_values(excluded.clone(), &["value"], &[&2]).await.unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let pipeline_id = random_pipeline_id();
     let mut pipeline = create_pipeline(
@@ -1786,7 +1786,7 @@ async fn publication_changes_are_correctly_handled() {
 
     database.insert_values(table_2.clone(), &["value"], &[&0]).await.unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -1880,7 +1880,7 @@ async fn publication_changes_are_correctly_handled() {
     pipeline.shutdown_and_wait().await.unwrap();
 
     // Assert that table_2 state is gone but destination data remains.
-    let states = store.get_table_states().await;
+    let states = store.table_states().await;
     assert!(states.contains_key(&table_1_id));
     assert!(!states.contains_key(&table_2_id));
     assert!(states.contains_key(&table_3_id));
@@ -1911,7 +1911,7 @@ async fn streaming_reconnect_does_not_replay_already_flushed_events() {
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -2041,7 +2041,7 @@ async fn publication_for_all_tables_in_schema_ignores_new_tables_until_restart()
     let publication_name = "test_pub_all_schema";
     database.create_publication_for_all(publication_name, Some(&table_1.schema)).await.unwrap();
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -2099,7 +2099,7 @@ async fn publication_for_all_tables_in_schema_ignores_new_tables_until_restart()
     pipeline.shutdown_and_wait().await.unwrap();
 
     // Check that only the schemas of the first table were stored.
-    let table_schemas = store.get_latest_table_schemas().await;
+    let table_schemas = store.latest_table_schemas().await;
     assert_eq!(table_schemas.len(), 1);
     assert!(table_schemas.contains_key(&table_1_id));
     assert!(!table_schemas.contains_key(&table_2_id));
@@ -2143,7 +2143,7 @@ async fn publication_for_all_tables_in_schema_ignores_new_tables_until_restart()
     pipeline.shutdown_and_wait().await.unwrap();
 
     // Check that both schemas exist.
-    let table_schemas = store.get_latest_table_schemas().await;
+    let table_schemas = store.latest_table_schemas().await;
     assert_eq!(table_schemas.len(), 2);
     assert!(table_schemas.contains_key(&table_1_id));
     assert!(table_schemas.contains_key(&table_2_id));
@@ -2178,7 +2178,7 @@ async fn run_table_sync_copy_case<F>(
     insert_users_data(&mut database, &users_table_name, 0..=0).await;
     insert_orders_data(&mut database, &orders_table_name, 0..=0).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -2290,7 +2290,7 @@ async fn table_copy_replicates_existing_data() {
     )
     .await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     // Start pipeline from scratch.
@@ -2359,7 +2359,7 @@ async fn table_copy_and_sync_streams_new_data() {
     )
     .await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     // Start pipeline from scratch.
@@ -2482,7 +2482,7 @@ async fn table_sync_streams_new_data_with_batch_timeout_expired() {
     let mut database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     // Start pipeline from scratch.
@@ -2552,7 +2552,7 @@ async fn table_sync_no_event_handover_waits_for_first_dml_before_ready() {
     let users_schema = database_schema.users_schema();
     let table_id = users_schema.id;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -2631,7 +2631,7 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
         .await
         .expect("Failed to create publication with column filter");
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -2806,7 +2806,7 @@ async fn publication_column_filter_changes_update_snapshots_without_shifting_dml
         ]
     );
 
-    let stored_snapshots = state_store.get_table_schemas().await;
+    let stored_snapshots = state_store.table_schema_snapshots().await;
     let stored_snapshot_ids =
         stored_snapshots[&table_id].iter().map(|(snapshot_id, _)| *snapshot_id).collect::<Vec<_>>();
     assert_eq!(stored_snapshot_ids, vec![relation_snapshot_ids[2]]);
@@ -2835,7 +2835,7 @@ async fn empty_tables_are_created_at_destination() {
         .await
         .unwrap();
 
-    let state_store = NotifyingStore::new();
+    let state_store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(state_store.clone()));
 
     // Start the pipeline.
@@ -2859,7 +2859,7 @@ async fn empty_tables_are_created_at_destination() {
     pipeline.shutdown_and_wait().await.unwrap();
 
     // Verify the table schema was stored.
-    let table_schemas = state_store.get_latest_table_schemas().await;
+    let table_schemas = state_store.latest_table_schemas().await;
     let table_schema = table_schemas.get(&table_id).unwrap();
     assert_eq!(table_schema.id, table_id);
     assert_eq!(table_schema.name, table_name);
@@ -2913,7 +2913,7 @@ async fn table_sync_drops_destination_table_after_state_reset() {
     )
     .await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -3099,7 +3099,7 @@ async fn pipeline_processes_concurrent_inserts_during_startup() {
     let database = spawn_source_database().await;
     let database_schema = setup_test_database_schema(&database, TableSelection::Both).await;
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
 
     let pipeline_id = random_pipeline_id();
@@ -3203,7 +3203,7 @@ async fn pipeline_processes_concurrent_inserts_during_startup() {
     // Every startup insert may have been consumed by table sync, leaving no
     // apply-owned row from which to materialize a local decoder. If a row
     // crossed the ownership boundary, the table may already be Ready.
-    let states = store.get_table_states().await;
+    let states = store.table_states().await;
     assert!(matches!(
         states.get(&database_schema.users_schema().id),
         Some(TableState::SyncDone { .. } | TableState::Ready)
@@ -3296,7 +3296,7 @@ async fn pipeline_processes_concurrent_inserts_during_startup() {
     update_delete_handle.await.unwrap();
 
     // Validate that both tables are in Ready state.
-    let states = store.get_table_states().await;
+    let states = store.table_states().await;
     assert_eq!(states.get(&database_schema.users_schema().id), Some(&TableState::Ready));
     assert_eq!(states.get(&database_schema.orders_schema().id), Some(&TableState::Ready));
 
@@ -3337,7 +3337,7 @@ async fn pipeline_id_is_validated_before_startup() {
             }
         }))
         .unwrap();
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let destination = MemoryDestination::new(store.clone());
         let mut pipeline = Pipeline::new(config, store, destination);
 
@@ -3362,7 +3362,7 @@ async fn pipeline_retry_delay_is_validated_before_startup() {
             }
         }))
         .unwrap();
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let destination = MemoryDestination::new(store.clone());
         let mut pipeline = Pipeline::new(config, store, destination);
 
@@ -3385,7 +3385,7 @@ async fn pipeline_source_tls_is_validated_before_startup() {
             }
         }))
         .unwrap();
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let destination = MemoryDestination::new(store.clone());
         let mut pipeline = Pipeline::new(config, store, destination);
 
@@ -3415,7 +3415,7 @@ async fn pipeline_copy_concurrency_is_validated_before_startup() {
             }
         }))
         .unwrap();
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let destination = MemoryDestination::new(store.clone());
         let mut pipeline = Pipeline::new(config, store, destination);
 

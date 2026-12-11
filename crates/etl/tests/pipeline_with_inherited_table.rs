@@ -11,8 +11,8 @@ use etl::{
         database::spawn_source_database,
         event::EventCondition,
         memory_destination::MemoryDestination,
-        notifying_store::NotifyingStore,
         pipeline::{PipelineBuilder, random_pipeline_id, test_slot_name},
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
     },
 };
@@ -101,7 +101,7 @@ async fn assert_inheritance_copy_scope(
     assert_eq!(members.contains(&child_id), !only_parent);
     assert_eq!(members.len(), if only_parent { 1 } else { 2 });
 
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let mut pipeline = PipelineBuilder::new(
         database.config.clone(),

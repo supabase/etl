@@ -11,8 +11,8 @@ use etl::{
     store::{SchemaStore, StateStore, TableStateLifecycleStore},
     test_utils::{
         destination::{drop_table_for_copy, write_events, write_table_rows},
-        notifying_store::NotifyingStore,
         pipeline::random_pipeline_id,
+        store::TestStore,
     },
 };
 use etl_destinations::snowflake::{
@@ -76,7 +76,7 @@ async fn materialization_history_lifetimes_and_restart() {
         format!("{}.{}.{}", quote(config.database()), quote(config.schema()), quote(&snapshot));
     let table = table_schema(TableId::new(1173), name);
     let schema = ReplicatedTableSchema::all(Arc::new(table.clone()));
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     store.store_table_schema(table).await.unwrap();
     let destination =
         Destination::new(Client::new(Arc::clone(&auth), 1173.to_string().into()), store.clone());
@@ -330,7 +330,7 @@ async fn postgres_external_toast(full_identity: bool) {
     let physical = format!("{}_{}", name.schema.replace('_', "__"), name.name.replace('_', "__"))
         .to_uppercase();
     with_table_cleanup(&sql, &[&physical], || async {
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let pipeline_id = random_pipeline_id();
         let raw_destination =
             Destination::new(Client::new(Arc::clone(&auth), pipeline_id.as_str().into()), store.clone());
@@ -758,7 +758,7 @@ async fn cold_open_rejects_missing_mask_column() {
     let physical = format!("PUBLIC_{name}").to_uppercase();
     let table = table_schema(TableId::new(1175), name);
     let schema = ReplicatedTableSchema::all(Arc::new(table.clone()));
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     store.store_table_schema(table).await.unwrap();
 
     let pipeline_id = random_pipeline_id();

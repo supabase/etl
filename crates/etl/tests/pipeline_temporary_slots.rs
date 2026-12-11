@@ -15,8 +15,8 @@ use etl::{
         event::{EventCondition, group_events_by_type_and_table_id},
         faults::FaultyOp,
         memory_destination::MemoryDestination,
-        notifying_store::NotifyingStore,
         pipeline::{PipelineBuilder, random_pipeline_id, wait_for_pipeline_error},
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
         test_schema::{
             TableSelection, assert_events_equal, assert_table_rows_equal_ignoring_size,
@@ -34,7 +34,7 @@ use rand::random;
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
 use tokio_postgres::{Client, types::PgLsn};
 
-use crate::support::read_replica::wait_until;
+use crate::support::wait::wait_for_pg_condition;
 
 /// Returns slot persistence, or [`None`] after the slot is removed.
 async fn slot_is_temporary(database: &PgDatabase<Client>, slot_name: &str) -> Option<bool> {
@@ -202,7 +202,7 @@ async fn temporary_pipeline_copies_streams_and_restarts_with_fresh_state() {
         EtlReplicationSlot::for_table_sync_worker(&pipeline_id, users.id).try_into().unwrap();
 
     for copied_rows in [1, 3] {
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
         let mut pipeline = PipelineBuilder::new(
             database.config.clone(),
@@ -246,7 +246,7 @@ async fn temporary_pipeline_copies_streams_and_restarts_with_fresh_state() {
         live_insert.notified().await;
         pipeline.shutdown_and_wait().await.unwrap();
 
-        wait_until("temporary pipeline slot cleanup", || async {
+        wait_for_pg_condition("temporary pipeline slot cleanup", || async {
             let row = database
                 .client
                 .as_ref()
@@ -291,7 +291,7 @@ async fn temporary_pipeline_rejects_an_existing_apply_slot() {
     let slot_name: String = EtlReplicationSlot::for_apply_worker(&pipeline_id).try_into().unwrap();
     let mut client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
     client.create_slot(&slot_name, &Default::default()).await.unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = MemoryDestination::new(store.clone());
     let mut pipeline = PipelineBuilder::new(
         database.config.clone(),
@@ -319,7 +319,7 @@ async fn temporary_pipeline_rejects_stale_state_after_connection_loss() {
     let users = schema.users_schema();
     let pipeline_id = random_pipeline_id();
     let slot_name: String = EtlReplicationSlot::for_apply_worker(&pipeline_id).try_into().unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = MemoryDestination::new(store.clone());
     let mut pipeline = PipelineBuilder::new(
         database.config.clone(),
@@ -340,10 +340,10 @@ async fn temporary_pipeline_rejects_stale_state_after_connection_loss() {
     let error = wait_for_pipeline_error(&pipeline).await;
     assert_eq!(error.kind(), ErrorKind::ReplicationSlotInvalidated);
     assert!(matches!(
-        store.get_table_states().await.get(&users.id).unwrap().as_type(),
+        store.table_states().await.get(&users.id).unwrap().as_type(),
         TableStateType::SyncDone | TableStateType::Ready
     ));
-    wait_until("temporary apply slot cleanup", || async {
+    wait_for_pg_condition("temporary apply slot cleanup", || async {
         Ok(slot_is_temporary(&database, &slot_name).await.is_none())
     })
     .await;
@@ -361,7 +361,7 @@ async fn assert_temporary_restart_resyncs(lose_slot_during_copy: bool) {
     let apply_slot: String = EtlReplicationSlot::for_apply_worker(&pipeline_id).try_into().unwrap();
     let copy_slot: String =
         EtlReplicationSlot::for_table_sync_worker(&pipeline_id, users.id).try_into().unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
     let mut pipeline = PipelineBuilder::new(
         database.config.clone(),
@@ -384,14 +384,14 @@ async fn assert_temporary_restart_resyncs(lose_slot_during_copy: bool) {
         let error = wait_for_pipeline_error(&pipeline).await;
         assert_eq!(error.kind(), ErrorKind::ReplicationSlotInvalidated);
         assert_eq!(
-            store.get_table_states().await.get(&users.id).unwrap().as_type(),
+            store.table_states().await.get(&users.id).unwrap().as_type(),
             TableStateType::DataSync
         );
 
         // wait() returned on the apply error without joining table-sync
         // workers. Observe their session cleanup before releasing the old
         // response or starting another run against the same store.
-        wait_until("temporary copy slot cleanup", || async {
+        wait_for_pg_condition("temporary copy slot cleanup", || async {
             Ok(slot_is_temporary(&database, &copy_slot).await.is_none())
         })
         .await;
@@ -411,7 +411,7 @@ async fn assert_temporary_restart_resyncs(lose_slot_during_copy: bool) {
         pipeline.shutdown_and_wait().await.unwrap();
     }
 
-    wait_until("temporary pipeline slot cleanup", || async {
+    wait_for_pg_condition("temporary pipeline slot cleanup", || async {
         Ok(slot_is_temporary(&database, &apply_slot).await.is_none()
             && slot_is_temporary(&database, &copy_slot).await.is_none())
     })
@@ -482,7 +482,7 @@ async fn temporary_pipeline_waits_for_an_existing_temporary_slot() {
     insert_users_data(&mut database, &users.name, 1..=1).await;
     let pipeline_id = random_pipeline_id();
     let slot_name: String = EtlReplicationSlot::for_apply_worker(&pipeline_id).try_into().unwrap();
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let old_state = TableState::SyncDone { lsn: PgLsn::from(1), table_decoding_state: None };
     store.update_table_state(users.id, old_state.clone()).await.unwrap();
     let old_checkpoint = PgLsn::from(u64::MAX);
@@ -509,7 +509,7 @@ async fn temporary_pipeline_waits_for_an_existing_temporary_slot() {
     let error = wait_for_pipeline_error(&pipeline).await;
     assert_eq!(error.kind(), ErrorKind::ReplicationSlotInUse);
     assert!(started.elapsed() >= Duration::from_secs(1));
-    assert_eq!(store.get_table_states().await.get(&users.id), Some(&old_state));
+    assert_eq!(store.table_states().await.get(&users.id), Some(&old_state));
     assert_eq!(
         store.get_replication_checkpoint(WorkerType::Apply).await.unwrap(),
         Some(old_checkpoint)
@@ -517,7 +517,7 @@ async fn temporary_pipeline_waits_for_an_existing_temporary_slot() {
     assert_eq!(slot_is_temporary(&database, &slot_name).await, Some(true));
 
     drop(owner);
-    wait_until("previous temporary slot cleanup", || async {
+    wait_for_pg_condition("previous temporary slot cleanup", || async {
         Ok(slot_is_temporary(&database, &slot_name).await.is_none())
     })
     .await;

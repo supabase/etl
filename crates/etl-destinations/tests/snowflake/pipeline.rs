@@ -6,8 +6,8 @@ use etl::{
     test_utils::{
         database::{spawn_source_database, test_table_name},
         event::EventCondition,
-        notifying_store::NotifyingStore,
         pipeline::{PipelineBuilder, create_pipeline, random_pipeline_id},
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
     },
 };
@@ -80,7 +80,7 @@ async fn schema_change_batched_operations() {
     let snowflake_table = snowflake_table_name(&table_name);
 
     with_table_cleanup(&sql, &[&snowflake_table], || async {
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let pipeline_id = random_pipeline_id();
         let client = Client::new(Arc::clone(&auth), pipeline_id.as_str().into());
         let raw_destination = Destination::new(client, store.clone());
@@ -218,7 +218,7 @@ async fn durability_deadline_advances_live_snowflake_checkpoint() {
     let snowflake_table = snowflake_table_name(&table_name);
 
     with_table_cleanup(&sql, &[&snowflake_table], || async {
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let pipeline_id = random_pipeline_id();
         let raw_destination =
             Destination::new(Client::new(auth, pipeline_id.as_str().into()), store.clone());
