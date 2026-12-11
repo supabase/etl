@@ -9,7 +9,6 @@ use fail::fail_point;
 use crate::{
     bail,
     error::{ErrorKind, EtlResult},
-    replication::state::TableStateType,
 };
 
 pub const START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP: &str =
@@ -30,17 +29,6 @@ pub const APPLY_LOOP_EXPIRE_DURABILITY_FP: &str = "apply_loop.expire_durability_
 /// Suspends source intake while leaving timers and destination results
 /// pollable.
 pub const APPLY_LOOP_PAUSE_INTAKE_FP: &str = "apply_loop.pause_intake_fp";
-
-/// Reports an error after committing a table-sync checkpoint deletion, before
-/// updating the cache.
-pub const STORE_AFTER_TABLE_SYNC_CHECKPOINT_DELETE_COMMIT_FP: &str =
-    "store.after_table_sync_checkpoint_delete_commit";
-
-/// Names the hook for a table-state write after commit and before cache update.
-/// Returning an error models a lost commit reply for the selected state.
-pub fn table_state_commit_failpoint(state_type: TableStateType) -> String {
-    format!("store.after_table_state_commit.{state_type}")
-}
 
 /// Executes a configurable failpoint for testing error scenarios.
 ///

@@ -15,13 +15,8 @@ use tokio::{
     time::timeout,
 };
 use tokio_postgres::types::PgLsn;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
-#[cfg(feature = "failpoints")]
-use crate::failpoints::{
-    STORE_AFTER_TABLE_SYNC_CHECKPOINT_DELETE_COMMIT_FP, etl_fail_point,
-    table_state_commit_failpoint,
-};
 use crate::{
     config::{IntoConnectOptions, PgConnectionConfig, PgConnectionOptions},
     destination::{DestinationTableMetadata, DestinationTableSchema},
@@ -468,8 +463,6 @@ impl StateStore for PostgresStore {
     }
 
     /// Commits all table-state updates, then updates the shared cache.
-    /// If the commit reports an error, a current row from this transaction
-    /// confirms that the batch committed.
     async fn update_table_states(&self, updates: Vec<(TableId, TableState)>) -> EtlResult<()> {
         let mut inner = self.lock_cache().await?;
         if updates.is_empty() {
@@ -490,62 +483,21 @@ impl StateStore for PostgresStore {
 
         // Perform all database updates in a single transaction.
         inner.usable = false;
-        let mut written_state_id = None;
-        let result = self
-            .transaction(async |tx| {
-                let mut last_state_id = None;
-                for (table_id, state_type, metadata) in db_updates {
-                    last_state_id = Some(
-                        pg_table_state::update_table_state_raw_returning_id(
-                            tx.executor(),
-                            self.pipeline_id.as_str(),
-                            table_id,
-                            state_type,
-                            metadata,
-                        )
-                        .await?,
-                    );
-                }
-                written_state_id = last_state_id;
-
-                Ok(())
-            })
-            .await;
-
-        #[cfg(feature = "failpoints")]
-        let result = result.and_then(|()| {
-            for (_, state) in &updates {
-                etl_fail_point(&table_state_commit_failpoint(state.as_type()))?;
+        self.transaction(async |tx| {
+            for (table_id, state_type, metadata) in db_updates {
+                pg_table_state::update_table_state_raw(
+                    tx.executor(),
+                    self.pipeline_id.as_str(),
+                    table_id,
+                    state_type,
+                    metadata,
+                )
+                .await?;
             }
 
             Ok(())
-        });
-
-        if let Err(error) = result {
-            let Some(state_id) = written_state_id else {
-                return Err(error);
-            };
-
-            // The transaction lock makes the read wait for COMMIT to settle.
-            // The last inserted row proves the whole batch committed, even if
-            // an earlier update in the same batch targeted the same table.
-            let confirmed = self
-                .transaction(async |tx| {
-                    let rows = pg_table_state::get_table_state_rows(
-                        tx.executor(),
-                        self.pipeline_id.as_str(),
-                    )
-                    .await?;
-
-                    Ok(rows.iter().any(|row| row.id == state_id))
-                })
-                .await;
-            if !matches!(confirmed, Ok(true)) {
-                return Err(error);
-            }
-
-            warn!(error = %error, "confirmed committed table state updates after a write error");
-        }
+        })
+        .await?;
 
         // Update the cache.
         for (table_id, state) in updates {
@@ -625,11 +577,6 @@ impl StateStore for PostgresStore {
             Ok(())
         })
         .await?;
-
-        #[cfg(feature = "failpoints")]
-        if matches!(worker_type, WorkerType::TableSync { .. }) {
-            etl_fail_point(STORE_AFTER_TABLE_SYNC_CHECKPOINT_DELETE_COMMIT_FP)?;
-        }
 
         inner.replication_checkpoints.remove(&worker_type);
         inner.usable = true;

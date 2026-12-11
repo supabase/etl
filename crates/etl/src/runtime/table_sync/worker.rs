@@ -772,9 +772,11 @@ where
         }
     }
 
-    /// Cleans up resources owned by this table sync worker.
+    /// Attempts to clean up resources after the durable handoff.
     ///
-    /// Drop the slot first to release WAL even if checkpoint deletion fails.
+    /// Cleanup is best effort. A worker exit or source outage can leave an
+    /// unused slot retaining WAL. Drop the slot first so a checkpoint
+    /// deletion error cannot leave it behind.
     /// A fresh copy clears any old checkpoint before creating a new slot.
     async fn cleanup_resources(
         &self,

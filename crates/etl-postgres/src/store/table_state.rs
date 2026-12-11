@@ -88,25 +88,9 @@ pub async fn update_table_state_raw<'c, E>(
 where
     E: PgExecutor<'c>,
 {
-    update_table_state_raw_returning_id(executor, pipeline_id, table_id, state, metadata).await?;
-
-    Ok(())
-}
-
-/// Updates the state and returns the new row's ID for commit confirmation.
-pub async fn update_table_state_raw_returning_id<'c, E>(
-    executor: E,
-    pipeline_id: &str,
-    table_id: TableId,
-    state: StoredTableStateType,
-    metadata: serde_json::Value,
-) -> sqlx::Result<i64>
-where
-    E: PgExecutor<'c>,
-{
     // Mark the old row as not current and insert the new one in a single CTE.
     // The INSERT references mark_old to ensure the UPDATE completes first.
-    sqlx::query_scalar(
+    sqlx::query(
         r#"
         with mark_old as (
             update etl.replication_state
@@ -117,15 +101,16 @@ where
         insert into etl.replication_state
             (pipeline_id_v2, table_id, state, metadata, prev, is_current)
         values ($1, $2, $3, $4, (select id from mark_old), true)
-        returning id
         "#,
     )
     .bind(pipeline_id)
     .bind(SqlxTableId(table_id.into_inner()))
     .bind(state)
     .bind(metadata)
-    .fetch_one(executor)
-    .await
+    .execute(executor)
+    .await?;
+
+    Ok(())
 }
 
 /// Sets every table in `table_ids` to the same state in one statement.

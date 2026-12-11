@@ -3380,8 +3380,8 @@ where
         self.state.record_exit_intent(exit_intent);
 
         if matches!(exit_intent, Some(ExitIntent::Complete)) {
-            // SyncDone records the durable handoff. The worker will now drop
-            // its slot and delete its checkpoint.
+            // SyncDone records the durable handoff. The worker can go
+            // straight to best-effort slot and checkpoint cleanup.
             return Ok(());
         }
 

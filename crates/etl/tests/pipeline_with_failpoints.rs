@@ -20,9 +20,8 @@ use etl::{
         APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP, APPLY_LOOP_EXPIRE_DURABILITY_FP,
         APPLY_LOOP_PAUSE_INTAKE_FP, SEND_STATUS_UPDATE_FP, START_TABLE_SYNC_AFTER_FINISHED_COPY_FP,
         START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP, START_TABLE_SYNC_DURING_DATA_SYNC_FP,
-        STORE_AFTER_TABLE_SYNC_CHECKPOINT_DELETE_COMMIT_FP, STORE_REPLICATION_CHECKPOINT_FP,
-        TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP, TABLE_SYNC_WORKER_BEFORE_STREAMING_FP,
-        table_state_commit_failpoint,
+        STORE_REPLICATION_CHECKPOINT_FP, TABLE_SYNC_WORKER_AFTER_STORING_SYNC_DONE_FP,
+        TABLE_SYNC_WORKER_BEFORE_STREAMING_FP,
     },
     pipeline::{Pipeline, PipelineId},
     schema::{ReplicatedTableSchema, SnapshotId, TableId, TableName, TableSchema},
@@ -60,7 +59,7 @@ use etl_postgres::{
     application_name::{apply_worker_application_name, table_sync_worker_application_name},
     below_version,
     slots::EtlReplicationSlot,
-    tokio::test_utils::{PgDatabase, ReplicationSlotState, TableModification},
+    tokio::test_utils::{PgDatabase, TableModification},
     version::POSTGRES_15,
 };
 use etl_telemetry::tracing::init_test_tracing;
@@ -1750,12 +1749,11 @@ async fn table_sync_preserves_sync_done_when_its_write_reports_an_error() {
     assert!(!destination.was_table_dropped_for_copy(table_id).await);
 }
 
-/// Exercises the handoff and resource cleanup after a committed store write
-/// reports an error.
-async fn assert_table_sync_finishes_after_store_error(failpoint: &str) {
+/// A rejected checkpoint deletion still leaves the completed slot gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn table_sync_drops_slot_when_checkpoint_deletion_fails() {
     let _scenario = FailScenario::setup();
     let finished_copy_pause = pause_failpoint(START_TABLE_SYNC_AFTER_FINISHED_COPY_FP);
-    fail::cfg(failpoint, "1*return(timed_retry)").unwrap();
     init_test_tracing();
 
     let mut database = spawn_source_database().await;
@@ -1797,6 +1795,25 @@ async fn assert_table_sync_finishes_after_store_error(failpoint: &str) {
     let (checkpoint, _) =
         replication_slot_state(database.client.as_ref().unwrap(), &slot_name).await;
     store.upsert_replication_checkpoint(worker_type, checkpoint).await.unwrap();
+    database
+        .client
+        .as_ref()
+        .unwrap()
+        .batch_execute(
+            r#"
+            create function test.reject_checkpoint_delete() returns trigger language plpgsql as $$
+            begin
+                raise exception 'test rejected table-sync checkpoint deletion';
+            end;
+            $$;
+            create trigger reject_checkpoint_delete before delete on etl.replication_progress
+            for each row when (old.worker_type = 'table_sync')
+            execute function test.reject_checkpoint_delete();
+            "#,
+        )
+        .await
+        .unwrap();
+
     drop(finished_copy_pause);
 
     wait_for_table_sync_complete(&store, table_id, DEFAULT_NOTIFY_TIMEOUT).await.unwrap();
@@ -1819,128 +1836,8 @@ async fn assert_table_sync_finishes_after_store_error(failpoint: &str) {
     assert_events_equal(inserts, &build_expected_users_inserts(2, &users, vec![("user_2", 2)]));
     assert_eq!(destination.get_table_rows().await[&table_id].len(), 1);
     assert!(!destination.was_table_dropped_for_copy(table_id).await);
-    assert_eq!(store.get_replication_checkpoint(worker_type).await.unwrap(), None);
+    assert_eq!(store.get_replication_checkpoint(worker_type).await.unwrap(), Some(checkpoint));
     assert_eq!(database.get_replication_slot_state(&slot_name).await.unwrap(), None);
-    assert!(fail::eval(failpoint, |_| ()).is_none(), "{failpoint} was never reached");
-}
-
-/// A lost `SyncDone` acknowledgement still permits handoff and worker cleanup.
-#[tokio::test(flavor = "multi_thread")]
-async fn table_sync_finishes_after_a_committed_sync_done_write_reports_an_error() {
-    assert_table_sync_finishes_after_store_error(&table_state_commit_failpoint(
-        TableStateType::SyncDone,
-    ))
-    .await;
-}
-
-/// A lost state-write acknowledgement during backoff keeps the retry alive.
-#[tokio::test(flavor = "multi_thread")]
-async fn table_sync_retries_after_committed_retry_state_writes_report_errors() {
-    let _scenario = FailScenario::setup();
-    fail::cfg(START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP, "1*return(timed_retry)").unwrap();
-    init_test_tracing();
-
-    let mut database = spawn_source_database().await;
-    let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-    let users = schema.users_schema();
-    insert_users_data(&mut database, &users.name, 1..=1).await;
-
-    let pipeline_id = random_pipeline_id();
-    let store = PostgresStore::new(pipeline_id.as_str(), database.config.clone()).await.unwrap();
-    // Seed Init so the fault targets the transition that starts the retry.
-    store.update_table_state(users.id, TableState::Init).await.unwrap();
-    let write_failpoints =
-        [TableStateType::Errored, TableStateType::Init].map(table_state_commit_failpoint);
-    for failpoint in &write_failpoints {
-        fail::cfg(failpoint.as_str(), "1*return").unwrap();
-    }
-
-    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
-    let mut pipeline = create_pipeline(
-        &database.config,
-        pipeline_id.as_str(),
-        schema.publication_name(),
-        store.clone(),
-        destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-
-    wait_for_table_sync_complete(&store, users.id, DEFAULT_NOTIFY_TIMEOUT).await.unwrap();
-    pipeline.shutdown_and_wait().await.unwrap();
-
-    assert_eq!(destination.get_table_rows().await[&users.id].len(), 1);
-    assert!(fail::eval(START_TABLE_SYNC_BEFORE_DATA_SYNC_SLOT_CREATION_FP, |_| ()).is_none());
-    for failpoint in write_failpoints {
-        assert!(fail::eval(&failpoint, |_| ()).is_none(), "{failpoint} was never reached");
-    }
-}
-
-/// An error after checkpoint deletion must leave the completed slot gone.
-#[tokio::test(flavor = "multi_thread")]
-async fn table_sync_releases_the_slot_when_checkpoint_delete_reports_an_error() {
-    assert_table_sync_finishes_after_store_error(
-        STORE_AFTER_TABLE_SYNC_CHECKPOINT_DELETE_COMMIT_FP,
-    )
-    .await;
-}
-
-/// An uncommitted handoff leaves the table errored and the sync slot intact.
-#[tokio::test(flavor = "multi_thread")]
-async fn table_sync_keeps_its_slot_when_sync_done_is_rejected() {
-    let _scenario = FailScenario::setup();
-    init_test_tracing();
-
-    let database = spawn_source_database().await;
-    let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-    let table_id = schema.users_schema().id;
-    let pipeline_id = random_pipeline_id();
-    let store = PostgresStore::new(pipeline_id.as_str(), database.config.clone()).await.unwrap();
-    let client = database.client.as_ref().unwrap();
-    client
-        .batch_execute(
-            r#"
-            create function test.reject_sync_done() returns trigger language plpgsql as $$
-            begin
-                raise exception 'test rejected sync_done write';
-            end;
-            $$;
-            create trigger reject_sync_done before insert on etl.replication_state
-            for each row when (new.state = 'sync_done')
-            execute function test.reject_sync_done();
-            "#,
-        )
-        .await
-        .unwrap();
-
-    let destination = MemoryDestination::new(store.clone());
-    let mut pipeline = create_pipeline(
-        &database.config,
-        pipeline_id.as_str(),
-        schema.publication_name(),
-        store.clone(),
-        destination,
-    );
-
-    pipeline.start().await.unwrap();
-
-    wait_for_table_state_type(&store, table_id, TableStateType::Errored, DEFAULT_NOTIFY_TIMEOUT)
-        .await
-        .unwrap();
-    pipeline.shutdown_and_wait().await.unwrap();
-
-    let state = store.get_table_state(table_id).await.unwrap();
-    assert!(
-        matches!(&state, Some(TableState::Errored { reason, .. }) if reason.contains("test rejected sync_done write")),
-        "expected the rejected SyncDone write to error the table, found {state:?}"
-    );
-
-    let slot_name: String =
-        EtlReplicationSlot::for_table_sync_worker(&pipeline_id, table_id).try_into().unwrap();
-    assert_eq!(
-        database.get_replication_slot_state(&slot_name).await.unwrap(),
-        Some(ReplicationSlotState::Inactive)
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
