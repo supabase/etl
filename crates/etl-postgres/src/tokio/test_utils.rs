@@ -523,9 +523,9 @@ impl<G: GenericClient> PgDatabase<G> {
     /// Invalidates a replication slot by exceeding the WAL retention limit.
     ///
     /// This method temporarily sets `max_slot_wal_keep_size` to a small value
-    /// (64kB), generates WAL until the slot becomes invalidated, and forces
-    /// checkpoints to trigger WAL cleanup. The configuration is reset and
-    /// temporary tables are cleaned up before this method returns.
+    /// (64kB), generates WAL, and switches segments before checkpointing.
+    /// The configuration is reset and the WAL generator table is removed before
+    /// this method returns.
     ///
     /// Returns an error if PostgreSQL does not invalidate the slot before the
     /// deadline.
@@ -552,7 +552,7 @@ impl<G: GenericClient> PgDatabase<G> {
             panic!("invalidate_slot: pg_reload_conf failed: {e}");
         }
 
-        // Create a temp table to generate WAL.
+        // Use a logged table so the inserts advance WAL.
         let _ = client
             .execute(
                 "CREATE TABLE IF NOT EXISTS _etl_wal_generator (id serial primary key, data text)",
@@ -584,7 +584,13 @@ impl<G: GenericClient> PgDatabase<G> {
                     .await;
             }
 
-            // Force checkpoint to trigger WAL cleanup.
+            // A checkpoint can keep the slot's WAL while it is still in the
+            // current segment, regardless of the retention limit.
+            if let Err(error) = client.execute("select pg_switch_wal()", &[]).await {
+                cleanup().await;
+                return Err(format!("Failed to switch WAL segments: {error}"));
+            }
+
             let _ = client.execute("CHECKPOINT", &[]).await;
 
             iteration += 1;
