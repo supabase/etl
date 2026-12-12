@@ -45,6 +45,8 @@ pub(crate) const ETL_DUCKLAKE_BLOCKING_OPERATION_DURATION_SECONDS: &str =
     "etl_ducklake_blocking_operation_duration_seconds";
 pub(crate) const ETL_DUCKLAKE_BATCH_COMMIT_DURATION_SECONDS: &str =
     "etl_ducklake_batch_commit_duration_seconds";
+pub(super) const ETL_DUCKLAKE_BATCH_PHASE_DURATION_SECONDS: &str =
+    "etl_ducklake_batch_phase_duration_seconds";
 pub(crate) const ETL_DUCKLAKE_BATCH_PREPARED_MUTATIONS: &str =
     "etl_ducklake_batch_prepared_mutations";
 pub(crate) const ETL_DUCKLAKE_UPSERT_ROWS: &str = "etl_ducklake_upsert_rows";
@@ -92,6 +94,7 @@ pub(crate) const ETL_DUCKLAKE_OLDEST_SCHEDULED_DELETION_AGE_SECONDS: &str =
     "etl_ducklake_oldest_scheduled_deletion_age_seconds";
 
 pub(crate) const BATCH_KIND_LABEL: &str = "batch_kind";
+pub(super) const BATCH_PHASE_LABEL: &str = "phase";
 pub(crate) const TABLE_LABEL: &str = "table";
 pub(crate) const SUB_BATCH_KIND_LABEL: &str = "sub_batch_kind";
 pub(crate) const PREPARED_ROWS_KIND_LABEL: &str = "prepared_rows_kind";
@@ -210,6 +213,12 @@ pub(crate) fn register_metrics() {
             Unit::Seconds,
             "End-to-end duration of a committed DuckLake atomic batch, labeled by batch_kind and \
              sub_batch_kind."
+        );
+        describe_histogram!(
+            ETL_DUCKLAKE_BATCH_PHASE_DURATION_SECONDS,
+            Unit::Seconds,
+            "Wall time per phase in a successfully committed DuckLake streaming batch, labeled by \
+             batch_kind, sub_batch_kind, and phase."
         );
         describe_histogram!(
             ETL_DUCKLAKE_BATCH_PREPARED_MUTATIONS,
