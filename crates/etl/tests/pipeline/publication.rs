@@ -2,27 +2,178 @@
 //! pipeline can replicate. Filter changes can affect a running pipeline,
 //! while table discovery is reconciled at startup.
 
+use std::time::Duration;
+
 use etl::{
     data::{Cell, OldTableRow, TableRow, UpdatedTableRow},
+    error::ErrorKind,
     event::{Event, EventType},
+    postgres::client::PgReplicationClient,
     schema::TableName,
-    store::TableStateType,
+    store::{PostgresStore, StateStore, TableState, TableStateType},
     test_utils::{
         database::{spawn_source_database, test_table_name},
         event::{EventCondition, group_events_by_type_and_table_id},
         memory_destination::MemoryDestination,
         pipeline::{create_pipeline, random_pipeline_id},
-        store::TestStore,
+        store::{TestStore, wait_for_table_sync_complete},
         test_destination_wrapper::TestDestinationWrapper,
     },
 };
 use etl_postgres::{
     below_version,
     slots::EtlReplicationSlot,
+    tokio::test_utils::ReplicationSlotState,
     version::{POSTGRES_15, POSTGRES_19},
 };
 use etl_telemetry::tracing::init_test_tracing;
 use pg_escape::quote_identifier;
+use tokio_postgres::{Client, types::PgLsn};
+
+use crate::support::wait::wait_for_pg_condition;
+
+/// The two operations that can interrupt cleanup of a removed table.
+enum CleanupFailure {
+    SlotDrop,
+    StateDeletion,
+}
+
+/// Cancels only the drop of this test's slot, regardless of spacing or
+/// identifier quoting. ETL generates the slot name from lowercase letters,
+/// digits and underscores.
+async fn cancel_slot_drop(client: &Client, slot_name: &str) {
+    let pattern = format!(r#"^\s*DROP_REPLICATION_SLOT\s+"?{slot_name}"?(\s|;|$)"#);
+    wait_for_pg_condition("startup slot deletion", || async {
+        let row = client
+            .query_opt(
+                "select pg_cancel_backend(pid) from pg_stat_activity
+                 where datname = current_database() and state = 'active' and query ~ $1",
+                &[&pattern],
+            )
+            .await?;
+        Ok(row.is_some_and(|row| row.get::<_, bool>(0)))
+    })
+    .await;
+}
+
+/// Verifies that a fresh store can finish cleanup after either failure.
+async fn assert_removal_cleanup_retries(failure: CleanupFailure) {
+    init_test_tracing();
+
+    let database = spawn_source_database().await;
+    let client = database.client.as_ref().unwrap();
+    let removed_table = test_table_name("removed_table");
+    let removed_table_id =
+        database.create_table(removed_table.clone(), true, &[("value", "integer")]).await.unwrap();
+    let retained_table = test_table_name("retained_table");
+    let retained_table_id =
+        database.create_table(retained_table.clone(), true, &[("value", "integer")]).await.unwrap();
+    let publication = "test_pub_slot_cleanup";
+    database
+        .create_publication(publication, &[removed_table.clone(), retained_table])
+        .await
+        .unwrap();
+    let pipeline_id = random_pipeline_id();
+    let slot_name: String =
+        EtlReplicationSlot::for_table_sync_worker(&pipeline_id, removed_table_id)
+            .try_into()
+            .unwrap();
+
+    // Seed an interrupted copy and use a PostgreSQL store so the retry has
+    // to rediscover the table from persisted state after a cold restart.
+    let store = PostgresStore::new(pipeline_id.as_str(), database.config.clone()).await.unwrap();
+    store.update_table_state(removed_table_id, TableState::DataSync).await.unwrap();
+    client
+        .query_one("select pg_create_logical_replication_slot($1, 'pgoutput')", &[&slot_name])
+        .await
+        .unwrap();
+    database
+        .run_sql(&format!(
+            "alter publication {publication} drop table {}",
+            removed_table.as_quoted_identifier()
+        ))
+        .await
+        .unwrap();
+
+    let mut pipeline = create_pipeline(
+        &database.config,
+        pipeline_id.as_str(),
+        publication.to_owned(),
+        store.clone(),
+        MemoryDestination::new(store),
+    );
+
+    match failure {
+        CleanupFailure::SlotDrop => {
+            let reader = PgReplicationClient::connect(database.config.clone()).await.unwrap();
+            let (stream, _) = reader
+                .start_logical_replication(publication, &slot_name, PgLsn::from(0), None)
+                .await
+                .unwrap();
+
+            // Keep the slot occupied until startup observes the cancellation.
+            // Releasing it earlier could let the pending drop succeed.
+            let (startup, ()) =
+                tokio::join!(pipeline.start(), cancel_slot_drop(client, &slot_name));
+            assert_eq!(startup.unwrap_err().kind(), ErrorKind::SourceOperationCanceled);
+
+            drop((reader, stream));
+            database.wait_for_slot_inactive(&slot_name).await;
+
+            assert_eq!(
+                database.get_replication_slot_state(&slot_name).await.unwrap(),
+                Some(ReplicationSlotState::Inactive)
+            );
+        }
+        CleanupFailure::StateDeletion => {
+            // Reject the store transaction after PostgreSQL has dropped the
+            // slot so the next startup must tolerate an absent slot.
+            client
+                .batch_execute(
+                    "create function reject_state_deletion() returns trigger language plpgsql as \
+                     $$
+                     begin
+                         raise exception 'injected state deletion failure';
+                     end;
+                     $$;
+                     create trigger reject_state_deletion before delete on etl.replication_state
+                     for each row execute function reject_state_deletion()",
+                )
+                .await
+                .unwrap();
+
+            let error = pipeline.start().await.unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::SourceQueryFailed);
+            assert_eq!(database.get_replication_slot_state(&slot_name).await.unwrap(), None);
+
+            database
+                .run_sql("drop trigger reject_state_deletion on etl.replication_state")
+                .await
+                .unwrap();
+        }
+    }
+
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let store = PostgresStore::new(pipeline_id.as_str(), database.config.clone()).await.unwrap();
+    assert_eq!(store.get_table_state(removed_table_id).await.unwrap(), Some(TableState::DataSync));
+
+    let mut pipeline = create_pipeline(
+        &database.config,
+        pipeline_id.as_str(),
+        publication.to_owned(),
+        store.clone(),
+        MemoryDestination::new(store.clone()),
+    );
+
+    pipeline.start().await.unwrap();
+    wait_for_table_sync_complete(&store, retained_table_id, Duration::from_secs(30)).await.unwrap();
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    assert_eq!(database.get_replication_slot_state(&slot_name).await.unwrap(), None);
+    assert!(store.get_table_state(removed_table_id).await.unwrap().is_none());
+}
 
 /// Changing a row filter affects CDC without reconciling previously copied
 /// rows.
@@ -319,6 +470,16 @@ async fn restart_discovers_new_tables_and_cleans_up_dropped_table_state() {
     assert_eq!(table_1_inserts.len(), 2);
     let table_3_inserts = grouped.get(&(EventType::Insert, table_3_id)).cloned().unwrap();
     assert_eq!(table_3_inserts.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_retries_slot_cleanup_for_table_removed_from_publication() {
+    assert_removal_cleanup_retries(CleanupFailure::SlotDrop).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_retries_state_deletion_after_slot_was_dropped() {
+    assert_removal_cleanup_retries(CleanupFailure::StateDeletion).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
