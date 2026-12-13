@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
+use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use etl_postgres::time::{
     DATE_FORMAT, Date, ParseTimeError, PgTime, PgTimeTz, TIME_FORMAT, TIMESTAMP_FORMAT, Timestamp,
     parse_postgres_utc_offset,
@@ -46,6 +46,27 @@ fn normalize_year(value: &str) -> Result<Cow<'_, str>, ParseTimeError> {
     let year =
         if (0..10_000).contains(&year) { format!("{year:04}") } else { format!("{year:+05}") };
     Ok(Cow::Owned(format!("{year}-{rest}")))
+}
+
+/// Returns whether a date or timestamp text value names a year outside
+/// chrono's calendar range.
+///
+/// Postgres accepts dates up to 5874897 AD and timestamps up to 294276 AD,
+/// past chrono's last year, so such values fail to parse on every retry.
+pub(crate) fn exceeds_calendar_range(value: &str) -> bool {
+    let (value, bc) = value.strip_suffix(" BC").map_or((value, false), |value| (value, true));
+    let Some((year, _)) = value.split_once('-') else {
+        return false;
+    };
+    if year.is_empty() || !year.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(year) = year.parse::<i64>() else {
+        return true;
+    };
+    let year = if bc { 1 - year } else { year };
+
+    !(i64::from(NaiveDate::MIN.year())..=i64::from(NaiveDate::MAX.year())).contains(&year)
 }
 
 /// Parses a finite or infinite Postgres date.
@@ -320,6 +341,19 @@ mod tests {
     use chrono::{NaiveTime, Timelike};
 
     use super::*;
+
+    #[test]
+    fn exceeds_calendar_range_checks_the_year_against_chrono() {
+        let last_year = NaiveDate::MAX.year();
+        assert!(!exceeds_calendar_range(&format!("{last_year}-12-31")));
+        assert!(exceeds_calendar_range(&format!("{}-01-01", last_year + 1)));
+        assert!(exceeds_calendar_range("275760-09-13 00:00:00+00"));
+        assert!(exceeds_calendar_range("99999999999999999999-01-01"));
+        assert!(!exceeds_calendar_range("4713-01-01 00:00:00+00 BC"));
+        assert!(!exceeds_calendar_range("2026-13-01"));
+        assert!(!exceeds_calendar_range("infinity"));
+        assert!(!exceeds_calendar_range("-infinity"));
+    }
     use crate::data::PgTime;
 
     #[test]
