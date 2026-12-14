@@ -8,6 +8,11 @@ use etl_postgres::time::{
     parse_postgres_utc_offset,
 };
 
+use crate::{
+    error::{ErrorKind, EtlResult},
+    etl_error,
+};
+
 /// Minimum byte index after `YYYY-MM-DD` where a UTC offset sign can appear.
 const MIN_TIMESTAMP_OFFSET_INDEX: usize = 10;
 
@@ -27,8 +32,12 @@ fn has_plain_year(value: &str) -> bool {
 
 /// Converts Postgres era notation to chrono's astronomical year syntax.
 ///
-/// Finite values remain limited to chrono's calendar range.
-fn normalize_year(value: &str) -> Result<Cow<'_, str>, ParseTimeError> {
+/// # Errors
+///
+/// Returns [`ErrorKind::UnsupportedSourceValue`] for a year outside chrono's
+/// calendar range, which Postgres accepts (dates up to 5874897 AD, timestamps
+/// up to 294276 AD), and a conversion error for malformed input.
+fn normalize_year(value: &str) -> EtlResult<Cow<'_, str>> {
     if has_plain_year(value) {
         return Ok(Cow::Borrowed(value));
     }
@@ -36,41 +45,31 @@ fn normalize_year(value: &str) -> Result<Cow<'_, str>, ParseTimeError> {
     let (value, bc) = value.strip_suffix(" BC").map_or((value, false), |value| (value, true));
     let (year, rest) = value.split_once('-').ok_or(ParseTimeError::InvalidSyntax)?;
     if year.is_empty() || !year.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(ParseTimeError::InvalidSyntax);
+        return Err(ParseTimeError::InvalidSyntax.into());
     }
     let year: i32 = year.parse().map_err(|_| ParseTimeError::InvalidSyntax)?;
     if year == 0 {
-        return Err(ParseTimeError::InvalidSyntax);
+        return Err(ParseTimeError::InvalidSyntax.into());
     }
     let year = if bc { 1 - year } else { year };
+    if !(NaiveDate::MIN.year()..=NaiveDate::MAX.year()).contains(&year) {
+        return Err(etl_error!(
+            ErrorKind::UnsupportedSourceValue,
+            "Date or timestamp is outside the supported calendar range",
+            format!(
+                "ETL decodes years {} through {}",
+                NaiveDate::MIN.year(),
+                NaiveDate::MAX.year()
+            )
+        ));
+    }
     let year =
         if (0..10_000).contains(&year) { format!("{year:04}") } else { format!("{year:+05}") };
     Ok(Cow::Owned(format!("{year}-{rest}")))
 }
 
-/// Returns whether a date or timestamp text value names a year outside
-/// chrono's calendar range.
-///
-/// Postgres accepts dates up to 5874897 AD and timestamps up to 294276 AD,
-/// past chrono's last year, so such values fail to parse on every retry.
-pub(crate) fn exceeds_calendar_range(value: &str) -> bool {
-    let (value, bc) = value.strip_suffix(" BC").map_or((value, false), |value| (value, true));
-    let Some((year, _)) = value.split_once('-') else {
-        return false;
-    };
-    if year.is_empty() || !year.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
-    }
-    let Ok(year) = year.parse::<i64>() else {
-        return true;
-    };
-    let year = if bc { 1 - year } else { year };
-
-    !(i64::from(NaiveDate::MIN.year())..=i64::from(NaiveDate::MAX.year())).contains(&year)
-}
-
 /// Parses a finite or infinite Postgres date.
-pub(crate) fn parse_postgres_date(value: &str) -> Result<Date<NaiveDate>, ParseTimeError> {
+pub(crate) fn parse_postgres_date(value: &str) -> EtlResult<Date<NaiveDate>> {
     match value {
         "infinity" => Ok(Date::PosInfinity),
         "-infinity" => Ok(Date::NegInfinity),
@@ -87,9 +86,7 @@ pub(crate) fn parse_postgres_time(value: &str) -> Result<PgTime, ParseTimeError>
 }
 
 /// Parses a finite or infinite Postgres timestamp.
-pub(crate) fn parse_postgres_timestamp(
-    value: &str,
-) -> Result<Timestamp<NaiveDateTime>, ParseTimeError> {
+pub(crate) fn parse_postgres_timestamp(value: &str) -> EtlResult<Timestamp<NaiveDateTime>> {
     match value {
         "infinity" => Ok(Timestamp::PosInfinity),
         "-infinity" => Ok(Timestamp::NegInfinity),
@@ -101,7 +98,7 @@ pub(crate) fn parse_postgres_timestamp(
 /// UTC.
 pub(crate) fn parse_postgres_timestamptz(
     value: &str,
-) -> Result<Timestamp<chrono::DateTime<chrono::Utc>>, ParseTimeError> {
+) -> EtlResult<Timestamp<chrono::DateTime<chrono::Utc>>> {
     match value {
         "infinity" => Ok(Timestamp::PosInfinity),
         "-infinity" => Ok(Timestamp::NegInfinity),
@@ -342,18 +339,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn exceeds_calendar_range_checks_the_year_against_chrono() {
-        let last_year = NaiveDate::MAX.year();
-        assert!(!exceeds_calendar_range(&format!("{last_year}-12-31")));
-        assert!(exceeds_calendar_range(&format!("{}-01-01", last_year + 1)));
-        assert!(exceeds_calendar_range("275760-09-13 00:00:00+00"));
-        assert!(exceeds_calendar_range("99999999999999999999-01-01"));
-        assert!(!exceeds_calendar_range("4713-01-01 00:00:00+00 BC"));
-        assert!(!exceeds_calendar_range("2026-13-01"));
-        assert!(!exceeds_calendar_range("infinity"));
-        assert!(!exceeds_calendar_range("-infinity"));
-    }
     use crate::data::PgTime;
 
     #[test]

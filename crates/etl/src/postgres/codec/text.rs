@@ -1,7 +1,6 @@
 use core::str;
 
-use chrono::{Datelike, NaiveDate};
-use etl_postgres::{time::ParseTimeError, type_utils::is_array_type};
+use etl_postgres::type_utils::is_array_type;
 use tokio_postgres::types::Type;
 use uuid::Uuid;
 
@@ -14,8 +13,8 @@ use crate::{
         bool::parse_bool,
         hex,
         time::{
-            exceeds_calendar_range, parse_postgres_date, parse_postgres_time,
-            parse_postgres_timestamp, parse_postgres_timestamptz, parse_postgres_timetz,
+            parse_postgres_date, parse_postgres_time, parse_postgres_timestamp,
+            parse_postgres_timestamptz, parse_postgres_timetz,
         },
     },
 };
@@ -85,37 +84,6 @@ fn parse_json(str: &str) -> EtlResult<serde_json::Value> {
     })
 }
 
-/// Parses a Postgres `date`, `timestamp`, or `timestamptz` text value.
-///
-/// # Errors
-///
-/// Returns [`ErrorKind::UnsupportedSourceValue`] when the year is outside
-/// chrono's calendar range. Postgres accepts such values, for example
-/// JavaScript's largest date in 275760 AD, so the row fails the same way on
-/// every retry until the value changes.
-fn parse_calendar_value<T>(
-    str: &str,
-    parse: impl FnOnce(&str) -> Result<T, ParseTimeError>,
-) -> EtlResult<T> {
-    parse(str).map_err(|error| {
-        // Classify only failed parses, so valid values are scanned once.
-        if exceeds_calendar_range(str) {
-            etl_error!(
-                ErrorKind::UnsupportedSourceValue,
-                "Date or timestamp is outside the supported calendar range",
-                format!(
-                    "ETL decodes years {} through {}",
-                    NaiveDate::MIN.year(),
-                    NaiveDate::MAX.year()
-                )
-            )
-            .with_source(error)
-        } else {
-            error.into()
-        }
-    })
-}
-
 /// Converts a Postgres text-format string to a typed [`Cell`] value.
 ///
 /// This method parses Postgres's text representation of various data types into
@@ -158,10 +126,13 @@ pub(crate) fn parse_cell_from_postgres_text(typ: &Type, str: &str) -> EtlResult<
         Type::BYTEA_ARRAY => {
             parse_cell_from_postgres_text_array(str, hex::parse_bytea_hex_string, ArrayCell::Bytes)
         }
-        Type::DATE => Ok(Cell::Date(parse_calendar_value(str, parse_postgres_date)?)),
+        Type::DATE => {
+            let val = parse_postgres_date(str)?;
+            Ok(Cell::Date(val))
+        }
         Type::DATE_ARRAY => parse_cell_from_postgres_text_array(
             str,
-            |str| parse_calendar_value(str, parse_postgres_date),
+            |str| Ok(parse_postgres_date(str)?),
             ArrayCell::Date,
         ),
         Type::TIME => {
@@ -183,19 +154,21 @@ pub(crate) fn parse_cell_from_postgres_text(typ: &Type, str: &str) -> EtlResult<
             ArrayCell::TimeTz,
         ),
         Type::TIMESTAMP => {
-            Ok(Cell::Timestamp(parse_calendar_value(str, parse_postgres_timestamp)?))
+            let val = parse_postgres_timestamp(str)?;
+            Ok(Cell::Timestamp(val))
         }
         Type::TIMESTAMP_ARRAY => parse_cell_from_postgres_text_array(
             str,
-            |str| parse_calendar_value(str, parse_postgres_timestamp),
+            |str| Ok(parse_postgres_timestamp(str)?),
             ArrayCell::Timestamp,
         ),
         Type::TIMESTAMPTZ => {
-            Ok(Cell::TimestampTz(parse_calendar_value(str, parse_postgres_timestamptz)?))
+            let val = parse_postgres_timestamptz(str)?;
+            Ok(Cell::TimestampTz(val))
         }
         Type::TIMESTAMPTZ_ARRAY => parse_cell_from_postgres_text_array(
             str,
-            |str| parse_calendar_value(str, parse_postgres_timestamptz),
+            |str| Ok(parse_postgres_timestamptz(str)?),
             ArrayCell::TimestampTz,
         ),
         Type::UUID => {
@@ -993,32 +966,45 @@ mod tests {
         }
     }
 
-    /// Postgres accepts dates and timestamps past chrono's last year, such as
-    /// JavaScript's largest date, so they are unsupported source values rather
-    /// than conversion errors.
+    /// Chrono's last year decodes and the next one is an unsupported source
+    /// value. Postgres accepts dates up to 5874897 AD and timestamps up to
+    /// 294276 AD.
     #[test]
     fn calendar_value_past_chrono_range_is_an_unsupported_source_value() {
+        let last_day = chrono::NaiveDate::from_ymd_opt(262_142, 12, 31).unwrap();
+        assert_eq!(
+            parse_cell_from_postgres_text(&Type::DATE, "262142-12-31").unwrap(),
+            Cell::Date(Date::Value(last_day))
+        );
+        assert_eq!(
+            parse_cell_from_postgres_text(&Type::TIMESTAMP, "262142-12-31 23:59:59.999999")
+                .unwrap(),
+            Cell::Timestamp(Timestamp::Value(
+                last_day.and_hms_micro_opt(23, 59, 59, 999_999).unwrap()
+            ))
+        );
+
         for (typ, input) in [
-            (Type::DATE, "275760-09-13"),
+            (Type::DATE, "262143-01-01"),
             (Type::DATE, "5874897-12-31"),
-            (Type::TIMESTAMP, "275760-09-13 00:00:00"),
-            (Type::TIMESTAMP, "294276-12-31 23:59:59.999999"),
-            (Type::TIMESTAMPTZ, "275760-09-13 00:00:00+00"),
-            (Type::DATE_ARRAY, "{2026-01-01,275760-09-13}"),
-            (Type::TIMESTAMP_ARRAY, "{\"275760-09-13 00:00:00\"}"),
-            (Type::TIMESTAMPTZ_ARRAY, "{\"275760-09-13 00:00:00+00\"}"),
+            (Type::TIMESTAMP, "262143-01-01 00:00:00"),
+            (Type::TIMESTAMPTZ, "262143-01-01 00:00:00+00"),
+            (Type::DATE_ARRAY, "{2026-01-01,262143-01-01}"),
+            (Type::TIMESTAMP_ARRAY, "{\"262143-01-01 00:00:00\"}"),
+            (Type::TIMESTAMPTZ_ARRAY, "{\"262143-01-01 00:00:00+00\"}"),
         ] {
             let error = parse_cell_from_postgres_text(&typ, input).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::UnsupportedSourceValue, "{typ} {input}");
-            assert_eq!(error.retryability(), Retryability::Permanent, "{typ} {input}");
         }
     }
 
-    /// Malformed values inside chrono's range stay conversion errors.
+    /// Malformed values, including a year Postgres cannot produce, stay
+    /// conversion errors.
     #[test]
     fn malformed_calendar_value_stays_a_conversion_error() {
         for (typ, input) in [
             (Type::DATE, "2026-13-01"),
+            (Type::DATE, "2147483648-01-01"),
             (Type::TIMESTAMP, "2026-01-01 25:00:00"),
             (Type::TIMESTAMPTZ, "not a timestamp"),
         ] {
