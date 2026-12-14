@@ -315,6 +315,14 @@ where
                 ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask);
             warn_if_partial_updates_rejected::<D>(&replicated_table_schema);
 
+            let ShutdownResult::Ok(prepared) = with_shutdown!(
+                destination.begin_table_copy(&replicated_table_schema, slot.consistent_point),
+                shutdown_token
+            ) else {
+                return Ok(TableSyncResult::Stopped);
+            };
+            prepared?;
+
             let copy_attempt = Arc::new(TableCopyAttempt::new(TableCopyAttemptId::generate()));
             let copy_result = AssertUnwindSafe(async {
                 let mut total_table_copy_rows = 0_u64;

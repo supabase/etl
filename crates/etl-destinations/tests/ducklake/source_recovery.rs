@@ -1,0 +1,336 @@
+//! End-to-end recovery of DuckLake targets across source replacement and
+//! rewind.
+
+mod physical;
+
+use std::{num::NonZeroU16, time::Duration};
+
+use etl::{
+    config::{BatchConfig, PgConnectionConfig},
+    error::ErrorKind,
+    event::EventType,
+    pipeline::Pipeline,
+    schema::TableId,
+    store::{StateStore, TableState, TableStateLifecycleStore, TableStateType},
+    test_utils::{
+        database::spawn_source_database,
+        event::EventCondition,
+        pipeline::{PipelineBuilder, random_pipeline_id},
+        store::TestStore,
+        test_destination_wrapper::TestDestinationWrapper,
+    },
+};
+use etl_destinations::ducklake::DuckLakeDestination;
+use etl_postgres::{slots::EtlReplicationSlot, source::connect_to_source_database};
+use pg_escape::quote_identifier;
+use sqlx::{AssertSqlSafe, PgPool, postgres::types::Oid};
+use tokio::time::timeout;
+
+use crate::support::ducklake::{
+    DuckLakeTestEnv, checkpoint_lake, create_test_lake, open_lake_conn,
+};
+
+/// Destination wrapper used to synchronize source writes with durable lake
+/// writes.
+type Target = TestDestinationWrapper<DuckLakeDestination<TestStore>>;
+
+/// Creates the same table and publication on each source.
+async fn seed(config: &PgConnectionConfig) -> (PgPool, TableId) {
+    let source = connect_to_source_database(config, 0, 2, None).await.unwrap();
+    sqlx::raw_sql(
+        "create table public.items(id integer primary key, value text not null);
+        insert into public.items values (1, 'snapshot');
+        create publication source_recovery_pub for table public.items;",
+    )
+    .execute(&source)
+    .await
+    .unwrap();
+    let oid: Oid = sqlx::query_scalar("select 'public.items'::regclass::oid")
+        .fetch_one(&source)
+        .await
+        .unwrap();
+    (source, TableId::new(oid.0))
+}
+
+/// Opens a fresh destination instance, which must recover ownership from the
+/// catalog.
+async fn pipeline(
+    lake: &DuckLakeTestEnv,
+    config: &PgConnectionConfig,
+    store: &TestStore,
+    id: &str,
+) -> (Pipeline<TestStore, Target>, Target) {
+    let target = DuckLakeDestination::builder(
+        lake.catalog_url.clone(),
+        lake.data_url.clone(),
+        NonZeroU16::MIN,
+        store.clone(),
+    )
+    .build()
+    .await
+    .unwrap();
+    let target = TestDestinationWrapper::wrap(target);
+    let pipeline = PipelineBuilder::new(
+        config.clone(),
+        id,
+        "source_recovery_pub".to_owned(),
+        store.clone(),
+        target.clone(),
+    )
+    .with_batch_config(BatchConfig { max_fill_ms: 50, ..Default::default() })
+    .build();
+    (pipeline, target)
+}
+
+/// Waits for the fresh snapshot before allowing CDC writes.
+async fn start_copy(pipeline: &mut Pipeline<TestStore, Target>, store: &TestStore, table: TableId) {
+    let copied = store.notify_on_table_sync_complete(table).await;
+    pipeline.start().await.unwrap();
+    timeout(Duration::from_secs(30), copied.notified()).await.unwrap();
+}
+
+/// Reads *all* rows, including duplicates and changes abandoned by a restore.
+fn rows(lake: &DuckLakeTestEnv) -> Vec<(i32, String)> {
+    checkpoint_lake(&lake.catalog_url, &lake.data_url);
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    conn.prepare("select id, value from lake.public.items order by id, value")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// Simulates the loss of the old cluster's slot when exercising a rebuild
+/// using two disposable databases on the same shared CI Postgres server.
+async fn remove_fixture_slot(source: &PgPool, id: &str) {
+    let slot: String = EtlReplicationSlot::for_apply_worker(id).try_into().unwrap();
+    sqlx::query("select pg_drop_replication_slot($1)").bind(slot).execute(source).await.unwrap();
+}
+
+/// Opens the isolated metadata catalog and quotes its generated schema name.
+async fn catalog(lake: &DuckLakeTestEnv) -> (PgPool, String) {
+    let pool = PgPool::connect(lake.catalog_url.as_str()).await.unwrap();
+    let schema: String = sqlx::query_scalar(
+        "select table_schema from information_schema.tables
+        where table_name = 'ducklake_metadata'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    (pool, quote_identifier(&schema).to_string())
+}
+
+/// Replicates a change that will be absent from the replacement source.
+async fn write_old_future(source: &PgPool, target: &Target, table: TableId) {
+    let applied =
+        target.wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table, 1)]).await;
+    sqlx::query("insert into public.items values (9, 'abandoned')").execute(source).await.unwrap();
+    timeout(Duration::from_secs(30), applied.notified()).await.unwrap();
+}
+
+/// Applies an update and insert on the replacement branch.
+async fn write_new_future(source: &PgPool, target: &Target, table: TableId) {
+    let applied = target
+        .wait_for_events(vec![
+            EventCondition::TableCount(EventType::Update, table, 1),
+            EventCondition::TableCount(EventType::Insert, table, 1),
+        ])
+        .await;
+    sqlx::raw_sql(
+        "update public.items set value = 'updated' where id = 1;
+        insert into public.items values (2, 'new')",
+    )
+    .execute(source)
+    .await
+    .unwrap();
+    timeout(Duration::from_secs(30), applied.notified()).await.unwrap();
+}
+
+/// Rebuild with an empty store replaces a previously owned physical table.
+#[tokio::test(flavor = "multi_thread")]
+async fn rebuilt_database_replaces_owned_snapshot_and_replays_new_writes_once() {
+    let first = spawn_source_database().await;
+    let replacement = spawn_source_database().await;
+    let lake = create_test_lake("rebuilt_source").await;
+    let id = random_pipeline_id();
+    let (old_db, old_table) = seed(&first.config).await;
+    let (new_db, new_table) = seed(&replacement.config).await;
+    let old_store = TestStore::new();
+    let (mut original, target) = pipeline(&lake, &first.config, &old_store, &id).await;
+    start_copy(&mut original, &old_store, old_table).await;
+    write_old_future(&old_db, &target, old_table).await;
+    original.shutdown_and_wait().await.unwrap();
+    drop(target);
+    assert_eq!(rows(&lake), [(1, "snapshot".into()), (9, "abandoned".into())]);
+
+    // A surviving Ready/SyncDone store cannot authorize a different database.
+    let (mut unsafe_resume, _) = pipeline(&lake, &replacement.config, &old_store, &id).await;
+    assert_eq!(unsafe_resume.start().await.unwrap_err().kind(), ErrorKind::InvalidState);
+    drop(unsafe_resume);
+
+    remove_fixture_slot(&old_db, &id).await;
+    let new_store = TestStore::new();
+    let (mut rebuilt, target) = pipeline(&lake, &replacement.config, &new_store, &id).await;
+    start_copy(&mut rebuilt, &new_store, new_table).await;
+    write_new_future(&new_db, &target, new_table).await;
+    rebuilt.shutdown_and_wait().await.unwrap();
+    drop(target);
+    assert_eq!(rows(&lake), [(1, "updated".into()), (2, "new".into())]);
+}
+
+/// A second logical owner cannot adopt or remove an existing pipeline's table.
+#[tokio::test(flavor = "multi_thread")]
+async fn foreign_copy_target_survives_repeated_copy_attempts() {
+    let first = spawn_source_database().await;
+    let replacement = spawn_source_database().await;
+    let lake = create_test_lake("foreign_owner").await;
+    let (_, table) = seed(&first.config).await;
+    let (_, replacement_table) = seed(&replacement.config).await;
+    let store = TestStore::new();
+    let (mut original, _) = pipeline(&lake, &first.config, &store, &random_pipeline_id()).await;
+    start_copy(&mut original, &store, table).await;
+    original.shutdown_and_wait().await.unwrap();
+
+    let other_id = random_pipeline_id();
+    for _ in 0..2 {
+        let other_store = TestStore::new();
+        let (mut other, _) = pipeline(&lake, &replacement.config, &other_store, &other_id).await;
+        let failed = other_store
+            .notify_on_table_state_type(replacement_table, TableStateType::Errored)
+            .await;
+        other.start().await.unwrap();
+        timeout(Duration::from_secs(30), failed.notified()).await.unwrap();
+        other.shutdown_and_wait().await.unwrap();
+        let Some(TableState::Errored { source_err, .. }) =
+            other_store.get_table_state(replacement_table).await.unwrap()
+        else {
+            panic!("expected a copy ownership error");
+        };
+        assert!(source_err.to_string().contains("unknown owner"));
+        assert_eq!(rows(&lake), [(1, "snapshot".into())]);
+    }
+}
+
+/// A second active writer cannot change the binding, even with an empty store.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_writer_fences_a_concurrent_source_replacement() {
+    let first = spawn_source_database().await;
+    let replacement = spawn_source_database().await;
+    let lake = create_test_lake("concurrent_source").await;
+    let id = random_pipeline_id();
+    let (original_db, table) = seed(&first.config).await;
+    let (_, replacement_table) = seed(&replacement.config).await;
+    let store = TestStore::new();
+    let (mut original, target) = pipeline(&lake, &first.config, &store, &id).await;
+    start_copy(&mut original, &store, table).await;
+
+    let empty = TestStore::new();
+    let (mut other, _) = pipeline(&lake, &replacement.config, &empty, &id).await;
+    assert_eq!(other.start().await.unwrap_err().kind(), ErrorKind::ReplicationSlotInUse);
+    write_old_future(&original_db, &target, table).await;
+    original.shutdown_and_wait().await.unwrap();
+    drop(target);
+
+    remove_fixture_slot(&original_db, &id).await;
+    start_copy(&mut other, &empty, replacement_table).await;
+    other.shutdown_and_wait().await.unwrap();
+    assert_eq!(rows(&lake), [(1, "snapshot".into())]);
+}
+
+/// Older catalogs have replay markers but no durable assertion about their
+/// source.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_ready_table_requires_resync_and_recovers_through_its_mapping() {
+    let db = spawn_source_database().await;
+    let (source, table) = seed(&db.config).await;
+    let lake = create_test_lake("legacy_source").await;
+    let id = random_pipeline_id();
+    let store = TestStore::new();
+    let (mut original, target) = pipeline(&lake, &db.config, &store, &id).await;
+    start_copy(&mut original, &store, table).await;
+    write_old_future(&source, &target, table).await;
+    original.shutdown_and_wait().await.unwrap();
+    drop(target);
+
+    let (catalog, schema) = catalog(&lake).await;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "drop table {schema}.__etl_replay_sources;
+        alter table {schema}.__etl_replay_epochs drop column owner_pipeline, drop column \
+         source_generation, drop column physical_key"
+    )))
+    .execute(&catalog)
+    .await
+    .unwrap();
+    sqlx::query("delete from public.items where id = 9").execute(&source).await.unwrap();
+    let (mut legacy, _) = pipeline(&lake, &db.config, &store, &id).await;
+    assert_eq!(legacy.start().await.unwrap_err().kind(), ErrorKind::InvalidState);
+    drop(legacy);
+    assert_eq!(rows(&lake), [(1, "snapshot".into()), (9, "abandoned".into())]);
+
+    store.reset_table_states_for_resync().await.unwrap();
+    let (mut clean, target) = pipeline(&lake, &db.config, &store, &id).await;
+    start_copy(&mut clean, &store, table).await;
+    write_new_future(&source, &target, table).await;
+    clean.shutdown_and_wait().await.unwrap();
+    drop(target);
+    assert_eq!(rows(&lake), [(1, "updated".into()), (2, "new".into())]);
+}
+
+/// A crash after the physical drop leaves a pending epoch. A restored Ready
+/// store cannot resume it, while a requested recopy safely finishes the reset.
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_epoch_after_physical_drop_requires_and_survives_recopy() {
+    let db = spawn_source_database().await;
+    let (source, table) = seed(&db.config).await;
+    let lake = create_test_lake("pending_epoch").await;
+    let id = random_pipeline_id();
+    let store = TestStore::new();
+    let (mut original, target) = pipeline(&lake, &db.config, &store, &id).await;
+    start_copy(&mut original, &store, table).await;
+    write_old_future(&source, &target, table).await;
+    original.shutdown_and_wait().await.unwrap();
+    drop(target);
+    let (catalog, schema) = catalog(&lake).await;
+    sqlx::query(AssertSqlSafe(format!(
+        "update {schema}.__etl_replay_epochs set pending_replay_epoch = 'pending-test-epoch'"
+    )))
+    .execute(&catalog)
+    .await
+    .unwrap();
+    open_lake_conn(&lake.catalog_url, &lake.data_url)
+        .execute_batch("drop table lake.public.items")
+        .unwrap();
+    let (mut stale, _) = pipeline(&lake, &db.config, &store, &id).await;
+    assert_eq!(stale.start().await.unwrap_err().kind(), ErrorKind::InvalidState);
+    drop(stale);
+
+    store.reset_table_states_for_resync().await.unwrap();
+    let (mut recovered, _) = pipeline(&lake, &db.config, &store, &id).await;
+    start_copy(&mut recovered, &store, table).await;
+    recovered.shutdown_and_wait().await.unwrap();
+    assert_eq!(rows(&lake), [(1, "snapshot".into()), (9, "abandoned".into())]);
+}
+
+/// An existing physical target with no ETL ownership evidence stays intact.
+#[tokio::test(flavor = "multi_thread")]
+async fn unmanaged_physical_table_is_never_adopted_by_name() {
+    let db = spawn_source_database().await;
+    let (_, table) = seed(&db.config).await;
+    let lake = create_test_lake("unmanaged_target").await;
+    let store = TestStore::new();
+    let (mut candidate, _) = pipeline(&lake, &db.config, &store, &random_pipeline_id()).await;
+    open_lake_conn(&lake.catalog_url, &lake.data_url)
+        .execute_batch(
+            "create schema lake.public;
+        create table lake.public.ITEMS(id integer, value varchar);
+        insert into lake.public.items values (42, 'unmanaged')",
+        )
+        .unwrap();
+    let failed = store.notify_on_table_state_type(table, TableStateType::Errored).await;
+    candidate.start().await.unwrap();
+    timeout(Duration::from_secs(30), failed.notified()).await.unwrap();
+    candidate.shutdown_and_wait().await.unwrap();
+    assert!(store.get_destination_table_metadata(table).await.unwrap().is_none());
+    assert_eq!(rows(&lake), [(42, "unmanaged".into())]);
+}

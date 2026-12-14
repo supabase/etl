@@ -1,0 +1,342 @@
+//! Restore real base backups on new timelines using local PostgreSQL server
+//! tools.
+
+use std::{fs, net::TcpListener, process::Stdio, time::Duration};
+
+use etl::{
+    config::{PgConnectionConfig, TlsConfig},
+    error::ErrorKind,
+    postgres::client::PgReplicationClient,
+    store::TableStateLifecycleStore,
+    test_utils::{pipeline::random_pipeline_id, store::TestStore},
+};
+use etl_postgres::source::connect_to_source_database;
+use sqlx::PgPool;
+use tempfile::{TempDir, tempdir};
+use tokio::{
+    process::{Child, Command},
+    time::{sleep, timeout},
+};
+
+use crate::{
+    ducklake::source_recovery::{
+        pipeline, rows, seed, start_copy, write_new_future, write_old_future,
+    },
+    support::ducklake::create_test_lake,
+};
+
+/// Runs one PostgreSQL fixture utility with public, locally generated inputs.
+async fn utility(command: &mut Command) {
+    let output = command.kill_on_drop(true).output().await.unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+/// An isolated loopback postmaster. Killing the parent also releases child
+/// sessions.
+struct Cluster {
+    child: Child,
+    config: PgConnectionConfig,
+    directory: TempDir,
+}
+
+impl Cluster {
+    /// Initializes a new WAL stream independent of the test suite's catalog
+    /// server.
+    async fn fresh() -> Self {
+        let directory = tempdir().unwrap();
+        utility(Command::new("initdb").arg("-D").arg(directory.path()).args([
+            "-U",
+            "postgres",
+            "-A",
+            "trust",
+            "--no-locale",
+            "-E",
+            "UTF8",
+            "--no-sync",
+        ]))
+        .await;
+        Self::start(directory).await
+    }
+
+    /// Starts a private postmaster and waits until recovery has finished.
+    async fn start(directory: TempDir) -> Self {
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let config = PgConnectionConfig {
+            host: "127.0.0.1".into(),
+            hostaddr: None,
+            port,
+            username: "postgres".into(),
+            name: "postgres".into(),
+            password: None,
+            tls: TlsConfig::disabled(),
+            keepalive: Default::default(),
+        };
+        let log = directory.path().join("fixture-server.log");
+        let stderr = fs::File::create(&log).unwrap();
+        let mut child = Command::new("postgres")
+            .arg("-D")
+            .arg(directory.path())
+            .args([
+                "-h",
+                "127.0.0.1",
+                "-p",
+                &port.to_string(),
+                "-c",
+                "wal_level=logical",
+                "-c",
+                "unix_socket_directories=",
+                "-c",
+                "restore_command=false",
+            ])
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        timeout(Duration::from_secs(30), async {
+            loop {
+                assert!(child.try_wait().unwrap().is_none());
+                if let Ok(pool) = connect_to_source_database(&config, 0, 1, None).await
+                    && sqlx::query_scalar::<_, bool>("select not pg_is_in_recovery()")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap_or(false)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("temporary Postgres did not start: {}", fs::read_to_string(log).unwrap())
+        });
+        Self { child, config, directory }
+    }
+
+    /// Copies the online cluster with its recovery WAL before the abandoned
+    /// transaction.
+    async fn backup(&self) -> TempDir {
+        let directory = tempdir().unwrap();
+        fs::set_permissions(
+            directory.path(),
+            fs::metadata(self.directory.path()).unwrap().permissions(),
+        )
+        .unwrap();
+        utility(
+            Command::new("pg_basebackup")
+                .args([
+                    "-h",
+                    "127.0.0.1",
+                    "-p",
+                    &self.config.port.to_string(),
+                    "-U",
+                    "postgres",
+                    "-X",
+                    "stream",
+                    "--checkpoint=fast",
+                    "--no-sync",
+                    "-D",
+                ])
+                .arg(directory.path()),
+        )
+        .await;
+        fs::write(directory.path().join("recovery.signal"), []).unwrap();
+        directory
+    }
+
+    /// Shuts down cleanly before removing the temporary cluster.
+    async fn stop(mut self) {
+        utility(
+            Command::new("pg_ctl")
+                .arg("-D")
+                .arg(self.directory.path())
+                .args(["-m", "fast", "-w", "stop"]),
+        )
+        .await;
+        assert!(self.child.wait().await.unwrap().success());
+    }
+}
+
+/// Advances WAL by at least one segment regardless of table contents.
+async fn advance_wal(source: &PgPool) {
+    sqlx::raw_sql(
+        "create temporary table if not exists wal_padding(i int); insert into wal_padding values \
+         (1);
+        select pg_logical_emit_message(false,'etl_test','padding'); select pg_switch_wal()",
+    )
+    .execute(source)
+    .await
+    .unwrap();
+}
+
+/// Captures a backup, advances the original lake, restores, and resynchronizes.
+async fn restored_branch(overtake_old_tip: bool) {
+    let first = Cluster::fresh().await;
+    let (source, table) = seed(&first.config).await;
+    let lake = create_test_lake("physical_restore").await;
+    let id = random_pipeline_id();
+    let store = TestStore::new();
+    let (mut original, target) = pipeline(&lake, &first.config, &store, &id).await;
+    start_copy(&mut original, &store, table).await;
+    let backup = first.backup().await;
+
+    for _ in 0..4 {
+        advance_wal(&source).await;
+    }
+    write_old_future(&source, &target, table).await;
+    original.shutdown_and_wait().await.unwrap();
+    drop(target);
+    let history = PgReplicationClient::connect(first.config.clone())
+        .await
+        .unwrap()
+        .source()
+        .history()
+        .await
+        .unwrap();
+    assert_eq!(rows(&lake), [(1, "snapshot".into()), (9, "abandoned".into())]);
+    source.close().await;
+    first.stop().await;
+
+    let restored = Cluster::start(backup).await;
+    let source = connect_to_source_database(&restored.config, 0, 2, None).await.unwrap();
+    if overtake_old_tip {
+        for _ in 0..8 {
+            advance_wal(&source).await;
+        }
+    }
+    let recovered = PgReplicationClient::connect(restored.config.clone())
+        .await
+        .unwrap()
+        .source()
+        .history()
+        .await
+        .unwrap();
+    assert_ne!(recovered.branch(), history.branch());
+    assert_eq!(recovered.tip() > history.tip(), overtake_old_tip);
+    assert!(!recovered.contains(history.branch(), history.tip()));
+
+    let (mut stale, _) = pipeline(&lake, &restored.config, &store, &id).await;
+    assert_eq!(stale.start().await.unwrap_err().kind(), ErrorKind::InvalidState);
+    drop(stale);
+    store.reset_table_states_for_resync().await.unwrap();
+    let (mut clean, target) = pipeline(&lake, &restored.config, &store, &id).await;
+    start_copy(&mut clean, &store, table).await;
+    write_new_future(&source, &target, table).await;
+    clean.shutdown_and_wait().await.unwrap();
+    drop(target);
+    assert_eq!(rows(&lake), [(1, "updated".into()), (2, "new".into())]);
+    source.close().await;
+    restored.stop().await;
+}
+
+/// A restore can replay inside the numeric gap left by the old primary.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires initdb, postgres, pg_ctl, and pg_basebackup on PATH as a non-root user"]
+async fn base_backup_recovery_below_old_tip() {
+    restored_branch(false).await;
+}
+
+/// A busy restored source can pass the previous numeric tip before
+/// reconnecting.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires initdb, postgres, pg_ctl, and pg_basebackup on PATH as a non-root user"]
+async fn base_backup_recovery_past_old_tip() {
+    restored_branch(true).await;
+}
+
+/// Two fresh clusters can generate the same database and table OIDs and
+/// overlapping WAL.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires initdb, postgres, and pg_ctl on PATH as a non-root user"]
+async fn independent_clusters_replace_snapshot_with_overlapping_wal() {
+    let first = Cluster::fresh().await;
+    let second = Cluster::fresh().await;
+    let (source, table) = seed(&first.config).await;
+    let (replacement, new_table) = seed(&second.config).await;
+    assert_eq!(table, new_table);
+    let lake = create_test_lake("physical_rebuild").await;
+    let id = random_pipeline_id();
+    let store = TestStore::new();
+    let (mut original, target) = pipeline(&lake, &first.config, &store, &id).await;
+    start_copy(&mut original, &store, table).await;
+    for _ in 0..4 {
+        advance_wal(&source).await;
+    }
+    write_old_future(&source, &target, table).await;
+    original.shutdown_and_wait().await.unwrap();
+    drop(target);
+    let old = PgReplicationClient::connect(first.config.clone())
+        .await
+        .unwrap()
+        .source()
+        .history()
+        .await
+        .unwrap();
+    let fresh = TestStore::new();
+    let (mut rebuilt, target) = pipeline(&lake, &second.config, &fresh, &id).await;
+    start_copy(&mut rebuilt, &fresh, new_table).await;
+    write_new_future(&replacement, &target, new_table).await;
+    rebuilt.shutdown_and_wait().await.unwrap();
+    drop(target);
+    let new = PgReplicationClient::connect(second.config.clone())
+        .await
+        .unwrap()
+        .source()
+        .history()
+        .await
+        .unwrap();
+    assert!(new.tip() < old.tip());
+    assert_eq!(rows(&lake), [(1, "updated".into()), (2, "new".into())]);
+    source.close().await;
+    replacement.close().await;
+    first.stop().await;
+    second.stop().await;
+}
+
+/// A backup containing the last durable transaction can resume on a child
+/// timeline without resetting the table or duplicating the shared history.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires initdb, postgres, pg_ctl, and pg_basebackup on PATH as a non-root user"]
+async fn compatible_promotion_preserves_table_and_epoch() {
+    let first = Cluster::fresh().await;
+    let (source, table) = seed(&first.config).await;
+    let lake = create_test_lake("compatible_promotion").await;
+    let id = random_pipeline_id();
+    let store = TestStore::new();
+    let (mut original, target) = pipeline(&lake, &first.config, &store, &id).await;
+    start_copy(&mut original, &store, table).await;
+    write_old_future(&source, &target, table).await;
+    original.shutdown_and_wait().await.unwrap();
+    drop(target);
+    let backup = first.backup().await;
+    source.close().await;
+    first.stop().await;
+
+    let promoted = Cluster::start(backup).await;
+    let source = connect_to_source_database(&promoted.config, 0, 2, None).await.unwrap();
+    let (mut resumed, target) = pipeline(&lake, &promoted.config, &store, &id).await;
+    resumed.start().await.unwrap();
+    // Base backups omit replication slots. Wait for the new slot before
+    // issuing writes whose WAL must remain available for replication.
+    timeout(Duration::from_secs(30), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from pg_replication_slots where active)",
+        )
+        .fetch_one(&source)
+        .await
+        .unwrap()
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    write_new_future(&source, &target, table).await;
+    resumed.shutdown_and_wait().await.unwrap();
+    assert!(!target.was_table_dropped_for_copy(table).await);
+    drop(target);
+    assert_eq!(rows(&lake), [(1, "updated".into()), (2, "new".into()), (9, "abandoned".into())]);
+    source.close().await;
+    promoted.stop().await;
+}

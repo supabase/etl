@@ -138,6 +138,16 @@ jobs:
           fi
       - name: Vendor DuckDB extensions
         run: ./scripts/bin/vendor-duckdb-extensions.sh --platform linux_amd64
+      - name: Exercise DuckLake recovery with physical base backups
+        if: inputs.postgres-image == 'postgres:16' && !inputs.coverage
+        run: |
+          if [[ ! -x /usr/lib/postgresql/16/bin/initdb ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y postgresql-16
+          fi
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          cargo nextest run --archive-file target/ci/tests.tar.zst --run-ignored only \
+            -E 'binary_id(etl-destinations::main) & test(::source_recovery::physical::)'
       - name: Run tests
         env:
           COVERAGE: ${{ inputs.coverage }}

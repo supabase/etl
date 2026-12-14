@@ -204,6 +204,34 @@ and set `ETL_DUCKDB_EXTENSION_ROOT` to the absolute path of
 `vendor/duckdb/extensions`. The stable release publishes extensions for
 `linux_amd64`, `linux_arm64`, `osx_amd64`, and `osx_arm64`.
 
+### DuckLake source recovery
+
+DuckLake binds each pipeline and namespace to its PostgreSQL database and WAL
+history in the destination catalog. A source rebuild or divergent restore
+requires a full resync if tables are ready or an apply checkpoint exists.
+A promoted primary can resume if its WAL history contains the recorded
+position. If a running worker detects a timeline change, restart the pipeline
+so it checks the new timeline before admitting work.
+
+Stop the pipeline and use the store's `reset_table_states_for_resync()`
+operation. It clears the apply checkpoint and queues all tables for copy while
+preserving the destination mappings needed to replace existing tables. Enable
+initial copy for any tables that need their rows rebuilt. Restart with the same
+pipeline ID and namespace. Old installations with ready tables require this
+one-time resync because their stored replay positions have no source identity.
+A fresh store can replace a target already owned by that pipeline. For a legacy
+target without a mapping, move the table aside or select a fresh namespace.
+
+The physical recovery tests launch temporary loopback PostgreSQL servers and
+take online base backups. With the local ETL test stack running, put
+`initdb`, `postgres`, `pg_ctl`, and `pg_basebackup` from the same
+PostgreSQL installation on `PATH` and run as a non-root user:
+
+```bash
+cargo nextest run --locked -p etl-destinations --features ducklake,test-utils \
+  --test main --run-ignored only -E 'test(::source_recovery::physical::)'
+```
+
 ### Catalog connection pooling
 
 DuckLake destinations accept an optional secret `catalog_pooler_url`, also

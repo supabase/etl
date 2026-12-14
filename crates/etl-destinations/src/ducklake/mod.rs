@@ -21,6 +21,7 @@ mod inline_size;
 mod metrics;
 mod replay_epoch;
 mod schema;
+mod source;
 mod sql;
 
 use std::fmt;

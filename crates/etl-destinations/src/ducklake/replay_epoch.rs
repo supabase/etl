@@ -5,13 +5,14 @@
 use etl::{
     error::{ErrorKind, EtlResult},
     etl_error,
+    pipeline::PipelineId,
 };
 use pg_escape::quote_identifier;
 use rand::Rng;
 use sqlx::{AssertSqlSafe, PgPool};
 
 use crate::{
-    ducklake::DuckLakeTableName,
+    ducklake::{DuckLakeTableName, source::catalog_error},
     retry::{classified_error, classified_error_with_detail},
 };
 
@@ -55,19 +56,166 @@ pub(super) async fn ensure_replay_epoch_table_exists(
         )
     })?;
 
-    // Older catalogs only have the committed replay epoch. Adding the pending
-    // column here upgrades them before any reset can start a recoverable epoch
-    // transition.
-    let sql =
-        format!("alter table {table_name} add column if not exists pending_replay_epoch text;");
+    // Leave older ownership fields null until a full copy establishes their
+    // source.
+    let sql = format!(
+        "alter table {table_name} add column if not exists pending_replay_epoch text, add column \
+         if not exists owner_pipeline text, add column if not exists source_generation text, add \
+         column if not exists physical_key text;"
+    );
     sqlx::query(AssertSqlSafe(sql)).execute(pool).await.map_err(|source| {
         classified_error(
             ErrorKind::DestinationQueryFailed,
-            "DuckLake pending replay epoch column creation failed",
+            "DuckLake replay epoch metadata upgrade failed",
             source,
         )
     })?;
 
+    // The historical replay key preserves spelling and, in flat catalogs,
+    // joins components with a dot. Neither property identifies a physical
+    // DuckDB table unambiguously. Serialize each component independently.
+    let index = format!(
+        "create unique index if not exists __etl_replay_physical_key
+        on {table_name} (physical_key) where physical_key is not null"
+    );
+    sqlx::query(AssertSqlSafe(index)).execute(pool).await.map_err(catalog_error)?;
+    Ok(())
+}
+
+/// Claims a destination table before its first copy or reset.
+///
+/// A stored ETL mapping identifies a legacy managed table. Without one, an
+/// existing physical table must already belong to this pipeline. A missing
+/// physical table can still have old replay markers, so the caller starts a
+/// fresh epoch even when there is nothing to drop.
+pub(super) async fn claim_copy_target(
+    pool: &PgPool,
+    schema: &str,
+    table: &DuckLakeTableName,
+    owner: &PipelineId,
+    mapped: bool,
+) -> EtlResult<bool> {
+    let epochs = replay_epochs_table_name(schema);
+    let physical_key = serde_json::to_string(&(
+        table.namespace().map(str::to_ascii_lowercase),
+        table.schema().to_ascii_lowercase(),
+        table.table().to_ascii_lowercase(),
+    ))
+    .expect("a tuple of identifier strings is serializable");
+    let schema = quote_identifier(schema);
+    let sql = format!(
+        r#"with target as (
+            select exists (
+                select 1 from {schema}.ducklake_table t
+                join {schema}.ducklake_schema s on s.schema_id = t.schema_id
+                left join {schema}.ducklake_schema parent
+                    on parent.schema_id = (to_jsonb(s)->>'parent_schema_id')::bigint
+                    and parent.end_snapshot is null
+                where lower(t.table_name collate "C") = lower($1 collate "C")
+                    and lower(s.schema_name collate "C") = lower($2 collate "C")
+                    and lower(parent.schema_name collate "C") is not distinct from lower($3 collate "C")
+                    and to_jsonb(parent)->>'parent_schema_id' is null
+                    and t.end_snapshot is null and s.end_snapshot is null
+            ) as present
+        ), claimed as (
+            insert into {epochs} as e (table_name, replay_epoch, owner_pipeline, physical_key)
+            select $4, $5, $6, $8 from target
+            where $7 or not present or exists (
+                select 1 from {epochs} where table_name = $4 and owner_pipeline = $6 and physical_key = $8
+            )
+            on conflict (table_name) do update set
+                owner_pipeline = excluded.owner_pipeline,
+                physical_key = excluded.physical_key,
+                source_generation = null
+            where (e.physical_key is null or e.physical_key = excluded.physical_key)
+              and (e.owner_pipeline = excluded.owner_pipeline
+                or (e.owner_pipeline is null and ($7 or not (select present from target))))
+            returning table_name
+        )
+        select present from target where exists (select 1 from claimed)"#
+    );
+    sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(table.table())
+        .bind(table.schema())
+        .bind(table.namespace())
+        .bind(table.id())
+        .bind(LEGACY_REPLAY_EPOCH)
+        .bind(owner.as_str())
+        .bind(mapped)
+        .bind(physical_key)
+        .fetch_optional(pool)
+        .await
+        .map_err(catalog_error)?
+        .ok_or_else(|| {
+            etl_error!(
+                ErrorKind::InvalidState,
+                "DuckLake copy target belongs to another or unknown owner",
+                "Use the original destination mapping or move the existing table aside before \
+                 resync"
+            )
+        })
+}
+
+/// Marks a snapshot as usable by CDC only after its terminal durability
+/// barrier.
+pub(super) async fn finish_source_copy(
+    pool: &PgPool,
+    schema: &str,
+    table: &DuckLakeTableName,
+    owner: &PipelineId,
+    generation: &str,
+) -> EtlResult<()> {
+    let epochs = replay_epochs_table_name(schema);
+    let query = format!(
+        "update {epochs} set source_generation = $3 where table_name = $1
+        and owner_pipeline = $2 and pending_replay_epoch is null"
+    );
+    let result = sqlx::query(AssertSqlSafe(query))
+        .bind(table.id())
+        .bind(owner.as_str())
+        .bind(generation)
+        .execute(pool)
+        .await
+        .map_err(catalog_error)?;
+    if result.rows_affected() != 1 {
+        return Err(etl_error!(
+            ErrorKind::InvalidState,
+            "DuckLake copy completed without a matching replay owner"
+        ));
+    }
+    Ok(())
+}
+
+/// Checks every table that could consume CDC without first completing a copy.
+/// A store restored independently of the lake may still report Ready for a
+/// table whose binding predates the last resynchronization.
+pub(super) async fn validate_resumed_tables(
+    pool: &PgPool,
+    schema: &str,
+    owner: &PipelineId,
+    generation: &str,
+    tables: &[String],
+) -> EtlResult<()> {
+    if tables.is_empty() {
+        return Ok(());
+    }
+    let epochs = replay_epochs_table_name(schema);
+    let sql = format!("select exists (select 1 from unnest($1::text[]) as target(name)
+        where not exists (select 1 from {epochs} e where e.table_name = target.name
+        and e.owner_pipeline = $2 and e.source_generation = $3 and e.pending_replay_epoch is null))");
+    let stale: bool = sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(tables)
+        .bind(owner.as_str())
+        .bind(generation)
+        .fetch_one(pool)
+        .await
+        .map_err(catalog_error)?;
+    if stale {
+        return Err(etl_error!(
+            ErrorKind::InvalidState,
+            "DuckLake resumed table requires a full resync"
+        ));
+    }
     Ok(())
 }
 

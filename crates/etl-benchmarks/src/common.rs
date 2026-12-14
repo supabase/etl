@@ -25,7 +25,7 @@ use etl::{
     error::EtlResult,
     event::Event,
     pipeline::PipelineId,
-    schema::{ReplicatedTableSchema, TableId},
+    schema::{PgLsn, ReplicatedTableSchema, TableId},
     test_utils::store::TestStore,
 };
 use etl_config::{
@@ -431,6 +431,14 @@ where
         D::update_row_requirement()
     }
 
+    async fn begin_table_copy(
+        &self,
+        schema: &ReplicatedTableSchema,
+        consistent_point: PgLsn,
+    ) -> EtlResult<()> {
+        self.inner.begin_table_copy(schema, consistent_point).await
+    }
+
     async fn shutdown(&self) -> EtlResult<()> {
         self.inner.shutdown().await
     }
@@ -814,6 +822,32 @@ impl Destination for BenchDestination {
             Self::DuckLake(destination) => destination.verify_source(pipeline_id, source).await,
             #[cfg(feature = "snowflake")]
             Self::Snowflake(destination) => destination.verify_source(pipeline_id, source).await,
+        }
+    }
+
+    async fn begin_table_copy(
+        &self,
+        schema: &ReplicatedTableSchema,
+        consistent_point: PgLsn,
+    ) -> EtlResult<()> {
+        match self {
+            Self::Null(destination) => destination.begin_table_copy(schema, consistent_point).await,
+            #[cfg(feature = "bigquery")]
+            Self::BigQuery(destination) => {
+                destination.begin_table_copy(schema, consistent_point).await
+            }
+            #[cfg(feature = "clickhouse")]
+            Self::ClickHouse(destination) => {
+                destination.begin_table_copy(schema, consistent_point).await
+            }
+            #[cfg(feature = "ducklake")]
+            Self::DuckLake(destination) => {
+                destination.begin_table_copy(schema, consistent_point).await
+            }
+            #[cfg(feature = "snowflake")]
+            Self::Snowflake(destination) => {
+                destination.begin_table_copy(schema, consistent_point).await
+            }
         }
     }
 

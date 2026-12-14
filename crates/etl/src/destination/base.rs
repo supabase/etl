@@ -9,7 +9,7 @@ use crate::{
     error::EtlResult,
     event::Event,
     pipeline::PipelineId,
-    schema::{ReplicatedTableSchema, TableId},
+    schema::{PgLsn, ReplicatedTableSchema, TableId},
 };
 
 /// Whether a destination can apply updates whose new row omits values.
@@ -91,6 +91,19 @@ pub trait Destination {
     /// can use it to reconcile durable destination state with their physical
     /// objects after a process restart. The default implementation is a no-op.
     fn startup(&self) -> impl Future<Output = EtlResult<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Prepares the resolved target for exactly one fresh source snapshot.
+    ///
+    /// Called once before any partition or empty-copy barrier, including
+    /// when the state store has no previous destination mapping. A destination
+    /// can use the consistent point to bind its new copy to source WAL.
+    fn begin_table_copy(
+        &self,
+        _schema: &ReplicatedTableSchema,
+        _consistent_point: PgLsn,
+    ) -> impl Future<Output = EtlResult<()>> + Send {
         async { Ok(()) }
     }
 

@@ -20,7 +20,7 @@ use crate::{
     error::EtlResult,
     event::Event,
     pipeline::PipelineId,
-    schema::{ReplicatedTableSchema, TableId},
+    schema::{PgLsn, ReplicatedTableSchema, TableId},
     task::TaskRegistry,
     test_utils::{
         event::{EventCondition, check_all_event_conditions, check_event_conditions},
@@ -277,6 +277,15 @@ where
         let result = destination.startup().await;
 
         apply_response_fault(fault, result).await
+    }
+
+    async fn begin_table_copy(
+        &self,
+        schema: &ReplicatedTableSchema,
+        consistent_point: PgLsn,
+    ) -> EtlResult<()> {
+        let destination = self.inner.read().await.wrapped_destination.clone();
+        destination.begin_table_copy(schema, consistent_point).await
     }
 
     async fn abort_table_copy(&self, table_id: TableId) {

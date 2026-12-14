@@ -13,18 +13,19 @@ use etl::{
     data::{OldTableRow, PartialTableRow, TableRow, UpdatedTableRow},
     destination::{
         Destination, DestinationTableMetadata, DestinationTableSchema, DestinationWriteStatus,
-        DropTableForCopyResult, TableCopyBatchId, WriteEventsDurability, WriteEventsResult,
-        WriteTableRowsResult,
+        DropTableForCopyResult, ReplicationSource, TableCopyBatchId, WriteEventsDurability,
+        WriteEventsResult, WriteTableRowsResult,
     },
     error::{ErrorKind, EtlResult, Retryability},
     etl_error,
     event::{Event, EventPosition},
     pipeline::PipelineId,
     schema::{
-        ColumnAlterationKind, ColumnPresenceChangeReason, ColumnSchema, ReplicatedTableSchema,
-        SchemaDiff, SchemaOperation, SchemaPlan, SnapshotId, TableId, TableName, TableSchema,
+        ColumnAlterationKind, ColumnPresenceChangeReason, ColumnSchema, PgLsn,
+        ReplicatedTableSchema, SchemaDiff, SchemaOperation, SchemaPlan, SnapshotId, TableId,
+        TableName, TableSchema,
     },
-    store::{DestinationStore, TableStateType},
+    store::{DestinationStore, TableStateType, WorkerType},
     task::{TaskGroup, TaskRegistry, abort_and_join},
 };
 use etl_config::{
@@ -53,8 +54,8 @@ use sqlx::{AssertSqlSafe, PgPool, postgres::PgPoolOptions};
 use tokio::sync::oneshot;
 use tokio::{
     sync::{
-        OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore,
-        TryAcquireError,
+        Mutex as AsyncMutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit,
+        RwLock, Semaphore, TryAcquireError,
     },
     time::{Instant, MissedTickBehavior},
 };
@@ -95,8 +96,9 @@ use crate::{
             resolve_ducklake_metadata_schema_blocking, spawn_ducklake_metrics_sampler,
         },
         replay_epoch::{
-            begin_table_replay_epoch_transition, complete_table_replay_epoch_transition,
-            ensure_replay_epoch_table_exists, read_table_replay_epoch,
+            begin_table_replay_epoch_transition, claim_copy_target,
+            complete_table_replay_epoch_transition, ensure_replay_epoch_table_exists,
+            finish_source_copy, read_table_replay_epoch, validate_resumed_tables,
         },
         schema::{
             build_add_column_sql_ducklake, build_create_table_sql_ducklake,
@@ -106,6 +108,7 @@ use crate::{
             build_reset_sorted_by_sql_ducklake, build_set_default_sql_ducklake,
             build_set_sorted_by_sql_ducklake, ducklake_default_expression,
         },
+        source::{ReplaySource, ensure_replay_sources},
         sql::{qualified_lake_table_name, quote_identifier},
     },
     recovery::{
@@ -615,6 +618,21 @@ impl DuckLakePoolHandle {
     }
 }
 
+/// Exclusive WAL prefix required by an event, including a split transaction
+/// whose commit framing arrives in a later batch.
+fn event_wal_end(event: &Event) -> PgLsn {
+    let commit = match event {
+        Event::Begin(e) => e.commit_lsn,
+        Event::Commit(e) => return e.end_lsn,
+        Event::Insert(e) => e.commit_lsn,
+        Event::Update(e) => e.commit_lsn,
+        Event::Delete(e) => e.commit_lsn,
+        Event::Truncate(e) => e.commit_lsn,
+        Event::Relation(e) => e.replicated_table_schema.inner().snapshot_id.commit_lsn(),
+    };
+    PgLsn::from(u64::from(commit).saturating_add(1))
+}
+
 /// A DuckLake destination that implements the ETL [`Destination`] trait.
 ///
 /// Writes data to a DuckLake data lake. DuckDB connections are pre-initialized,
@@ -628,6 +646,8 @@ impl DuckLakePoolHandle {
 /// deferred to coordinated maintenance.
 #[derive(Clone)]
 pub struct DuckLakeDestination<S> {
+    /// Source binding shared by all apply and copy workers.
+    replay_source: Arc<AsyncMutex<Option<ReplaySource>>>,
     manager: Arc<DuckLakeConnectionManager>,
     /// Connection manager for the pool dedicated to initial-copy writes.
     copy_manager: DuckLakeConnectionManager,
@@ -988,6 +1008,81 @@ where
         etl_config::shared::DestinationKind::Ducklake.as_str()
     }
 
+    async fn verify_source(&self, id: &PipelineId, source: ReplicationSource<'_>) -> EtlResult<()> {
+        // Sample the source while progress is locked so a concurrent write
+        // cannot advance the comparison point past the observed tip.
+        let mut binding = self.replay_source.lock().await;
+        let history = source.history().await?;
+        if let Some(active) = binding.as_ref() {
+            return active.verify_worker(id, &history);
+        }
+        let states = self.store.get_table_states().await?;
+        let full_copy = states.values().all(|state| state.as_type() == TableStateType::Init);
+        let checkpoint = self.store.get_replication_checkpoint(WorkerType::Apply).await?;
+        let active = ReplaySource::open(
+            &self.direct_pg_pool,
+            &self.metadata_schema,
+            self.table_namespace.as_deref(),
+            id,
+            &history,
+            full_copy,
+            checkpoint,
+        )
+        .await?;
+        let mut resumed = Vec::new();
+        for (table_id, state) in states.iter() {
+            if matches!(state.as_type(), TableStateType::Ready | TableStateType::SyncDone) {
+                let metadata =
+                    self.store.get_destination_table_metadata(*table_id).await?.ok_or_else(
+                        || {
+                            etl_error!(
+                                ErrorKind::InvalidState,
+                                "DuckLake resumed table is missing its destination mapping"
+                            )
+                        },
+                    )?;
+                resumed.push(self.stored_table_name(metadata.table_id())?.id());
+            }
+        }
+        validate_resumed_tables(
+            &self.direct_pg_pool,
+            &self.metadata_schema,
+            id,
+            &active.generation,
+            &resumed,
+        )
+        .await?;
+        *binding = Some(active);
+        Ok(())
+    }
+
+    async fn begin_table_copy(
+        &self,
+        schema: &ReplicatedTableSchema,
+        consistent_point: PgLsn,
+    ) -> EtlResult<()> {
+        let owner = {
+            let mut binding = self.replay_source.lock().await;
+            let Some(source) = binding.as_mut() else {
+                return Ok(());
+            };
+            source.observe(consistent_point).await?;
+            source.pipeline_id.clone()
+        };
+        let table = self.resolve_destination_table_name(schema).await?;
+        let present =
+            claim_copy_target(&self.direct_pg_pool, &self.metadata_schema, &table, &owner, false)
+                .await?;
+        if present {
+            self.drop_table_for_copy_inner(schema).await?;
+        } else {
+            // A removed physical table may still have copy and CDC markers.
+            let epoch = self.begin_table_replay_epoch_transition(&table).await?;
+            self.complete_table_replay_epoch_transition(&table, &epoch).await?;
+        }
+        Ok(())
+    }
+
     async fn shutdown(&self) -> EtlResult<()> {
         // The pipeline either drained apply writes or joined cancelled workers
         // after its drain deadline. Stop new native work and interrupt any
@@ -1008,6 +1103,7 @@ where
             abort_and_join(sampler).await?;
         }
         drain_duckdb_blocking_operations(Arc::clone(&self.blocking_slots), self.pool_size).await;
+        self.replay_source.lock().await.take();
 
         Ok(())
     }
@@ -1027,6 +1123,12 @@ where
         replicated_table_schema: &ReplicatedTableSchema,
         async_result: DropTableForCopyResult<()>,
     ) -> EtlResult<()> {
+        if let Some(owner) = self.replay_source.lock().await.as_ref().map(|s| s.pipeline_id.clone())
+        {
+            let table = self.resolve_destination_table_name(replicated_table_schema).await?;
+            claim_copy_target(&self.direct_pg_pool, &self.metadata_schema, &table, &owner, true)
+                .await?;
+        }
         let result = self.drop_table_for_copy_inner(replicated_table_schema).await;
         async_result.send(result);
 
@@ -1048,6 +1150,20 @@ where
             table_rows,
         )
         .await;
+        if result.is_ok() && copy_complete {
+            let binding = self.replay_source.lock().await;
+            if let Some(source) = binding.as_ref() {
+                let table = self.resolve_destination_table_name(replicated_table_schema).await?;
+                finish_source_copy(
+                    &self.direct_pg_pool,
+                    &self.metadata_schema,
+                    &table,
+                    &source.pipeline_id,
+                    &source.generation,
+                )
+                .await?;
+            }
+        }
         async_result.send(result.map(|_| {
             if copy_complete {
                 DestinationWriteStatus::Durable
@@ -2252,6 +2368,7 @@ where
         // Bound the size of the enclosing startup future.
         Box::pin(ensure_replay_epoch_table_exists(&direct_pg_pool, metadata_schema.as_ref()))
             .await?;
+        ensure_replay_sources(&direct_pg_pool, &metadata_schema).await?;
         let table_creation_slots = Arc::new(Semaphore::new(1));
         let applied_batches_table_created = Arc::new(AtomicBool::new(false));
         let streaming_progress_table_created = Arc::new(AtomicBool::new(false));
@@ -2301,6 +2418,7 @@ where
         let checkpoint_gate = Arc::new(RwLock::new(()));
         let copy_session_gate = Arc::new(RwLock::new(()));
         let mut destination = Self {
+            replay_source: Arc::default(),
             manager: Arc::clone(&manager),
             copy_manager,
             pools,
@@ -3643,7 +3761,19 @@ where
             "ducklake recovering pending tables and rebuilding applied table state"
         );
 
+        let states = self.store.get_table_states().await?;
         for table_id in table_ids {
+            // A fresh copy will replace the old physical object. Replaying a
+            // pending DDL operation here could mutate it before the ownership
+            // check.
+            if states.get(&table_id).is_some_and(|s| {
+                matches!(
+                    s.as_type(),
+                    TableStateType::Init | TableStateType::DataSync | TableStateType::FinishedCopy
+                )
+            }) {
+                continue;
+            }
             let Some(metadata) = self.store.get_destination_table_metadata(table_id).await? else {
                 continue;
             };
@@ -3800,6 +3930,11 @@ where
     /// streaming replay watermark so retries can safely detect already
     /// committed work.
     async fn write_events_inner(&self, events: Vec<Event>) -> EtlResult<()> {
+        if let Some(source) = self.replay_source.lock().await.as_mut()
+            && let Some(through) = events.iter().map(event_wal_end).max()
+        {
+            source.observe(through).await?;
+        }
         let mut event_iter = events.into_iter().peekable();
 
         while event_iter.peek().is_some() {
