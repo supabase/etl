@@ -30,6 +30,7 @@ use super::{
 use crate::{
     bail,
     config::{IntoConnectOptions, PgConnectionConfig, PgConnectionOptions, PipelineConfig},
+    destination::ReplicationSource,
     error::{ErrorKind, EtlResult},
     etl_error,
     pipeline::PipelineId,
@@ -402,6 +403,12 @@ impl PgReplicationClient {
     /// Checks if the underlying connection is closed.
     pub fn is_closed(&self) -> bool {
         self.client.is_closed()
+    }
+
+    /// Exposes the current session's WAL identity to a replay-aware
+    /// destination.
+    pub fn source(&self) -> ReplicationSource<'_> {
+        ReplicationSource::new(&self.client)
     }
 
     /// Returns a receiver for background connection task updates.

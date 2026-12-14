@@ -70,6 +70,23 @@ async fn replication_channel_binding_requires_tls() {
     connection.unwrap();
 }
 
+/// WAL history survives reconnection and distinguishes databases in one
+/// cluster.
+#[tokio::test(flavor = "multi_thread")]
+async fn source_history_qualifies_positions_by_database() {
+    let first = spawn_source_database().await;
+    let second = spawn_source_database().await;
+    let client = PgReplicationClient::connect(first.config.clone()).await.unwrap();
+    let old = client.source().history().await.unwrap();
+    drop(client);
+
+    let client = PgReplicationClient::connect(first.config.clone()).await.unwrap();
+    assert!(client.source().history().await.unwrap().contains(old.branch(), old.tip()));
+
+    let client = PgReplicationClient::connect(second.config.clone()).await.unwrap();
+    assert!(!client.source().history().await.unwrap().contains(old.branch(), old.tip()));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn permanent_slot_flush_lsn_starts_at_consistent_point() {
     init_test_tracing();

@@ -656,6 +656,13 @@ where
             return Ok(TableSyncWorkerResult::Shutdown);
         };
         let mut replication_client = replication_client?;
+        let ShutdownResult::Ok(verified) = with_shutdown!(
+            self.destination.verify_source(&self.pipeline_id, replication_client.source()),
+            self.shutdown_token
+        ) else {
+            return Ok(TableSyncWorkerResult::Shutdown);
+        };
+        verified?;
         replication_client.set_slot_creation_monitor(self.slot_creation_monitor.clone());
 
         let table_sync_result = start_table_sync(

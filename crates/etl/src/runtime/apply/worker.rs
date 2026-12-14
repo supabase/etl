@@ -306,6 +306,9 @@ where
                     self.pipeline_id.clone(),
                 )
                 .await?;
+                self.destination
+                    .verify_source(&self.pipeline_id, replication_client.source())
+                    .await?;
                 replication_client.set_slot_creation_monitor(self.slot_creation_monitor.clone());
                 let start_lsn = get_start_lsn(
                     self.pipeline_id.clone(),

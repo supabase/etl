@@ -222,6 +222,8 @@ where
         // destinations and workers.
         self.store.load_cache().await?;
 
+        self.destination.verify_source(&self.pipeline_id, replication_client.source()).await?;
+
         // Reconcile the cached table states with current publication
         // membership.
         self.initialize_table_states(&replication_client).await?;

@@ -3,11 +3,12 @@ use std::future::Future;
 use crate::{
     data::TableRow,
     destination::{
-        DropTableForCopyResult, TableCopyBatchId, WriteEventsDurability, WriteEventsResult,
-        WriteTableRowsResult,
+        DropTableForCopyResult, ReplicationSource, TableCopyBatchId, WriteEventsDurability,
+        WriteEventsResult, WriteTableRowsResult,
     },
     error::EtlResult,
     event::Event,
+    pipeline::PipelineId,
     schema::{ReplicatedTableSchema, TableId},
 };
 
@@ -51,6 +52,21 @@ pub trait Destination {
     /// accepts partial rows.
     fn update_row_requirement() -> UpdateRowRequirement {
         UpdateRowRequirement::AcceptsPartialRows
+    }
+
+    /// Checks the connected source before ETL uses stored replication
+    /// positions.
+    ///
+    /// Called after loading the store and before reconciling publication state,
+    /// and on each new apply or table-sync connection before slot selection.
+    /// Destinations that persist source-relative state outside the source can
+    /// inspect the connection's history. The default makes no source queries.
+    fn verify_source(
+        &self,
+        _pipeline_id: &PipelineId,
+        _source: ReplicationSource<'_>,
+    ) -> impl Future<Output = EtlResult<()>> + Send {
+        async { Ok(()) }
     }
 
     /// Finishes destination-owned work and releases resources during shutdown.

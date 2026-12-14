@@ -19,11 +19,12 @@ use etl::{
     data::{SizeHint, TableRow},
     destination::{
         Destination, DestinationWriteStatus, DropTableForCopyResult, PipelineDestination,
-        TableCopyBatchId, UpdateRowRequirement, WriteEventsDurability, WriteEventsResult,
-        WriteTableRowsResult,
+        ReplicationSource, TableCopyBatchId, UpdateRowRequirement, WriteEventsDurability,
+        WriteEventsResult, WriteTableRowsResult,
     },
     error::EtlResult,
     event::Event,
+    pipeline::PipelineId,
     schema::{ReplicatedTableSchema, TableId},
     test_utils::store::TestStore,
 };
@@ -418,6 +419,14 @@ where
         D::name()
     }
 
+    async fn verify_source(
+        &self,
+        pipeline_id: &PipelineId,
+        source: ReplicationSource<'_>,
+    ) -> EtlResult<()> {
+        self.inner.verify_source(pipeline_id, source).await
+    }
+
     fn update_row_requirement() -> UpdateRowRequirement {
         D::update_row_requirement()
     }
@@ -731,12 +740,17 @@ impl BenchDestination {
 
     /// Returns peak deferred-copy bytes for a DuckLake benchmark.
     pub fn ducklake_copy_buffer_peak_staged_bytes(&self) -> Option<u64> {
-        #[cfg(feature = "ducklake")]
-        if let Self::DuckLake(destination) = self {
-            return Some(destination.inner.copy_buffer_peak_staged_bytes());
+        match self {
+            Self::Null(destination) => destination.verify_source(pipeline_id, source).await,
+            #[cfg(feature = "bigquery")]
+            Self::BigQuery(destination) => destination.verify_source(pipeline_id, source).await,
+            #[cfg(feature = "clickhouse")]
+            Self::ClickHouse(destination) => destination.verify_source(pipeline_id, source).await,
+            #[cfg(feature = "ducklake")]
+            Self::DuckLake(destination) => destination.verify_source(pipeline_id, source).await,
+            #[cfg(feature = "snowflake")]
+            Self::Snowflake(destination) => destination.verify_source(pipeline_id, source).await,
         }
-
-        None
     }
 
     /// Resets CDC counters.
@@ -788,6 +802,19 @@ impl BenchDestination {
 impl Destination for BenchDestination {
     fn name() -> &'static str {
         "bench_destination"
+    }
+
+    async fn verify_source(
+        &self,
+        pipeline_id: &PipelineId,
+        source: ReplicationSource<'_>,
+    ) -> EtlResult<()> {
+        #[cfg(feature = "ducklake")]
+        if let Self::DuckLake(destination) = self {
+            return destination.verify_source(pipeline_id, source).await;
+        }
+        let _ = (pipeline_id, source);
+        Ok(())
     }
 
     async fn shutdown(&self) -> EtlResult<()> {

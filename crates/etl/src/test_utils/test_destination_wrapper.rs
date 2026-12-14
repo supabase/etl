@@ -14,11 +14,12 @@ use crate::{
     data::TableRow,
     destination::{
         ApplyLoopAsyncResultMetadata, Destination, DropTableForCopyResult, PipelineDestination,
-        TableCopyBatchId, UpdateRowRequirement, WriteEventsDurability, WriteEventsResult,
-        WriteTableRowsResult,
+        ReplicationSource, TableCopyBatchId, UpdateRowRequirement, WriteEventsDurability,
+        WriteEventsResult, WriteTableRowsResult,
     },
     error::EtlResult,
     event::Event,
+    pipeline::PipelineId,
     schema::{ReplicatedTableSchema, TableId},
     task::TaskRegistry,
     test_utils::{
@@ -251,6 +252,15 @@ where
 {
     fn name() -> &'static str {
         "wrapper"
+    }
+
+    async fn verify_source(
+        &self,
+        pipeline_id: &PipelineId,
+        source: ReplicationSource<'_>,
+    ) -> EtlResult<()> {
+        let destination = self.inner.read().await.wrapped_destination.clone();
+        destination.verify_source(pipeline_id, source).await
     }
 
     fn update_row_requirement() -> UpdateRowRequirement {
