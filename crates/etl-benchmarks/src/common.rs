@@ -740,17 +740,12 @@ impl BenchDestination {
 
     /// Returns peak deferred-copy bytes for a DuckLake benchmark.
     pub fn ducklake_copy_buffer_peak_staged_bytes(&self) -> Option<u64> {
-        match self {
-            Self::Null(destination) => destination.verify_source(pipeline_id, source).await,
-            #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => destination.verify_source(pipeline_id, source).await,
-            #[cfg(feature = "clickhouse")]
-            Self::ClickHouse(destination) => destination.verify_source(pipeline_id, source).await,
-            #[cfg(feature = "ducklake")]
-            Self::DuckLake(destination) => destination.verify_source(pipeline_id, source).await,
-            #[cfg(feature = "snowflake")]
-            Self::Snowflake(destination) => destination.verify_source(pipeline_id, source).await,
+        #[cfg(feature = "ducklake")]
+        if let Self::DuckLake(destination) = self {
+            return Some(destination.inner.copy_buffer_peak_staged_bytes());
         }
+
+        None
     }
 
     /// Resets CDC counters.
@@ -809,12 +804,17 @@ impl Destination for BenchDestination {
         pipeline_id: &PipelineId,
         source: ReplicationSource<'_>,
     ) -> EtlResult<()> {
-        #[cfg(feature = "ducklake")]
-        if let Self::DuckLake(destination) = self {
-            return destination.verify_source(pipeline_id, source).await;
+        match self {
+            Self::Null(destination) => destination.verify_source(pipeline_id, source).await,
+            #[cfg(feature = "bigquery")]
+            Self::BigQuery(destination) => destination.verify_source(pipeline_id, source).await,
+            #[cfg(feature = "clickhouse")]
+            Self::ClickHouse(destination) => destination.verify_source(pipeline_id, source).await,
+            #[cfg(feature = "ducklake")]
+            Self::DuckLake(destination) => destination.verify_source(pipeline_id, source).await,
+            #[cfg(feature = "snowflake")]
+            Self::Snowflake(destination) => destination.verify_source(pipeline_id, source).await,
         }
-        let _ = (pipeline_id, source);
-        Ok(())
     }
 
     async fn shutdown(&self) -> EtlResult<()> {
