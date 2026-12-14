@@ -7599,3 +7599,63 @@ async fn catalog_metadata_without_coordination_samples_metrics_through_pooler() 
     )
     .await;
 }
+
+/// Reusing a name after cleanup must never retarget the original request.
+#[tokio::test(flavor = "multi_thread")]
+async fn detached_cleanup_preserves_sibling_and_replacement() {
+    use etl::store::{DetachedTableCleanup, DetachedTableOutcome};
+    let lake = create_test_lake("detached_cleanup").await;
+    let store = MemoryStore::new();
+    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+    let target = make_schema(11, "bench", "orders");
+    let sibling = make_schema(12, "bench_ro", "orders");
+    for schema in [&target, &sibling] {
+        store.store_table_schema(schema.clone()).await.unwrap();
+        destination
+            .write_table_rows_for_tests(
+                &make_replicated_table_schema(schema),
+                vec![TableRow::new(vec![Cell::I32(1), Cell::String("original".into())])],
+            )
+            .await
+            .unwrap();
+    }
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    let uuid: String = conn
+        .query_row(
+            "select table_uuid::varchar from lake.table_info()
+        where table_name = 'orders' order by table_id limit 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let request = DetachedTableCleanup {
+        table_id: target.id,
+        operation_id: "cleanup".into(),
+        destination_table_id: DuckLakeTableName::new("bench", "orders").to_metadata_id().unwrap(),
+        destination_table_uuid: Some(uuid),
+    };
+    assert_eq!(
+        destination.drop_detached_table(&request).await.unwrap(),
+        DetachedTableOutcome::Dropped
+    );
+    assert!(!lake_table_exists(&conn, &DuckLakeTableName::new("bench", "orders")));
+    assert_eq!(
+        destination.drop_detached_table(&request).await.unwrap(),
+        DetachedTableOutcome::Dropped
+    );
+    conn.execute_batch("create table lake.bench.orders as select 42 as id").unwrap();
+    assert_eq!(
+        destination.drop_detached_table(&request).await.unwrap(),
+        DetachedTableOutcome::Superseded
+    );
+    assert_eq!(
+        conn.query_row("select id from lake.bench.orders", [], |row| row.get::<_, i32>(0)).unwrap(),
+        42
+    );
+    assert_eq!(
+        conn.query_row("select count(*) from lake.bench_ro.orders", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    destination.shutdown().await.unwrap();
+}

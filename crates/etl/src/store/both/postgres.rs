@@ -36,8 +36,9 @@ use crate::{
     },
     schema::{ReplicationMask, SnapshotId, TableId, TableSchema},
     store::{
-        CachedStore, DestinationTablesMetadata, SchemaStore, StateStore, TableSchemaSnapshots,
-        TableStateLifecycleStore, TableStateOperation, TableStates,
+        CachedStore, DestinationTablesMetadata, DetachedTableCleanup, DetachedTableOutcome,
+        SchemaStore, StateStore, TableSchemaSnapshots, TableStateLifecycleStore,
+        TableStateOperation, TableStates,
     },
 };
 
@@ -788,6 +789,55 @@ impl SchemaStore for PostgresStore {
 }
 
 impl TableStateLifecycleStore for PostgresStore {
+    async fn pending_detached_tables(&self) -> EtlResult<Vec<DetachedTableCleanup>> {
+        self.transaction(async |tx| {
+            let rows =
+                sqlx::query_as::<_, (sqlx::postgres::types::Oid, String, String, Option<String>)>(
+                    "select table_id, operation_id::text, destination_table_id, \
+                     destination_table_uuid::text
+                 from etl.detached_table_cleanup where pipeline_id_v2 = $1 and completed_at is null
+                 order by table_id",
+                )
+                .bind(self.pipeline_id.as_str())
+                .fetch_all(tx.executor())
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|(id, operation_id, destination_table_id, destination_table_uuid)| {
+                    DetachedTableCleanup {
+                        table_id: TableId::new(id.0),
+                        operation_id,
+                        destination_table_id,
+                        destination_table_uuid,
+                    }
+                })
+                .collect())
+        })
+        .await
+    }
+
+    async fn finish_detached_table(
+        &self,
+        request: &DetachedTableCleanup,
+        outcome: DetachedTableOutcome,
+    ) -> EtlResult<()> {
+        self.transaction(async |tx| {
+            sqlx::query(
+                "update etl.detached_table_cleanup set completed_at = now(), superseded = $4
+                         where pipeline_id_v2 = $1 and operation_id = $2::text::uuid and table_id \
+                 = $3 and completed_at is null",
+            )
+            .bind(self.pipeline_id.as_str())
+            .bind(&request.operation_id)
+            .bind(sqlx::postgres::types::Oid(request.table_id.0))
+            .bind(outcome == DetachedTableOutcome::Superseded)
+            .execute(tx.executor())
+            .await?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn apply_table_state_operation(&self, operation: TableStateOperation) -> EtlResult<()> {
         let mut inner = self.lock_cache().await?;
 

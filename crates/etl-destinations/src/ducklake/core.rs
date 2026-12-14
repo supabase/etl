@@ -1018,6 +1018,82 @@ where
         Ok(())
     }
 
+    async fn drop_detached_table(
+        &self,
+        request: &etl::store::DetachedTableCleanup,
+    ) -> EtlResult<etl::store::DetachedTableOutcome> {
+        use etl::store::DetachedTableOutcome;
+        let table = self.stored_table_name(&request.destination_table_id)?;
+        let mapping = self.store.get_destination_table_metadata(request.table_id).await?;
+        if let Some(mapping) = &mapping
+            && self.stored_table_name(mapping.table_id())? != table
+        {
+            return Ok(DetachedTableOutcome::Superseded);
+        }
+        let catalog = quote_postgres_identifier(&self.metadata_schema);
+        let namespace = table_namespace_filter(&self.metadata_schema);
+        let sql = format!(
+            "select (select max(snapshot_id) from {catalog}.ducklake_snapshot),
+            (select t.table_uuid::text from {catalog}.ducklake_table t
+             join {catalog}.ducklake_schema s using (schema_id)
+             where t.end_snapshot is null and s.end_snapshot is null
+               and s.schema_name = $1 and t.table_name = $2 and {namespace}),
+             exists(select 1 from {catalog}.ducklake_table where end_snapshot is null
+                    and table_uuid = $4::text::uuid)"
+        );
+        let (snapshot, actual, original_exists): (i64, Option<String>, bool) =
+            sqlx::query_as(AssertSqlSafe(sql))
+                .bind(table.schema())
+                .bind(table.table())
+                .bind(table.namespace())
+                .bind(request.destination_table_uuid.as_deref())
+                .fetch_one(&self.direct_pg_pool)
+                .await
+                .map_err(|source| {
+                    classified_error(
+                        ErrorKind::DestinationQueryFailed,
+                        "Could not identify detached DuckLake copy",
+                        source,
+                    )
+                })?;
+        if (actual.is_some() && (mapping.is_none() || actual != request.destination_table_uuid))
+            || (actual.is_none() && original_exists)
+        {
+            return Ok(DetachedTableOutcome::Superseded);
+        }
+        if actual.is_some() {
+            let target = qualified_lake_table_name(&table);
+            self.run_duckdb_blocking(move |conn| {
+                let classify = |error| {
+                    classified_error(
+                        ErrorKind::DestinationQueryFailed,
+                        "DuckLake detached table drop failed",
+                        RedactedDuckDbError::from(error),
+                    )
+                };
+                let tx = conn.unchecked_transaction().map_err(classify)?;
+                // Bind the name in the same catalog snapshot that identified
+                // its UUID.
+                let current: i64 = tx
+                    .query_row("from ducklake_current_snapshot('lake')", [], |row| row.get(0))
+                    .map_err(classify)?;
+                if current != snapshot {
+                    return Err(etl_error!(
+                        ErrorKind::DestinationQueryFailed,
+                        "DuckLake snapshot changed before detached table drop"
+                    ));
+                }
+                tx.execute_batch(&format!("drop table {target}")).map_err(classify)?;
+                tx.commit().map_err(classify)?;
+                Ok(())
+            })
+            .await?;
+        }
+        let replay_epoch = self.begin_table_replay_epoch_transition(&table).await?;
+        self.complete_table_replay_epoch_transition(&table, &replay_epoch).await?;
+        Ok(DetachedTableOutcome::Dropped)
+    }
+
     async fn abort_table_copy(&self, table_id: TableId) {
         self.invalidate_copy_buffer(table_id);
     }

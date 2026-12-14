@@ -308,6 +308,8 @@ pub trait TableStateLifecycleStore: CachedStore {
 | `reset_table_states_for_resync()` | Resets all current table states to `Init` and deletes the apply-worker checkpoint while preserving destination metadata, schema versions, and table-sync checkpoints |
 | `delete_table_state()` | Deletes all stored ETL-owned state for a table removed from the publication. Does not modify destination tables |
 
+PostgresStore also persists opt-in cleanup requests for detached tables. During startup ETL reads these requests before starting replication workers. DuckLake checks the recorded destination mapping and table UUID before dropping the selected copy. ETL then clears the source table state and sync slot and records the outcome. A replacement copy is preserved. Ordinary publication removal continues to retain destination data. Historical snapshots and files follow the catalog's retention policy.
+
 ## Combining Traits
 
 A single type typically implements **all store traits**:

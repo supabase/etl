@@ -5,7 +5,7 @@
 //! coordination, and error handling.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -35,8 +35,7 @@ use crate::{
     },
     replication::{DurabilityMonitor, ReplicationLagMonitor, state::TableState},
     runtime::{ApplyWorker, ApplyWorkerHandle, MemoryMonitor, TableSyncWorkerPool},
-    schema::TableId,
-    store::PipelineStore,
+    store::{DetachedTableOutcome, PipelineStore},
     task::abort_and_join,
 };
 
@@ -466,7 +465,8 @@ where
     /// part of the publication, deletes their stored state (replication state,
     /// destination table metadata, table schemas, and durable table-sync
     /// progress), and performs best-effort cleanup of their table sync
-    /// replication slots without touching the actual destination tables.
+    /// replication slots. An explicit cleanup request also drops the matching
+    /// destination generation before its mapping is forgotten.
     async fn initialize_table_states(
         &self,
         replication_client: &PgReplicationClient,
@@ -483,8 +483,22 @@ where
             );
         }
 
-        let publication_table_ids =
+        let mut publication_table_ids =
             replication_client.get_publication_table_ids(&self.config.publication_name).await?;
+        let mut pending: HashMap<_, _> = self
+            .store
+            .pending_detached_tables()
+            .await?
+            .into_iter()
+            .map(|request| (request.table_id, request))
+            .collect();
+        // Detach and enqueue commit together. Refresh a stale membership sample
+        // before treating a still-published request as an external
+        // reattachment.
+        if publication_table_ids.iter().any(|id| pending.contains_key(id)) {
+            publication_table_ids =
+                replication_client.get_publication_table_ids(&self.config.publication_name).await?;
+        }
 
         info!(
             publication_name = %self.config.publication_name,
@@ -501,35 +515,40 @@ where
             }
         }
 
-        // Detect and purge tables that have been removed from the publication.
-        //
-        // The purging doesn't delete any data in the destination, it just
-        // removes internal state for that table.
-        let publication_set: HashSet<TableId> = publication_table_ids.iter().copied().collect();
-        for &table_id in table_states.keys() {
-            if !publication_set.contains(&table_id) {
-                info!(
-                    table_id = table_id.0,
-                    "table removed from publication, purging stored state and slot"
-                );
-
-                // We delete all table state before removing the slot, so that
-                // we don't incur in the case where we have a slot tied to an
-                // invalid state.
-                self.store.delete_table_state(table_id).await?;
-
-                // We try to delete the replication slot.
-                let slot_name: String =
-                    EtlReplicationSlot::for_table_sync_worker(&self.pipeline_id, table_id)
-                        .try_into()?;
-                replication_client.delete_slot_if_exists(&slot_name).await?;
-
-                info!(
-                    table_id = table_id.0,
-                    slot_name,
-                    "purged stored state and table sync slot for table removed from publication"
-                );
+        let publication_set: HashSet<_> = publication_table_ids.into_iter().collect();
+        let candidates: HashSet<_> = table_states.keys().chain(pending.keys()).copied().collect();
+        for table_id in candidates {
+            let request = pending.remove(&table_id);
+            if publication_set.contains(&table_id) {
+                if let Some(request) = request {
+                    self.store
+                        .finish_detached_table(&request, DetachedTableOutcome::Superseded)
+                        .await?;
+                    info!(table_id = table_id.0, operation_id = %request.operation_id, "preserved reattached table");
+                }
+                continue;
             }
+
+            // Keep the mapping until the scoped drop succeeds. A retry can
+            // finish the receipt even if the table state was already cleared.
+            let outcome = match request.as_ref() {
+                Some(request) => Some(self.destination.drop_detached_table(request).await?),
+                None => None,
+            };
+            self.store.delete_table_state(table_id).await?;
+            let slot_name: String =
+                EtlReplicationSlot::for_table_sync_worker(&self.pipeline_id, table_id)
+                    .try_into()?;
+            replication_client.delete_slot_if_exists(&slot_name).await?;
+            if let (Some(request), Some(outcome)) = (request, outcome) {
+                self.store.finish_detached_table(&request, outcome).await?;
+                info!(table_id = table_id.0, operation_id = %request.operation_id, ?outcome, "completed detached table cleanup");
+            }
+            info!(
+                table_id = table_id.0,
+                slot_name,
+                "purged stored state and table sync slot for table removed from publication"
+            );
         }
 
         Ok(())
@@ -545,6 +564,7 @@ mod tests {
     use super::*;
     use crate::{
         runtime::{BatchMemoryGovernor, TableSyncWorker},
+        schema::TableId,
         store::{PostgresStore, StateStore},
         test_utils::{
             memory_destination::MemoryDestination, pipeline::PipelineBuilder, store::TestStore,

@@ -53,12 +53,51 @@ pub enum TableStateOperation {
     },
 }
 
+/// Terminal outcome for the selected destination generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetachedTableOutcome {
+    /// The original copy is absent.
+    Dropped,
+    /// Another copy or mapping now occupies the target.
+    Superseded,
+}
+
+/// A single physical copy selected for cleanup before publication removal.
+#[derive(Debug)]
+pub struct DetachedTableCleanup {
+    /// Source relation whose writer must have stopped.
+    pub table_id: TableId,
+    /// Receipt shared by the batch.
+    pub operation_id: String,
+    /// Previously resolved destination mapping.
+    pub destination_table_id: String,
+    /// Immutable DuckLake generation, absent if the copy did not exist.
+    pub destination_table_uuid: Option<String>,
+}
+
 /// Lifecycle operations across state and schema stores.
 ///
 /// Provides primitives for table-copy preparation, reset-to-resync recovery,
 /// and publication removal. Implementations must keep persistent state and
 /// in-memory caches consistent for each operation.
 pub trait TableStateLifecycleStore: CachedStore {
+    /// Returns incomplete drops recorded with publication removal.
+    fn pending_detached_tables(
+        &self,
+    ) -> impl Future<Output = EtlResult<Vec<DetachedTableCleanup>>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Records that both the scoped drop and source-state cleanup have
+    /// finished.
+    fn finish_detached_table(
+        &self,
+        _request: &DetachedTableCleanup,
+        _outcome: DetachedTableOutcome,
+    ) -> impl Future<Output = EtlResult<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Applies a table state lifecycle `operation`.
     ///
     /// This is the single implementation point for lifecycle semantics. Prefer

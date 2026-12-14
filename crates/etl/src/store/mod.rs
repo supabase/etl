@@ -43,7 +43,9 @@ pub(crate) use both::memory::MemoryStoreData;
 pub use both::{memory::MemoryStore, postgres::PostgresStore};
 pub use cache::CachedStore;
 pub use capabilities::{DestinationStore, PipelineStore, SharedStateStore};
-pub use lifecycle::{TableStateLifecycleStore, TableStateOperation};
+pub use lifecycle::{
+    DetachedTableCleanup, DetachedTableOutcome, TableStateLifecycleStore, TableStateOperation,
+};
 pub use schema::SchemaStore;
 pub(crate) use schema::TableSchemaSnapshots;
 pub(crate) use state::DestinationTablesMetadata;

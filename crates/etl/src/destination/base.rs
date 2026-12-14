@@ -78,6 +78,20 @@ pub trait Destination {
         async { Ok(()) }
     }
 
+    /// Drops the frozen physical generation of a detached table before workers
+    /// start.
+    fn drop_detached_table(
+        &self,
+        _request: &crate::store::DetachedTableCleanup,
+    ) -> impl Future<Output = EtlResult<crate::store::DetachedTableOutcome>> + Send {
+        async {
+            Err(crate::etl_error!(
+                crate::error::ErrorKind::ConfigError,
+                "Destination does not support detached table cleanup"
+            ))
+        }
+    }
+
     /// Drops destination objects before restarting a table copy.
     ///
     /// This operation is called when table synchronization intentionally

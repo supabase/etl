@@ -2471,3 +2471,109 @@ async fn bounded_shutdown_replays_partial_commits_under_mixed_traffic() {
     }
     pipeline.shutdown_and_wait().await.unwrap();
 }
+
+/// A cold restart consumes a durable detach request before a fresh copy is
+/// added.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn detached_cleanup_restarts_and_recopies_publication_table() {
+    use etl::test_utils::store::wait_for_table_sync_complete;
+
+    let mut database = spawn_source_database().await;
+    let schema = setup_test_database_schema(&database, TableSelection::Both).await;
+    let target = schema.users_schema();
+    let sibling = schema.orders_schema();
+    insert_mock_data(&mut database, &target.name, &sibling.name, 1..=1, true).await;
+    let lake = create_test_lake("detached_cleanup_restart").await;
+    let pipeline_id = random_pipeline_id();
+    let build = || {
+        build_shutdown_replay_pipeline(
+            &database.config,
+            pipeline_id.as_str().into(),
+            schema.publication_name(),
+            &lake.catalog_url,
+            &lake.data_url,
+        )
+    };
+    let (mut original, store) = build().await;
+    original.start().await.unwrap();
+    let limit = Duration::from_secs(30);
+    for id in [target.id, sibling.id] {
+        wait_for_table_sync_complete(&store, id, limit).await.unwrap();
+    }
+    let copy: String = open_lake_conn(&lake.catalog_url, &lake.data_url)
+        .query_row(
+            "select table_uuid::varchar from lake.table_info() where table_name = ?",
+            [&target.name.name],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let client = database.client.as_ref().unwrap();
+    let publication = quote_identifier(&schema.publication_name()).into_owned();
+    let relation = target.name.as_quoted_identifier();
+    client.batch_execute("begin").await.unwrap();
+    client
+        .execute(
+            "insert into etl.detached_table_cleanup
+        (pipeline_id_v2, operation_id, table_id, source_schema, source_table, schema_selection, \
+             destination_table_id, destination_table_uuid)
+        select pipeline_id_v2, gen_random_uuid(), table_id, $3, $4, false, destination_table_id, \
+             $5::text::uuid
+        from etl.destination_tables_metadata where pipeline_id_v2 = $1 and table_id = $2",
+            &[&pipeline_id.as_str(), &target.id.0, &target.name.schema, &target.name.name, &copy],
+        )
+        .await
+        .unwrap();
+    client
+        .batch_execute(&format!("alter publication {publication} drop table {relation}; commit"))
+        .await
+        .unwrap();
+    original.shutdown_and_wait().await.unwrap();
+
+    let (mut detached, store) = build().await;
+    detached.start().await.unwrap();
+    assert!(store.get_table_state(target.id).await.unwrap().is_none());
+    let complete: bool = client
+        .query_one(
+            "select completed_at is not null and not superseded from etl.detached_table_cleanup
+        where pipeline_id_v2 = $1 and table_id = $2",
+            &[&pipeline_id.as_str(), &target.id.0],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(complete);
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    let count = |name: &str| {
+        conn.query_row("select count(*) from lake.table_info() where table_name = ?", [name], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(&target.name.name), 0);
+    assert_eq!(count(&sibling.name.name), 1);
+    drop(conn);
+    detached.shutdown_and_wait().await.unwrap();
+
+    client
+        .batch_execute(&format!("alter publication {publication} add table {relation}"))
+        .await
+        .unwrap();
+    let (mut reattached, store) = build().await;
+    reattached.start().await.unwrap();
+    wait_for_table_sync_complete(&store, target.id, limit).await.unwrap();
+    let fresh_rows: i64 = open_lake_conn(&lake.catalog_url, &lake.data_url)
+        .query_row(
+            &format!(
+                "select count(*) from {}",
+                qualified_lake_table_name(
+                    &table_name_to_ducklake_table_name(&target.name).unwrap()
+                )
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fresh_rows, 1);
+    reattached.shutdown_and_wait().await.unwrap();
+}
