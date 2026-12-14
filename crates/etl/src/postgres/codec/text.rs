@@ -130,11 +130,9 @@ pub(crate) fn parse_cell_from_postgres_text(typ: &Type, str: &str) -> EtlResult<
             let val = parse_postgres_date(str)?;
             Ok(Cell::Date(val))
         }
-        Type::DATE_ARRAY => parse_cell_from_postgres_text_array(
-            str,
-            |str| Ok(parse_postgres_date(str)?),
-            ArrayCell::Date,
-        ),
+        Type::DATE_ARRAY => {
+            parse_cell_from_postgres_text_array(str, parse_postgres_date, ArrayCell::Date)
+        }
         Type::TIME => {
             let val = parse_postgres_time(str)?;
             Ok(Cell::Time(val))
@@ -157,18 +155,16 @@ pub(crate) fn parse_cell_from_postgres_text(typ: &Type, str: &str) -> EtlResult<
             let val = parse_postgres_timestamp(str)?;
             Ok(Cell::Timestamp(val))
         }
-        Type::TIMESTAMP_ARRAY => parse_cell_from_postgres_text_array(
-            str,
-            |str| Ok(parse_postgres_timestamp(str)?),
-            ArrayCell::Timestamp,
-        ),
+        Type::TIMESTAMP_ARRAY => {
+            parse_cell_from_postgres_text_array(str, parse_postgres_timestamp, ArrayCell::Timestamp)
+        }
         Type::TIMESTAMPTZ => {
             let val = parse_postgres_timestamptz(str)?;
             Ok(Cell::TimestampTz(val))
         }
         Type::TIMESTAMPTZ_ARRAY => parse_cell_from_postgres_text_array(
             str,
-            |str| Ok(parse_postgres_timestamptz(str)?),
+            parse_postgres_timestamptz,
             ArrayCell::TimestampTz,
         ),
         Type::UUID => {

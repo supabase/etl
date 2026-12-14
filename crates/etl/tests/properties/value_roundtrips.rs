@@ -871,8 +871,8 @@ async fn json_nested_past_serde_recursion_limit_is_an_unsupported_source_value()
 }
 
 /// Postgres accepts dates up to 5874897 AD and timestamps up to 294276 AD, past
-/// chrono's last year, so the codec must name the limit instead of failing as if
-/// the value were malformed.
+/// chrono's last year, so the codec must name the limit instead of failing as
+/// if the value were malformed.
 #[tokio::test(flavor = "multi_thread")]
 async fn calendar_value_past_chrono_range_is_an_unsupported_source_value() {
     init_test_tracing();

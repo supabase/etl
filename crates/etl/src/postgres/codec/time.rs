@@ -338,7 +338,6 @@ mod tests {
     use chrono::{NaiveTime, Timelike};
 
     use super::*;
-
     use crate::data::PgTime;
 
     #[test]
