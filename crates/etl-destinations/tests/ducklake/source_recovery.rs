@@ -11,7 +11,7 @@ use etl::{
     event::EventType,
     pipeline::Pipeline,
     schema::TableId,
-    store::{StateStore, TableState, TableStateLifecycleStore, TableStateType},
+    store::{PipelineStore, StateStore, TableState, TableStateLifecycleStore, TableStateType},
     test_utils::{
         database::spawn_source_database,
         event::EventCondition,
@@ -32,7 +32,7 @@ use crate::support::ducklake::{
 
 /// Destination wrapper used to synchronize source writes with durable lake
 /// writes.
-type Target = TestDestinationWrapper<DuckLakeDestination<TestStore>>;
+type Target<S = TestStore> = TestDestinationWrapper<DuckLakeDestination<S>>;
 
 /// Creates the same table and publication on each source.
 async fn seed(config: &PgConnectionConfig) -> (PgPool, TableId) {
@@ -54,12 +54,12 @@ async fn seed(config: &PgConnectionConfig) -> (PgPool, TableId) {
 
 /// Opens a fresh destination instance, which must recover ownership from the
 /// catalog.
-async fn pipeline(
+async fn pipeline<S: PipelineStore>(
     lake: &DuckLakeTestEnv,
     config: &PgConnectionConfig,
-    store: &TestStore,
+    store: &S,
     id: &str,
-) -> (Pipeline<TestStore, Target>, Target) {
+) -> (Pipeline<S, Target<S>>, Target<S>) {
     let target = DuckLakeDestination::builder(
         lake.catalog_url.clone(),
         lake.data_url.clone(),
@@ -122,7 +122,7 @@ async fn catalog(lake: &DuckLakeTestEnv) -> (PgPool, String) {
 }
 
 /// Replicates a change that will be absent from the replacement source.
-async fn write_old_future(source: &PgPool, target: &Target, table: TableId) {
+async fn write_old_future<S: PipelineStore>(source: &PgPool, target: &Target<S>, table: TableId) {
     let applied =
         target.wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table, 1)]).await;
     sqlx::query("insert into public.items values (9, 'abandoned')").execute(source).await.unwrap();
@@ -130,7 +130,7 @@ async fn write_old_future(source: &PgPool, target: &Target, table: TableId) {
 }
 
 /// Applies an update and insert on the replacement branch.
-async fn write_new_future(source: &PgPool, target: &Target, table: TableId) {
+async fn write_new_future<S: PipelineStore>(source: &PgPool, target: &Target<S>, table: TableId) {
     let applied = target
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Update, table, 1),

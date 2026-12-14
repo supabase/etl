@@ -6,9 +6,14 @@ use std::{fs, net::TcpListener, process::Stdio, time::Duration};
 use etl::{
     config::{PgConnectionConfig, TlsConfig},
     error::ErrorKind,
+    event::EventType,
     postgres::client::PgReplicationClient,
-    store::TableStateLifecycleStore,
-    test_utils::{pipeline::random_pipeline_id, store::TestStore},
+    store::{PostgresStore, StateStore, TableStateLifecycleStore, TableStateType, WorkerType},
+    test_utils::{
+        event::EventCondition,
+        pipeline::random_pipeline_id,
+        store::{TestStore, wait_for_table_state_type, wait_for_table_sync_complete},
+    },
 };
 use etl_postgres::source::connect_to_source_database;
 use sqlx::PgPool;
@@ -176,9 +181,20 @@ async fn restored_branch(overtake_old_tip: bool) {
     let (source, table) = seed(&first.config).await;
     let lake = create_test_lake("physical_restore").await;
     let id = random_pipeline_id();
-    let store = TestStore::new();
+    let store = PostgresStore::new(id.as_str(), first.config.clone()).await.unwrap();
     let (mut original, target) = pipeline(&lake, &first.config, &store, &id).await;
-    start_copy(&mut original, &store, table).await;
+    original.start().await.unwrap();
+    let deadline = Duration::from_secs(30);
+    wait_for_table_sync_complete(&store, table, deadline).await.unwrap();
+    let applied =
+        target.wait_for_events(vec![EventCondition::TableCount(EventType::Update, table, 1)]).await;
+    sqlx::query("update public.items set value = 'snapshot' where id = 1")
+        .execute(&source)
+        .await
+        .unwrap();
+    timeout(deadline, applied.notified()).await.unwrap();
+    wait_for_table_state_type(&store, table, TableStateType::Ready, deadline).await.unwrap();
+    let baseline = store.get_replication_checkpoint(WorkerType::Apply).await.unwrap().unwrap();
     let backup = first.backup().await;
 
     for _ in 0..4 {
@@ -187,6 +203,7 @@ async fn restored_branch(overtake_old_tip: bool) {
     write_old_future(&source, &target, table).await;
     original.shutdown_and_wait().await.unwrap();
     drop(target);
+    drop(store);
     let history = PgReplicationClient::connect(first.config.clone())
         .await
         .unwrap()
@@ -216,15 +233,26 @@ async fn restored_branch(overtake_old_tip: bool) {
     assert_eq!(recovered.tip() > history.tip(), overtake_old_tip);
     assert!(!recovered.contains(history.branch(), history.tip()));
 
+    // The source-side state rewinds with the backup. Only the lake remembers
+    // writes from beyond the fork.
+    let store = PostgresStore::new(id.as_str(), restored.config.clone()).await.unwrap();
+    let restored_checkpoint =
+        store.get_replication_checkpoint(WorkerType::Apply).await.unwrap().unwrap();
+    assert!(restored_checkpoint >= baseline);
+    assert!(recovered.contains(history.branch(), restored_checkpoint));
     let (mut stale, _) = pipeline(&lake, &restored.config, &store, &id).await;
-    assert_eq!(stale.start().await.unwrap_err().kind(), ErrorKind::InvalidState);
+    let error = stale.start().await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
+    assert_eq!(error.description(), Some("DuckLake replay source requires a full resync"));
     drop(stale);
     store.reset_table_states_for_resync().await.unwrap();
     let (mut clean, target) = pipeline(&lake, &restored.config, &store, &id).await;
-    start_copy(&mut clean, &store, table).await;
+    clean.start().await.unwrap();
+    wait_for_table_sync_complete(&store, table, deadline).await.unwrap();
     write_new_future(&source, &target, table).await;
     clean.shutdown_and_wait().await.unwrap();
     drop(target);
+    drop(store);
     assert_eq!(rows(&lake), [(1, "updated".into()), (2, "new".into())]);
     source.close().await;
     restored.stop().await;
