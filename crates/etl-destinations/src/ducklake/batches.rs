@@ -26,7 +26,7 @@ use etl::{
     error::{ErrorKind, EtlResult, Retryability},
     etl_error,
     event::EventPosition,
-    schema::{IdentityType, ReplicatedTableSchema},
+    schema::{IdentityType, ReplicatedTableSchema, Type as PgType},
 };
 use etl_maintenance::ducklake::RedactedDuckDbError;
 use metrics::{counter, histogram};
@@ -51,7 +51,7 @@ use crate::{
         duckdb_error::{DuckDbErrorType, duckdb_error_retryability, duckdb_error_type},
         encoding::{
             BatchColumns, PreparedRows, cell_to_sql_literal_ref, prepare_copy_rows, prepare_rows,
-            table_row_to_sql_literal_ref,
+            row_requires_sql_literals, table_row_to_sql_literal_ref,
         },
         metrics::{
             BATCH_KIND_LABEL, BATCH_PHASE_LABEL, DELETE_ORIGIN_LABEL,
@@ -1404,6 +1404,50 @@ fn push_prepared_mutation_batch(
     Ok(())
 }
 
+/// Returns the unchanged identity of a full replacement in destination integer
+/// types. ETL creates DuckLake tables with row-local nullability checks and
+/// no unique indexes or triggers. Distinct keys therefore commute even if a
+/// target is missing or duplicated. Keep the original encoder for every row.
+fn replacement_key(schema: &ReplicatedTableSchema, mutation: &TableMutation) -> Option<Vec<i64>> {
+    let (old, row) = match mutation {
+        TableMutation::Replace(row) => (None, row),
+        TableMutation::Update { delete_row, new_row: UpdatedTableRow::Full(row) } => {
+            (Some(delete_row), row)
+        }
+        _ => return None,
+    };
+    if schema.identity_type() != IdentityType::PrimaryKey
+        || !RowMatch::identity_is_unique(schema)
+        || row_requires_sql_literals(row)
+    {
+        return None;
+    }
+
+    let mut key = Vec::new();
+    for (index, column) in schema.column_schemas().enumerate() {
+        if !column.primary_key() {
+            continue;
+        }
+        let value = row.values().get(index)?;
+        let previous = match old {
+            Some(OldTableRow::Full(image)) => image.values().get(index)?,
+            Some(OldTableRow::Key(image)) => image.values().get(key.len())?,
+            None => value,
+        };
+        let integer = match (&column.typ, value) {
+            (&PgType::INT2, Cell::I16(v)) => i64::from(*v),
+            (&PgType::INT4, Cell::I32(v)) => i64::from(*v),
+            (&PgType::INT8, Cell::I64(v)) => *v,
+            _ => return None,
+        };
+        if previous != value {
+            return None;
+        }
+        key.push(integer);
+    }
+    Some(key)
+}
+
 /// Groups ordered row mutations into retryable DuckDB operations.
 fn prepare_table_mutations(
     replicated_table_schema: &ReplicatedTableSchema,
@@ -1415,118 +1459,102 @@ fn prepare_table_mutations(
     let mut upsert_rows = Vec::new();
     let mut delete_predicates = Vec::new();
 
-    for mutation in mutations {
-        match mutation {
+    let mut replacement_keys = Vec::new();
+    let mut mutations = mutations
+        .into_iter()
+        .map(|mutation| {
+            let key = replacement_key(replicated_table_schema, &mutation);
+            (mutation, key)
+        })
+        .peekable();
+    while let Some((mutation, key)) = mutations.next() {
+        let same_kind = mutations.peek().is_some_and(|(next, _)| {
+            std::mem::discriminant(next) == std::mem::discriminant(&mutation)
+        });
+        let origin = match mutation {
             TableMutation::Insert(row) => {
-                if !delete_predicates.is_empty() {
-                    prepared_mutations.push(PreparedTableMutation::Delete {
-                        predicates: std::mem::take(&mut delete_predicates),
-                        row_match,
-                        origin: "delete",
-                    });
-                }
                 upsert_rows.push(row);
+                if same_kind {
+                    continue;
+                }
+                prepared_mutations.push(PreparedTableMutation::Upsert(prepare_rows(
+                    std::mem::take(&mut upsert_rows),
+                    &mut columns,
+                )));
+                continue;
             }
             TableMutation::Delete(row) => {
-                if !upsert_rows.is_empty() {
-                    prepared_mutations.push(PreparedTableMutation::Upsert(prepare_rows(
-                        std::mem::take(&mut upsert_rows),
-                        &mut columns,
-                    )));
-                }
                 delete_predicates.push(delete_predicate_from_row(
                     replicated_table_schema,
                     &row,
                     Some(&mut columns),
                 )?);
-            }
-            TableMutation::Update { delete_row, new_row } => {
-                if !upsert_rows.is_empty() {
-                    prepared_mutations.push(PreparedTableMutation::Upsert(prepare_rows(
-                        std::mem::take(&mut upsert_rows),
-                        &mut columns,
-                    )));
+                if same_kind {
+                    continue;
                 }
-                if !delete_predicates.is_empty() {
-                    prepared_mutations.push(PreparedTableMutation::Delete {
-                        predicates: std::mem::take(&mut delete_predicates),
-                        row_match,
-                        origin: "delete",
-                    });
-                }
-                match new_row {
-                    UpdatedTableRow::Full(upsert_row) => {
-                        prepared_mutations.push(PreparedTableMutation::Delete {
-                            predicates: vec![delete_predicate_from_row(
-                                replicated_table_schema,
-                                &delete_row,
-                                Some(&mut columns),
-                            )?],
-                            row_match,
-                            origin: "update",
-                        });
-                        prepared_mutations.push(PreparedTableMutation::Upsert(prepare_rows(
-                            vec![upsert_row],
-                            &mut columns,
-                        )));
-                    }
-                    UpdatedTableRow::Partial(partial_row) => {
-                        prepared_mutations.push(PreparedTableMutation::Update {
-                            assignments: update_assignments_from_partial_row(
-                                replicated_table_schema,
-                                &partial_row,
-                                &mut columns,
-                            )?,
-                            predicate: delete_predicate_from_row(
-                                replicated_table_schema,
-                                &delete_row,
-                                Some(&mut columns),
-                            )?,
-                            row_match,
-                        });
-                    }
-                }
-            }
-            TableMutation::Replace(row) => {
-                if !upsert_rows.is_empty() {
-                    prepared_mutations.push(PreparedTableMutation::Upsert(prepare_rows(
-                        std::mem::take(&mut upsert_rows),
-                        &mut columns,
-                    )));
-                }
-                if !delete_predicates.is_empty() {
-                    prepared_mutations.push(PreparedTableMutation::Delete {
-                        predicates: std::mem::take(&mut delete_predicates),
-                        row_match,
-                        origin: "delete",
-                    });
-                }
-
                 prepared_mutations.push(PreparedTableMutation::Delete {
-                    predicates: vec![delete_predicate_from_row(
+                    predicates: std::mem::take(&mut delete_predicates),
+                    row_match,
+                    origin: "delete",
+                });
+                continue;
+            }
+            TableMutation::Update { delete_row, new_row: UpdatedTableRow::Partial(row) } => {
+                prepared_mutations.push(PreparedTableMutation::Update {
+                    assignments: update_assignments_from_partial_row(
                         replicated_table_schema,
                         &row,
+                        &mut columns,
+                    )?,
+                    predicate: delete_predicate_from_row(
+                        replicated_table_schema,
+                        &delete_row,
                         Some(&mut columns),
-                    )?],
+                    )?,
                     row_match,
-                    origin: "replace",
                 });
-                prepared_mutations
-                    .push(PreparedTableMutation::Upsert(prepare_rows(vec![row], &mut columns)));
+                continue;
+            }
+            TableMutation::Update { delete_row, new_row: UpdatedTableRow::Full(row) } => {
+                delete_predicates.push(delete_predicate_from_row(
+                    replicated_table_schema,
+                    &delete_row,
+                    Some(&mut columns),
+                )?);
+                upsert_rows.push(row);
+                "update"
+            }
+            TableMutation::Replace(row) => {
+                delete_predicates.push(delete_predicate_from_row(
+                    replicated_table_schema,
+                    &row,
+                    Some(&mut columns),
+                )?);
+                upsert_rows.push(row);
+                "replace"
+            }
+        };
+
+        // Preserve delete-origin metrics. A repeated key starts a fresh run
+        // because its delete must see the preceding insert.
+        if same_kind && let Some(key) = key {
+            replacement_keys.push(key);
+            if let Some((_, Some(next_key))) = mutations.peek()
+                && !replacement_keys.contains(next_key)
+            {
+                continue;
             }
         }
-    }
-
-    if !upsert_rows.is_empty() {
-        prepared_mutations
-            .push(PreparedTableMutation::Upsert(prepare_rows(upsert_rows, &mut columns)));
-    }
-    if !delete_predicates.is_empty() {
+        replacement_keys.clear();
         prepared_mutations.push(PreparedTableMutation::Delete {
-            predicates: delete_predicates,
+            predicates: std::mem::take(&mut delete_predicates),
             row_match,
-            origin: "delete",
+            origin,
         });
+        prepared_mutations.push(PreparedTableMutation::Upsert(prepare_rows(
+            std::mem::take(&mut upsert_rows),
+            &mut columns,
+        )));
     }
 
     Ok((prepared_mutations, columns))
@@ -2972,7 +3000,7 @@ mod tests {
         destination::TableCopyAttemptId,
         schema::{
             ColumnSchema, IdentityMask, ReplicatedTableSchema, ReplicationMask, TableId, TableName,
-            TableSchema, Type as PgType,
+            TableSchema,
         },
     };
 
@@ -3726,6 +3754,97 @@ mod tests {
     }
 
     #[test]
+    fn replacement_keys_require_an_immediate_integer_primary_identity() {
+        let row =
+            || TableMutation::Replace(TableRow::new(vec![Cell::I32(1), Cell::String("v".into())]));
+        let deferrable =
+            ReplicatedTableSchema::all(Arc::new(make_schema().with_primary_key_deferrable(true)));
+        let table = Arc::new(make_schema());
+        let alternative = ReplicatedTableSchema::from_masks(
+            Arc::clone(&table),
+            ReplicationMask::all(&table),
+            IdentityMask::from_bytes(vec![0, 1]),
+        );
+        let text_key = make_replicated_schema_with_columns(vec![
+            ColumnSchema::new("id".to_owned(), PgType::TEXT, -1, 1, false).with_primary_key(1),
+        ]);
+
+        assert_eq!(replacement_key(&make_replicated_schema(), &row()), Some(vec![1]));
+        assert_eq!(replacement_key(&deferrable, &row()), None);
+        assert_eq!(replacement_key(&alternative, &row()), None);
+        assert_eq!(
+            replacement_key(
+                &text_key,
+                &TableMutation::Replace(TableRow::new(vec![Cell::String("1".into())]))
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn replacement_runs_keep_sql_literals_separate_from_appender_rows() {
+        let schema = make_replicated_schema_with_columns(vec![
+            ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("ts".to_owned(), PgType::TIMESTAMP, -1, 2, true),
+        ]);
+        let replace = |id, ts| TableMutation::Replace(TableRow::new(vec![Cell::I32(id), ts]));
+        let (plan, _) = prepare_table_mutations(
+            &schema,
+            vec![
+                replace(1, Cell::Null),
+                replace(2, Cell::Timestamp(Timestamp::PosInfinity)),
+                replace(3, Cell::Null),
+            ],
+        )
+        .unwrap();
+
+        assert!(matches!(
+            plan.as_slice(),
+            [
+                _,
+                PreparedTableMutation::Upsert(PreparedRows::Appender(_)),
+                _,
+                PreparedTableMutation::Upsert(PreparedRows::SqlLiterals(_)),
+                _,
+                PreparedTableMutation::Upsert(PreparedRows::Appender(_)),
+            ]
+        ));
+    }
+
+    #[test]
+    fn full_updates_compare_the_entire_key_in_replicated_column_order() {
+        let schema = make_replicated_schema_with_columns(vec![
+            ColumnSchema::new("a".to_owned(), PgType::INT2, -1, 1, false).with_primary_key(2),
+            ColumnSchema::new("v".to_owned(), PgType::TEXT, -1, 2, true),
+            ColumnSchema::new("b".to_owned(), PgType::INT8, -1, 3, false).with_primary_key(1),
+        ]);
+        let update = |old, new| TableMutation::Update {
+            delete_row: OldTableRow::Key(TableRow::new(vec![Cell::I16(1), Cell::I64(old)])),
+            new_row: UpdatedTableRow::Full(TableRow::new(vec![
+                Cell::I16(1),
+                Cell::Null,
+                Cell::I64(new),
+            ])),
+        };
+        let (plan, _) = prepare_table_mutations(
+            &schema,
+            vec![update(1, 1), update(2, 2), update(3, 4), update(5, 5)],
+        )
+        .unwrap();
+
+        let sizes = plan
+            .iter()
+            .filter_map(|operation| match operation {
+                PreparedTableMutation::Delete { predicates, origin: "update", .. } => {
+                    Some(predicates.len())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sizes, [2, 1, 1]);
+    }
+
+    #[test]
     fn prepare_table_mutations_replace_emits_delete_then_upsert() {
         let replicated_table_schema = make_replicated_schema();
         let row = TableRow::new(vec![Cell::I32(1), Cell::String("alice".to_owned())]);
@@ -4098,22 +4217,18 @@ mod tests {
         .unwrap();
 
         assert_eq!(batches.len(), 1);
-        match &batches[0].action {
-            PreparedDuckLakeTableBatchAction::Mutation(prepared) => {
-                assert_eq!(prepared.len(), 4);
-                assert!(matches!(prepared[0], PreparedTableMutation::Delete { .. }));
-                assert!(matches!(
-                    prepared[1],
-                    PreparedTableMutation::Upsert(PreparedRows::Appender(_))
-                ));
-                assert!(matches!(prepared[2], PreparedTableMutation::Delete { .. }));
-                assert!(matches!(
-                    prepared[3],
-                    PreparedTableMutation::Upsert(PreparedRows::Appender(_))
-                ));
-            }
-            PreparedDuckLakeTableBatchAction::Truncate => panic!("expected mutation batch"),
-        }
+        let PreparedDuckLakeTableBatchAction::Mutation(plan) = &batches[0].action else {
+            panic!("expected mutation batch")
+        };
+        let [
+            PreparedTableMutation::Delete { predicates, origin: "update", .. },
+            PreparedTableMutation::Upsert(PreparedRows::Appender(rows)),
+        ] = plan.as_slice()
+        else {
+            panic!("expected one delete and one bulk insert")
+        };
+        assert_eq!(predicates, &["\"id\" = 1", "\"id\" = 2"]);
+        assert_eq!(rows.len(), 2);
     }
 
     #[test]
@@ -5276,6 +5391,111 @@ mod tests {
             )
         }
 
+        /// Builds ordered and optimized plans with identical transaction and
+        /// replay boundaries. The ordered plan prepares each event in
+        /// isolation.
+        fn compare_replacements(ops: &[(u8, i32, i32)]) -> Result<(), TestCaseError> {
+            let schema = make_replicated_schema_with_columns(vec![
+                ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false).with_primary_key(1),
+                ColumnSchema::new("v".to_owned(), PgType::INT4, -1, 2, false),
+                ColumnSchema::new("payload".to_owned(), PgType::TEXT, -1, 3, true),
+            ]);
+            let mutation = |&(choice, id, value): &(u8, i32, i32)| {
+                let key = || OldTableRow::Key(TableRow::new(vec![Cell::I32(id)]));
+                let row = |id| TableRow::new(vec![Cell::I32(id), Cell::I32(value), Cell::Null]);
+                match choice {
+                    0 => TableMutation::Insert(row(id)),
+                    1 => TableMutation::Delete(key()),
+                    2 => TableMutation::Update {
+                        delete_row: key(),
+                        new_row: UpdatedTableRow::Full(row(value)),
+                    },
+                    3 => TableMutation::Update {
+                        delete_row: key(),
+                        new_row: UpdatedTableRow::Partial(PartialTableRow::new(
+                            3,
+                            TableRow::new(vec![Cell::I32(id), Cell::I32(value)]),
+                            vec![2],
+                        )),
+                    },
+                    4 => TableMutation::Replace(TableRow::new(vec![
+                        Cell::I32(id),
+                        Cell::Null,
+                        Cell::Null,
+                    ])),
+                    5 | 6 => TableMutation::Update {
+                        delete_row: key(),
+                        new_row: UpdatedTableRow::Full(row(id)),
+                    },
+                    _ => TableMutation::Replace(row(id)),
+                }
+            };
+            let tracked = ops
+                .iter()
+                .enumerate()
+                .map(|(i, op)| TrackedTableMutation::new(event_position(i), mutation(op)))
+                .collect();
+            let mut batches = prepare_mutation_table_batches(
+                &schema,
+                ducklake_table_name(),
+                LEGACY_REPLAY_EPOCH.to_owned(),
+                tracked,
+            )
+            .unwrap();
+            let execute = |batches: &[PreparedDuckLakeTableBatch]| {
+                let conn = lake_connection(&schema);
+                conn.execute_batch(
+                    "insert into lake.public.users values (0, 1, 'x'), (0, 1, 'x'), (1, 2, 'y')",
+                )
+                .unwrap();
+                // Retry both successful and failed calls with a cold progress
+                // cache.
+                [(); 2].map(|()| {
+                    let result = apply_table_batches(
+                        &conn,
+                        batches,
+                        &DuckLakeBlockingOperationContext::for_tests(),
+                        &mut TableStreamingProgressCache::default(),
+                    )
+                    .map_err(|error| error.kind());
+                    let progress = read_table_streaming_progress_event_position(
+                        &conn,
+                        &ducklake_table_name(),
+                        LEGACY_REPLAY_EPOCH,
+                    )
+                    .unwrap();
+                    let rows = conn
+                        .prepare("select id, v, payload from lake.public.users order by all")
+                        .unwrap()
+                        .query_map([], |row| {
+                            Ok((
+                                row.get::<_, i32>(0)?,
+                                row.get::<_, i32>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                            ))
+                        })
+                        .unwrap()
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap();
+                    (result, progress, rows)
+                })
+            };
+            let optimized = execute(&batches);
+            for (batch, chunk) in batches.iter_mut().zip(ops.chunks(CDC_MUTATION_BATCH_SIZE)) {
+                let ordered = chunk
+                    .iter()
+                    .flat_map(|op| {
+                        let (mutations, _) =
+                            prepare_table_mutations(&schema, vec![mutation(op)]).unwrap();
+                        mutations
+                    })
+                    .collect();
+                batch.action = PreparedDuckLakeTableBatchAction::Mutation(ordered);
+            }
+            prop_assert_eq!(optimized, execute(&batches));
+            Ok(())
+        }
+
         /// Splits `range` into consecutive `write_events` calls at `cuts`.
         fn split(range: Range<usize>, cuts: &[Index]) -> Vec<Range<usize>> {
             let mut bounds = cuts
@@ -5415,6 +5635,58 @@ mod tests {
             prop_assert_eq!(row_count as usize, stored.len(), "duplicate primary keys stored");
             prop_assert_eq!(stored, model);
             Ok(())
+        }
+
+        #[test]
+        fn replacement_runs_stop_before_repeated_keys_and_batch_boundaries() {
+            let schema = make_replicated_schema();
+            let ids = (0..CDC_MUTATION_BATCH_SIZE as i32).chain([1, 2, 1, 3]);
+            let tracked = ids
+                .enumerate()
+                .map(|(i, id)| {
+                    TrackedTableMutation::new(
+                        event_position(i),
+                        ModelOp::Replace(id, i.to_string()).mutation(),
+                    )
+                })
+                .collect();
+            let batches = prepare_mutation_table_batches(
+                &schema,
+                ducklake_table_name(),
+                LEGACY_REPLAY_EPOCH.to_owned(),
+                tracked,
+            )
+            .unwrap();
+
+            assert_eq!(batches.len(), 2);
+            for (batch, expected) in batches.iter().zip([vec![CDC_MUTATION_BATCH_SIZE], vec![2, 2]])
+            {
+                let PreparedDuckLakeTableBatchAction::Mutation(plan) = &batch.action else {
+                    panic!("expected mutations")
+                };
+                assert_eq!(plan.len(), 2 * expected.len());
+                for (pair, count) in plan.chunks_exact(2).zip(expected) {
+                    let [
+                        PreparedTableMutation::Delete { predicates, origin: "replace", .. },
+                        PreparedTableMutation::Upsert(PreparedRows::Appender(rows)),
+                    ] = pair
+                    else {
+                        panic!("expected a delete and appender pair")
+                    };
+                    assert_eq!(predicates.len(), count);
+                    assert_eq!(rows.len(), count);
+                }
+            }
+        }
+
+        #[test]
+        fn replacement_runs_match_ordered_rows_errors_and_progress_on_retry() {
+            // Bias toward consecutive replacements on a small, colliding key
+            // set.
+            let streams = vec((0u8..14, 0i32..5, 0i32..5), 1..40);
+            run_property("ducklake_ordered_replacements", &streams, |ops| {
+                compare_replacements(ops)
+            });
         }
 
         #[test]
