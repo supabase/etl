@@ -19,13 +19,14 @@ use std::{
     time::Duration,
 };
 
+use duckdb::core::LogicalTypeId;
 use etl::{
-    data::{Cell, OldTableRow, PartialTableRow, SizeHint, TableRow, UpdatedTableRow},
+    data::{Cell, OldTableRow, PartialTableRow, PgNumeric, SizeHint, TableRow, UpdatedTableRow},
     destination::TableCopyBatchId,
     error::{ErrorKind, EtlResult, Retryability},
     etl_error,
     event::EventPosition,
-    schema::{IdentityType, ReplicatedTableSchema},
+    schema::{IdentityType, ReplicatedTableSchema, Type},
 };
 use etl_maintenance::ducklake::RedactedDuckDbError;
 use metrics::{counter, histogram};
@@ -420,6 +421,65 @@ fn replicated_column_names(replicated_table_schema: &ReplicatedTableSchema) -> V
         .collect()
 }
 
+/// Retains the affected columns before Arrow, appender and SQL encoding turn
+/// numeric NaN into text. Only scalar numeric columns need to be inspected.
+fn numeric_nan_columns(
+    schema: &ReplicatedTableSchema,
+    has_nan: impl Fn(usize, Option<usize>) -> bool,
+) -> Vec<String> {
+    let mut keys = schema.identity_column_schemas().enumerate().peekable();
+    let mut columns = Vec::new();
+    for (index, column) in schema.column_schemas().enumerate() {
+        let key_index = keys
+            .next_if(|(_, key)| key.ordinal_position == column.ordinal_position)
+            .map(|(index, _)| index);
+        if column.typ == Type::NUMERIC && has_nan(index, key_index) {
+            columns.push(DUCKLAKE_COLUMN_NAME_MAPPING.map_name(&column.name));
+        }
+    }
+
+    columns
+}
+
+fn is_numeric_nan(row: &TableRow, index: usize) -> bool {
+    matches!(row.values().get(index), Some(Cell::Numeric(PgNumeric::NaN)))
+}
+
+/// A mutation may use the column in the new values, the old identity
+/// predicate, or both. Key and partial images pack their values densely.
+fn mutation_has_numeric_nan(
+    mutation: &TableMutation,
+    index: usize,
+    key_index: Option<usize>,
+) -> bool {
+    let identity_has_nan = |old: &OldTableRow| {
+        key_index.is_some_and(|key_index| match old {
+            OldTableRow::Key(row) => is_numeric_nan(row, key_index),
+            OldTableRow::Full(row) => is_numeric_nan(row, index),
+        })
+    };
+
+    match mutation {
+        TableMutation::Insert(row) | TableMutation::Replace(row) => is_numeric_nan(row, index),
+        TableMutation::Delete(old) => identity_has_nan(old),
+        TableMutation::Update { delete_row, new_row } => {
+            identity_has_nan(delete_row)
+                || match new_row {
+                    UpdatedTableRow::Full(row) => is_numeric_nan(row, index),
+                    UpdatedTableRow::Partial(row) => {
+                        // The insertion point counts earlier missing columns.
+                        match row.missing_column_indexes().binary_search(&index) {
+                            Ok(_) => false,
+                            Err(missing) => index
+                                .checked_sub(missing)
+                                .is_some_and(|present| is_numeric_nan(row.table_row(), present)),
+                        }
+                    }
+                }
+        }
+    }
+}
+
 /// Prepared per-table work executed atomically in one DuckLake transaction.
 enum PreparedDuckLakeTableBatchAction {
     Mutation(Vec<PreparedTableMutation>),
@@ -446,6 +506,7 @@ pub(super) struct PreparedDuckLakeTableBatch {
     first_event_position: Option<EventPosition>,
     last_event_position: Option<EventPosition>,
     insert_column_names: Vec<String>,
+    numeric_nan_columns: Vec<String>,
     action: PreparedDuckLakeTableBatchAction,
 }
 
@@ -515,6 +576,48 @@ impl PreparedDuckLakeTableBatch {
     /// Returns the destination table this batch targets.
     pub(super) fn table_name(&self) -> &DuckLakeTableName {
         &self.table_name
+    }
+
+    /// Source type changes can leave a different physical type in DuckLake.
+    /// Bind one projection for the affected columns without executing a query.
+    fn validate_numeric_nans(&self, conn: &duckdb::Connection) -> EtlResult<()> {
+        if self.numeric_nan_columns.is_empty() {
+            return Ok(());
+        }
+
+        let sql = format!(
+            "select {} from {} limit 0",
+            quoted_column_list(&self.numeric_nan_columns),
+            qualified_lake_table_name(&self.table_name),
+        );
+        let statement = conn.prepare(&sql).map_err(|error| {
+            classified_error(
+                ErrorKind::DestinationQueryFailed,
+                "Failed to inspect DuckLake numeric columns",
+                RedactedDuckDbError::from(error),
+            )
+        })?;
+
+        for (index, column) in (0..statement.column_count()).zip(&self.numeric_nan_columns) {
+            let typ = statement.column_logical_type(index);
+            if typ.id() == LogicalTypeId::Decimal {
+                return Err(etl_error!(
+                    ErrorKind::UnsupportedValueInDestination,
+                    "DuckLake DECIMAL cannot represent PostgreSQL numeric NaN",
+                    format!(
+                        "Table '{}', column '{}' uses DECIMAL({},{}). Correct the source value, \
+                         then reset the table with initial sync enabled to avoid replaying the \
+                         same change.",
+                        self.table_name,
+                        column,
+                        typ.decimal_width(),
+                        typ.decimal_scale()
+                    )
+                ));
+            }
+        }
+
+        Ok(())
     }
 
     /// Returns whether this batch uses the streaming progress replay path.
@@ -946,6 +1049,11 @@ async fn apply_table_batch_with_policy(
             RETRY_SCOPE_LABEL => "single_batch",
         )
         .increment(1);
+
+        if error.kind() == ErrorKind::UnsupportedValueInDestination {
+            return error;
+        }
+
         classified_error_with_detail(
             ErrorKind::DestinationQueryFailed,
             "DuckLake atomic table batch failed after retries",
@@ -1016,6 +1124,9 @@ pub(super) fn prepare_copy_table_batch(
             first_event_position: None,
             last_event_position: None,
             insert_column_names: replicated_column_names(replicated_table_schema),
+            numeric_nan_columns: numeric_nan_columns(replicated_table_schema, |index, _| {
+                table_rows.iter().any(|row| is_numeric_nan(row, index))
+            }),
             action: PreparedDuckLakeTableBatchAction::Mutation(vec![
                 PreparedTableMutation::Upsert(prepare_copy_rows(
                     replicated_table_schema,
@@ -1045,6 +1156,7 @@ pub(super) fn prepare_copy_complete_table_batch(
         first_event_position: None,
         last_event_position: None,
         insert_column_names: Vec::new(),
+        numeric_nan_columns: Vec::new(),
         action: PreparedDuckLakeTableBatchAction::Mutation(Vec::new()),
     }
 }
@@ -1068,6 +1180,7 @@ pub(super) fn prepare_truncate_table_batch(
         first_event_position: tracked_truncates.first().map(TrackedTruncateEvent::event_position),
         last_event_position: tracked_truncates.last().map(TrackedTruncateEvent::event_position),
         insert_column_names: Vec::new(),
+        numeric_nan_columns: Vec::new(),
         action: PreparedDuckLakeTableBatchAction::Truncate,
     }
 }
@@ -1276,24 +1389,7 @@ fn apply_table_batches(
                 record_replayed_batch_skip(batch);
                 continue;
             }
-
-            apply_table_batch(conn, batch, operation_context).map_err(|error| {
-                classified_error_with_detail(
-                    ErrorKind::DestinationQueryFailed,
-                    "DuckLake atomic table batch failed",
-                    format!(
-                        "table={}, batch_id={}, batch_kind={}",
-                        batch.table_name,
-                        batch.batch_id,
-                        batch.batch_kind.as_str()
-                    ),
-                    error,
-                )
-            })?;
-            continue;
-        }
-
-        if let Some(Some(progress)) = streaming_progress.progress {
+        } else if let Some(Some(progress)) = streaming_progress.progress {
             match streaming_replay_decision(progress, batch)? {
                 StreamingReplayDecision::Skip => {
                     record_replayed_batch_skip(batch);
@@ -1304,6 +1400,10 @@ fn apply_table_batches(
         }
 
         apply_table_batch(conn, batch, operation_context).map_err(|error| {
+            if error.kind() == ErrorKind::UnsupportedValueInDestination {
+                return error;
+            }
+
             classified_error_with_detail(
                 ErrorKind::DestinationQueryFailed,
                 "DuckLake atomic table batch failed",
@@ -1317,11 +1417,13 @@ fn apply_table_batches(
             )
         })?;
 
-        streaming_progress.progress = Some(
-            batch
-                .last_event_position
-                .map(|last_event_position| TableStreamingProgress { last_event_position }),
-        );
+        if batch.uses_streaming_progress() {
+            streaming_progress.progress = Some(
+                batch
+                    .last_event_position
+                    .map(|last_event_position| TableStreamingProgress { last_event_position }),
+            );
+        }
     }
 
     Ok(())
@@ -1343,6 +1445,11 @@ fn push_prepared_mutation_batch(
         build_mutation_batch_identity(table_name, replicated_table_schema, &tracked_mutations)?;
     let first_event_position = tracked_mutations.first().map(TrackedTableMutation::event_position);
     let last_event_position = tracked_mutations.last().map(TrackedTableMutation::event_position);
+    let numeric_nan_columns = numeric_nan_columns(replicated_table_schema, |index, key_index| {
+        tracked_mutations
+            .iter()
+            .any(|tracked| mutation_has_numeric_nan(&tracked.mutation, index, key_index))
+    });
     let mutations = tracked_mutations.into_iter().map(|tracked| tracked.mutation).collect();
 
     prepared_batches.push(PreparedDuckLakeTableBatch {
@@ -1357,6 +1464,7 @@ fn push_prepared_mutation_batch(
         first_event_position,
         last_event_position,
         insert_column_names: replicated_column_names(replicated_table_schema),
+        numeric_nan_columns,
         action: PreparedDuckLakeTableBatchAction::Mutation(prepare_table_mutations(
             replicated_table_schema,
             mutations,
@@ -2197,6 +2305,8 @@ impl DuckLakeCopyAccumulator {
             return Ok(false);
         }
 
+        batch.batch.validate_numeric_nans(conn)?;
+
         let estimated_bytes = batch.estimated_bytes;
         let (batch_id, marker, prepared_rows) = batch.into_buffer_parts()?;
         self.staging.ensure_created(conn)?;
@@ -2360,6 +2470,8 @@ fn apply_table_batch_inner(
         if let Some(hook) = &batch.test_hook {
             hook(conn, operation_context)?;
         }
+        batch.validate_numeric_nans(conn)?;
+
         match &batch.action {
             PreparedDuckLakeTableBatchAction::Mutation(prepared_mutations) => {
                 for prepared_mutation in prepared_mutations {
@@ -3212,6 +3324,7 @@ mod tests {
             first_event_position: None,
             last_event_position: None,
             insert_column_names: vec![],
+            numeric_nan_columns: Vec::new(),
             action: PreparedDuckLakeTableBatchAction::Mutation(vec![]),
         }
     }
@@ -4185,6 +4298,61 @@ mod tests {
                 skipped, expected_skip,
                 "ordinals={ordinals:?}, watermark_ordinal={watermark_ordinal}"
             );
+        }
+    }
+
+    #[test]
+    fn numeric_nan_checks_physical_types_for_sql_rows_and_keys_after_replay_filtering() {
+        use etl::data::ArrayCell;
+
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        attach_lake_catalog(&conn);
+        conn.execute_batch(
+            "create schema lake.public;
+             create table lake.public.users (label varchar, amount decimal(8,3), tags varchar[]);",
+        )
+        .unwrap();
+
+        // The source no longer specifies precision, but the key still uses
+        // DECIMAL.
+        let schema = make_replicated_schema_with_columns(vec![
+            ColumnSchema::new("label".to_owned(), PgType::NUMERIC, -1, 1, true),
+            ColumnSchema::new("Amount".to_owned(), PgType::NUMERIC, -1, 2, false)
+                .with_primary_key(1),
+            ColumnSchema::new("tags".to_owned(), PgType::TEXT_ARRAY, -1, 3, true),
+        ]);
+        let nan = Cell::Numeric(PgNumeric::NaN);
+        let row = TableRow::new(vec![
+            nan.clone(),
+            nan.clone(),
+            Cell::Array(ArrayCell::String(vec![Some("private".to_owned())])),
+        ]);
+        let position = EventPosition::new(PgLsn::from(1), 0);
+        let context = DuckLakeBlockingOperationContext::for_tests();
+        for mutation in [
+            TableMutation::Insert(row),
+            TableMutation::Delete(OldTableRow::Key(TableRow::new(vec![nan]))),
+        ] {
+            let batches = prepare_mutation_table_batches(
+                &schema,
+                ducklake_table_name(),
+                LEGACY_REPLAY_EPOCH.to_owned(),
+                vec![TrackedTableMutation::new(position, mutation)],
+            )
+            .unwrap();
+
+            let mut progress = TableStreamingProgressCache {
+                progress: Some(Some(TableStreamingProgress { last_event_position: position })),
+                ..Default::default()
+            };
+            apply_table_batches(&conn, &batches, &context, &mut progress).unwrap();
+
+            progress.progress = Some(None);
+            let error = apply_table_batches(&conn, &batches, &context, &mut progress).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnsupportedValueInDestination);
+            assert!(error.detail().unwrap().contains("amount"));
+            assert!(!error.to_string().contains("private"));
+            assert!(matches!(progress.progress, Some(None)));
         }
     }
 

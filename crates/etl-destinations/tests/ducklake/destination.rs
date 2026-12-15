@@ -6330,6 +6330,142 @@ fn numeric_typmod(precision: i32, scale: i32) -> i32 {
     ((precision << 16) | scale) + 4
 }
 
+fn numeric_schema(modifier: i32, snapshot: u64) -> TableSchema {
+    TableSchema::with_snapshot_id(
+        TableId::new(42),
+        TableName::new("public".to_owned(), "payments".to_owned()),
+        vec![
+            ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("note".to_owned(), PgType::TEXT, -1, 2, true),
+            ColumnSchema::new("amount".to_owned(), PgType::NUMERIC, modifier, 3, true),
+        ],
+        test_snapshot_id(snapshot, snapshot),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn numeric_nan_in_decimal_reports_column_on_copy_and_streaming() {
+    use etl::{
+        data::PgNumeric,
+        event::{InsertEvent, UpdateEvent},
+    };
+
+    let lake = create_test_lake("numeric_nan_decimal").await;
+    let schema = numeric_schema(numeric_typmod(10, 2), 1);
+    let table = table_name_to_ducklake_table_name(&schema.name).unwrap();
+    let replicated = make_replicated_table_schema(&schema);
+    let store = MemoryStore::new();
+    store.store_table_schema(schema).await.unwrap();
+    let row = || TableRow::new(vec![Cell::I32(1), Cell::Null, Cell::Numeric(PgNumeric::NaN)]);
+    let buffered = DuckLakeDestination::builder(
+        lake.catalog_url.clone(),
+        lake.data_url.clone(),
+        NonZeroU16::MIN,
+        store.clone(),
+    )
+    .copy_buffer(DuckLakeCopyBufferConfig { enabled: true, ..Default::default() })
+    .build()
+    .await
+    .unwrap();
+    let buffered_error =
+        buffered.write_table_rows_for_tests(&replicated, vec![row()]).await.unwrap_err();
+    buffered.shutdown().await.unwrap();
+    drop(buffered);
+
+    let destination =
+        new_unbuffered_test_destination(&lake.catalog_url, &lake.data_url, store).await;
+    let copy_error =
+        destination.write_table_rows_for_tests(&replicated, vec![row()]).await.unwrap_err();
+    let streaming_error = destination
+        .write_events(vec![Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(2_u64),
+            tx_ordinal: 0,
+            replicated_table_schema: replicated.clone(),
+            table_row: row(),
+        })])
+        .await
+        .unwrap_err();
+    // The unchanged TOAST column is absent from the new row image.
+    let update_error = destination
+        .write_events(vec![Event::Update(UpdateEvent {
+            commit_lsn: PgLsn::from(2_u64),
+            tx_ordinal: 0,
+            replicated_table_schema: replicated,
+            old_table_row: None,
+            updated_table_row: UpdatedTableRow::Partial(PartialTableRow::new(
+                3,
+                TableRow::new(vec![Cell::I32(1), Cell::Numeric(PgNumeric::NaN)]),
+                vec![1],
+            )),
+        })])
+        .await
+        .unwrap_err();
+    destination.shutdown().await.unwrap();
+
+    for error in [buffered_error, copy_error, streaming_error, update_error] {
+        assert_eq!(error.kind(), ErrorKind::UnsupportedValueInDestination);
+        assert_eq!(error.retryability(), Retryability::Permanent);
+        assert!(error.description().unwrap().contains("NaN"));
+        let detail = error.detail().unwrap();
+        assert!(detail.contains("payments"));
+        assert!(detail.contains("amount"));
+        assert!(detail.contains("DECIMAL(10,2)"));
+        assert!(detail.contains("initial sync"));
+    }
+    let conn =
+        open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table]).await;
+    assert_eq!(count_rows(&conn, &table), 0);
+    assert_eq!(count_applied_batches(&conn, &table, "copy"), 0);
+    assert_eq!(read_streaming_progress(&conn, &table), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn numeric_nan_survives_tightening_source_precision_on_varchar() {
+    use etl::{
+        data::PgNumeric,
+        event::{InsertEvent, RelationEvent},
+    };
+
+    let lake = create_test_lake("numeric_nan_varchar").await;
+    let original = numeric_schema(-1, 1);
+    let constrained = numeric_schema(numeric_typmod(10, 2), 2);
+    let table = table_name_to_ducklake_table_name(&original.name).unwrap();
+    let store = MemoryStore::new();
+    store.store_table_schema(original.clone()).await.unwrap();
+    store.store_table_schema(constrained.clone()).await.unwrap();
+    let destination =
+        new_unbuffered_test_destination(&lake.catalog_url, &lake.data_url, store).await;
+    let row = |id| TableRow::new(vec![Cell::I32(id), Cell::Null, Cell::Numeric(PgNumeric::NaN)]);
+    destination
+        .write_table_rows_for_tests(&make_replicated_table_schema(&original), vec![row(1)])
+        .await
+        .unwrap();
+
+    // DuckLake leaves the physical column unchanged on source type changes.
+    let replicated = make_replicated_table_schema(&constrained);
+    destination
+        .write_events(vec![
+            Event::Relation(RelationEvent { replicated_table_schema: replicated.clone() }),
+            Event::Insert(InsertEvent {
+                commit_lsn: PgLsn::from(3_u64),
+                tx_ordinal: 0,
+                replicated_table_schema: replicated,
+                table_row: row(2),
+            }),
+        ])
+        .await
+        .unwrap();
+    destination.shutdown().await.unwrap();
+
+    let conn =
+        open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table]).await;
+    let sql = format!(
+        "select count(*) from {} where typeof(amount) = 'VARCHAR' and amount = 'NaN'",
+        qualified_lake_table_name(&table)
+    );
+    assert_eq!(conn.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+}
+
 /// FULL-identity deletes compare every column with a SQL literal, while rows
 /// are stored by Arrow (copy), the DuckDB appender (streaming), or SQL
 /// literals (fallback cases such as infinities and `24:00`). DuckLake does not
@@ -6377,6 +6513,8 @@ async fn full_identity_delete_matches_stored_value_on_every_write_path() {
         ("f8_max", PgType::FLOAT8, -1, Cell::F64(f64::MAX)),
         ("f8_subnormal", PgType::FLOAT8, -1, Cell::F64(5e-324)),
         ("f8_small", PgType::FLOAT8, -1, Cell::F64(1.2345e-25)),
+        ("numeric_nan", PgType::NUMERIC, -1, numeric("NaN")),
+        ("wide_numeric_nan", PgType::NUMERIC, numeric_typmod(39, 2), numeric("NaN")),
         ("numeric_10_2", PgType::NUMERIC, numeric_typmod(10, 2), numeric("1.10")),
         ("numeric_10_2_min", PgType::NUMERIC, numeric_typmod(10, 2), numeric("-99999999.99")),
         ("numeric_5_5", PgType::NUMERIC, numeric_typmod(5, 5), numeric("0.12345")),
