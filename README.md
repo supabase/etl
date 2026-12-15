@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Open-source Postgres replication in Rust</strong><br>
-  Copy existing rows and stream changes to ClickHouse, BigQuery, DuckLake, or Snowflake.
+  Stream changes to ClickHouse, BigQuery, DuckLake, or Snowflake.
 </p>
 
 <p align="center">
@@ -19,6 +19,34 @@
   <a href="https://github.com/supabase/etl/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/supabase/etl/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="https://coveralls.io/github/supabase/etl?branch=main"><img alt="Coverage" src="https://coveralls.io/repos/github/supabase/etl/badge.svg?branch=main"></a>
 </p>
+
+> [!NOTE]
+> Supabase ETL is under active development. We’re refining the API and setup
+> before the first versioned release.
+
+Supabase ETL keeps your analytics database in sync with Postgres. It copies
+existing rows from the tables you choose, then streams inserts, updates, and
+deletes. When you mark an order as shipped, your reports can show the new
+status without reloading the whole table.
+
+[Run the standalone replicator](https://supabase.github.io/etl/guides/standalone-replicator/)
+or [embed ETL in Rust](https://supabase.github.io/etl/guides/first-pipeline/).
+You don’t need a Supabase account. [Supabase Pipelines](https://supabase.com/docs/guides/database/replication/pipelines)
+is the managed version of Supabase ETL.
+
+## Supported destinations
+
+You’ll need [PostgreSQL 14–19 with logical replication enabled](https://supabase.github.io/etl/guides/configure-postgres/).
+The standalone replicator and Rust library support the same destinations.
+
+| Destination | How it works |
+| --- | --- |
+| [ClickHouse](https://supabase.github.io/etl/reference/destinations/#clickhouse) | Query current rows or keep an append-only change log. The default engine requires ClickHouse 23.5+ and a nondeferrable primary key. |
+| [BigQuery](https://supabase.github.io/etl/reference/destinations/#bigquery) | Query current rows through a view in your dataset. Each source table needs a nondeferrable primary key. |
+| [DuckLake](https://supabase.github.io/etl/reference/destinations/#ducklake) | Store tables as Parquet files on disk, in S3, or in Google Cloud Storage. Postgres holds the catalog. |
+| [Snowflake](https://supabase.github.io/etl/reference/destinations/#snowflake) | Keep change history with Snowpipe Streaming and key-pair authentication. Eligible tables also get a view of current rows. |
+
+You can also [write a custom destination in Rust](https://supabase.github.io/etl/guides/custom-implementations/).
 
 ## Quickstart
 
@@ -61,15 +89,7 @@ docker compose -p etl-quickstart -f scripts/docker/docker-compose.yaml stop
 
 ## Next steps
 
-[Run the standalone replicator](https://supabase.github.io/etl/guides/standalone-replicator/)
-or [embed ETL in Rust](https://supabase.github.io/etl/guides/first-pipeline/).
-[Supabase Pipelines](https://supabase.com/docs/guides/database/replication/pipelines)
-is the managed version of Supabase ETL.
-
-[Configure Postgres](https://supabase.github.io/etl/guides/configure-postgres/) · [Compare destinations](https://supabase.github.io/etl/reference/destinations/) · [Write a destination](https://supabase.github.io/etl/guides/custom-implementations/)
-
-> [!NOTE]
-> Supabase ETL is under active development. We’re refining the API and setup
-> before the first versioned release.
+[Try another destination](crates/etl-examples/README.md) or
+[configure your own Postgres source](https://supabase.github.io/etl/guides/configure-postgres/).
 
 [Development](DEVELOPMENT.md) · [Benchmarks](https://supabase.github.io/etl/reference/benchmarks/) · [Security](SECURITY.md) · [Apache 2.0](LICENSE)
