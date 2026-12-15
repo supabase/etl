@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use etl_config::shared::PipelineConfig;
+use etl_config::shared::{PipelineConfig, ReplicationSlotPersistence};
 use futures::StreamExt;
 use metrics::{Counter, counter, histogram};
 use postgres_replication::{
@@ -119,6 +119,10 @@ const MIN_KEEP_ALIVE_DEADLINE_DURATION: Duration = Duration::from_millis(100);
 /// accumulates the next batch. Register both positions so each receives a share
 /// of the configured decoded-batch capacity.
 const APPLY_LOOP_BATCH_SLOTS: usize = 2;
+
+/// Bound idle checkpoint writes even when pgoutput sends a keepalive for
+/// every skipped transaction, including the checkpoint write itself.
+const IDLE_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 /// Longest the apply loop may defer requesting cumulative durability.
 ///
 /// One minute amortizes confirmation across normal batches while bounding
@@ -1183,6 +1187,9 @@ pub(crate) struct ApplyLoop<S, D> {
     tasks: ApplyLoopTasks,
     /// Source metric handles reused for every replication message.
     ingestion_metrics: CdcIngestionMetrics,
+    /// Last durable progress write for a destination requiring a checkpoint
+    /// before idle feedback. Table-sync slots have separate handoff semantics.
+    last_checkpoint_at: Option<Instant>,
     /// Mutable loop state.
     state: ApplyLoopState,
 }
@@ -1313,7 +1320,12 @@ where
         // until the loop exits so both positions divide the shared target.
         let _batch_slot_guard = batch_memory_governor.register_batch_slots(APPLY_LOOP_BATCH_SLOTS);
         let ingestion_metrics = CdcIngestionMetrics::new(worker_context.worker_type());
+        let last_checkpoint_at = (worker_type == WorkerType::Apply
+            && config.replication_slot.persistence == ReplicationSlotPersistence::Permanent
+            && destination.requires_checkpointed_apply_slot())
+        .then(Instant::now);
         let mut apply_loop = Self {
+            last_checkpoint_at,
             config: Arc::clone(&config),
             schema_store,
             destination,
@@ -2439,12 +2451,14 @@ where
                     "received keep alive",
                 );
 
+                let flush_lsn = self.keepalive_flush_lsn().await?;
+
                 // Publish only the apply loop's safe frontier. Enqueueing does
                 // not wait for transmission; the sender alone owns wire sends.
                 self.tasks
                     .enqueue_status_update(
                         self.state.last_received_lsn(),
-                        self.state.checkpoint_lsn(),
+                        flush_lsn,
                         reply_requested,
                     )
                     .await?;
@@ -3406,6 +3420,9 @@ where
         // actually persisted, never on a deferred in-memory candidate.
         let persisted_checkpoint_lsn = self.persist_replication_checkpoint(current_lsn).await?;
         debug_assert!(persisted_checkpoint_lsn >= current_lsn);
+        if let Some(last) = &mut self.last_checkpoint_at {
+            *last = Instant::now();
+        }
 
         if let WorkerContext::Apply(ctx) = &self.worker_context {
             ctx.durability_monitor.checkpoint_persisted(persisted_checkpoint_lsn);
@@ -3424,9 +3441,28 @@ where
         Ok(())
     }
 
+    /// Advances a strict slot through idle WAL only after persisting the safe
+    /// decoded position. Until the interval elapses, keep replying with the
+    /// previous flush position so unrelated traffic cannot amplify writes.
+    async fn keepalive_flush_lsn(&mut self) -> EtlResult<PgLsn> {
+        let safe = self.state.checkpoint_lsn();
+        let Some(last) = self.last_checkpoint_at else {
+            return Ok(safe);
+        };
+        let flushed = self.state.replication_progress.last_flush_lsn();
+        if safe <= flushed || last.elapsed() < IDLE_CHECKPOINT_INTERVAL {
+            return Ok(flushed);
+        }
+
+        self.persist_replication_checkpoint(safe).await?;
+        self.state.update_last_flush_lsn(safe);
+        self.last_checkpoint_at = Some(Instant::now());
+        Ok(safe)
+    }
+
     /// Persists a worker checkpoint unless fault injection asks us to skip it.
     ///
-    /// The caller passes a completed destination flush boundary. The store
+    /// The caller passes a durable flush or safe idle WAL position. The store
     /// applies a monotonic update and returns the checkpoint that remains
     /// persisted.
     ///

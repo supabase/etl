@@ -31,7 +31,7 @@ use crate::{
         concurrency::{ShutdownResult, with_shutdown},
         error_policy::{RetryDirective, build_error_handling_policy},
     },
-    store::{PipelineStore, StateStore, TableStateLifecycleStore},
+    store::{PipelineStore, StateStore, TableState, TableStateLifecycleStore},
 };
 
 /// Handle for monitoring and controlling the apply worker.
@@ -314,7 +314,7 @@ where
                     self.pipeline_id.clone(),
                     &mut replication_client,
                     &self.store,
-                    &self.destination,
+                    self.destination.requires_checkpointed_apply_slot(),
                     &self.config.invalidated_slot_behavior,
                     &self.config.replication_slot,
                     *entered_apply_loop,
@@ -413,7 +413,7 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
     pipeline_id: PipelineId,
     replication_client: &mut PgReplicationClient,
     store: &S,
-    destination: &impl PipelineDestination,
+    checkpointed_slot: bool,
     invalidated_slot_behavior: &InvalidatedSlotBehavior,
     replication_slot: &ReplicationSlotConfig,
     entered_apply_loop: bool,
@@ -469,8 +469,7 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
     let slot = match replication_client.get_slot(&slot_name).await {
         Ok(slot) => GetOrCreateSlotResult::GetSlot(slot),
         Err(err) if err.kind() == ErrorKind::ReplicationSlotNotFound => {
-            destination.verify_apply_slot(None).await?;
-            validate_new_apply_slot_state(store).await?;
+            validate_new_apply_slot_state(store, checkpointed_slot).await?;
             store.delete_replication_checkpoint(worker_type).await?;
 
             let slot = replication_client.create_slot(&slot_name, replication_slot).await?;
@@ -517,7 +516,13 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
             .await;
         }
 
-        destination.verify_apply_slot(Some(slot_start_lsn)).await?;
+        if checkpointed_slot {
+            let checkpoint = store.get_replication_checkpoint(worker_type).await?;
+            let states = store.get_table_states().await?;
+            for state in states.values() {
+                verify_slot_progress(state, checkpoint, slot_start_lsn)?;
+            }
+        }
 
         // An apply slot may predate this setting. Reconcile a valid slot before
         // reuse so enabling failover does not leave it ineligible for standby
@@ -622,8 +627,34 @@ async fn handle_invalidated_slot<S: TableStateLifecycleStore>(
     }
 }
 
-/// Warns when a new permanent slot may skip changes for synchronized tables.
-async fn validate_new_apply_slot_state<S: StateStore>(store: &S) -> EtlResult<()> {
+/// A synchronized table must be able to account for all progress reported
+/// by an existing slot. Before the first apply checkpoint, the handoff itself
+/// covers changes delivered by the table-sync worker.
+fn verify_slot_progress(
+    state: &TableState,
+    checkpoint: Option<PgLsn>,
+    confirmed: PgLsn,
+) -> EtlResult<()> {
+    let safe = match state {
+        TableState::Ready => checkpoint,
+        TableState::SyncDone { lsn, .. } => checkpoint.max(Some(*lsn)),
+        _ => return Ok(()),
+    };
+    if safe.is_none_or(|lsn| confirmed > lsn) {
+        bail!(
+            ErrorKind::InvalidState,
+            "Apply slot is ahead of durable progress",
+            "Reset all table states and the apply checkpoint for a full resync".to_owned()
+        );
+    }
+    Ok(())
+}
+
+/// Rejects or warns about a missing slot for synchronized tables.
+async fn validate_new_apply_slot_state<S: StateStore>(
+    store: &S,
+    checkpointed_slot: bool,
+) -> EtlResult<()> {
     let table_states = store.get_table_states().await?;
 
     let tables_at_risk: Vec<_> = table_states
@@ -634,6 +665,14 @@ async fn validate_new_apply_slot_state<S: StateStore>(store: &S) -> EtlResult<()
 
     if tables_at_risk.is_empty() {
         return Ok(());
+    }
+
+    if checkpointed_slot {
+        bail!(
+            ErrorKind::InvalidState,
+            "Apply slot is missing for synchronized tables",
+            "Reset all table states and the apply checkpoint for a full resync".to_owned()
+        );
     }
 
     let table_ids =
@@ -654,4 +693,33 @@ async fn validate_new_apply_slot_state<S: StateStore>(store: &S) -> EtlResult<()
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{runtime::apply::worker::verify_slot_progress, store::TableState};
+
+    #[test]
+    fn ready_requires_a_checkpoint_covering_slot_feedback() {
+        let state = TableState::Ready;
+        assert!(verify_slot_progress(&state, None, 100.into()).is_err());
+        assert!(verify_slot_progress(&state, Some(99.into()), 100.into()).is_err());
+        verify_slot_progress(&state, Some(100.into()), 100.into()).unwrap();
+        verify_slot_progress(&state, Some(101.into()), 100.into()).unwrap();
+    }
+
+    #[test]
+    fn sync_handoff_covers_progress_before_first_apply_checkpoint() {
+        let state = TableState::SyncDone { lsn: 100.into(), table_decoding_state: None };
+        verify_slot_progress(&state, None, 100.into()).unwrap();
+        verify_slot_progress(&state, Some(90.into()), 100.into()).unwrap();
+        verify_slot_progress(&state, Some(110.into()), 110.into()).unwrap();
+        assert!(verify_slot_progress(&state, None, 101.into()).is_err());
+        assert!(verify_slot_progress(&state, Some(110.into()), 111.into()).is_err());
+    }
+
+    #[test]
+    fn fresh_copy_does_not_depend_on_the_old_apply_slot() {
+        verify_slot_progress(&TableState::Init, None, 100.into()).unwrap();
+    }
 }

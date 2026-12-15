@@ -25,7 +25,7 @@ use etl::{
     error::EtlResult,
     event::Event,
     pipeline::PipelineId,
-    schema::{PgLsn, ReplicatedTableSchema, TableId},
+    schema::{ReplicatedTableSchema, TableId},
     test_utils::store::TestStore,
 };
 use etl_config::{
@@ -427,8 +427,8 @@ where
         self.inner.verify_source(pipeline_id, source).await
     }
 
-    async fn verify_apply_slot(&self, confirmed: Option<PgLsn>) -> EtlResult<()> {
-        self.inner.verify_apply_slot(confirmed).await
+    fn requires_checkpointed_apply_slot(&self) -> bool {
+        self.inner.requires_checkpointed_apply_slot()
     }
 
     fn update_row_requirement() -> UpdateRowRequirement {
@@ -821,17 +821,17 @@ impl Destination for BenchDestination {
         }
     }
 
-    async fn verify_apply_slot(&self, confirmed: Option<PgLsn>) -> EtlResult<()> {
+    fn requires_checkpointed_apply_slot(&self) -> bool {
         match self {
-            Self::Null(destination) => destination.verify_apply_slot(confirmed).await,
+            Self::Null(destination) => destination.requires_checkpointed_apply_slot(),
             #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => destination.verify_apply_slot(confirmed).await,
+            Self::BigQuery(destination) => destination.requires_checkpointed_apply_slot(),
             #[cfg(feature = "clickhouse")]
-            Self::ClickHouse(destination) => destination.verify_apply_slot(confirmed).await,
+            Self::ClickHouse(destination) => destination.requires_checkpointed_apply_slot(),
             #[cfg(feature = "ducklake")]
-            Self::DuckLake(destination) => destination.verify_apply_slot(confirmed).await,
+            Self::DuckLake(destination) => destination.requires_checkpointed_apply_slot(),
             #[cfg(feature = "snowflake")]
-            Self::Snowflake(destination) => destination.verify_apply_slot(confirmed).await,
+            Self::Snowflake(destination) => destination.requires_checkpointed_apply_slot(),
         }
     }
 

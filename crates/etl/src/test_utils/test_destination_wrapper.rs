@@ -20,7 +20,7 @@ use crate::{
     error::EtlResult,
     event::Event,
     pipeline::PipelineId,
-    schema::{PgLsn, ReplicatedTableSchema, TableId},
+    schema::{ReplicatedTableSchema, TableId},
     task::TaskRegistry,
     test_utils::{
         event::{EventCondition, check_all_event_conditions, check_event_conditions},
@@ -79,6 +79,7 @@ pub struct TestDestinationWrapper<D> {
     inner: Arc<RwLock<Inner<D>>>,
     tasks: TaskRegistry,
     faults: FaultInjector,
+    checkpointed_apply_slot: bool,
 }
 
 impl<D: fmt::Debug> fmt::Debug for TestDestinationWrapper<D> {
@@ -96,7 +97,11 @@ impl<D: fmt::Debug> fmt::Debug for TestDestinationWrapper<D> {
 
 impl<D> TestDestinationWrapper<D> {
     /// Wraps a destination with an empty operation history.
-    pub fn wrap(destination: D) -> Self {
+    pub fn wrap(destination: D) -> Self
+    where
+        D: Destination,
+    {
+        let checkpointed_apply_slot = destination.requires_checkpointed_apply_slot();
         let inner = Inner {
             wrapped_destination: destination,
             events: Vec::new(),
@@ -112,6 +117,7 @@ impl<D> TestDestinationWrapper<D> {
             inner: Arc::new(RwLock::new(inner)),
             tasks: TaskRegistry::new(),
             faults: FaultInjector::new(),
+            checkpointed_apply_slot,
         }
     }
 
@@ -263,9 +269,8 @@ where
         destination.verify_source(pipeline_id, source).await
     }
 
-    async fn verify_apply_slot(&self, confirmed: Option<PgLsn>) -> EtlResult<()> {
-        let destination = self.inner.read().await.wrapped_destination.clone();
-        destination.verify_apply_slot(confirmed).await
+    fn requires_checkpointed_apply_slot(&self) -> bool {
+        self.checkpointed_apply_slot
     }
 
     fn update_row_requirement() -> UpdateRowRequirement {

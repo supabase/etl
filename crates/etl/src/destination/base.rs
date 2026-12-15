@@ -9,7 +9,7 @@ use crate::{
     error::EtlResult,
     event::Event,
     pipeline::PipelineId,
-    schema::{PgLsn, ReplicatedTableSchema, TableId},
+    schema::{ReplicatedTableSchema, TableId},
 };
 
 /// Whether a destination can apply updates whose new row omits values.
@@ -69,16 +69,12 @@ pub trait Destination {
         async { Ok(()) }
     }
 
-    /// Checks the permanent apply slot before using its confirmed position.
-    ///
-    /// A missing slot is reported as `None` before any checkpoint is cleared
-    /// or a replacement slot is created. Destinations can reject a gap when
-    /// synchronized tables still depend on the old slot.
-    fn verify_apply_slot(
-        &self,
-        _confirmed: Option<PgLsn>,
-    ) -> impl Future<Output = EtlResult<()>> + Send {
-        async { Ok(()) }
+    /// Requires permanent apply slot feedback to be covered by durable store
+    /// progress. This lets ETL reject a missing or externally advanced slot
+    /// before resuming synchronized tables. The default permits independent
+    /// advancement of slot feedback when the apply loop is idle.
+    fn requires_checkpointed_apply_slot(&self) -> bool {
+        false
     }
 
     /// Finishes destination-owned work and releases resources during shutdown.
