@@ -70,19 +70,24 @@ impl<'a> ReplicationSource<'a> {
             field(&identity, "systemid")?.parse().map_err(|_| invalid_history())?;
         let timeline: u32 = field(&identity, "timeline")?.parse().map_err(|_| invalid_history())?;
         let tip = parse_lsn(field(&identity, "xlogpos")?)?;
+
         let database = query_row(
             self.client,
-            "select oid from pg_database where datname = current_database()",
+            "select oid, extract(epoch from pg_postmaster_start_time())::text as server_start
+             from pg_database where datname = current_database()",
         )
         .await?;
         let database_oid: u32 = field(&database, "oid")?.parse().map_err(|_| invalid_history())?;
+        let server_start = field(&database, "server_start")?;
+
         let history = if timeline > 1 {
             let row = query_row(self.client, &format!("TIMELINE_HISTORY {timeline}")).await?;
             field(&row, "content")?.to_owned()
         } else {
             String::new()
         };
-        SourceWalHistory::parse(system_id, database_oid, timeline, tip, &history)
+
+        SourceWalHistory::parse(system_id, database_oid, timeline, tip, &history, server_start)
     }
 }
 
@@ -90,7 +95,9 @@ impl<'a> ReplicationSource<'a> {
 /// position.
 #[derive(Debug)]
 pub struct SourceWalHistory {
-    /// Stable branch identity including ancestor fork positions.
+    /// Postmaster start time, stable across connections to the same process.
+    server_start: String,
+    /// Timeline ancestry including fork positions. Clones can share this key.
     branch: String,
     /// Length of each ancestor's branch key and its exclusive WAL end.
     ancestors: Vec<(usize, PgLsn)>,
@@ -99,8 +106,15 @@ pub struct SourceWalHistory {
 }
 
 impl SourceWalHistory {
-    /// Returns an opaque, persistable identity for this database and WAL
-    /// branch.
+    /// Returns the server start time as an opaque value for detecting restarts.
+    ///
+    /// A change also occurs on ordinary restarts. Equality alone cannot prove
+    /// that two servers contain identical WAL.
+    pub fn server_start(&self) -> &str {
+        &self.server_start
+    }
+
+    /// Returns an opaque key for this database and its timeline ancestry.
     pub fn branch(&self) -> &str {
         &self.branch
     }
@@ -110,9 +124,13 @@ impl SourceWalHistory {
         self.tip
     }
 
-    /// Whether this history contains all WAL bytes before an exclusive end
-    /// position on a previously observed branch.
-    pub fn contains(&self, branch: &str, through: PgLsn) -> bool {
+    /// Checks timeline ancestry and bounds for an exclusive end position.
+    ///
+    /// Independently restored copies can have identical system identifiers,
+    /// database OIDs, timelines and fork points while containing different WAL.
+    /// A match only rules out known divergences. Destinations must establish
+    /// source and slot continuity independently before reusing a watermark.
+    pub fn is_compatible(&self, branch: &str, through: PgLsn) -> bool {
         through <= self.tip
             && (self.branch == branch
                 || self
@@ -122,31 +140,43 @@ impl SourceWalHistory {
     }
 
     /// Builds branch keys from PostgreSQL history rows in chronological order.
-    fn parse(system_id: u64, db: u32, timeline: u32, tip: PgLsn, history: &str) -> EtlResult<Self> {
+    fn parse(
+        system_id: u64,
+        db: u32,
+        timeline: u32,
+        tip: PgLsn,
+        history: &str,
+        server_start: &str,
+    ) -> EtlResult<Self> {
         let mut branch = format!("{system_id}/{db}");
         let mut ancestors = Vec::new();
         let mut previous = 0;
         let mut last_fork = PgLsn::from(0);
+
         for line in history.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'))
         {
             let mut fields = line.split_ascii_whitespace();
             let ancestor: u32 =
                 fields.next().and_then(|v| v.parse().ok()).ok_or_else(invalid_history)?;
             let fork = parse_lsn(fields.next().ok_or_else(invalid_history)?)?;
+
             if ancestor <= previous || ancestor >= timeline || fork < last_fork || fork > tip {
                 return Err(invalid_history());
             }
+
             write!(branch, "/{ancestor}").unwrap();
             ancestors.push((branch.len(), fork));
             write!(branch, "@{fork}").unwrap();
             previous = ancestor;
             last_fork = fork;
         }
+
         if timeline == 0 || (timeline > 1 && ancestors.is_empty()) {
             return Err(invalid_history());
         }
+
         write!(branch, "/{timeline}").unwrap();
-        Ok(Self { branch, ancestors, tip })
+        Ok(Self { branch, ancestors, tip, server_start: server_start.to_owned() })
     }
 }
 
@@ -156,7 +186,7 @@ mod tests {
 
     /// Builds one synthetic timeline at a known tip.
     fn history(timeline: u32, rows: &str) -> SourceWalHistory {
-        SourceWalHistory::parse(9, 20, timeline, PgLsn::from(256), rows).unwrap()
+        SourceWalHistory::parse(9, 20, timeline, PgLsn::from(256), rows, "first").unwrap()
     }
 
     #[test]
@@ -165,10 +195,10 @@ mod tests {
         let child = history(3, "1 0/40 promotion");
         let later = history(8, "# history\n1\t0/40\told primary\n\n3 0/80 recovery");
         for (branch, limit) in [(&root, 64), (&child, 128), (&later, 256)] {
-            assert!(later.contains(branch.branch(), PgLsn::from(limit)));
-            assert!(!later.contains(branch.branch(), PgLsn::from(limit + 1)));
+            assert!(later.is_compatible(branch.branch(), PgLsn::from(limit)));
+            assert!(!later.is_compatible(branch.branch(), PgLsn::from(limit + 1)));
         }
-        assert!(!root.contains(child.branch(), PgLsn::from(1)));
+        assert!(!root.is_compatible(child.branch(), PgLsn::from(1)));
     }
 
     #[test]
@@ -181,10 +211,21 @@ mod tests {
                 2,
                 PgLsn::from(256),
                 &format!("1 {fork}"),
+                "first",
             )
             .unwrap();
-            assert!(!other.contains(original.branch(), PgLsn::from(80)));
+            assert!(!other.is_compatible(original.branch(), PgLsn::from(80)));
         }
+    }
+
+    #[test]
+    fn independent_restores_can_share_all_timeline_coordinates() {
+        let old = history(2, "1 0/30");
+        let restored =
+            SourceWalHistory::parse(9, 20, 2, PgLsn::from(512), "1 0/30", "second").unwrap();
+
+        assert!(restored.is_compatible(old.branch(), old.tip()));
+        assert_ne!(restored.server_start(), old.server_start());
     }
 
     #[test]
@@ -206,7 +247,7 @@ mod tests {
             "1 0/20\n2 0/10",
             "1 0/101",
         ] {
-            assert!(SourceWalHistory::parse(9, 20, 3, PgLsn::from(256), rows).is_err());
+            assert!(SourceWalHistory::parse(9, 20, 3, PgLsn::from(256), rows, "first").is_err());
         }
     }
 }

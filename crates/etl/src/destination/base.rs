@@ -9,7 +9,7 @@ use crate::{
     error::EtlResult,
     event::Event,
     pipeline::PipelineId,
-    schema::{ReplicatedTableSchema, TableId},
+    schema::{PgLsn, ReplicatedTableSchema, TableId},
 };
 
 /// Whether a destination can apply updates whose new row omits values.
@@ -65,6 +65,18 @@ pub trait Destination {
         &self,
         _pipeline_id: &PipelineId,
         _source: ReplicationSource<'_>,
+    ) -> impl Future<Output = EtlResult<()>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Checks the permanent apply slot before using its confirmed position.
+    ///
+    /// A missing slot is reported as `None` before any checkpoint is cleared
+    /// or a replacement slot is created. Destinations can reject a gap when
+    /// synchronized tables still depend on the old slot.
+    fn verify_apply_slot(
+        &self,
+        _confirmed: Option<PgLsn>,
     ) -> impl Future<Output = EtlResult<()>> + Send {
         async { Ok(()) }
     }

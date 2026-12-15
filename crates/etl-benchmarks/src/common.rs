@@ -25,7 +25,7 @@ use etl::{
     error::EtlResult,
     event::Event,
     pipeline::PipelineId,
-    schema::{ReplicatedTableSchema, TableId},
+    schema::{PgLsn, ReplicatedTableSchema, TableId},
     test_utils::store::TestStore,
 };
 use etl_config::{
@@ -427,6 +427,10 @@ where
         self.inner.verify_source(pipeline_id, source).await
     }
 
+    async fn verify_apply_slot(&self, confirmed: Option<PgLsn>) -> EtlResult<()> {
+        self.inner.verify_apply_slot(confirmed).await
+    }
+
     fn update_row_requirement() -> UpdateRowRequirement {
         D::update_row_requirement()
     }
@@ -814,6 +818,20 @@ impl Destination for BenchDestination {
             Self::DuckLake(destination) => destination.verify_source(pipeline_id, source).await,
             #[cfg(feature = "snowflake")]
             Self::Snowflake(destination) => destination.verify_source(pipeline_id, source).await,
+        }
+    }
+
+    async fn verify_apply_slot(&self, confirmed: Option<PgLsn>) -> EtlResult<()> {
+        match self {
+            Self::Null(destination) => destination.verify_apply_slot(confirmed).await,
+            #[cfg(feature = "bigquery")]
+            Self::BigQuery(destination) => destination.verify_apply_slot(confirmed).await,
+            #[cfg(feature = "clickhouse")]
+            Self::ClickHouse(destination) => destination.verify_apply_slot(confirmed).await,
+            #[cfg(feature = "ducklake")]
+            Self::DuckLake(destination) => destination.verify_apply_slot(confirmed).await,
+            #[cfg(feature = "snowflake")]
+            Self::Snowflake(destination) => destination.verify_apply_slot(confirmed).await,
         }
     }
 

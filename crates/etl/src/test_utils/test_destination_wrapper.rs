@@ -20,7 +20,7 @@ use crate::{
     error::EtlResult,
     event::Event,
     pipeline::PipelineId,
-    schema::{ReplicatedTableSchema, TableId},
+    schema::{PgLsn, ReplicatedTableSchema, TableId},
     task::TaskRegistry,
     test_utils::{
         event::{EventCondition, check_all_event_conditions, check_event_conditions},
@@ -261,6 +261,11 @@ where
     ) -> EtlResult<()> {
         let destination = self.inner.read().await.wrapped_destination.clone();
         destination.verify_source(pipeline_id, source).await
+    }
+
+    async fn verify_apply_slot(&self, confirmed: Option<PgLsn>) -> EtlResult<()> {
+        let destination = self.inner.read().await.wrapped_destination.clone();
+        destination.verify_apply_slot(confirmed).await
     }
 
     fn update_row_requirement() -> UpdateRowRequirement {
