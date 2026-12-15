@@ -7,7 +7,7 @@ use std::{
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
-use crate::environment::Environment;
+use crate::environment::{Environment, EnvironmentError};
 
 /// Directory containing configuration files relative to the application root.
 const CONFIGURATION_DIR: &str = "configuration";
@@ -93,7 +93,7 @@ pub enum LoadConfigError {
 
     /// Failed to determine the runtime environment (`APP_ENVIRONMENT`).
     #[error("Failed to determine runtime environment")]
-    Environment(#[source] io::Error),
+    Environment(#[source] EnvironmentError),
 
     /// Failed to initialize the configuration builder.
     #[error("Failed to initialize configuration builder")]

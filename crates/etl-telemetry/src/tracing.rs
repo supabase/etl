@@ -1,12 +1,11 @@
 use std::{
     backtrace::{Backtrace, BacktraceStatus},
-    fmt as stdfmt,
-    io::{self, Error},
+    fmt as stdfmt, io,
     panic::PanicHookInfo,
     sync::{Once, OnceLock},
 };
 
-use etl_config::Environment;
+use etl_config::{Environment, EnvironmentError};
 use serde::ser::{SerializeMap, Serializer as _};
 use thiserror::Error;
 use tracing::{
@@ -52,8 +51,8 @@ pub enum TracingError {
     #[error("Failed to set global default subscriber: {0}")]
     SetGlobalDefault(#[from] SetGlobalDefaultError),
 
-    #[error("An io error occurred: {0}")]
-    Io(#[from] Error),
+    #[error("Failed to determine runtime environment: {0}")]
+    Environment(#[from] EnvironmentError),
 }
 
 /// Log flusher handle for ensuring logs are written before shutdown.
