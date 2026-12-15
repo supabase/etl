@@ -12,6 +12,19 @@ use crate::{
     schema::{ReplicatedTableSchema, TableId},
 };
 
+/// How a destination handles permanent apply slot feedback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplySlotPolicy {
+    /// Allow idle feedback to advance independently of durable checkpoints.
+    Independent,
+    /// Prepare a trusted legacy deployment for strict checks. Accept its
+    /// existing slot feedback on first connection only, then checkpoint idle
+    /// progress before sending feedback. Never use for a bound deployment.
+    Prepare,
+    /// Require durable coverage on every connection and before idle feedback.
+    Strict,
+}
+
 /// Whether a destination can apply updates whose new row omits values.
 ///
 /// PostgreSQL leaves unchanged TOAST values out of an update's new row unless
@@ -69,12 +82,9 @@ pub trait Destination {
         async { Ok(()) }
     }
 
-    /// Requires permanent apply slot feedback to be covered by durable store
-    /// progress. This lets ETL reject a missing or externally advanced slot
-    /// before resuming synchronized tables. The default permits independent
-    /// advancement of slot feedback when the apply loop is idle.
-    fn requires_checkpointed_apply_slot(&self) -> bool {
-        false
+    /// Selects the durability policy for permanent apply slots.
+    fn apply_slot_policy(&self) -> ApplySlotPolicy {
+        ApplySlotPolicy::Independent
     }
 
     /// Finishes destination-owned work and releases resources during shutdown.

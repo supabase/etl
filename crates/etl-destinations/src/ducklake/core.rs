@@ -12,9 +12,9 @@ use duckdb::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use etl::{
     data::{OldTableRow, PartialTableRow, TableRow, UpdatedTableRow},
     destination::{
-        Destination, DestinationTableMetadata, DestinationTableSchema, DestinationWriteStatus,
-        DropTableForCopyResult, TableCopyBatchId, WriteEventsDurability, WriteEventsResult,
-        WriteTableRowsResult,
+        ApplySlotPolicy, Destination, DestinationTableMetadata, DestinationTableSchema,
+        DestinationWriteStatus, DropTableForCopyResult, TableCopyBatchId, WriteEventsDurability,
+        WriteEventsResult, WriteTableRowsResult,
     },
     error::{ErrorKind, EtlResult, Retryability},
     etl_error,
@@ -983,6 +983,10 @@ where
 {
     fn name() -> &'static str {
         etl_config::shared::DestinationKind::Ducklake.as_str()
+    }
+
+    fn apply_slot_policy(&self) -> ApplySlotPolicy {
+        ApplySlotPolicy::Prepare
     }
 
     async fn shutdown(&self) -> EtlResult<()> {

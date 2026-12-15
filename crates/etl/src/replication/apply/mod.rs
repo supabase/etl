@@ -41,9 +41,9 @@ use crate::{
     bail,
     data::SizeHint,
     destination::{
-        ApplyLoopAsyncResultMetadata, CompletedWriteEventsResult, DestinationTableSchema,
-        DestinationWriteStatus, PendingWriteEventsResult, PipelineDestination,
-        WriteEventsDurability, WriteEventsResult,
+        ApplyLoopAsyncResultMetadata, ApplySlotPolicy, CompletedWriteEventsResult,
+        DestinationTableSchema, DestinationWriteStatus, PendingWriteEventsResult,
+        PipelineDestination, WriteEventsDurability, WriteEventsResult,
     },
     error::{ErrorKind, EtlError, EtlResult},
     etl_error,
@@ -1322,8 +1322,8 @@ where
         let ingestion_metrics = CdcIngestionMetrics::new(worker_context.worker_type());
         let last_checkpoint_at = (worker_type == WorkerType::Apply
             && config.replication_slot.persistence == ReplicationSlotPersistence::Permanent
-            && destination.requires_checkpointed_apply_slot())
-        .then(Instant::now);
+            && destination.apply_slot_policy() != ApplySlotPolicy::Independent)
+            .then(Instant::now);
         let mut apply_loop = Self {
             last_checkpoint_at,
             config: Arc::clone(&config),

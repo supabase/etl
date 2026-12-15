@@ -12,7 +12,7 @@ use tracing::{Instrument, error, info, warn};
 
 use crate::{
     bail,
-    destination::{PipelineDestination, verify_slot_progress},
+    destination::{ApplySlotPolicy, PipelineDestination, verify_slot_progress},
     error::{ErrorKind, EtlError, EtlResult},
     etl_error,
     observability::{
@@ -314,7 +314,7 @@ where
                     self.pipeline_id.clone(),
                     &mut replication_client,
                     &self.store,
-                    self.destination.requires_checkpointed_apply_slot(),
+                    self.destination.apply_slot_policy(),
                     &self.config.invalidated_slot_behavior,
                     &self.config.replication_slot,
                     *entered_apply_loop,
@@ -413,7 +413,7 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
     pipeline_id: PipelineId,
     replication_client: &mut PgReplicationClient,
     store: &S,
-    checkpointed_slot: bool,
+    slot_policy: ApplySlotPolicy,
     invalidated_slot_behavior: &InvalidatedSlotBehavior,
     replication_slot: &ReplicationSlotConfig,
     entered_apply_loop: bool,
@@ -469,7 +469,8 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
     let slot = match replication_client.get_slot(&slot_name).await {
         Ok(slot) => GetOrCreateSlotResult::GetSlot(slot),
         Err(err) if err.kind() == ErrorKind::ReplicationSlotNotFound => {
-            validate_new_apply_slot_state(store, checkpointed_slot).await?;
+            validate_new_apply_slot_state(store, slot_policy != ApplySlotPolicy::Independent)
+                .await?;
             store.delete_replication_checkpoint(worker_type).await?;
 
             let slot = replication_client.create_slot(&slot_name, replication_slot).await?;
@@ -516,11 +517,27 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
             .await;
         }
 
-        if checkpointed_slot {
+        if slot_policy != ApplySlotPolicy::Independent {
             let checkpoint = store.get_replication_checkpoint(worker_type).await?;
             let states = store.get_table_states().await?;
-            for state in states.values() {
-                verify_slot_progress(state, checkpoint, slot_start_lsn)?;
+            let progress = states
+                .values()
+                .try_for_each(|state| verify_slot_progress(state, checkpoint, slot_start_lsn));
+
+            if let Err(error) = progress {
+                if slot_policy != ApplySlotPolicy::Prepare || entered_apply_loop {
+                    return Err(error);
+                }
+
+                // Legacy writers acknowledged idle WAL without storing it.
+                // Keep their existing start position only during the
+                // preparatory rollout. Never manufacture a
+                // checkpoint from the slot.
+                replication_client
+                    .source()
+                    .verify_legacy_feedback(&pipeline_id, checkpoint, &states, slot_start_lsn)
+                    .await?;
+                info!(%pipeline_id, %slot_start_lsn, "preparing legacy apply slot for durable idle feedback");
             }
         }
 
@@ -673,7 +690,99 @@ async fn validate_new_apply_slot_state<S: StateStore>(
 
 #[cfg(test)]
 mod tests {
-    use crate::{destination::verify_slot_progress, store::TableState};
+    use etl_postgres::slots::EtlReplicationSlot;
+
+    use crate::{
+        destination::{ApplySlotPolicy, verify_slot_progress},
+        error::ErrorKind,
+        pipeline::PipelineId,
+        postgres::client::PgReplicationClient,
+        runtime::apply::worker::get_start_lsn,
+        schema::{PgLsn, TableId},
+        store::{StateStore, TableState, WorkerType},
+        test_utils::{
+            database::spawn_source_database, pipeline::random_pipeline_id, store::TestStore,
+        },
+    };
+
+    /// Model a legacy acknowledgement past a transaction that produced no
+    /// published rows. Only the preparatory writer may accept the old policy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exclusive_legacy_idle_feedback_is_only_accepted_during_preparation() {
+        let db = spawn_source_database().await;
+        let mut client = PgReplicationClient::connect(db.config.clone()).await.unwrap();
+        let id = PipelineId::from(random_pipeline_id());
+        let slot: String = EtlReplicationSlot::for_apply_worker(&id).try_into().unwrap();
+        let checkpoint =
+            client.create_slot(&slot, &Default::default()).await.unwrap().consistent_point;
+        let store = TestStore::new();
+        store.update_table_state(TableId::new(1), TableState::Ready).await.unwrap();
+        store.upsert_replication_checkpoint(WorkerType::Apply, checkpoint).await.unwrap();
+
+        db.run_sql("create table unrelated (id integer)").await.unwrap();
+        let sql = db.client.as_ref().unwrap();
+        let confirmed: PgLsn = sql
+            .query_one(
+                "select end_lsn from pg_replication_slot_advance($1, pg_current_wal_flush_lsn())",
+                &[&slot],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(confirmed > checkpoint);
+
+        for (policy, reconnect) in [
+            (ApplySlotPolicy::Strict, false),
+            (ApplySlotPolicy::Prepare, true),
+            (ApplySlotPolicy::Strict, true),
+        ] {
+            let error = get_start_lsn(
+                id.clone(),
+                &mut client,
+                &store,
+                policy,
+                &Default::default(),
+                &Default::default(),
+                reconnect,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidState);
+        }
+
+        let start = get_start_lsn(
+            id.clone(),
+            &mut client,
+            &store,
+            ApplySlotPolicy::Prepare,
+            &Default::default(),
+            &Default::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(start, confirmed);
+        assert_eq!(
+            store.get_replication_checkpoint(WorkerType::Apply).await.unwrap(),
+            Some(checkpoint)
+        );
+
+        // A newly created slot cannot account for the original checkpoint.
+        sql.execute("select pg_drop_replication_slot($1)", &[&slot]).await.unwrap();
+        client.create_slot(&slot, &Default::default()).await.unwrap();
+        let error = get_start_lsn(
+            id,
+            &mut client,
+            &store,
+            ApplySlotPolicy::Prepare,
+            &Default::default(),
+            &Default::default(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidState);
+    }
 
     #[test]
     fn ready_requires_a_checkpoint_covering_slot_feedback() {

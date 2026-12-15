@@ -18,9 +18,9 @@ use clap::{Args, ValueEnum};
 use etl::{
     data::{SizeHint, TableRow},
     destination::{
-        Destination, DestinationWriteStatus, DropTableForCopyResult, PipelineDestination,
-        ReplicationSource, TableCopyBatchId, UpdateRowRequirement, WriteEventsDurability,
-        WriteEventsResult, WriteTableRowsResult,
+        ApplySlotPolicy, Destination, DestinationWriteStatus, DropTableForCopyResult,
+        PipelineDestination, ReplicationSource, TableCopyBatchId, UpdateRowRequirement,
+        WriteEventsDurability, WriteEventsResult, WriteTableRowsResult,
     },
     error::EtlResult,
     event::Event,
@@ -427,8 +427,8 @@ where
         self.inner.verify_source(pipeline_id, source).await
     }
 
-    fn requires_checkpointed_apply_slot(&self) -> bool {
-        self.inner.requires_checkpointed_apply_slot()
+    fn apply_slot_policy(&self) -> ApplySlotPolicy {
+        self.inner.apply_slot_policy()
     }
 
     fn update_row_requirement() -> UpdateRowRequirement {
@@ -821,17 +821,17 @@ impl Destination for BenchDestination {
         }
     }
 
-    fn requires_checkpointed_apply_slot(&self) -> bool {
+    fn apply_slot_policy(&self) -> ApplySlotPolicy {
         match self {
-            Self::Null(destination) => destination.requires_checkpointed_apply_slot(),
+            Self::Null(destination) => destination.apply_slot_policy(),
             #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => destination.requires_checkpointed_apply_slot(),
+            Self::BigQuery(destination) => destination.apply_slot_policy(),
             #[cfg(feature = "clickhouse")]
-            Self::ClickHouse(destination) => destination.requires_checkpointed_apply_slot(),
+            Self::ClickHouse(destination) => destination.apply_slot_policy(),
             #[cfg(feature = "ducklake")]
-            Self::DuckLake(destination) => destination.requires_checkpointed_apply_slot(),
+            Self::DuckLake(destination) => destination.apply_slot_policy(),
             #[cfg(feature = "snowflake")]
-            Self::Snowflake(destination) => destination.requires_checkpointed_apply_slot(),
+            Self::Snowflake(destination) => destination.apply_slot_policy(),
         }
     }
 

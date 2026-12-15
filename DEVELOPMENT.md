@@ -146,6 +146,24 @@ catalog before upgrading.
 | 1.0 | Existing catalogs stay on 1.0 and remain readable after rollback to 1.5.6. |
 | 1.1 | Default for new catalogs and required for [namespaces](crates/etl-destinations/README.md#ducklake-source-namespaces). Downgrades are unsupported. |
 
+### Preparing existing DuckLake pipelines
+
+Deploy the preparatory writer before enabling strict source ownership.
+Older writers can acknowledge idle WAL beyond the last stored commit.
+Start preparation only on a trusted deployment with its original slot.
+Stop the old writer before starting this version. Never run both at once.
+
+On first connection the preparatory writer preserves legacy idle feedback
+only if the slot still retains WAL through each synchronized table's
+durable position. Retention does not prove that the slot was never
+advanced manually. Use a fresh copy if you suspect earlier data loss.
+Subsequent connections require checkpoint coverage.
+
+Wait until the apply checkpoint covers the permanent slot's
+`confirmed_flush_lsn` before moving to strict ownership. Normal CDC and
+idle feedback both persist progress. Do not edit the checkpoint to force
+an upgrade.
+
 ### Catalog connection pooling
 
 Set `APP_DESTINATION__DUCKLAKE__CATALOG_POOLER_URL` for background SQLx

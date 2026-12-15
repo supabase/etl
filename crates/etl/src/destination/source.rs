@@ -127,9 +127,42 @@ impl<'a> ReplicationSource<'a> {
         checkpoint: Option<PgLsn>,
         states: &TableStates,
     ) -> EtlResult<()> {
+        let (_, confirmed) = self.apply_slot_positions(pipeline_id).await?;
+        for state in states.values() {
+            verify_slot_progress(state, checkpoint, confirmed)?;
+        }
+
+        Ok(())
+    }
+
+    /// During preparation only, trust the existing legacy writer's feedback.
+    /// A restart position beyond durable progress can indicate a new slot.
+    /// An older restart position alone cannot prove continuity, so this check
+    /// must never replace strict admission once ownership is established.
+    pub(crate) async fn verify_legacy_feedback(
+        self,
+        pipeline_id: &PipelineId,
+        checkpoint: Option<PgLsn>,
+        states: &TableStates,
+        expected: PgLsn,
+    ) -> EtlResult<()> {
+        let (restart, confirmed) = self.apply_slot_positions(pipeline_id).await?;
+        if expected != confirmed {
+            bail!(ErrorKind::InvalidState, "Apply slot changed during legacy startup");
+        }
+        for state in states.values() {
+            verify_slot_progress(state, checkpoint, restart)?;
+        }
+
+        Ok(())
+    }
+
+    /// Reads the WAL retention and feedback positions from a single snapshot.
+    async fn apply_slot_positions(self, pipeline_id: &PipelineId) -> EtlResult<(PgLsn, PgLsn)> {
         let slot: String = EtlReplicationSlot::for_apply_worker(pipeline_id).try_into()?;
         let sql = format!(
-            "select active, confirmed_flush_lsn from pg_catalog.pg_replication_slots s
+            "select active, restart_lsn, confirmed_flush_lsn from pg_catalog.pg_replication_slots \
+             s
              where slot_name = {} and database = current_database()
                and slot_type = 'logical' and plugin = 'pgoutput' and not temporary
                and restart_lsn is not null and confirmed_flush_lsn is not null
@@ -148,12 +181,10 @@ impl<'a> ReplicationSource<'a> {
             bail!(ErrorKind::ReplicationSlotInUse, "The apply slot is still in use");
         }
 
+        let restart = parse_lsn(field(&row, "restart_lsn")?)?;
         let confirmed = parse_lsn(field(&row, "confirmed_flush_lsn")?)?;
-        for state in states.values() {
-            verify_slot_progress(state, checkpoint, confirmed)?;
-        }
 
-        Ok(())
+        Ok((restart, confirmed))
     }
 }
 

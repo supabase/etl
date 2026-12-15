@@ -13,9 +13,9 @@ use tokio::{
 use crate::{
     data::TableRow,
     destination::{
-        ApplyLoopAsyncResultMetadata, Destination, DropTableForCopyResult, PipelineDestination,
-        ReplicationSource, TableCopyBatchId, UpdateRowRequirement, WriteEventsDurability,
-        WriteEventsResult, WriteTableRowsResult,
+        ApplyLoopAsyncResultMetadata, ApplySlotPolicy, Destination, DropTableForCopyResult,
+        PipelineDestination, ReplicationSource, TableCopyBatchId, UpdateRowRequirement,
+        WriteEventsDurability, WriteEventsResult, WriteTableRowsResult,
     },
     error::EtlResult,
     event::Event,
@@ -79,7 +79,7 @@ pub struct TestDestinationWrapper<D> {
     inner: Arc<RwLock<Inner<D>>>,
     tasks: TaskRegistry,
     faults: FaultInjector,
-    checkpointed_apply_slot: bool,
+    apply_slot_policy: ApplySlotPolicy,
 }
 
 impl<D: fmt::Debug> fmt::Debug for TestDestinationWrapper<D> {
@@ -101,7 +101,7 @@ impl<D> TestDestinationWrapper<D> {
     where
         D: Destination,
     {
-        let checkpointed_apply_slot = destination.requires_checkpointed_apply_slot();
+        let apply_slot_policy = destination.apply_slot_policy();
         let inner = Inner {
             wrapped_destination: destination,
             events: Vec::new(),
@@ -117,7 +117,7 @@ impl<D> TestDestinationWrapper<D> {
             inner: Arc::new(RwLock::new(inner)),
             tasks: TaskRegistry::new(),
             faults: FaultInjector::new(),
-            checkpointed_apply_slot,
+            apply_slot_policy,
         }
     }
 
@@ -269,8 +269,8 @@ where
         destination.verify_source(pipeline_id, source).await
     }
 
-    fn requires_checkpointed_apply_slot(&self) -> bool {
-        self.checkpointed_apply_slot
+    fn apply_slot_policy(&self) -> ApplySlotPolicy {
+        self.apply_slot_policy
     }
 
     fn update_row_requirement() -> UpdateRowRequirement {
