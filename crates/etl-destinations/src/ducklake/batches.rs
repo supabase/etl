@@ -84,7 +84,7 @@ const SQL_DELETE_BATCH_SIZE: usize = 16;
 /// for DuckLake conflict handling.
 const CDC_MUTATION_BATCH_SIZE: usize = 16;
 /// Cap staging memory and the work retried after a conflict on a bulk delete.
-const STAGED_DELETE_BATCH_SIZE: usize = 512;
+const STAGED_DELETE_BATCH_SIZE: usize = 2048;
 /// Data inlining limit for append-only DuckLake helper tables.
 ///
 /// This per-table option intentionally overrides the COPY pool's attach-level
@@ -1099,10 +1099,8 @@ pub(super) fn prepare_mutation_table_batches(
         let first_event_position = tracked.first().map(TrackedTableMutation::event_position);
         let last_event_position = tracked.last().map(TrackedTableMutation::event_position);
         let (action, columns) = if let Some(delete) = staged {
-            (
-                PreparedDuckLakeTableBatchAction::StagedDelete(delete),
-                BatchColumns::new(replicated_table_schema),
-            )
+            // Key-only deletes never encode rows or validate numeric columns.
+            (PreparedDuckLakeTableBatchAction::StagedDelete(delete), BatchColumns::default())
         } else {
             let mutations = tracked.into_iter().map(|tracked| tracked.mutation).collect();
             let (mutations, columns) = prepare_table_mutations(replicated_table_schema, mutations)?;
@@ -1586,7 +1584,6 @@ fn delete_predicate_from_row<'a>(
     mut columns: Option<&mut BatchColumns>,
 ) -> EtlResult<String> {
     let row = row.into();
-    let replicated_column_schemas: Vec<_> = replicated_table_schema.column_schemas().collect();
     let identity_column_schemas: Vec<_> =
         replicated_table_schema.identity_column_schemas().collect();
     if identity_column_schemas.is_empty() {
@@ -1602,6 +1599,7 @@ fn delete_predicate_from_row<'a>(
 
     let key_values: Vec<_> = match row {
         DeletePredicateRowRef::Full(row) => {
+            let replicated_column_schemas = replicated_table_schema.column_schemas();
             if row.values().len() != replicated_column_schemas.len() {
                 return Err(etl_error!(
                     ErrorKind::InvalidState,
@@ -1618,7 +1616,7 @@ fn delete_predicate_from_row<'a>(
             let mut identity_columns = identity_column_schemas.iter().copied().peekable();
             let mut key_values = Vec::with_capacity(identity_column_schemas.len());
 
-            for (column_schema, value) in replicated_column_schemas.iter().zip(row.values()) {
+            for (column_schema, value) in replicated_column_schemas.zip(row.values()) {
                 if identity_columns.peek().is_some_and(|identity_column| {
                     identity_column.ordinal_position == column_schema.ordinal_position
                 }) {
