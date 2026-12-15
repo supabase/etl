@@ -127,8 +127,7 @@ pub(crate) async fn start_replicator_with_config(
         spawn_health_server(replicator_config.health, replicator_health.clone())?;
 
     let replicator_result: ReplicatorResult<()> = async {
-        // We initialize the store, using the optional store connection when the
-        // replication connection points at a read replica.
+        // A read-only source needs a separate writable store connection.
         let Some(result) = with_shutdown!(
             init_replicator_store(&replicator_config.pipeline, notification_client, source_repair),
             shutdown_signal.wait(),

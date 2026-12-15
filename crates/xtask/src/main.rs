@@ -36,7 +36,7 @@ enum Command {
     /// Deploy the replicator to a local OrbStack Kubernetes cluster.
     #[command(name = "deploy-local")]
     DeployLocal(DeployLocalArgs),
-    /// Run a destination example (e.g. `cargo x example snowflake`).
+    /// Run a destination example. Try `cargo --locked x example clickhouse`.
     Example(ExampleArgs),
     /// Auto-fix: clippy --fix, fmt, sort.
     Fix(FixArgs),

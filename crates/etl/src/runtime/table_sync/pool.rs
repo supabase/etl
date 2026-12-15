@@ -89,7 +89,6 @@ impl TableSyncWorkerPool {
         let mut workers_join_set = self.workers_join_set.lock().await;
         let mut workers = self.workers.write().await;
 
-        // Check if a worker already exists and is still running.
         if let Some(handle) = workers.get(&table_id)
             && !handle.is_finished()
         {
@@ -101,7 +100,6 @@ impl TableSyncWorkerPool {
             return;
         }
 
-        // Generate a unique run ID for this worker.
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         let worker_id = TableSyncWorkerId { table_id, run_id };
 
@@ -116,7 +114,6 @@ impl TableSyncWorkerPool {
             (worker_id, result)
         });
 
-        // Create and store the handle.
         let handle = TableSyncWorkerHandle::new(worker_id, state, abort_handle);
         workers.insert(table_id, handle);
 
@@ -134,7 +131,6 @@ impl TableSyncWorkerPool {
         let workers = self.workers.read().await;
         let handle = workers.get(&table_id)?;
 
-        // Check if the worker is still running.
         if handle.is_finished() {
             return None;
         }
@@ -197,7 +193,6 @@ impl TableSyncWorkerPool {
     ) -> EtlResult<()> {
         match result {
             Ok((worker_id, result)) => {
-                // Remove the worker handle for the specific worker id.
                 if workers
                     .get(&worker_id.table_id)
                     .is_some_and(|handle| handle.worker_id() == worker_id)

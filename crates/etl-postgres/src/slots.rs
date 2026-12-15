@@ -221,8 +221,8 @@ fn is_slot_in_use(error: &sqlx::Error) -> bool {
 ///
 /// This function forcefully terminates active walsender processes and drops
 /// slots even if they are active. While a terminated walsender still holds a
-/// slot, it repeats both steps until the drop succeeds or
-/// [`SLOT_CLEANUP_TIMEOUT`] passes. Any other error returns at once.
+/// slot, cleanup retries both steps for up to 10 seconds. Any other error
+/// returns immediately.
 ///
 /// If the slot name can't be computed, this function logs a warning and skips
 /// deletion.

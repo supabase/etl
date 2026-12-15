@@ -1,6 +1,6 @@
 ---
 title: Benchmarks
-description: Independent Supabase ETL performance results, tested versions, and plans for future benchmarks.
+description: Compare independent CDC results and run the ETL benchmarks locally.
 icon: Gauge
 ---
 
@@ -31,7 +31,8 @@ For methodology, tested versions, configurations, and complete results, see
   choices, rather than the CDC tools alone.
 </Callout>
 
-## Our own benchmarks
+## Run a local benchmark
 
-We plan to run and publish our own benchmarks as Supabase ETL matures and
-product stability improves.
+The [ETL benchmark guide](https://github.com/supabase/etl/tree/main/crates/etl-benchmarks)
+shows how to measure initial copy and streaming throughput with a TPC-C
+workload. To isolate ETL overhead, start with the `null` destination.

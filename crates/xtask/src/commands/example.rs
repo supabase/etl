@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+use std::{path::PathBuf, process::Command};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -32,89 +34,62 @@ fn example_executable(messages: &str, name: &str) -> Result<PathBuf> {
 
 #[derive(Args)]
 pub(crate) struct ExampleArgs {
-    /// Example name (clickhouse, bigquery, ducklake, snowflake).
-    name: String,
-
-    /// Extra arguments passed through to the example binary.
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    /// Choose clickhouse, bigquery, ducklake or snowflake, followed by its
+    /// options.
+    #[arg(value_name = "EXAMPLE", required = true, trailing_var_arg = true)]
     args: Vec<String>,
 }
 
 impl ExampleArgs {
     pub(crate) fn run(self) -> Result<()> {
-        let name = &self.name;
+        let (name, args) = self.args.split_first().context("Missing example name")?;
 
         if !KNOWN_EXAMPLES.contains(&name.as_str()) {
-            bail!("unknown example '{name}'. Available: {}", KNOWN_EXAMPLES.join(", "));
+            bail!("Unknown example '{name}'. Available: {}", KNOWN_EXAMPLES.join(", "));
         }
-
-        let db_host = env_or("TESTS_DATABASE_HOST", None);
-        let db_port = env_or("TESTS_DATABASE_PORT", None);
-        let db_username = env_or("TESTS_DATABASE_USERNAME", None);
-
-        let missing: Vec<&str> = [
-            db_host.is_none().then_some("TESTS_DATABASE_HOST"),
-            db_port.is_none().then_some("TESTS_DATABASE_PORT"),
-            db_username.is_none().then_some("TESTS_DATABASE_USERNAME"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-
-        if !missing.is_empty() && !has_flag(&self.args, "--db-host") {
-            bail!(
-                "missing environment variables: {}\n\nSet them in .env and run: source .env\nSee \
-                 .env.example for details.",
-                missing.join(", ")
-            );
-        }
-
-        let mut extra: Vec<String> = Vec::new();
-
-        inject(&mut extra, "--db-host", &db_host, &self.args);
-        inject(&mut extra, "--db-port", &db_port, &self.args);
-        inject(&mut extra, "--db-username", &db_username, &self.args);
-        inject(&mut extra, "--db-name", &Some("etl_testdata".to_owned()), &self.args);
-        inject(&mut extra, "--publication", &Some("seed_pub".to_owned()), &self.args);
-
-        if name == "bigquery" {
-            inject_env(&mut extra, "--bq-project-id", "TESTS_BIGQUERY_PROJECT_ID", &self.args);
-            inject_env(&mut extra, "--bq-sa-key-file", "TESTS_BIGQUERY_SA_KEY_PATH", &self.args);
-        }
-
-        extra.extend(self.args.iter().cloned());
 
         let sh = Shell::new()?;
-        // Cargo can print executable arguments even when xshell hides its
-        // command.
-        let messages = cmd!(sh, "cargo build --bin {name} -p etl-examples --features {name}")
-            .arg("--message-format=json-render-diagnostics")
-            .read()?;
+        // Running through Cargo can expose secret arguments in build output.
+        let messages =
+            cmd!(sh, "cargo build --locked --bin {name} -p etl-examples --features {name}")
+                .arg("--message-format=json-render-diagnostics")
+                .read()?;
         let executable = example_executable(&messages, name)?;
-        cmd!(sh, "{executable} {extra...}").secret().run()?;
+        let mut command = Command::new(executable);
+        command.args(args);
 
-        Ok(())
+        // Let Ctrl+C reach the example and preserve its shutdown status.
+        #[cfg(unix)]
+        return Err(command.exec()).context("Failed to run example");
+
+        #[cfg(not(unix))]
+        {
+            let status = command.status().context("Failed to run example")?;
+            if !status.success() {
+                bail!("Example exited with {status}");
+            }
+            Ok(())
+        }
     }
 }
 
-fn env_or(key: &str, default: Option<&str>) -> Option<String> {
-    std::env::var(key).ok().or_else(|| default.map(String::from))
-}
+#[cfg(test)]
+mod tests {
+    //! The runner handles its own help until an example name is given.
 
-fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|a| a == flag || a.starts_with(&format!("{flag}=")))
-}
+    use clap::{Parser, error::ErrorKind};
 
-fn inject_env(extra: &mut Vec<String>, flag: &str, env_var: &str, user_args: &[String]) {
-    inject(extra, flag, &env_or(env_var, None), user_args);
-}
+    use crate::{Args, Command};
 
-fn inject(extra: &mut Vec<String>, flag: &str, value: &Option<String>, user_args: &[String]) {
-    if has_flag(user_args, flag) {
-        return;
-    }
-    if let Some(v) = value {
-        extra.push(flag.to_owned());
-        extra.push(v.clone());
+    #[test]
+    fn help_after_example_name_reaches_the_binary() {
+        let help = Args::try_parse_from(["xtask", "example", "--help"]).err().unwrap();
+        assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+
+        let parsed = Args::try_parse_from(["xtask", "example", "clickhouse", "--help"]).unwrap();
+        let Command::Example(example) = parsed.command else {
+            panic!("expected the example command");
+        };
+        assert_eq!(example.args, ["clickhouse", "--help"]);
     }
 }

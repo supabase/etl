@@ -131,18 +131,12 @@ pub(crate) enum Scenario {
     },
 }
 
-// ─── CRD resource name suffixes
-// ───────────────────────────────────────────────
-
 const NAME_PACKET_LOSS: &str = "packet-los";
 const NAME_PARTITION: &str = "partition";
 const NAME_LATENCY: &str = "latency";
 const NAME_FLAP: &str = "flap";
 const NAME_PACKET_CORRUPTION: &str = "packet-corruption";
 const NAME_BANDWIDTH: &str = "bandwidth";
-
-// ─── Scenario methods
-// ─────────────────────────────────────────────────────────
 
 impl Scenario {
     fn name(&self, labels: &Labels) -> String {
@@ -243,9 +237,6 @@ impl Scenario {
     }
 }
 
-// ─── Direction / target compatibility validation
-// ──────────────────────────────
-
 /// Chaos Mesh netem actions (loss/delay/corrupt) have two hard constraints when
 /// `direction` is `"from"` or `"both"`:
 ///   1. `externalTargets` is not supported → `Target::Url` / `Target::Port` are
@@ -273,8 +264,6 @@ fn check_netem_direction(direction: &str, target: &Target) -> Result<()> {
         ),
     }
 }
-
-// ─── Standalone scenario functions ───────────────────────────────────────────
 
 /// Inject x% packet loss toward `target` in `direction`.
 pub(crate) async fn packet_loss(

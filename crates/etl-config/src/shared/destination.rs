@@ -569,7 +569,7 @@ pub enum DestinationConfig {
         engine: ClickHouseEngine,
     },
     Ducklake {
-        /// Direct DuckLake catalog URL used by DuckDB writers.
+        /// Direct PostgreSQL catalog URL used by DuckDB writers.
         catalog_url: SecretString,
         /// Optional transaction-pooler URL for background SQLx metadata
         /// queries. Uses `catalog_url` when absent or after a pooled read
@@ -594,7 +594,8 @@ pub enum DestinationConfig {
         s3_url_style: Option<String>,
         /// Optional S3 SSL toggle.
         s3_use_ssl: Option<bool>,
-        /// Optional metadata schema for DuckLake metadata tables.
+        /// PostgreSQL schema for catalog tables such as `ducklake_snapshot`.
+        /// Omit to use the catalog default. This leaves source names intact.
         metadata_schema: Option<String>,
         /// Immutable source namespace above each replicated schema.
         /// ASCII letters must be lowercase; omission preserves the flat layout.
@@ -746,7 +747,8 @@ pub enum DestinationConfigWithoutSecrets {
         s3_url_style: Option<String>,
         /// Optional S3 SSL toggle.
         s3_use_ssl: Option<bool>,
-        /// Optional metadata schema for DuckLake metadata tables.
+        /// PostgreSQL schema for catalog tables such as `ducklake_snapshot`.
+        /// Omit to use the catalog default. This leaves source names intact.
         metadata_schema: Option<String>,
         /// Immutable source namespace above each replicated schema.
         /// ASCII letters must be lowercase; omission preserves the flat layout.

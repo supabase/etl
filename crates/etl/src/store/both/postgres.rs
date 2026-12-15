@@ -145,7 +145,6 @@ impl Inner {
     fn set_table_state(&mut self, table_id: TableId, state: TableState) {
         let states = Arc::make_mut(&mut self.table_states);
 
-        // Decrement old state count if the state existed.
         if let Some(old_state) = states.get(&table_id) {
             let old_state_type: TableStateType = old_state.into();
             if let Some(count) = self.state_counts.get_mut(&old_state_type) {
@@ -153,7 +152,6 @@ impl Inner {
             }
         }
 
-        // Increment new state count.
         let new_state: TableStateType = (&state).into();
         let state_count = self.state_counts.entry(new_state).or_default();
         *state_count = state_count.saturating_add(1);
@@ -481,7 +479,6 @@ impl StateStore for PostgresStore {
                 })
                 .collect::<EtlResult<Vec<_>>>()?;
 
-        // Perform all database updates in a single transaction.
         inner.usable = false;
         self.transaction(async |tx| {
             for (table_id, state_type, metadata) in db_updates {
@@ -499,7 +496,6 @@ impl StateStore for PostgresStore {
         })
         .await?;
 
-        // Update the cache.
         for (table_id, state) in updates {
             inner.set_table_state(table_id, state);
         }

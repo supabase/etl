@@ -190,7 +190,9 @@ INSERT INTO orders (user_id, total, status, created_at)
 SELECT
     (random() * ({user_count} - 1) + 1)::int,
     (random() * 999.99 + 0.01)::numeric(10,2),
-    (ARRAY['pending', 'completed', 'cancelled', 'refunded'])[1 + (random() * 3)::int],
+    case when n = 1 then 'pending'
+         else (array['pending', 'completed', 'cancelled', 'refunded'])[1 + (random() * 3)::int]
+    end,
     now() - (random() * interval '365 days')
 FROM generate_series(1, {rows}) n;
 
@@ -208,6 +210,11 @@ SELECT
     '192.168.' || (random() * 255)::int || '.' || (random() * 254 + 1)::int,
     ''
 FROM generate_series(1, {rows}) n;
+
+-- Include unchanged TOAST values in updates sent to destinations like ClickHouse.
+alter table users replica identity full;
+alter table orders replica identity full;
+alter table events replica identity full;
 
 CREATE PUBLICATION {publication} FOR TABLE users, orders, events;
 "#

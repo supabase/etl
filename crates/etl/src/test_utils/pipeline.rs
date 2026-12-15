@@ -54,29 +54,37 @@ pub fn random_pipeline_id() -> String {
     Alphanumeric.sample_string(&mut rand::rng(), 25).to_ascii_lowercase()
 }
 
-/// Builder for creating test pipelines with configurable options.
+/// Builds a test pipeline with the defaults in [`PipelineBuilder::new`].
 ///
-/// This builder provides a fluent interface for constructing `Pipeline`
-/// instances with custom configurations. All configuration options have
-/// sensible defaults, allowing you to only specify the options you need to
-/// customize.
+/// Use [`create_pipeline`] when the defaults already suit the test.
 ///
 /// # Examples
 ///
-/// ```ignore
-/// // Create a pipeline with default settings
-/// let pipeline = PipelineBuilder::new(pg_config, id, pub_name, store, dest)
-///     .build();
+/// ```no_run
+/// use etl::test_utils::{
+///     database::spawn_source_database,
+///     memory_destination::MemoryDestination,
+///     pipeline::{PipelineBuilder, random_pipeline_id},
+///     store::TestStore,
+///     test_schema::{TableSelection, setup_test_database_schema},
+/// };
 ///
-/// // Create a pipeline with custom batch and retry configurations
-/// let pipeline = PipelineBuilder::new(pg_config, id, pub_name, store, dest)
-///     .with_batch_config(BatchConfig {
-///         max_fill_ms: 5000,
-///         memory_budget_ratio: 0.2,
-///         max_bytes: BatchConfig::DEFAULT_MAX_BYTES,
-///     })
-///     .with_retry_config(2000, 10)
-///     .build();
+/// # async fn example() {
+/// let database = spawn_source_database().await;
+/// let schema = setup_test_database_schema(&database, TableSelection::Both).await;
+/// let store = TestStore::new();
+/// let destination = MemoryDestination::new(store.clone());
+///
+/// let pipeline = PipelineBuilder::new(
+///     database.config.clone(),
+///     random_pipeline_id(),
+///     schema.publication_name(),
+///     store,
+///     destination,
+/// )
+/// .with_retry_config(2_000, 10)
+/// .build();
+/// # }
 /// ```
 pub struct PipelineBuilder<S, D> {
     /// Complete pipeline configuration with test-specific defaults.

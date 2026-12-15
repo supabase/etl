@@ -870,6 +870,41 @@ async fn json_nested_past_serde_recursion_limit_is_an_unsupported_source_value()
     }
 }
 
+/// Postgres accepts dates up to 5874897 AD and timestamps up to 294276 AD, past
+/// chrono's last year, so the codec must name the limit instead of failing as
+/// if the value were malformed.
+#[tokio::test(flavor = "multi_thread")]
+async fn calendar_value_past_chrono_range_is_an_unsupported_source_value() {
+    init_test_tracing();
+
+    let database = spawn_source_database().await;
+    let client = database.client.as_ref().unwrap();
+
+    for (typ, last, first_past) in [
+        (Type::DATE, "262142-12-31", "262143-01-01"),
+        (Type::TIMESTAMP, "262142-12-31 23:59:59.999999", "262143-01-01 00:00:00"),
+        (Type::TIMESTAMPTZ, "262142-12-31 00:00:00+00", "262143-01-01 00:00:00+00"),
+    ] {
+        let render = |literal: &'static str| {
+            let typ = typ.clone();
+            async move {
+                client
+                    .query_one(&format!("select ($1::text::{typ})::text"), &[&literal])
+                    .await
+                    .unwrap()
+                    .get::<_, String>(0)
+            }
+        };
+
+        let rendered = render(last).await;
+        parse_text_cell(&typ, &rendered).unwrap();
+
+        let rendered = render(first_past).await;
+        let error = parse_text_cell(&typ, &rendered).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::UnsupportedSourceValue, "{typ} {rendered}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn json_array_elements_match_element_wise_parse() {
     check_array_element_law("json", Type::JSON, Type::JSON_ARRAY, json_literal(true)).await;

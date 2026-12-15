@@ -1,20 +1,11 @@
-#![allow(dead_code)]
-
 //! Typed ClickHouse query results and engine-aware current-state reads
 //! for destination assertions.
 
 use etl_config::shared::ClickHouseEngine;
 
-/// A row read back from the ClickHouse `all_types_encoding` test table.
-///
-/// Column-to-type mapping:
-/// - `Date32`        -> `i32`  (signed days from 1970-01-01 in RowBinary)
-/// - `DateTime64(6)` -> `i64`  (microseconds since epoch in RowBinary)
-/// - `UUID`          -> `String` (via `toString()` in the SELECT query)
-/// - `Array(Nullable(T))` -> `Vec<Option<T>>`
-///
-/// Fields must match the SELECT column list in the test query exactly.
-#[derive(clickhouse::Row, serde::Deserialize, Debug, Clone)]
+/// Fields follow the RowBinary projection order. Dates count days since
+/// the Unix epoch and timestamps count microseconds.
+#[derive(clickhouse::Row, serde::Deserialize, Debug)]
 pub(crate) struct AllTypesRow {
     pub id: i64,
     pub smallint_col: i16,
@@ -26,9 +17,9 @@ pub(crate) struct AllTypesRow {
     pub boolean_col: bool,
     pub text_col: String,
     pub varchar_col: String,
-    pub date_col: i32,        // Date32 -> signed days from 1970-01-01
-    pub timestamp_col: i64,   // DateTime64(6) -> microseconds
-    pub timestamptz_col: i64, // DateTime64(6,'UTC') -> microseconds
+    pub date_col: i32,
+    pub timestamp_col: i64,
+    pub timestamptz_col: i64,
     pub time_col: String,
     pub interval_col: String,
     pub jsonb_col: String,
@@ -39,13 +30,10 @@ pub(crate) struct AllTypesRow {
     pub inet_col: String,
     pub cidr_col: String,
     pub macaddr_col: String,
-    pub uuid_col: String, // via toString() in SELECT
+    pub uuid_col: String,
 }
 
-/// A row read back from the ClickHouse `boundary_values` test table.
-///
-/// Covers edge cases that the `all_types` test does not: nullable scalars, NULL
-/// array elements, empty strings, and multi-byte UTF-8.
+/// Nullable scalar and array values in RowBinary order.
 #[derive(clickhouse::Row, serde::Deserialize, Debug)]
 pub(crate) struct BoundaryValuesRow {
     pub id: i64,
@@ -55,10 +43,7 @@ pub(crate) struct BoundaryValuesRow {
     pub text_array_col: Vec<Option<String>>,
 }
 
-/// A row read back from a ClickHouse table with a single `Date32` column, used
-/// to verify Postgres `date` round-tripping for values outside the Unix epoch
-/// (pre-1970 and far-future). The `date_col` is the signed day offset from
-/// 1970-01-01.
+/// Signed `Date32` offsets include dates before 1970.
 #[derive(clickhouse::Row, serde::Deserialize, Debug)]
 pub(crate) struct DateBoundariesRow {
     pub id: i64,

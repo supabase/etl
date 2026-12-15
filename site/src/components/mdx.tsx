@@ -1,58 +1,11 @@
-import { PipelinesMark } from '@/components/brand';
 import { Mermaid } from '@/components/mermaid';
 import defaultMdxComponents from 'fumadocs-ui/mdx';
-import {
-  Blocks,
-  BookOpenText,
-  Database,
-  DatabaseZap,
-  FlaskConical,
-  RefreshCw,
-  Rocket,
-  Terminal,
-  type LucideIcon,
-} from 'lucide-react';
 import type { MDXComponents } from 'mdx/types';
-
-const docPathIcons: Record<string, LucideIcon> = {
-  Blocks,
-  BookOpenText,
-  Database,
-  DatabaseZap,
-  RefreshCw,
-  Rocket,
-  Terminal,
-};
-
-const destinationStatuses = {
-  'public-alpha': { icon: FlaskConical, label: 'Public alpha' },
-} as const;
-
-function DocPathIcon({ name }: { name: string }) {
-  if (name === 'Pipelines') return <PipelinesMark className="doc-path-pipelines-icon" />;
-
-  const Icon = docPathIcons[name];
-  return Icon ? <Icon aria-hidden="true" strokeWidth={1.5} /> : null;
-}
-
-function DestinationStatus({ status }: { status: keyof typeof destinationStatuses }) {
-  const { icon: Icon, label } = destinationStatuses[status];
-
-  return (
-    <span className="etl-destination-status" data-status={status}>
-      <Icon aria-hidden="true" strokeWidth={1.8} />
-      {label}
-    </span>
-  );
-}
 
 export function getMDXComponents(components?: MDXComponents) {
   return {
     ...defaultMdxComponents,
-    DestinationStatus,
-    DocPathIcon,
     Mermaid,
-    PipelinesMark,
     ...components,
   } satisfies MDXComponents;
 }

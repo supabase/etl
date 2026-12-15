@@ -149,7 +149,8 @@ pub enum InvalidatedSlotBehavior {
     Recreate,
 }
 
-/// Controls which tables are eligible for initial table copy and streaming.
+/// Selects which published tables get an initial copy of existing rows.
+/// All published tables still stream subsequent changes.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[cfg_attr(feature = "utoipa", derive(ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -161,14 +162,14 @@ pub enum TableSyncCopyConfig {
     IncludeAllTables,
     /// Skips the initial copy for all tables.
     SkipAllTables,
-    /// Performs the initial copy for the specified table ids.
+    /// Performs the initial copy for the specified tables.
     IncludeTables {
-        /// Table ids of the table for which copy should be performed.
+        /// PostgreSQL relation OIDs to copy.
         table_ids: Vec<u32>,
     },
-    /// Skips the initial copy for the specified table ids.
+    /// Skips the initial copy for the specified tables.
     SkipTables {
-        /// Table ids of the table for which copy should be skipped.
+        /// PostgreSQL relation OIDs to skip.
         table_ids: Vec<u32>,
     },
 }
@@ -352,12 +353,13 @@ impl Validate for ReplicationSlotConfig {
 /// leaking secrets in the config into serialized forms.
 #[derive(Clone, Debug, Deserialize)]
 pub struct PipelineConfig {
-    /// The unique string identifier for this pipeline.
+    /// Stable identifier used in slot names and stored replication state.
     ///
-    /// A pipeline id determines isolation between pipelines, in terms of
-    /// replication slots and state store.
+    /// Choose a unique ID per pipeline on the source cluster, even across
+    /// databases. Use lowercase ASCII letters, digits, and underscores.
     pub id: String,
-    /// Name of the Postgres publication to use for logical replication.
+    /// Name of the source publication. Select application tables explicitly
+    /// to exclude the `etl` schema and avoid replicating ETL's own writes.
     pub publication_name: String,
     /// The connection configuration for the Postgres instance to which the
     /// pipeline connects for replication. TLS requires a nonblank trusted
@@ -454,7 +456,7 @@ pub struct PipelineConfig {
     /// `Some(MemoryBackpressureConfig::default())`.
     #[serde(default = "default_memory_backpressure")]
     pub memory_backpressure: Option<MemoryBackpressureConfig>,
-    /// Selection rules for tables participating in replication.
+    /// Rules for copying existing rows during table sync.
     #[serde(default)]
     pub table_sync_copy: TableSyncCopyConfig,
     /// Behavior when the main replication slot is found to be invalidated.
@@ -562,6 +564,43 @@ impl PipelineConfig {
     /// Default interval in milliseconds between pipeline-wide lag samples.
     pub const DEFAULT_REPLICATION_LAG_REFRESH_INTERVAL_MS: NonZeroU64 =
         NonZeroU64::new(10_000).unwrap();
+
+    /// Configures a publication with the same defaults as a configuration file.
+    ///
+    /// Keep `id` stable across restarts. By default ETL runs source migrations
+    /// and uses permanent replication slots, which can retain WAL while the
+    /// pipeline is stopped. For disposable runs, set the slot persistence to
+    /// [`ReplicationSlotPersistence::Temporary`].
+    pub fn new(
+        id: impl Into<String>,
+        publication_name: impl Into<String>,
+        pg_connection: PgConnectionConfig,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            publication_name: publication_name.into(),
+            pg_connection,
+            store_pg_connection: None,
+            replication_slot: ReplicationSlotConfig::default(),
+            batch: BatchConfig::default(),
+            table_error_retry_delay_ms: Self::DEFAULT_TABLE_ERROR_RETRY_DELAY_MS,
+            table_error_retry_max_attempts: Self::DEFAULT_TABLE_ERROR_RETRY_MAX_ATTEMPTS,
+            max_table_sync_workers: Self::DEFAULT_MAX_TABLE_SYNC_WORKERS,
+            max_copy_connections_per_table: Self::DEFAULT_MAX_COPY_CONNECTIONS_PER_TABLE,
+            memory_refresh_interval_ms: Self::DEFAULT_MEMORY_REFRESH_INTERVAL_MS,
+            table_sync_monitor_refresh_interval_ms:
+                Self::DEFAULT_TABLE_SYNC_MONITOR_REFRESH_INTERVAL_MS,
+            replication_lag_refresh_interval_ms: Self::DEFAULT_REPLICATION_LAG_REFRESH_INTERVAL_MS,
+            settle_durable_interval_ms: None,
+            memory_backpressure: default_memory_backpressure(),
+            table_sync_copy: TableSyncCopyConfig::default(),
+            invalidated_slot_behavior: InvalidatedSlotBehavior::default(),
+            run_source_migrations: default_run_source_migrations(),
+            drain_on_shutdown: Self::DEFAULT_DRAIN_ON_SHUTDOWN,
+            shutdown_drain_timeout_ms: Self::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
+            emit_egress_metrics: Self::DEFAULT_EMIT_EGRESS_METRICS,
+        }
+    }
 
     /// Returns the Postgres connection configuration for state storage.
     pub fn store_pg_connection(&self) -> &PgConnectionConfig {
@@ -809,7 +848,7 @@ pub struct PipelineConfigWithoutSecrets {
     /// `Some(MemoryBackpressureConfig::default())`.
     #[serde(default = "default_memory_backpressure")]
     pub memory_backpressure: Option<MemoryBackpressureConfig>,
-    /// Selection rules for tables participating in replication.
+    /// Rules for copying existing rows during table sync.
     #[serde(default)]
     pub table_sync_copy: TableSyncCopyConfig,
     /// Behavior when the main replication slot is found to be invalidated.
@@ -914,6 +953,17 @@ mod tests {
                 "tls": { "enabled": false, "trusted_root_certs": "" }
             }
         })
+    }
+
+    #[test]
+    fn constructor_matches_minimal_configuration_file() {
+        let config = PipelineConfig::new("1", "publication", pg_connection("127.0.0.1", 5432));
+        let parsed: PipelineConfig = serde_json::from_value(pipeline_config_json()).unwrap();
+
+        assert_eq!(
+            serde_json::to_value(PipelineConfigWithoutSecrets::from(config)).unwrap(),
+            serde_json::to_value(PipelineConfigWithoutSecrets::from(parsed)).unwrap()
+        );
     }
 
     /// Pipeline identities retain their exact string contents in both forms.
