@@ -4753,6 +4753,89 @@ async fn write_events_without_replica_identity_rejects_mutations() {
     assert_eq!(name, "seed");
 }
 
+/// Times a single CDC write against a fresh Postgres catalog for each sample.
+/// Seed data, event construction, shutdown and verification are outside the
+/// timer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "manual DuckLake throughput comparison"]
+async fn benchmark_bulk_deletes() {
+    use std::time::Instant;
+
+    const ROWS: i32 = 100_000;
+    const DELETES: u64 = 2_048;
+
+    for sample in 0..3 {
+        for inline in [false, true] {
+            let lake = create_test_lake("bulk_deletes").await;
+            let schema = make_schema(1, "public", "bulk_deletes");
+            let replicated = make_replicated_table_schema(&schema);
+            let name = table_name_to_ducklake_table_name(&schema.name).unwrap();
+            let table = qualified_lake_table_name(&name);
+            let store = MemoryStore::new();
+            store.store_table_schema(schema).await.unwrap();
+            let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store).await;
+            destination.write_table_rows_for_tests(&replicated, Vec::new()).await.unwrap();
+
+            {
+                let conn =
+                    open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&name])
+                        .await;
+                let limit = if inline { ROWS + 1 } else { 0 };
+                conn.execute_batch(&format!(
+                    "call lake.set_option('data_inlining_row_limit', {limit}, schema => 'public', \
+                     table_name => 'bulk_deletes');
+                     insert into {table} select i, 'payload' from range({ROWS}) r(i)"
+                ))
+                .map_err(RedactedDuckDbError::from)
+                .unwrap();
+                assert_eq!(count_rows(&conn, &name), i64::from(ROWS));
+                assert_eq!(count_table_files(&lake.data_dir, &name) == 0, inline);
+            }
+
+            // A stride coprime to the table size spreads distinct keys across
+            // the table.
+            let mut expected = vec![true; usize::try_from(ROWS).unwrap()];
+            let events = (0..DELETES)
+                .map(|tx_ordinal| {
+                    let key = (i32::try_from(tx_ordinal).unwrap() * 7919 + sample) % ROWS;
+                    expected[usize::try_from(key).unwrap()] = false;
+                    Event::Delete(DeleteEvent {
+                        commit_lsn: PgLsn::from(200_u64),
+                        tx_ordinal,
+                        replicated_table_schema: replicated.clone(),
+                        old_table_row: Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(key)]))),
+                    })
+                })
+                .collect();
+
+            let start = Instant::now();
+            destination.write_events(events).await.unwrap();
+            let elapsed = start.elapsed();
+            destination.shutdown().await.unwrap();
+
+            let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+            assert_eq!(read_streaming_progress(&conn, &name), Some((200, DELETES - 1)));
+            let mut statement = conn
+                .prepare(&format!("select id from {table} order by id"))
+                .map_err(RedactedDuckDbError::from)
+                .unwrap();
+            let remaining = statement
+                .query_map([], |row| row.get::<_, usize>(0))
+                .map_err(RedactedDuckDbError::from)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(RedactedDuckDbError::from)
+                .unwrap();
+            assert!(remaining.into_iter().eq((0..expected.len()).filter(|&i| expected[i])));
+            let commits = count_streaming_progress_rows(&conn, &name);
+            println!(
+                "sample={sample} inline={inline} keys={DELETES} commits={commits} \
+                 elapsed={elapsed:?}"
+            );
+        }
+    }
+}
+
 /// Replaying the same CDC batch should be a no-op after the progress row is
 /// committed.
 #[tokio::test(flavor = "multi_thread")]
