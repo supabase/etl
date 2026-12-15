@@ -9,7 +9,7 @@
 #[cfg(feature = "test-utils")]
 use std::sync::LazyLock;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error, fmt,
     hash::{Hash, Hasher},
     sync::{
@@ -19,14 +19,14 @@ use std::{
     time::Duration,
 };
 
-use duckdb::core::LogicalTypeId;
+use duckdb::{core::LogicalTypeId, types::Value};
 use etl::{
     data::{Cell, OldTableRow, PartialTableRow, SizeHint, TableRow, UpdatedTableRow},
     destination::TableCopyBatchId,
     error::{ErrorKind, EtlResult, Retryability},
     etl_error,
     event::EventPosition,
-    schema::{IdentityType, ReplicatedTableSchema},
+    schema::{IdentityType, ReplicatedTableSchema, Type as PgType},
 };
 use etl_maintenance::ducklake::RedactedDuckDbError;
 use metrics::{counter, histogram};
@@ -77,13 +77,14 @@ const SQL_INSERT_BATCH_SIZE: usize = 128;
 /// Keep this small so each delete statement remains cheap while still avoiding
 /// one round-trip per deleted row.
 const SQL_DELETE_BATCH_SIZE: usize = 16;
-/// Maximum number of ordered CDC mutations grouped into one atomic DuckLake
-/// transaction.
+/// Maximum mutations per atomic DuckLake transaction on the mixed CDC path.
 ///
 /// Keeping mixed insert/delete/update streams in the same batch improves insert
 /// throughput on interleaved workloads while still capping transaction lifetime
 /// for DuckLake conflict handling.
 const CDC_MUTATION_BATCH_SIZE: usize = 16;
+/// Limit each bound list and the number of keys retried after a conflict.
+const BULK_DELETE_BATCH_SIZE: usize = 2048;
 /// Data inlining limit for append-only DuckLake helper tables.
 ///
 /// This per-table option intentionally overrides the COPY pool's attach-level
@@ -413,9 +414,74 @@ struct DuckLakeBatchIdentity {
     last_commit_lsn: Option<PgLsn>,
 }
 
+/// Consecutive deletes of distinct integer primary keys in one source
+/// transaction.
+struct BulkDelete {
+    column: String,
+    keys: Vec<i64>,
+}
+
+impl BulkDelete {
+    /// Stops before a different commit, a repeated key or any other mutation.
+    /// Short runs already fit in a single ordinary mutation batch.
+    fn prefix(schema: &ReplicatedTableSchema, pending: &[TrackedTableMutation]) -> Option<Self> {
+        let first = pending.first()?;
+        if pending.len() <= CDC_MUTATION_BATCH_SIZE
+            || !matches!(first.mutation, TableMutation::Delete(OldTableRow::Key(_)))
+            || schema.identity_type() != IdentityType::PrimaryKey
+            || !RowMatch::identity_is_unique(schema)
+        {
+            return None;
+        }
+        let mut identity = schema.identity_column_schemas();
+        let column = identity.next()?;
+        if identity.next().is_some() {
+            return None;
+        }
+
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+        for change in pending.iter().take(BULK_DELETE_BATCH_SIZE) {
+            if change.event_position.commit_lsn != first.event_position.commit_lsn {
+                break;
+            }
+            let TableMutation::Delete(OldTableRow::Key(row)) = &change.mutation else {
+                break;
+            };
+            let key = match (&column.typ, row.values()) {
+                (&PgType::INT2, [Cell::I16(value)]) => i64::from(*value),
+                (&PgType::INT4, [Cell::I32(value)]) => i64::from(*value),
+                (&PgType::INT8, [Cell::I64(value)]) => *value,
+                _ => break,
+            };
+            if !seen.insert(key) {
+                break;
+            }
+            keys.push(key);
+        }
+
+        (keys.len() > CDC_MUTATION_BATCH_SIZE)
+            .then(|| Self { column: DUCKLAKE_COLUMN_NAME_MAPPING.map_name(&column.name), keys })
+    }
+
+    /// Bind one list so DuckDB can join against the keys without creating
+    /// a temporary table or interpolating row values into the query.
+    fn apply(&self, conn: &duckdb::Connection, table: &DuckLakeTableName) -> duckdb::Result<()> {
+        let target = qualified_lake_table_name(table);
+        let column = quote_identifier(&self.column);
+        let keys = Value::List(self.keys.iter().copied().map(Value::BigInt).collect());
+        let sql = format!(
+            "delete from {target} as t using unnest(?) as keys(id) where t.{column} = keys.id"
+        );
+        conn.execute(&sql, [keys])?;
+        Ok(())
+    }
+}
+
 /// Prepared per-table work executed atomically in one DuckLake transaction.
 enum PreparedDuckLakeTableBatchAction {
     Mutation(Vec<PreparedTableMutation>),
+    BulkDelete(BulkDelete),
     Truncate,
 }
 
@@ -1008,9 +1074,8 @@ async fn apply_table_batch_with_policy(
 
 /// Prepares ordered atomic batches for one table's CDC mutations.
 ///
-/// Mutations stay in source order and are split only at the batch-size cap so
-/// mixed CDC streams can commit larger insert groups without breaking atomic
-/// ordering.
+/// Only a contiguous run of eligible deletes can exceed the mixed batch cap.
+/// The row changes and the last position in each batch commit together.
 pub(super) fn prepare_mutation_table_batches(
     replicated_table_schema: &ReplicatedTableSchema,
     table_name: DuckLakeTableName,
@@ -1018,28 +1083,39 @@ pub(super) fn prepare_mutation_table_batches(
     tracked_mutations: Vec<TrackedTableMutation>,
 ) -> EtlResult<Vec<PreparedDuckLakeTableBatch>> {
     let mut prepared_batches = Vec::new();
-    let mut pending_mutations = Vec::new();
+    let mut pending = tracked_mutations.into_iter();
+    while !pending.as_slice().is_empty() {
+        let bulk = BulkDelete::prefix(replicated_table_schema, pending.as_slice());
+        let count = bulk.as_ref().map_or(CDC_MUTATION_BATCH_SIZE, |delete| delete.keys.len());
+        let tracked: Vec<_> = pending.by_ref().take(count).collect();
+        let identity =
+            build_mutation_batch_identity(&table_name, replicated_table_schema, &tracked)?;
+        let first_event_position = tracked.first().map(TrackedTableMutation::event_position);
+        let last_event_position = tracked.last().map(TrackedTableMutation::event_position);
+        let (action, columns) = if let Some(delete) = bulk {
+            // Key-only deletes never encode rows or validate numeric columns.
+            (PreparedDuckLakeTableBatchAction::BulkDelete(delete), BatchColumns::default())
+        } else {
+            let mutations = tracked.into_iter().map(|tracked| tracked.mutation).collect();
+            let (mutations, columns) = prepare_table_mutations(replicated_table_schema, mutations)?;
+            (PreparedDuckLakeTableBatchAction::Mutation(mutations), columns)
+        };
 
-    for tracked_mutation in tracked_mutations {
-        pending_mutations.push(tracked_mutation);
-        if pending_mutations.len() >= CDC_MUTATION_BATCH_SIZE {
-            push_prepared_mutation_batch(
-                &mut prepared_batches,
-                replicated_table_schema,
-                &table_name,
-                &replay_epoch,
-                std::mem::take(&mut pending_mutations),
-            )?;
-        }
+        prepared_batches.push(PreparedDuckLakeTableBatch {
+            #[cfg(test)]
+            test_hook: None,
+            table_name: table_name.clone(),
+            replay_epoch: replay_epoch.clone(),
+            batch_id: identity.batch_id,
+            batch_kind: DuckLakeTableBatchKind::Mutation,
+            first_start_lsn: identity.first_start_lsn,
+            last_commit_lsn: identity.last_commit_lsn,
+            first_event_position,
+            last_event_position,
+            columns,
+            action,
+        });
     }
-
-    push_prepared_mutation_batch(
-        &mut prepared_batches,
-        replicated_table_schema,
-        &table_name,
-        &replay_epoch,
-        pending_mutations,
-    )?;
 
     Ok(prepared_batches)
 }
@@ -1366,43 +1442,6 @@ fn apply_table_batches(
     Ok(())
 }
 
-/// Builds one prepared atomic batch from an ordered slice of tracked mutations.
-fn push_prepared_mutation_batch(
-    prepared_batches: &mut Vec<PreparedDuckLakeTableBatch>,
-    replicated_table_schema: &ReplicatedTableSchema,
-    table_name: &DuckLakeTableName,
-    replay_epoch: &str,
-    tracked_mutations: Vec<TrackedTableMutation>,
-) -> EtlResult<()> {
-    if tracked_mutations.is_empty() {
-        return Ok(());
-    }
-
-    let identity =
-        build_mutation_batch_identity(table_name, replicated_table_schema, &tracked_mutations)?;
-    let first_event_position = tracked_mutations.first().map(TrackedTableMutation::event_position);
-    let last_event_position = tracked_mutations.last().map(TrackedTableMutation::event_position);
-    let mutations = tracked_mutations.into_iter().map(|tracked| tracked.mutation).collect();
-    let (mutations, columns) = prepare_table_mutations(replicated_table_schema, mutations)?;
-
-    prepared_batches.push(PreparedDuckLakeTableBatch {
-        #[cfg(test)]
-        test_hook: None,
-        table_name: table_name.clone(),
-        replay_epoch: replay_epoch.to_owned(),
-        batch_id: identity.batch_id,
-        batch_kind: DuckLakeTableBatchKind::Mutation,
-        first_start_lsn: identity.first_start_lsn,
-        last_commit_lsn: identity.last_commit_lsn,
-        first_event_position,
-        last_event_position,
-        columns,
-        action: PreparedDuckLakeTableBatchAction::Mutation(mutations),
-    });
-
-    Ok(())
-}
-
 /// Groups ordered row mutations into retryable DuckDB operations.
 fn prepare_table_mutations(
     replicated_table_schema: &ReplicatedTableSchema,
@@ -1539,7 +1578,6 @@ fn delete_predicate_from_row<'a>(
     mut columns: Option<&mut BatchColumns>,
 ) -> EtlResult<String> {
     let row = row.into();
-    let replicated_column_schemas: Vec<_> = replicated_table_schema.column_schemas().collect();
     let identity_column_schemas: Vec<_> =
         replicated_table_schema.identity_column_schemas().collect();
     if identity_column_schemas.is_empty() {
@@ -1555,6 +1593,7 @@ fn delete_predicate_from_row<'a>(
 
     let key_values: Vec<_> = match row {
         DeletePredicateRowRef::Full(row) => {
+            let replicated_column_schemas = replicated_table_schema.column_schemas();
             if row.values().len() != replicated_column_schemas.len() {
                 return Err(etl_error!(
                     ErrorKind::InvalidState,
@@ -1571,7 +1610,7 @@ fn delete_predicate_from_row<'a>(
             let mut identity_columns = identity_column_schemas.iter().copied().peekable();
             let mut key_values = Vec::with_capacity(identity_column_schemas.len());
 
-            for (column_schema, value) in replicated_column_schemas.iter().zip(row.values()) {
+            for (column_schema, value) in replicated_column_schemas.zip(row.values()) {
                 if identity_columns.peek().is_some_and(|identity_column| {
                     identity_column.ordinal_position == column_schema.ordinal_position
                 }) {
@@ -2431,6 +2470,21 @@ fn apply_table_batch_inner(
                     )?;
                 }
             }
+            PreparedDuckLakeTableBatchAction::BulkDelete(delete) => {
+                histogram!(
+                    ETL_DUCKLAKE_DELETE_PREDICATES,
+                    BATCH_KIND_LABEL => batch.batch_kind.as_str(),
+                    DELETE_ORIGIN_LABEL => "delete",
+                )
+                .record(delete.keys.len() as f64);
+                delete.apply(conn, &batch.table_name).map_err(|error| {
+                    classified_error(
+                        ErrorKind::DestinationQueryFailed,
+                        "DuckLake bulk delete failed",
+                        DuckDbSensitiveQueryError::new(&error),
+                    )
+                })?;
+            }
             PreparedDuckLakeTableBatchAction::Truncate => {
                 apply_truncate_batch_action(conn, &batch.table_name)?;
             }
@@ -2710,7 +2764,8 @@ fn prepared_rows_kind(prepared_rows: &PreparedRows) -> &'static str {
 /// Returns the number of prepared mutation statements in one atomic batch.
 fn prepared_mutation_count(batch: &PreparedDuckLakeTableBatch) -> usize {
     match &batch.action {
-        PreparedDuckLakeTableBatchAction::Truncate => 1,
+        PreparedDuckLakeTableBatchAction::Truncate
+        | PreparedDuckLakeTableBatchAction::BulkDelete(_) => 1,
         PreparedDuckLakeTableBatchAction::Mutation(prepared_mutations) => prepared_mutations.len(),
     }
 }
@@ -2735,6 +2790,7 @@ fn apply_sub_batch_rows(batch: &PreparedDuckLakeTableBatch) -> Option<usize> {
 fn batch_log_kind(batch: &PreparedDuckLakeTableBatch) -> &'static str {
     match &batch.action {
         PreparedDuckLakeTableBatchAction::Truncate => "truncate",
+        PreparedDuckLakeTableBatchAction::BulkDelete(_) => "delete",
         PreparedDuckLakeTableBatchAction::Mutation(prepared_mutations) => {
             match prepared_mutations.as_slice() {
                 [PreparedTableMutation::Upsert(_)] => "insert",
@@ -3915,7 +3971,7 @@ mod tests {
                     }
                 }
             }
-            PreparedDuckLakeTableBatchAction::Truncate => panic!("expected mutation batch"),
+            _ => panic!("expected mutation batch"),
         }
     }
 
@@ -3967,7 +4023,7 @@ mod tests {
                     PreparedTableMutation::Upsert(PreparedRows::Appender(_))
                 ));
             }
-            PreparedDuckLakeTableBatchAction::Truncate => panic!("expected mutation batch"),
+            _ => panic!("expected mutation batch"),
         }
     }
 
@@ -4014,7 +4070,7 @@ mod tests {
                     }
                 }
             }
-            PreparedDuckLakeTableBatchAction::Truncate => panic!("expected mutation batch"),
+            _ => panic!("expected mutation batch"),
         }
     }
 
@@ -4071,8 +4127,121 @@ mod tests {
                     PreparedTableMutation::Upsert(PreparedRows::Appender(_))
                 ));
             }
-            PreparedDuckLakeTableBatchAction::Truncate => panic!("expected mutation batch"),
+            _ => panic!("expected mutation batch"),
         }
+    }
+
+    fn tracked_delete(key: i32) -> TrackedTableMutation {
+        TrackedTableMutation::new(
+            EventPosition::new(PgLsn::from(200), u64::try_from(key).unwrap()),
+            TableMutation::Delete(OldTableRow::Key(TableRow::new(vec![Cell::I32(key)]))),
+        )
+    }
+
+    #[test]
+    fn bulk_delete_is_bounded_and_preserves_a_small_tail() {
+        let count = i32::try_from(BULK_DELETE_BATCH_SIZE).unwrap();
+        let batches = prepare_mutation_table_batches(
+            &make_replicated_schema(),
+            ducklake_table_name(),
+            LEGACY_REPLAY_EPOCH.to_owned(),
+            (0..=count).map(tracked_delete).collect(),
+        )
+        .unwrap();
+
+        assert_eq!(batches.len(), 2);
+        let PreparedDuckLakeTableBatchAction::BulkDelete(delete) = &batches[0].action else {
+            panic!("expected bulk delete");
+        };
+        assert!(delete.keys.iter().copied().eq(0..i64::from(count)));
+        assert_eq!(batches[0].last_event_position, Some(tracked_delete(count - 1).event_position));
+        assert_eq!(batches[1].first_event_position, Some(tracked_delete(count).event_position));
+        assert!(matches!(batches[1].action, PreparedDuckLakeTableBatchAction::Mutation(_)));
+    }
+
+    #[test]
+    fn bulk_delete_stops_at_ordering_boundaries() {
+        let schema = make_replicated_schema();
+        let mut changes: Vec<_> = (0..32).map(tracked_delete).collect();
+        assert!(BulkDelete::prefix(&schema, &changes[..16]).is_none());
+
+        changes[24].event_position = EventPosition::new(PgLsn::from(201), 0);
+        assert_eq!(BulkDelete::prefix(&schema, &changes).unwrap().keys.len(), 24);
+        changes[20].mutation = tracked_delete(0).mutation;
+        assert_eq!(BulkDelete::prefix(&schema, &changes).unwrap().keys.len(), 20);
+        changes[18].mutation = TableMutation::Insert(TableRow::new(vec![
+            Cell::I32(1),
+            Cell::String("new".to_owned()),
+        ]));
+        assert_eq!(BulkDelete::prefix(&schema, &changes).unwrap().keys.len(), 18);
+    }
+
+    #[test]
+    fn bulk_delete_requires_a_single_immediate_integer_key() {
+        let changes: Vec<_> = (0..32).map(tracked_delete).collect();
+        let deferred =
+            ReplicatedTableSchema::all(Arc::new(make_schema().with_primary_key_deferrable(true)));
+        let compound = make_replicated_schema_with_columns(vec![
+            ColumnSchema::new("x".into(), PgType::INT4, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("y".into(), PgType::INT4, -1, 2, false).with_primary_key(2),
+        ]);
+        let full = ReplicatedTableSchema::from_masks(
+            Arc::new(make_schema()),
+            ReplicationMask::from_bytes(vec![1, 1]),
+            IdentityMask::from_bytes(vec![1, 1]),
+        );
+        for schema in [deferred, compound, full] {
+            assert!(BulkDelete::prefix(&schema, &changes).is_none());
+        }
+
+        for (typ, eligible) in [(PgType::INT2, true), (PgType::INT8, true), (PgType::TEXT, false)] {
+            let schema = make_replicated_schema_with_columns(vec![
+                ColumnSchema::new("id".into(), typ.clone(), -1, 1, false).with_primary_key(1),
+                ColumnSchema::new("v".into(), PgType::TEXT, -1, 2, false),
+            ]);
+            let changes: Vec<_> = (0..32_i16)
+                .map(|key| {
+                    let value = match typ {
+                        PgType::INT2 => Cell::I16(key),
+                        PgType::INT8 => Cell::I64(i64::MAX - i64::from(key)),
+                        _ => Cell::String(key.to_string()),
+                    };
+                    TrackedTableMutation::new(
+                        EventPosition::new(PgLsn::from(200), u64::try_from(key).unwrap()),
+                        TableMutation::Delete(OldTableRow::Key(TableRow::new(vec![value]))),
+                    )
+                })
+                .collect();
+            assert_eq!(BulkDelete::prefix(&schema, &changes).is_some(), eligible);
+        }
+    }
+
+    #[test]
+    fn bulk_delete_binds_extreme_keys_and_rolls_back() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        attach_lake_catalog(&conn);
+        let table = ducklake_table_name();
+        conn.execute_batch(
+            r#"create schema lake.public;
+               create table lake.public.users ("a""b" bigint);
+               insert into lake.public.users values (-9223372036854775808), (2), (9223372036854775807);
+               begin"#,
+        )
+        .unwrap();
+        let delete = BulkDelete { column: "a\"b".to_owned(), keys: vec![i64::MIN, 9, i64::MAX] };
+        let rows = || {
+            conn.prepare(r#"select "a""b" from lake.public.users order by 1"#)
+                .unwrap()
+                .query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        delete.apply(&conn, &table).unwrap();
+        assert_eq!(rows(), [2]);
+        conn.execute_batch("rollback").unwrap();
+        assert_eq!(rows(), [i64::MIN, 2, i64::MAX]);
     }
 
     #[test]
@@ -4108,7 +4277,7 @@ mod tests {
                     panic!("expected delete batch")
                 }
             },
-            PreparedDuckLakeTableBatchAction::Truncate => panic!("expected mutation batch"),
+            _ => panic!("expected mutation batch"),
         }
 
         match &batches[1].action {
@@ -4120,7 +4289,7 @@ mod tests {
                     panic!("expected delete batch")
                 }
             },
-            PreparedDuckLakeTableBatchAction::Truncate => panic!("expected mutation batch"),
+            _ => panic!("expected mutation batch"),
         }
     }
 
@@ -4182,7 +4351,7 @@ mod tests {
                     PreparedTableMutation::Upsert(PreparedRows::Appender(_))
                 ));
             }
-            PreparedDuckLakeTableBatchAction::Truncate => panic!("expected mutation batch"),
+            _ => panic!("expected mutation batch"),
         }
     }
 
