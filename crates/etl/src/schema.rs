@@ -440,9 +440,13 @@ impl ColumnNameMapping {
 
     /// Clones a source column with its name mapped for the destination.
     pub fn map_column_schema(self, column_schema: &ColumnSchema) -> ColumnSchema {
-        let mut destination_column_schema = column_schema.clone();
-        destination_column_schema.name = self.map_name(&column_schema.name);
-        destination_column_schema
+        let mut mapped = column_schema.clone();
+        match self {
+            Self::Identity => {}
+            Self::AsciiLowercase => mapped.name.make_ascii_lowercase(),
+            Self::UnicodeLowercase => mapped.name = self.map_name(&column_schema.name),
+        }
+        mapped
     }
 }
 
@@ -2905,6 +2909,27 @@ mod tests {
             &after_schema,
             ColumnNameMapping::UnicodeLowercase,
         );
+    }
+
+    #[test]
+    fn map_column_schema_matches_cloning_and_mapping_only_the_name() {
+        for name in ["Display_Name", "AÉz", "İ", "ΟΣ", "ΟΣΑ"] {
+            let column = ColumnSchema::new(name.to_owned(), Type::TEXT, -1, 3, false)
+                .with_primary_key(1)
+                .with_default_expression("'new'::text".to_owned())
+                .with_missing_value_expression(Some("'old'::text".to_owned()));
+
+            for mapping in [
+                ColumnNameMapping::Identity,
+                ColumnNameMapping::AsciiLowercase,
+                ColumnNameMapping::UnicodeLowercase,
+            ] {
+                let mut expected = column.clone();
+                expected.name = mapping.map_name(&column.name);
+
+                assert_eq!(mapping.map_column_schema(&column), expected, "{mapping:?}: {name}");
+            }
+        }
     }
 
     #[test]
