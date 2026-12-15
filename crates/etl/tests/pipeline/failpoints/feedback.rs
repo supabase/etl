@@ -13,8 +13,8 @@ use etl::{
     activity,
     data::{Cell, TableRow},
     destination::{
-        Destination, DropTableForCopyResult, TableCopyBatchId, WriteEventsDurability,
-        WriteEventsResult, WriteTableRowsResult,
+        ApplySlotPolicy, Destination, DropTableForCopyResult, TableCopyBatchId,
+        WriteEventsDurability, WriteEventsResult, WriteTableRowsResult,
     },
     error::EtlResult,
     event::{Event, EventType},
@@ -407,8 +407,7 @@ async fn persisted_checkpoint_prevents_replay_when_status_updates_are_skipped() 
 
 /// Rows whose WAL precedes idle feedback remain replayable if their transaction
 /// commits after the replication stream restarts.
-#[tokio::test(flavor = "multi_thread")]
-async fn quiescent_feedback_preserves_open_transaction_across_restart() {
+async fn check_open_transaction_across_restart(upgrade: bool) {
     init_test_tracing();
 
     let SyncedPipeline {
@@ -451,6 +450,34 @@ async fn quiescent_feedback_preserves_open_transaction_across_restart() {
 
     pipeline.shutdown_and_wait().await.unwrap();
 
+    let destination = if upgrade {
+        let checkpoint = store.get_replication_checkpoint(WorkerType::Apply).await.unwrap();
+        assert!(checkpoint.is_none_or(|lsn| lsn < confirmed_lsn));
+        let copies = destination.write_table_rows_called().await;
+        let mut preparer = create_pipeline(
+            &database.config,
+            &pipeline_id,
+            publication.clone(),
+            store.clone(),
+            destination.clone().with_apply_slot_policy(ApplySlotPolicy::Prepare),
+        );
+        preparer.start().await.unwrap();
+
+        // Unpublished WAL must become durable without a write to the source
+        // table and without closing the in-flight transaction.
+        other_database.insert_values(other_table.clone(), &["value"], &[&3_i32]).await.unwrap();
+        let target = other_database.current_wal_flush_lsn().await.unwrap();
+        let prepared = wait_for_apply_worker_to_reach(&database, pipeline_id.clone(), target).await;
+        preparer.shutdown_and_wait().await.unwrap();
+        let checkpoint =
+            store.get_replication_checkpoint(WorkerType::Apply).await.unwrap().unwrap();
+        assert!(checkpoint >= prepared);
+        assert_eq!(destination.write_table_rows_called().await, copies);
+        destination.with_apply_slot_policy(ApplySlotPolicy::Strict)
+    } else {
+        destination
+    };
+
     let mut pipeline =
         create_pipeline(&database.config, &pipeline_id, publication, store, destination.clone());
     pipeline.start().await.unwrap();
@@ -486,4 +513,16 @@ async fn quiescent_feedback_preserves_open_transaction_across_restart() {
     assert_eq!(inserts.len(), 1);
     assert_eq!(inserts[0].table_row.values(), &[Cell::I64(1), Cell::I32(42)]);
     assert!(inserts[0].commit_lsn >= restarted_lsn);
+}
+
+/// Restart under the original independent feedback policy.
+#[tokio::test(flavor = "multi_thread")]
+async fn quiescent_feedback_preserves_open_transaction_across_restart() {
+    check_open_transaction_across_restart(false).await;
+}
+
+/// A transaction can begin before preparation and commit after strict startup.
+#[tokio::test(flavor = "multi_thread")]
+async fn legacy_feedback_upgrade_preserves_open_transaction_across_both_restarts() {
+    check_open_transaction_across_restart(true).await;
 }

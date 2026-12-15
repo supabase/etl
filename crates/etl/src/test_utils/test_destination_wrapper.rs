@@ -121,6 +121,13 @@ impl<D> TestDestinationWrapper<D> {
         }
     }
 
+    /// Simulates a change in feedback policy between pipeline versions while
+    /// retaining the same destination data and operation history.
+    pub fn with_apply_slot_policy(mut self, policy: ApplySlotPolicy) -> Self {
+        self.apply_slot_policy = policy;
+        self
+    }
+
     /// Returns all table rows written through the wrapper.
     pub async fn get_table_rows(&self) -> HashMap<TableId, Vec<TableRow>> {
         self.inner.read().await.table_rows.clone()

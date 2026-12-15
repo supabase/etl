@@ -172,8 +172,9 @@ Keep the same pipeline ID, namespace, store, permanent apply slot and catalog.
 Stop the previous writer before each upgrade. Never run two versions at once.
 
 1. Older writers could acknowledge idle WAL beyond the stored checkpoint.
-   Roll out the preparatory writer first. It persists decoded idle progress
-   before acknowledging it. Wait until the apply checkpoint covers the
+   Roll out the preparatory writer from #1379 first. On initial connection it
+   trusts existing feedback from the original slot, then persists decoded
+   idle progress before acknowledging it. Wait until the checkpoint covers the
    permanent slot's `confirmed_flush_lsn`. Pipelines already covered can
    upgrade directly.
 2. Roll out this version. Startup binds eligible pipelines automatically
@@ -182,9 +183,10 @@ Stop the previous writer before each upgrade. Never run two versions at once.
    preparatory writer on a bound catalog.
 
 This one-time upgrade **trusts the deployment at cutover**. Legacy catalogs
-cannot show whether the source was previously restored or a mapped table
-was previously replaced under the same name. Use the full copy procedure
-if you suspect an earlier inconsistency.
+cannot show whether the source was previously restored, the slot was
+replaced or manually advanced, or a mapped table was replaced under the
+same name. Use the full copy procedure if you suspect an earlier
+inconsistency.
 
 When no source binding exists, ETL checks the current database's idle
 permanent apply slot against the saved checkpoint and each table's sync

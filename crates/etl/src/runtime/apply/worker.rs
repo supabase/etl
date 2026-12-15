@@ -713,14 +713,27 @@ mod tests {
         let mut client = PgReplicationClient::connect(db.config.clone()).await.unwrap();
         let id = PipelineId::from(random_pipeline_id());
         let slot: String = EtlReplicationSlot::for_apply_worker(&id).try_into().unwrap();
-        let checkpoint =
-            client.create_slot(&slot, &Default::default()).await.unwrap().consistent_point;
+        let sql = db.client.as_ref().unwrap();
+        // Model the checkpoint of the last published write. The legacy
+        // decoder may have discarded even its restart position since then.
+        let checkpoint: PgLsn =
+            sql.query_one("select pg_current_wal_lsn()", &[]).await.unwrap().get(0);
+        db.run_sql("create table before_feedback (id integer)").await.unwrap();
+        client.create_slot(&slot, &Default::default()).await.unwrap();
+        let restart: PgLsn = sql
+            .query_one(
+                "select restart_lsn from pg_replication_slots where slot_name = $1",
+                &[&slot],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(restart > checkpoint);
         let store = TestStore::new();
         store.update_table_state(TableId::new(1), TableState::Ready).await.unwrap();
         store.upsert_replication_checkpoint(WorkerType::Apply, checkpoint).await.unwrap();
 
         db.run_sql("create table unrelated (id integer)").await.unwrap();
-        let sql = db.client.as_ref().unwrap();
         let confirmed: PgLsn = sql
             .query_one(
                 "select end_lsn from pg_replication_slot_advance($1, pg_current_wal_flush_lsn())",
@@ -767,10 +780,33 @@ mod tests {
             Some(checkpoint)
         );
 
-        // A newly created slot cannot account for the original checkpoint.
+        // The exception only applies to an existing, unchanged slot with
+        // durable progress for every Ready table.
+        let states = store.get_table_states().await.unwrap();
+        let changed = client
+            .source()
+            .verify_legacy_feedback(&id, Some(checkpoint), &states, checkpoint)
+            .await
+            .unwrap_err();
+        assert_eq!(changed.kind(), ErrorKind::InvalidState);
+
+        store.delete_replication_checkpoint(WorkerType::Apply).await.unwrap();
+        let missing = get_start_lsn(
+            id.clone(),
+            &mut client,
+            &store,
+            ApplySlotPolicy::Prepare,
+            &Default::default(),
+            &Default::default(),
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(missing.kind(), ErrorKind::InvalidState);
+
+        store.upsert_replication_checkpoint(WorkerType::Apply, checkpoint).await.unwrap();
         sql.execute("select pg_drop_replication_slot($1)", &[&slot]).await.unwrap();
-        client.create_slot(&slot, &Default::default()).await.unwrap();
-        let error = get_start_lsn(
+        let dropped = get_start_lsn(
             id,
             &mut client,
             &store,
@@ -781,7 +817,11 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidState);
+        assert_eq!(dropped.kind(), ErrorKind::InvalidState);
+        assert_eq!(
+            store.get_replication_checkpoint(WorkerType::Apply).await.unwrap(),
+            Some(checkpoint)
+        );
     }
 
     #[test]
