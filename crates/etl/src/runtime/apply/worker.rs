@@ -12,7 +12,7 @@ use tracing::{Instrument, error, info, warn};
 
 use crate::{
     bail,
-    destination::PipelineDestination,
+    destination::{PipelineDestination, verify_slot_progress},
     error::{ErrorKind, EtlError, EtlResult},
     etl_error,
     observability::{
@@ -31,7 +31,7 @@ use crate::{
         concurrency::{ShutdownResult, with_shutdown},
         error_policy::{RetryDirective, build_error_handling_policy},
     },
-    store::{PipelineStore, StateStore, TableState, TableStateLifecycleStore},
+    store::{PipelineStore, StateStore, TableStateLifecycleStore},
 };
 
 /// Handle for monitoring and controlling the apply worker.
@@ -626,29 +626,6 @@ async fn handle_invalidated_slot<S: TableStateLifecycleStore>(
     }
 }
 
-/// A synchronized table must be able to account for all progress reported
-/// by an existing slot. Before the first apply checkpoint, the handoff itself
-/// covers changes delivered by the table-sync worker.
-fn verify_slot_progress(
-    state: &TableState,
-    checkpoint: Option<PgLsn>,
-    confirmed: PgLsn,
-) -> EtlResult<()> {
-    let safe = match state {
-        TableState::Ready => checkpoint,
-        TableState::SyncDone { lsn, .. } => checkpoint.max(Some(*lsn)),
-        _ => return Ok(()),
-    };
-    if safe.is_none_or(|lsn| confirmed > lsn) {
-        bail!(
-            ErrorKind::InvalidState,
-            "Apply slot is ahead of durable progress",
-            "Reset all table states and the apply checkpoint for a full resync".to_owned()
-        );
-    }
-    Ok(())
-}
-
 /// Rejects or warns about a missing slot for synchronized tables.
 async fn validate_new_apply_slot_state<S: StateStore>(
     store: &S,
@@ -696,7 +673,7 @@ async fn validate_new_apply_slot_state<S: StateStore>(
 
 #[cfg(test)]
 mod tests {
-    use crate::{runtime::apply::worker::verify_slot_progress, store::TableState};
+    use crate::{destination::verify_slot_progress, store::TableState};
 
     #[test]
     fn ready_requires_a_checkpoint_covering_slot_feedback() {
