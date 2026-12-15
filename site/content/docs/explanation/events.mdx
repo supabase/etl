@@ -302,8 +302,8 @@ the tuple payloads exactly, even when a publication filters columns.
 
 This requires the stored snapshot and relation metadata to describe the same
 schema state. A missing column can mean intentional publication filtering or
-an inconsistent snapshot; the mask alone cannot distinguish them. Schema-change
-handling remains in beta, with [capture and relation-metadata cautions](/explanation/schema-changes/#current-limitations).
+an [inconsistent snapshot](/explanation/schema-changes/#current-limitations).
+The mask alone cannot distinguish them.
 
 For DDL behavior, including add/drop/rename semantics, default and nullability
 handling, and operating cautions, see
@@ -311,71 +311,28 @@ handling, and operating cautions, see
 
 ## Begin/Commit Behavior
 
-During initial sync, parallel Table Sync Workers may deliver `Begin` and
-`Commit` markers more than once. Ignore them if you do not need transaction
-markers; otherwise deduplicate them by `commit_lsn` plus `tx_ordinal`. Row
-writes must still be idempotent because ETL provides at-least-once delivery.
+Parallel table-sync workers can deliver the same `Begin` and `Commit`
+markers. Ignore markers you do not need or deduplicate by event position.
 
 ## Understanding Event Positions
 
-Transaction and data events include a commit **LSN (Log Sequence Number)** plus
-a transaction-local ordinal. Together, these fields provide stable ordering for
-idempotent destination writes. Relation events are not sequenced because they
-are connection-local protocol metadata.
-
 ### `commit_lsn` and `tx_ordinal`
 
-| Field | Meaning | Use Case |
-|-------|---------|----------|
-| `commit_lsn` | Start of the transaction's COMMIT WAL record | Transaction grouping and ordering |
-| `tx_ordinal` | Zero-based order among position-bearing events in its transaction | Ordering and idempotency within a transaction |
-
-**Key insight:** Multiple events share the same `commit_lsn` when they belong
-to the same transaction. ETL uses `commit_lsn` plus `tx_ordinal` as the stable
-event position for ordered CDC writes.
-
-### Example
-
-Consider a transaction that inserts two rows:
-
-```sql
-BEGIN;                    -- Transaction starts
-INSERT INTO users ...;    -- commit_lsn: 0/16B3800, tx_ordinal: 1
-INSERT INTO users ...;    -- commit_lsn: 0/16B3800, tx_ordinal: 2
-COMMIT;                   -- Transaction commits at 0/16B3800
-```
-
-Both inserts have the same `commit_lsn` because they commit together. Their
-`tx_ordinal` values distinguish their order among the transaction events that
-carry event positions. Session-generated relation messages do not consume an
-ordinal.
+Order transactions by `commit_lsn`, the start of the COMMIT record in WAL.
+Within each transaction, `tx_ordinal` counts sequenced events from zero.
+For example, after `Begin` at ordinal 0, two inserts share a commit LSN
+and have ordinals 1 and 2. `Relation` events have no position and consume
+no ordinal. Preserve them in order as schema barriers.
 
 ### Using LSNs
 
-**For ordering:** For events that expose an event position, use `commit_lsn` to
-order transactions and `tx_ordinal` to order events within the same
-transaction. Preserve `RelationEvent` ordering directly as a schema barrier.
-
-**For idempotency:** For events that expose one, use the event position,
-equivalent to `(commit_lsn, tx_ordinal)`, together with the destination's table
-or row key when detecting replays. Do not use relation events as replay keys.
-
-**For checkpointing:** Let ETL advance its worker checkpoint after the
-corresponding destination work is durable. A row's `commit_lsn` alone does not
-prove that every event in that transaction has been delivered: batches can
-split transactions. Completed-transaction progress uses `CommitEvent.end_lsn`,
-the exclusive position after the COMMIT record. Another transaction whose
-commit record starts exactly at that position remains replayable. Custom stores
-must implement the
-[replication checkpoint contract](/explanation/traits/#replication-checkpoint-methods);
-destinations must report durability through the supplied result handles.
+For replay detection, combine the event position with the table or row key.
+Batches can split transactions. Report durability through the result handle
+and let ETL [checkpoint](/explanation/traits/#replication-checkpoint-methods)
+completed transactions at `CommitEvent.end_lsn`, just after the COMMIT record.
 
 ## Event Batching
 
-ETL batches events before calling `write_events()`. A batch may contain events from **multiple tables, multiple transactions, and mixed event types**.
-Schema changes do not end a batch: because batching is driven by size and time,
-one batch may contain multiple `Relation` events and multiple schema changes.
-
-**Ordering requirement:** Preserve per-table event order, including schema
-changes and truncates. Destinations may process independent work concurrently
-only when they preserve those barriers and the required durability ordering.
+One `write_events()` batch can span tables, transactions, and schema changes.
+Process independent work concurrently only if you preserve per-table order,
+including schema changes, truncates, and durability barriers.

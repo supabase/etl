@@ -926,6 +926,7 @@ async fn apply_table_batch_with_policy(
             warn!(
                 attempt = attempt.retry_index,
                 max = attempt.max_retries,
+                retry_delay_ms = attempt.sleep_delay.as_millis() as u64,
                 batch_retry_elapsed_ms = batch_started.elapsed().as_millis() as u64,
                 table = %table_name,
                 batch_id = %batch_id,

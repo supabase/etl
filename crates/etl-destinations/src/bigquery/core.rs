@@ -715,7 +715,6 @@ where
             }
         }
 
-        // We validate that the table is compatible with BigQuery.
         validate_bigquery_table_shape(replicated_table_schema)?;
 
         // A Creating target is abandoned without deletion here. Truncate or
@@ -852,14 +851,11 @@ where
         let (table_target, table_descriptor) =
             self.prepare_table_for_writes(replicated_table_schema, false).await?;
 
-        // Calculate optimal target batches based on estimated row size.
         let target_batches = calculate_target_batches_for_table_copy(&table_rows);
 
-        // Split table rows into optimal batches for parallel execution.
         let table_rows_batches = split_table_rows(table_rows, target_batches);
         let physical_table_id = &table_target.physical_id;
 
-        // Create append requests from the split rows.
         let mut append_requests = Vec::with_capacity(table_rows_batches.len());
         for (request_index, table_rows) in table_rows_batches.into_iter().enumerate() {
             if !table_rows.is_empty() {
@@ -936,7 +932,6 @@ where
 
         // The guard above proves that equal snapshots have equal masks.
         if current_snapshot_id == new_snapshot_id {
-            // Schema hasn't changed, nothing to do.
             debug!(
                 table_id = %table_id,
                 snapshot_id = %new_snapshot_id,
@@ -956,7 +951,6 @@ where
             "bigquery table schema change detected"
         );
 
-        // Get the current schema from the schema store to compute the diff.
         let current_table_schema =
             self.state_store.get_table_schema(&table_id, current_snapshot_id).await?.ok_or_else(
                 || {
@@ -972,7 +966,6 @@ where
                 },
             )?;
 
-        // Build a ReplicatedTableSchema using the stored replication mask.
         let current_schema =
             ReplicatedTableSchema::from_mask(current_table_schema, current_replication_mask);
         ensure_bigquery_primary_key_unchanged(&current_schema, new_replicated_table_schema)?;
@@ -1206,10 +1199,7 @@ where
                 (ReplicatedTableSchema, Vec<BigQueryTableRow>),
             > = HashMap::new();
 
-            // Process events until we hit a truncate or relation event, or run
-            // out of events. Truncate and Relation events require flushing all
-            // batched data first before they can be processed, to maintain
-            // correct ordering.
+            // Flush earlier rows before applying a truncate or schema change.
             while let Some(event) = events_iter.peek() {
                 if matches!(event, Event::Truncate(_) | Event::Relation(_)) {
                     break;
@@ -1275,13 +1265,11 @@ where
                         )?);
                     }
                     event => {
-                        // Every other event type is currently not supported.
                         debug!(event_type = %event.event_type(), "skipping unsupported event type");
                     }
                 }
             }
 
-            // Process accumulated events for each table.
             if !table_id_to_data.is_empty() {
                 let mut append_requests = Vec::with_capacity(table_id_to_data.len());
 
@@ -1309,9 +1297,6 @@ where
                 }
             }
 
-            // Process any Relation events (schema changes) that caused the
-            // batch to flush. Multiple consecutive Relation events are
-            // processed sequentially.
             while let Some(Event::Relation(_)) = events_iter.peek() {
                 if let Some(Event::Relation(relation)) = events_iter.next() {
                     self.handle_relation_event(&relation.replicated_table_schema).await?;
@@ -1405,10 +1390,8 @@ where
                 )
                 .await?;
 
-            // Update the view to point to the new table.
             self.ensure_view_points_to_table(&mut table, &next_table_target).await?;
 
-            // Update the metadata to point to the new table.
             let metadata = DestinationTableMetadata::new_applied(
                 next_table_target.physical_id.clone(),
                 replicated_table_schema.inner().snapshot_id,
@@ -2146,7 +2129,6 @@ fn calculate_target_batches_for_table_copy(table_rows: &[BigQueryTableRow]) -> u
 
     let estimated_row_size = encoded_row.encoded_len();
 
-    // Calculate how many rows would fit in target batch size.
     let rows_per_batch = MAX_BATCH_SIZE_BYTES.checked_div(estimated_row_size).unwrap_or(total_rows);
 
     // Calculate target number of batches, ensuring at least 1. We don't care
@@ -2183,7 +2165,6 @@ fn split_table_rows(
         return vec![table_rows];
     }
 
-    // Calculate optimal rows per batch to maximize parallelism.
     let optimal_rows_per_batch = total_rows.div_ceil(target_batches);
 
     if optimal_rows_per_batch == 0 {

@@ -346,10 +346,6 @@ impl IntoConnectOptions<SqlxConnectOptions> for PgConnectionConfig {
         connect_options = connect_options
             .password(self.password.as_ref().map_or("", |password| password.expose_secret()));
 
-        // TODO: Apply the configured TCP keepalive settings when SQLx supports
-        // them for Postgres.
-
-        // Apply options if provided
         if let Some(opts) = options {
             connect_options = connect_options.options(opts.to_key_value_pairs());
         }
@@ -374,15 +370,7 @@ impl IntoConnectOptions<TokioPgConnectOptions> for PgConnectionConfig {
             .host(self.host.clone())
             .port(self.port)
             .user(self.username.clone())
-            //
-            // We set only ssl_mode from the tls config here and not trusted_root_certs because we
-            // are using rustls for tls connections and rust_postgres crate doesn't yet support
-            // rustls. See the following for details:
-            //
-            // * PgReplicationClient::connect_tls method
-            // * https://github.com/sfackler/rust-postgres/issues/421
-            //
-            // TODO: Does setting ssl mode has an effect here?
+            // The replication client passes trusted roots to rustls separately.
             .ssl_mode(ssl_mode);
 
         if let Some(hostaddr) = self.hostaddr {
@@ -393,18 +381,14 @@ impl IntoConnectOptions<TokioPgConnectOptions> for PgConnectionConfig {
             config.password(password.expose_secret());
         }
 
-        // Always enable TCP keepalive to prevent idle connection timeouts,
-        // especially on managed Postgres services like Supabase. This is
-        // critical during parallel table copies where the main connection holds
-        // an exported snapshot but sits idle while child connections perform
-        // the actual data copy.
+        // The connection that exports the snapshot can sit idle while
+        // parallel copy workers read from it.
         config
             .keepalives(true)
             .keepalives_idle(Duration::from_secs(self.keepalive.idle_secs))
             .keepalives_interval(Duration::from_secs(self.keepalive.interval_secs))
             .keepalives_retries(u32::from(self.keepalive.retries));
 
-        // Apply options if provided
         if let Some(opts) = options {
             config.options(opts.to_options_string());
         }

@@ -35,18 +35,8 @@ pub enum MetricsError {
     Build(#[from] BuildError),
 }
 
-// Global cache for the Prometheus handle used by [`init_metrics_handle`].
-//
-// A [`Mutex`] is used instead of [`Once`], [`OnceCell`], or [`OnceLock`]
-// because the initialization code is fallible. Ideally, we would use
-// `OnceLock::get_or_try_init`, which allows fallible initialization, but it is
-// currently unstable.
-//
-// The reason we must initialize only once is that
-// [`PrometheusBuilder::install_recorder`] installs a global metrics recorder,
-// and any later calls to it fail. While [`init_metrics`] is not called multiple
-// times during normal operations, it is called multiple times during tests, so
-// this caching mechanism is essential.
+// Recorder installation is process-wide and fallible. Serialize attempts
+// and reuse the first successful handle across tests.
 static PROMETHEUS_HANDLE: Mutex<Option<PrometheusHandle>> = Mutex::new(None);
 /// Global handle for the Prometheus upkeep task.
 static PROMETHEUS_UPKEEP_TASK: Mutex<Option<AbortOnDropHandle<()>>> = Mutex::new(None);

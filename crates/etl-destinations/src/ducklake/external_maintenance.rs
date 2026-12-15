@@ -2,16 +2,15 @@ use std::{sync::Arc, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use etl::{error::EtlResult, pipeline::PipelineId, store::DestinationStore};
-use etl_maintenance::ducklake::DataFileRewriteReason;
 pub use etl_maintenance::{
     ExternalMaintenanceOperationHistory, ExternalMaintenanceOperationPolicy,
     ExternalMaintenanceOperationRequest, ExternalMaintenanceOperationRun,
     ExternalMaintenanceOperations, ExternalMaintenancePause, ExternalMaintenancePausePolicy,
     ExternalMaintenanceReplicatorState, ExternalMaintenanceReplicatorStatus,
     ExternalMaintenanceRequestOutcome, ExternalMaintenanceRun, ExternalMaintenanceState,
-    ExternalMaintenanceStore, ExternalMaintenanceWatcherConfig, KubernetesExternalMaintenanceStore,
-    PostgresExternalMaintenanceStore,
+    ExternalMaintenanceStore, ExternalMaintenanceWatcherConfig, PostgresExternalMaintenanceStore,
 };
+use etl_maintenance::{KubernetesExternalMaintenanceStore, ducklake::DataFileRewriteReason};
 use metrics::{counter, gauge, histogram};
 use sqlx::PgPool;
 use tokio::time;

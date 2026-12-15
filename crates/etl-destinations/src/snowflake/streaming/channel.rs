@@ -426,7 +426,7 @@ pub(crate) struct ChannelHandle<C> {
 
 impl<C: StreamClient> ChannelHandle<C> {
     /// New handle with no offset or continuation tokens.
-    pub fn new(
+    pub(crate) fn new(
         client: Arc<C>,
         pipeline_id: PipelineId,
         database: String,
@@ -460,7 +460,7 @@ impl<C: StreamClient> ChannelHandle<C> {
     ///
     /// Opening fences older continuation tokens. If rows are still in flight,
     /// the request is retried rather than allowing Snowflake to discard them.
-    pub async fn open(&mut self) -> Result<ChannelStatusResponse> {
+    pub(crate) async fn open(&mut self) -> Result<ChannelStatusResponse> {
         self.open_with_deadline(None, Instant::now() + self.wait_timeout).await.map_err(Error::from)
     }
 
@@ -474,7 +474,7 @@ impl<C: StreamClient> ChannelHandle<C> {
     ///
     /// Opening fences older continuation tokens. If rows are still in flight,
     /// the request is retried rather than allowing Snowflake to discard them.
-    pub async fn open_at(&mut self, offset: &OffsetToken) -> Result<ChannelStatusResponse> {
+    pub(crate) async fn open_at(&mut self, offset: &OffsetToken) -> Result<ChannelStatusResponse> {
         let status =
             self.open_with_deadline(Some(offset), Instant::now() + self.wait_timeout).await?;
         self.max_submitted_cdc_offset = status.offset_token.clone();
@@ -546,7 +546,7 @@ impl<C: StreamClient> ChannelHandle<C> {
     }
 
     /// Drop the channel without discarding uncommitted rows.
-    pub async fn drop_channel(&mut self) -> Result<()> {
+    pub(crate) async fn drop_channel(&mut self) -> Result<()> {
         let deadline = Instant::now() + self.wait_timeout;
 
         loop {
@@ -582,7 +582,7 @@ impl<C: StreamClient> ChannelHandle<C> {
     }
 
     /// Returns whether `offset` has already been committed.
-    pub fn is_offset_committed(&self, offset: &OffsetToken) -> bool {
+    pub(crate) fn is_offset_committed(&self, offset: &OffsetToken) -> bool {
         self.progress.is_committed(offset)
     }
 
@@ -749,7 +749,7 @@ impl<C: StreamClient> ChannelHandle<C> {
     }
 
     /// Fetches the latest committed offset and updates cached channel progress.
-    pub async fn fetch_committed_offset(&mut self) -> Result<Option<OffsetToken>> {
+    pub(crate) async fn fetch_committed_offset(&mut self) -> Result<Option<OffsetToken>> {
         let deadline = Instant::now() + self.wait_timeout;
         self.refresh_status(deadline).await.map(|status| status.offset_token).map_err(Error::from)
     }
@@ -760,7 +760,7 @@ impl<C: StreamClient> ChannelHandle<C> {
     /// attempt-local `0/N` request offset. Before a batch would exceed the
     /// pending batch-count or byte limit, this method waits for the current
     /// cumulative target to become durable.
-    pub async fn accept_table_copy_batch(&mut self, batch: RowBatch) -> Result<()> {
+    pub(crate) async fn accept_table_copy_batch(&mut self, batch: RowBatch) -> Result<()> {
         if self
             .copy_durability_target
             .as_ref()
@@ -791,7 +791,7 @@ impl<C: StreamClient> ChannelHandle<C> {
     /// repeated barrier calls to validate observed channel progress. Failed
     /// copies must reset the table and channel rather than resume from that
     /// offset.
-    pub async fn wait_for_table_copy_durability(&mut self) -> Result<()> {
+    pub(crate) async fn wait_for_table_copy_durability(&mut self) -> Result<()> {
         match self.copy_offset_ordinal {
             Some(_) => {
                 if let Some(committed) = self.progress.committed_offset.as_ref() {
@@ -816,7 +816,7 @@ impl<C: StreamClient> ChannelHandle<C> {
     /// Returns metadata for a newly accepted batch that is not yet durable;
     /// an already committed batch yields `None`. Starting streaming retires
     /// the completed copy offset sequence.
-    pub async fn accept_streaming_batch(
+    pub(crate) async fn accept_streaming_batch(
         &mut self,
         batch: &RowBatch,
     ) -> Result<Option<AcceptedRowBatch>> {

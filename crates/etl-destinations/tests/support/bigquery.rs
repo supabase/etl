@@ -1,6 +1,3 @@
-#![allow(dead_code)]
-#![cfg(all(feature = "bigquery", feature = "test-utils"))]
-
 //! BigQuery response adapters for typed destination assertions. These
 //! fixtures decode scalar and repeated fields returned by query jobs.
 
@@ -165,31 +162,6 @@ impl From<TableRow> for BigQuerySchemaChangeRow {
             status: parse_table_cell(columns[1].clone()).unwrap(),
             name: parse_table_cell(columns[2].clone()),
             age: parse_table_cell(columns[3].clone()),
-        }
-    }
-}
-
-#[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct BigQueryReplicaIdentityRow {
-    id: i32,
-    name: String,
-    large_text: String,
-}
-
-impl BigQueryReplicaIdentityRow {
-    pub(crate) fn new(id: i32, name: &str, large_text: &str) -> Self {
-        Self { id, name: name.to_owned(), large_text: large_text.to_owned() }
-    }
-}
-
-impl From<TableRow> for BigQueryReplicaIdentityRow {
-    fn from(value: TableRow) -> Self {
-        let columns = value.columns.unwrap();
-
-        BigQueryReplicaIdentityRow {
-            id: parse_table_cell(columns[0].clone()).unwrap(),
-            name: parse_table_cell(columns[1].clone()).unwrap(),
-            large_text: parse_table_cell(columns[2].clone()).unwrap(),
         }
     }
 }
@@ -398,29 +370,6 @@ pub(crate) struct NullableColsArray {
 }
 
 impl NullableColsArray {
-    pub(crate) fn all_empty(id: i32) -> Self {
-        Self {
-            id,
-            b_arr: Some(vec![]),
-            t_arr: Some(vec![]),
-            i2_arr: Some(vec![]),
-            i4_arr: Some(vec![]),
-            i8_arr: Some(vec![]),
-            f4_arr: Some(vec![]),
-            f8_arr: Some(vec![]),
-            n_arr: Some(vec![]),
-            by_arr: Some(vec![]),
-            d_arr: Some(vec![]),
-            ti_arr: Some(vec![]),
-            ts_arr: Some(vec![]),
-            tstz_arr: Some(vec![]),
-            u_arr: Some(vec![]),
-            j_arr: Some(vec![]),
-            jb_arr: Some(vec![]),
-            o_arr: Some(vec![]),
-        }
-    }
-
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn with_non_null_values(
         id: i32,

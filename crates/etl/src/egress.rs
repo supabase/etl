@@ -1,10 +1,7 @@
-//! Billing usage logging.
+//! Usage logging for acknowledged batches.
 
-/// Logs acknowledged source payload bytes for billing.
-///
-/// `bytes_sent` is the source payload that ETL treats as sent for billing once
-/// the destination acknowledges the batch. It is not the destination-encoded
-/// request size or the number of bytes written to the network.
+/// Reports source payload bytes once the destination acknowledges a batch.
+/// This excludes destination encoding and network overhead.
 pub(crate) fn log_processed_bytes(
     destination_type: &'static str,
     processing_type: &'static str,

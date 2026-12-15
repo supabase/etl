@@ -527,7 +527,6 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
         }
         self.prepare_existing_schema(table_name, columns).await?;
 
-        // Obtain table channel.
         let mut handle = ChannelHandle::new(
             Arc::clone(&self.stream_client),
             self.pipeline_id.clone(),
@@ -537,7 +536,6 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
         );
         handle.open().await?;
 
-        // Persist table-channel mapping.
         self.channels.write().await.insert(table.table_id, Arc::new(Mutex::new(handle)));
         Ok(())
     }

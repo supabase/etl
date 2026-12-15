@@ -1369,7 +1369,6 @@ dependencies = [
  "etl",
  "etl-config",
  "etl-destinations",
- "etl-postgres",
  "etl-telemetry",
  "k8s-openapi",
  "libc",
@@ -1463,7 +1462,6 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "etl",
- "etl-config",
  "etl-destinations",
  "k8s-openapi",
  "rustls",

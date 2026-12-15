@@ -8,8 +8,8 @@ icon: Terminal
 built-in destination. It loads settings from files and environment variables.
 
 <Callout className="etl-callout" type="info" title="Active development">
-  Supabase ETL is under active development. We are holding the first versioned
-  release while breaking changes to APIs and setup are still frequent.
+  Supabase ETL is under active development. We’re refining the API and setup
+  before the first versioned release.
 </Callout>
 
 For a custom store or destination, start with [First Pipeline](/guides/first-pipeline/).
@@ -23,10 +23,10 @@ then run:
 ```bash title="Terminal"
 git clone https://github.com/supabase/etl.git
 cd etl
-cargo x init
-cargo x setup replicator
-cargo x seed
-cargo x run replicator
+cargo --locked x init
+cargo --locked x setup replicator
+cargo --locked x seed
+cargo --locked x run replicator
 ```
 
 That writes gitignored config under `crates/etl-replicator/configuration/`,
@@ -35,16 +35,16 @@ ClickHouse at `http://localhost:8123` (`etl` / `etl`). Seed tables appear as
 `public_users`, `public_orders`, and `public_events`, plus `__current` views:
 
 ```bash title="Terminal"
-curl -sS 'http://localhost:8123/?user=etl&password=etl' \
+curl -fsS -u etl:etl http://localhost:8123/ \
   --data-binary 'SELECT count() FROM "public_users__current"'
 ```
 
-Stop the replicator with Ctrl+C.
+The default seed contains 100 users. After the initial copy, the query
+returns `100`. To verify a live update, run the two queries in the
+[quickstart](https://github.com/supabase/etl#quickstart). Stop the replicator
+with Ctrl+C before starting another instance with the same pipeline ID.
 
-The rest of this guide shows how to build the binary yourself and point it at
-ClickHouse with your own configuration directory. Other built-in destinations
-use the same binary with a different `--features` flag; see
-[Destinations](/reference/destinations/).
+Use the steps below for a custom configuration.
 
 ## Prerequisites
 
@@ -52,8 +52,8 @@ use the same binary with a different `--features` flag; see
 - PostgreSQL 14 through 19 configured for logical replication, including a
   replication user and publication. Complete
   [Configure Postgres](/guides/configure-postgres/) first, or use the local
-  Postgres from `cargo x init`.
-- ClickHouse 23.5 or newer. Local Docker from `cargo x init` is enough.
+  Postgres from `cargo --locked x init` and run `cargo --locked x seed` for `seed_pub`.
+- ClickHouse 23.5 or newer. Local Docker from `cargo --locked x init` is enough.
 
 PostgreSQL 15 or newer is required for column and row publication filters,
 and PostgreSQL 16 or newer is required when replication connects to a physical
@@ -61,13 +61,11 @@ read replica.
 
 ## Build the binary
 
-Clone the repository and build only the destination features you need.
-ClickHouse is the local default:
+From the repository root, build just the ClickHouse feature.
 
 ```bash title="Terminal"
-git clone https://github.com/supabase/etl.git
-cd etl
-cargo build --release -p etl-replicator --no-default-features --features clickhouse
+cargo build --locked --release -p etl-replicator --bin etl-replicator \
+  --no-default-features --features clickhouse
 ```
 
 The executable is written to `target/release/etl-replicator`. Available
@@ -76,9 +74,16 @@ destination features are `clickhouse`, `bigquery`, `ducklake`, and `snowflake`. 
 
 ## Create the configuration
 
-The replicator reads a required `base.yaml` plus an environment-specific file
-from a configuration directory. Keep that directory outside the repository so
-credentials cannot be committed accidentally.
+Set `APP_CONFIG_DIR` to an absolute path. Without it, the replicator looks
+in `configuration/` under the **current working directory**. It loads a base
+file, then the selected environment file, then `APP_` overrides. Both files
+are required. For each file it checks `.yaml`, `.yml`, then `.json` and uses
+the first match.
+
+Keep the pipeline ID stable across restarts. Two pipelines on the same
+Postgres cluster must use different IDs, even if they read different
+databases. Use lowercase ASCII letters, digits, and underscores. Choose
+[a publication that excludes `etl`](/guides/configure-postgres/#protected-schemas).
 
 Create `/absolute/path/to/etl-config/base.yaml` with the ClickHouse destination
 and Postgres source settings:
@@ -106,13 +111,11 @@ pipeline:
       trusted_root_certs: ""
 ```
 
-Those host, port, and password values match the published `cargo x init` Docker
-defaults. For a remote ClickHouse, change `url`, `user`, `password`, and
-`database`, and enable TLS on both connections. Keep credentials out of `url`:
-a value with embedded credentials, such as
-`https://alice:secret@clickhouse.example:8443`, or with a query string is
-rejected when the configuration is loaded, because the URL is treated as
-non-secret configuration.
+These settings match the local ClickHouse quickstart. For a remote server,
+change `url`, `user`, `password`, and `database`. Enable TLS and provide
+trusted root certificates for both connections. The replicator treats `url`
+as public configuration and rejects URLs with embedded credentials or a
+query string.
 
 Create `/absolute/path/to/etl-config/prod.yaml` for production overrides. It
 may be empty when `base.yaml` contains the complete configuration:
@@ -121,26 +124,17 @@ may be empty when `base.yaml` contains the complete configuration:
 {}
 ```
 
-The default environment is `prod`. Set `APP_ENVIRONMENT` to `dev`, `staging`,
-or `prod` to load the corresponding file instead. Configuration values can be
-overridden with `APP_`-prefixed environment variables; use `__` between nested
-keys. For example:
+`APP_ENVIRONMENT` accepts `dev`, `staging`, or `prod` (default). The local
+example needs no secret overrides. For deployment, use your secret manager
+to set `APP_` environment variables. Separate nested keys with `__`.
 
-```bash title="Terminal"
-export APP_PIPELINE__PG_CONNECTION__PASSWORD='placeholder-password'
-export APP_DESTINATION__CLICKHOUSE__PASSWORD='placeholder-clickhouse-password'
-```
+| Configuration key | Environment variable |
+| --- | --- |
+| `pipeline.pg_connection.password` | `APP_PIPELINE__PG_CONNECTION__PASSWORD` |
+| `destination.clickhouse.password` | `APP_DESTINATION__CLICKHOUSE__PASSWORD` |
+| `destination.big_query.service_account_key` | `APP_DESTINATION__BIG_QUERY__SERVICE_ACCOUNT_KEY` |
 
-Do not put real secrets in tracked files, shell history, logs, or process
-arguments. Enable TLS and provide trusted root certificates for networked
-production connections.
-
-Cloud destinations such as BigQuery need a service-account key instead of a
-ClickHouse password:
-
-```bash title="Terminal"
-export APP_DESTINATION__BIG_QUERY__SERVICE_ACCOUNT_KEY='placeholder-service-account-json'
-```
+Keep secrets out of tracked files, shell history, logs, and process arguments.
 
 ## Pipeline intervals
 
@@ -153,40 +147,17 @@ The pipeline's intervals are independent. Omitted settings use these defaults:
 | `replication_lag_refresh_interval_ms` | `10000` (10 s) | Sample lag for all apply and table-sync workers, during both copy and CDC. |
 | `settle_durable_interval_ms` | `null` (`None`) | Allow an eligible idle keepalive to force durability without an additional age threshold. |
 
-All three refresh intervals must be greater than zero. The 100 ms memory
-interval keeps backpressure responsive without reading operating-system files
-on the hot path. The 10 s copy-slot interval balances invalid-slot detection
-against one check per copying table. Lag sampling uses one query per pipeline
-per tick; the 10 s default provides useful monitoring resolution without a
-query per worker. Lower lag intervals improve freshness at the cost of more
-source queries. They do not control replication batching, PostgreSQL feedback,
-or the Prometheus scrape interval.
+Refresh intervals must be positive. Lag sampling makes one query per
+pipeline per tick. Tune it separately from copy-slot checks, batching, and
+Prometheus scrapes.
 
-For example, sample lag every 5 s while keeping the other defaults:
+`settle_durable_interval_ms` sets the minimum age of an accepted write
+before an idle keepalive can request durability. Both `0` and `null` allow
+immediate requests. Table-sync completion bypasses this wait.
 
-```yaml title="prod.yaml"
-pipeline:
-  replication_lag_refresh_interval_ms: 5000
-```
-
-A numeric `settle_durable_interval_ms` is the minimum age of an accepted
-streaming write before a later eligible keepalive may force durability. It is
-not a periodic flush timer or an upper bound on durability latency. `0` adds
-no age threshold, like `null`. Terminal table-sync completion forces durability
-without this wait; shutdown does not introduce a new durability barrier.
-
-Active apply loops also enforce a separate 60 s maximum deferral, measured from
-the first `Accepted` result. After it expires, the next write must confirm
-cumulative durability, using buffered events or an empty barrier. This works
-during continuous traffic and paused source intake, and takes precedence over
-a longer idle minimum. ETL waits for any in-flight write before dispatching the
-confirmation request, so destination latency can still extend the total wait.
-Checkpoints advance only through completed source commits covered by confirmation.
-
-Previously, `table_sync_monitor_refresh_interval_ms` also controlled lag
-sampling. If you customized it for metric freshness, set
-`replication_lag_refresh_interval_ms` explicitly when upgrading; otherwise lag
-sampling now uses its independent 10 s default.
+After 60 seconds of deferral, the next write must confirm all pending work,
+even if the idle threshold is longer. ETL waits for in-flight writes first,
+so confirmation can still take longer than 60 seconds.
 
 ## Run the replicator
 
@@ -204,36 +175,17 @@ preserves logs, and provides resource limits.
 
 ## Shutdown
 
-SIGINT (Ctrl+C) and SIGTERM request shutdown. Listeners are installed before
-asynchronous initialization, so pending startup can be cancelled. If a signal
-interrupts startup of a constructed pipeline, its destination is cleaned up.
-Initialization errors return immediately.
+SIGINT (Ctrl+C) and SIGTERM cancel startup or stop intake. Workers share
+one `pipeline.shutdown_drain_timeout_ms` budget (30 seconds by default).
+At the deadline, ETL cancels and joins remaining workers, then shuts down
+the destination. Memory and lag sampling continue through cleanup.
 
-Once running, the pipeline stops intake and drains pending apply work within
-`shutdown_drain_timeout_ms` under existing retry and durability rules. At the
-deadline, the pipeline cancels and joins its workers before shutting down
-the destination. Lag and memory sampling remain alive through this sequence
-and are stopped and joined afterward. Enabled probes report stopping while
-liveness remains healthy.
-
-Lag and memory monitors are optional: a monitor panic is logged without
-stopping replication. If lag sampling stops, lag becomes unavailable. If memory
-sampling stops, memory gauges become unavailable and emergency memory
-backpressure is released; batch sizing retains the last sampled capacity.
-A failed PostgreSQL lag query marks lag unavailable and retries. Background
-schema pruning is also best-effort; if it fails, obsolete schema versions may
-be retained. PostgreSQL feedback remains required: sender failure stops the
-current replication attempt and follows the worker's retry policy.
-
-Requested task cancellations are silently accepted. Worker panics, task errors,
-and unexpected cancellations return immediately, requesting abort of remaining
-owned tasks without awaiting further cleanup. This does not roll back writes
-or guarantee that native work has stopped. Recovery uses persisted checkpoints;
-uncheckpointed work may be replayed even after a successful exit.
-
-The drain timeout bounds the worker drain. Destination or store cleanup can
-extend process shutdown, so configure an external termination limit in your
-service manager.
+- Set `pipeline.drain_on_shutdown: false` to leave pending apply work for
+  replay. A zero timeout skips the worker grace period entirely.
+- Allow extra time for destination cleanup. For DuckLake, budget another
+  30 seconds plus [scheduling headroom](https://github.com/supabase/etl/blob/main/DEVELOPMENT.md#shutdown-and-replay-validation).
+- A worker failure can abort remaining tasks before cleanup. Even after a
+  successful exit, writes beyond the durable checkpoint can replay.
 
 ## Activity probes
 
@@ -241,124 +193,84 @@ Enable the optional HTTP listener with a top-level configuration block:
 
 ```yaml title="base.yaml"
 health:
-  port: 9001
+  port: 19001
   stall_timeout_ms: 300000
 ```
 
-Omitting `health` disables it; `health: {}` uses these defaults. The listener
-accepts IPv4 and IPv6 connections on all interfaces, falling back to IPv4 when
-IPv6 sockets are unsupported.
+Omit `health` to disable probes. `health: {}` listens on port 9001 on
+all interfaces. The example avoids the local ClickHouse port.
 
-Use another port, such as `19001`, when running alongside the local Docker
-stack, which reserves port 9001 for ClickHouse.
+| Endpoint | Returns 200 when | Kubernetes use |
+| --- | --- | --- |
+| `/livez` | No monitored work has stalled, including during startup and shutdown. | Startup and liveness |
+| `/readyz` | The pipeline is running, has observed activity, and has no stalls. Initial copy can still be in progress. | Readiness |
 
-- `/livez`: returns 503 when monitored work stalls; otherwise 200, including
-  initialization, intentional waits, and graceful shutdown.
-- `/readyz`: returns 200 once the pipeline is running with monitored activity
-  and no stalls; otherwise 503. Initial sync need not be complete.
+Both return 503 otherwise. Probes track loop iterations and copy batches.
+Check [lag](#replication-lag) and [durability](#outstanding-cdc-durability-age)
+separately. Slot acquisition and intentional catch-up waits are exempt.
 
-Probes observe completed apply-loop iterations and destination copy batches,
-not durable replication progress. Parallel copy workers share one observation
-per table; the observation includes source commit and the final destination
-durability barrier. Slot acquisition and intentional catchup waits are exempt.
-With no observations, the process stays live but unready. Apply loops
-allow the greater of `stall_timeout_ms` and PostgreSQL's `wal_sender_timeout`
-(60-second fallback when disabled or unavailable). Tune the stall timeout above
-expected copy batch and finalization durations.
-
-For Kubernetes, use `/livez` for startup and liveness, and `/readyz` for readiness
-on the configured port. Configure probe timing and failure thresholds in the Pod
-specification. Enable probes only with a replicator image that supports these
-endpoints and has its health listener enabled.
+Allow enough time for a copy batch, source commit, and final destination
+confirmation. Apply loops use the greater of `stall_timeout_ms` and
+`wal_sender_timeout` (60 seconds when disabled or unavailable).
 
 ## Recovery and operations
 
-Validate destination behavior, resource limits, and recovery procedures in a
-non-production environment before operating the replicator on production data.
-
-- ETL provides at-least-once delivery. Destination writes must tolerate
-  retries without producing incorrect duplicate state.
-- Pipeline state and checkpoints are stored in Postgres. When replication uses
-  a read-only physical replica, configure a separate writable
-  `store_pg_connection`.
-- The default `invalidated_slot_behavior` is `error`, which stops startup and
-  requires operator intervention. Set it to `recreate` only when automatically
-  resetting table states and repeating initial copies is acceptable.
-- Monitor PostgreSQL replication-slot WAL retention, destination capacity,
-  process memory, replication lag, and terminal errors.
-- Back up configuration metadata, but never include credentials in diagnostic
-  bundles or public issues.
+When reading from a [standby](/guides/configure-postgres/#read-replicas),
+set `pipeline.store_pg_connection` to a writable endpoint. An invalidated
+apply slot stops startup by default. Choose `invalidated_slot_behavior:
+recreate` only if resetting every table and repeating initial copies is safe.
 
 ### Restarting table sync
 
-On a restart that reuses the Apply slot, a table whose last durable state is
-`Errored` stays skipped until its state is reset to `Init`. This includes
-tables with a past-due timed retry, since the original task owned the timer.
+When a restart reuses the permanent apply slot, the last persisted
+[table state](/explanation/architecture/#table-states) determines recovery.
 
-If the worker already stored `Init` before it stopped, Apply can start a fresh
-copy on restart. A table interrupted in `DataSync` or `FinishedCopy` also
-starts a fresh copy. A table with a durable `SyncDone` or `Ready` handoff
-continues streaming from the Apply slot. See [Table states](/explanation/architecture/#table-states).
+| State | What happens on restart |
+| --- | --- |
+| `Init`, `DataSync`, `FinishedCopy` | Start a fresh copy, even if an earlier attempt finished copying rows. |
+| `SyncDone`, `Ready` | Continue streaming from the apply slot. |
+| `Errored` | Skip the table until reset to `Init`. The previous worker's retry timer ended with that worker. |
+
+[Temporary slots](/guides/configure-postgres/#temporary-slots) always start
+a fresh sync.
 
 ### Outstanding CDC durability age
 
-`etl_destination_durability_age_seconds` measures the live age of the main apply worker's oldest outstanding destination-write interval. Timing starts before a nonempty `write_events` call, including a call or result that never returns. Later `Accepted` results and PostgreSQL heartbeats preserve the original start. A successfully handled `Durable` result covers earlier accepted writes in that ordered stream and clears the interval. Empty barriers can confirm existing work but do not start a new interval on an idle source.
+`etl_destination_durability_age_seconds` tracks the main apply worker's
+oldest outstanding CDC write. It starts before dispatch, keeps counting
+through retries and shutdown, and clears when durable progress covers that
+work. Initial copy and table-sync catch-up are excluded.
 
-An independent pipeline-owned task refreshes the gauge every second, including while dispatch, confirmation, retry backoff, or shutdown draining is pending. The gauge has `pipeline_id`, `worker_type="apply"`, and `replication_path="cdc"` labels; the standalone replicator also supplies its global `project` and `destination` labels. Initial copy and table-sync catchup are excluded. Main-worker CDC remains observed while other tables are copying.
-
-Retries retain the original age until a durable replay commit covers the prior attempt's dispatched WAL frontier. This is conservative: partially replayed work may remain in the measured interval. Errors and cancelled writes do not clear the interval. Completed latency histograms keep their existing semantics.
-
-Zero means no **observed** outstanding work in this process. Negative values mean observation is unavailable, including before the main apply loop starts and after the sampling task stops. Process restarts lose the in-memory age; missing metrics, a stopped process, or a new process exporting zero do not prove previous work became durable. Old images do not export this metric.
-
-Recommended alerts are age above 300 seconds for 120 seconds and above 1,200 seconds for 60 seconds, independently per pipeline. Scrape, evaluation, and notification delays are additional. Keep separate scrape/workload health checks for absent series. This measures outstanding CDC durability, not a complete source-to-query freshness SLO or a single provider request's latency. Use WAL lag and source retention alongside it.
+The gauge updates every second. Zero means no outstanding work observed in
+this process. Negative values mean unavailable. A restart loses the timer.
+Alert separately on missing data. Suggested per-pipeline thresholds are
+300 seconds sustained for 120 seconds and 1,200 seconds sustained for 60 seconds.
 
 ### Replication slot creation
 
-`etl_replication_slot_creation_duration_seconds` records client elapsed time for
-each `CREATE_REPLICATION_SLOT` command. It includes PostgreSQL waiting for older
-transactions, but excludes connection setup, table-lock acquisition, deleting
-the previous slot, committing the surrounding transaction, and copying rows.
-Reusing an existing slot emits no creation sample. Labels identify `pipeline_id`,
-`worker_type` (`apply` or `table_sync`), and `outcome` (`success`, `error`, or
-`cancelled`). Each retry is a separate attempt. Cancellation means the client
-stopped awaiting the command, not that PostgreSQL has confirmed its termination.
+| Metric | What to check |
+| --- | --- |
+| `etl_replication_slot_creation_age_seconds` | Oldest active command per pipeline and worker type. Zero means idle, `-1` means unavailable. Retries reset the timer. |
+| `etl_replication_slot_creation_duration_seconds` | Time spent awaiting each `CREATE_REPLICATION_SLOT`, including waits for older transactions. Group by worker type and outcome. |
 
-`etl_replication_slot_creation_age_seconds` reports the oldest active command
-for each pipeline and worker type. An independent task updates it every second,
-so a pending command does not freeze its own age. Concurrent table-sync attempts
-aggregate by oldest age, not by summing their ages. Completing or canceling one
-attempt leaves the other attempts observable. Zero means idle; **-1** means the
-sampler has stopped and must be filtered out. Retries and process restarts reset
-age. Missing telemetry or zero age does not prove slot creation succeeded.
-
-Duration is published only when an attempt ends; use live age to see ongoing
-waits. The duration's exported `_sum / _count` gives an observation-weighted
-mean over the process lifetime, including attempts completed before the first
-scrape. A `rate(_sum) / rate(_count)` query instead measures recent observations
-but can miss startup completions before the first scrape. Keep worker types and
-outcomes separate, and show gaps when there are no observations. Summary
-quantiles cannot be pooled across processes: a maximum p99 is the worst reported
-per-process p99, not a global percentile.
+Reused slots produce no sample. Cancellation means the client stopped
+waiting. The server may still be working. For a mean, divide the sum of
+durations by the count. Keep per-process quantiles separate.
 
 ### Replication lag
 
-`etl_replication_wal_lag_bytes` measures replication lag: the source WAL head
-minus progress safe to acknowledge, including durable destination work and idle
-WAL. `etl_replication_receive_wal_lag_bytes` measures receive lag: the same
-head minus the worker's consumed position. The source head is durably flushed
-WAL on a primary and replayed WAL on a standby.
+Both lag gauges measure WAL bytes behind the primary's flushed position
+or the standby's replay position. Filter out `-1` (unavailable).
 
-Labels identify `pipeline_id`, `worker_type` (`apply` or `table_sync`), and
-`replication_path` (`copy` or `cdc`). Table-sync copy and CDC lag are separate
-maxima, so initial-copy backlog is distinct from catchup in the apply loop.
-Copy exposes only replication lag, held at its fixed snapshot boundary through
-final durability and the wait to start CDC. Copying rows does not consume that
-WAL backlog.
+- `etl_replication_wal_lag_bytes` measures distance from the position safe
+  to acknowledge. During copy that position stays at the snapshot boundary.
+- `etl_replication_receive_wal_lag_bytes` measures distance from the last
+  consumed position. It applies only to CDC.
 
-These are WAL address distances, not payload sizes or elapsed latency. Unknown
-values are **-1**; filter them out rather than treating them as zero. Query
-PostgreSQL directly for slot acknowledgment and retention details.
+Group by `pipeline_id`, `worker_type`, and `replication_path`. Table-sync
+values are separate maxima for copy and catch-up. Check
+[slot retention](/guides/configure-postgres/#monitoring-wal-usage) for disk impact.
 
-See [Architecture](/explanation/architecture/) for the runtime model and
-[Extension Points](/explanation/traits/) if you need a custom destination or
-state store.
+A failed lag query retries. A sampler panic leaves its gauges unavailable
+while replication continues. Losing the memory sampler also releases
+emergency backpressure and leaves batch sizing at its last sampled capacity.

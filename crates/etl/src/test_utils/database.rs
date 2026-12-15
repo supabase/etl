@@ -1,4 +1,8 @@
-//! Test database utilities for spawning isolated PostgreSQL instances.
+//! Isolated replication databases on an existing local Postgres server.
+//!
+//! [`spawn_source_database`] creates a disposable database with source
+//! helpers. Use [`etl_postgres::tokio::test_utils::PgDatabase::new`] directly
+//! when testing the database before migrations.
 //!
 //! # PostgreSQL Configuration Requirements
 //!
@@ -163,21 +167,20 @@ pub fn local_pg_read_replica_connection_config(
     replica_config
 }
 
-/// Creates a new test database instance with a unique name and runs migrations.
+/// Creates a uniquely named database with the `test` schema and source
+/// migrations.
 ///
-/// This function spawns a new Postgres database with a random UUID as its name,
-/// using default credentials and disabled SSL. It automatically creates the
-/// test schema for organizing test tables and runs all ETL migrations.
+/// Uses the local `TESTS_DATABASE_*` settings and the current test shard.
+/// Create tables and a publication for the scenario. Store migrations run
+/// separately when constructing a [`crate::store::PostgresStore`].
 ///
 /// # Panics
 ///
-/// Panics if the test schema cannot be created or migrations fail.
+/// Panics if connection, database creation, schema setup, or migration fails.
 pub async fn spawn_source_database() -> PgDatabase<Client> {
-    // We create the database via tokio postgres.
     let config = local_pg_connection_config();
     let database = PgDatabase::new(config.clone()).await;
 
-    // We create the test schema, where all tables will be added.
     database
         .client
         .as_ref()

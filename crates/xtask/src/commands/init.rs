@@ -40,10 +40,14 @@ impl InitArgs {
 
 /// Prints how to set up a service after `cargo x init`.
 fn print_next_steps() {
-    println!("If you want a local replicator (ClickHouse by default):");
-    println!("  cargo x setup replicator");
-    println!("  cargo x seed");
-    println!("  cargo x run replicator");
+    println!("Try the local ClickHouse example:");
+    println!("  cargo --locked x seed");
+    println!("  cargo --locked x example clickhouse");
+    println!();
+    println!("Or run the standalone replicator:");
+    println!("  cargo --locked x setup replicator");
+    println!("  cargo --locked x seed");
+    println!("  cargo --locked x run replicator");
     println!();
     println!("Other destinations:");
     DestinationPreset::print_choices();

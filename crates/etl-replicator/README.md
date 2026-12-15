@@ -1,96 +1,56 @@
 # `etl-replicator`
 
-Ready-made, long-lived application that runs one [Supabase ETL](https://supabase.github.io/etl/)
-pipeline with a Postgres-backed state store and one configured built-in
-destination.
+Run one Postgres publication through a built-in destination with a durable
+`PostgresStore`. Follow the [local replicator setup](../../DEVELOPMENT.md#replicator)
+and use the [quickstart queries](../../README.md#quickstart) to verify replication.
 
-| Feature | Destination | Status |
-| --- | --- | --- |
-| `clickhouse` | ClickHouse | Public alpha |
-| `bigquery` | Google BigQuery | Public alpha |
-| `ducklake` | DuckLake | Public alpha |
-| `snowflake` | Snowflake | Public alpha |
+## Choose a destination
 
-Public alpha describes the managed-service release stage. Local and self-hosted
-use of the open-source destinations is unrestricted.
-
-ClickHouse is the local default: `cargo x init` starts it, and `cargo x setup
-replicator` configures it. BigQuery is the most mature cloud destination.
-Compare release status and limitations in the
-[Destinations reference](https://supabase.github.io/etl/reference/destinations/).
-For production configuration and credential handling, see the
-[Standalone Replicator](https://supabase.github.io/etl/guides/standalone-replicator/)
-guide.
-
-## Local development
+The default build includes all four destinations. For a smaller build, pick
+one [destination feature](../etl-destinations/README.md) and name the binary
+explicitly. The `ducklake` feature also builds a separate maintenance binary
+when you build the entire package.
 
 ```bash
-cargo x setup replicator
-cargo x seed
-cargo x run replicator
+cargo build --locked -p etl-replicator --bin etl-replicator --no-default-features --features clickhouse
 ```
 
-Destinations: `bigquery`, `clickhouse`, `ducklake`, `snowflake`.
-See [DEVELOPMENT.md](../../DEVELOPMENT.md). Do not commit
-`crates/etl-replicator/configuration/`.
+For Linux AMD64 or ARM64, set `IMAGE_TAG` to a published commit SHA.
+The `latest` tag tracks `main`.
 
-## Shutdown
-
-SIGINT (Ctrl-C) and SIGTERM cancel pending asynchronous initialization. If a
-signal interrupts startup of a constructed pipeline, its destination is shut
-down. Initialization errors return immediately.
-
-After startup, signals request shutdown and await the existing pipeline
-completion future. WAL apply drains pending writes under its existing retry
-and durability rules; interrupted initial copies restart from a fresh snapshot.
-Workers finish before destination cleanup, then background samplers and the
-health server are stopped and joined. Memory sampling remains active during
-draining; enabled probes report unready while liveness stays healthy.
-
-Requested task cancellations are silently accepted. The first worker or
-teardown failure returns immediately and drops remaining owned handles to
-request abort without awaiting further cleanup. Panics and unexpected
-cancellations remain failures. Existing table-error and retry policies still
-apply; uncheckpointed work is replayed after restart. A process restart does not
-clear persisted table errors, including a timed retry interrupted by shutdown.
-
-There is no internal shutdown grace timer or second-signal force-exit policy.
-Destination or store operations can delay exit; Kubernetes supplies the external
-SIGKILL limit. Aborting tasks cannot undo remote writes or stop native work.
-DuckLake interruption belongs to destination teardown and query deadlines,
-not an independent signal handler. Its watchdogs survive caller cancellation
-but require a running async runtime; runtime teardown still waits for native
-work to return.
-
-Postgres drivers stop through client/observer channel closure without explicit
-joins. Process-wide exporters and SDK workers retain their library lifecycles.
-Failed pipelines skip destination teardown; embedded owners must explicitly
-clean up destinations with ownership cycles.
+```bash
+docker pull "public.ecr.aws/supabase/etl-replicator:$IMAGE_TAG"
+```
 
 ## Configuration
 
-### Configuration Directory
+The replicator reads `base`, then `dev`, `staging`, or `prod` (default), then
+`APP_` overrides. Both files are required. The default directory is
+`configuration/` under the working directory. To use the gitignored files
+from `cargo --locked x setup replicator` with the build above, run from the
+repository root after [local setup](../../DEVELOPMENT.md#start-here).
 
-The configuration directory is determined by:
-- **`APP_CONFIG_DIR`** environment variable: If set, use this absolute path as the configuration directory
-- **Fallback**: `configuration/` directory relative to the binary location
-
-Configuration files are loaded in this order:
-1. `base.(yaml|yml|json)` - Base configuration for all environments
-2. `{environment}.(yaml|yml|json)` - Environment-specific overrides (environment defaults to `prod` unless `APP_ENVIRONMENT` is set to `dev`, `staging`, or `prod`)
-3. `APP_`-prefixed environment variables - Runtime overrides (nested keys use `__`, lists are comma-separated)
-
-### Examples
-
-Using default configuration directory:
 ```bash
-# Looks for configuration files in ./configuration/
-./etl-replicator
+APP_CONFIG_DIR="$PWD/crates/etl-replicator/configuration" APP_ENVIRONMENT=dev \
+  ./target/debug/etl-replicator
 ```
 
-Using custom configuration directory:
-```bash
-# Looks for configuration files in /etc/etl/replicator-config/
-export APP_CONFIG_DIR=/etc/etl/replicator-config
-./etl-replicator
-```
+See [Standalone Replicator](https://supabase.github.io/etl/guides/standalone-replicator/#create-the-configuration)
+for a complete configuration, environment overrides, probes, and monitoring.
+The [`migrate` command](../../DEVELOPMENT.md#source-migrations-without-replication)
+uses a separate configuration to apply migrations without starting workers.
+
+## Shutdown
+
+SIGINT and SIGTERM cancel pending startup or request a controlled shutdown.
+Workers share one `pipeline.shutdown_drain_timeout_ms` budget (30 seconds by
+default). At the deadline the pipeline cancels and joins remaining workers
+before destination cleanup. Leave additional time for cleanup in the process
+manager. Disabling `pipeline.drain_on_shutdown` leaves pending apply work for
+replay.
+
+A worker failure can skip destination cleanup. Restart from the same
+configuration and durable state. Uncheckpointed writes can replay, and a
+restart alone does not clear a persisted table error. See
+[shutdown and replay validation](../../DEVELOPMENT.md#shutdown-and-replay-validation)
+and [restarting table sync](https://supabase.github.io/etl/guides/standalone-replicator/#restarting-table-sync).

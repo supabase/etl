@@ -123,7 +123,6 @@ impl FromStr for PgNumeric {
             return Err(ParseNumericError::InvalidSyntax);
         }
 
-        // Handle sign.
         let (sign, rest, has_explicit_sign) = if let Some(rest) = trimmed.strip_prefix('+') {
             (Sign::Positive, rest, true)
         } else if let Some(rest) = trimmed.strip_prefix('-') {
@@ -132,12 +131,10 @@ impl FromStr for PgNumeric {
             (Sign::Positive, trimmed, false)
         };
 
-        // Check for special values (NaN, infinity).
         if !matches!(rest.as_bytes().first(), Some(b'0'..=b'9' | b'.')) {
             return parse_special_value(rest, &sign, has_explicit_sign);
         }
 
-        // Parse regular numeric value.
         parse_numeric_value(rest.as_bytes(), sign)
     }
 }
@@ -329,7 +326,6 @@ fn parse_numeric_value(bytes: &[u8], sign: Sign) -> Result<PgNumeric, ParseNumer
     let mut dscale = 0u32;
     let mut pos = 0;
 
-    // Check for initial decimal point.
     if bytes.first() == Some(&b'.') {
         have_decimal_point = true;
         pos += 1;
@@ -340,7 +336,6 @@ fn parse_numeric_value(bytes: &[u8], sign: Sign) -> Result<PgNumeric, ParseNumer
         return Err(ParseNumericError::InvalidSyntax);
     }
 
-    // Parse digits and decimal point.
     while let Some(&byte) = bytes.get(pos) {
         match byte {
             b'0'..=b'9' => {
@@ -374,13 +369,11 @@ fn parse_numeric_value(bytes: &[u8], sign: Sign) -> Result<PgNumeric, ParseNumer
         }
     }
 
-    // Handle scientific notation.
     if matches!(bytes.get(pos), Some(b'e' | b'E')) {
         pos += 1;
         let mut exponent = 0i64;
         let mut exp_negative = false;
 
-        // Handle exponent sign.
         match bytes.get(pos) {
             Some(b'+') => {
                 pos += 1;
@@ -392,7 +385,6 @@ fn parse_numeric_value(bytes: &[u8], sign: Sign) -> Result<PgNumeric, ParseNumer
             _ => {}
         }
 
-        // Parse exponent digits.
         if !matches!(bytes.get(pos), Some(b'0'..=b'9')) {
             return Err(ParseNumericError::InvalidSyntax);
         }
@@ -441,7 +433,6 @@ fn parse_numeric_value(bytes: &[u8], sign: Sign) -> Result<PgNumeric, ParseNumer
         return Err(ParseNumericError::ValueOutOfRange);
     }
 
-    // Convert to base-10000 representation.
     convert_to_base_10000(decimal_digits.as_slice(), dweight, dscale, sign)
 }
 
@@ -586,7 +577,6 @@ fn format_numeric_value(
         return output.finish();
     }
 
-    // Output negative sign if needed.
     if matches!(sign, Sign::Negative) {
         output.push(b'-')?;
     }

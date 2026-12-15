@@ -1,354 +1,101 @@
 # `etl-examples`
 
-Runnable binaries that replicate a Postgres publication to a built-in
-destination using [Supabase ETL](https://supabase.github.io/etl/).
-See the [Destinations reference](https://supabase.github.io/etl/reference/destinations/)
-for requirements, or the
-[First Pipeline](https://supabase.github.io/etl/guides/first-pipeline/) tutorial
-if you want to embed the `etl` crate instead.
+Try [ClickHouse](#clickhouse) or [DuckLake](#ducklake) locally. If you have
+a cloud warehouse, use [BigQuery](#bigquery) or [Snowflake](#snowflake).
+Each example embeds [`etl`](../etl/README.md) and replicates the same
+sample customers, orders, and events.
 
-## Available Examples
+## Quick database setup
 
-| Example                     | Binary       | Feature      | Destination                            | Status        |
-| --------------------------- | ------------ | ------------ | -------------------------------------- | ------------- |
-| [ClickHouse](#clickhouse)   | `clickhouse` | `clickhouse` | ClickHouse                             | Public alpha  |
-| [BigQuery](#bigquery)       | `bigquery`   | `bigquery`   | Google BigQuery                        | Public alpha  |
-| [DuckLake](#ducklake)       | `ducklake`   | `ducklake`   | DuckLake                               | Public alpha  |
-| [Snowflake](#snowflake)     | `snowflake`  | `snowflake`  | Snowflake                              | Public alpha  |
-
-Public alpha describes the managed-service release stage. Local and self-hosted
-use of the open-source destinations is unrestricted.
-
-## Running an Example
-
-The quickest path is `cargo x example` after sourcing `.env` (see `.env.example`):
+For ClickHouse, follow the [quickstart](../../README.md#quickstart). Stop its
+databases before starting a different destination on the same ports. From
+the repository root, start Postgres and seed it for the other examples.
 
 ```bash
-source .env
-cargo x example clickhouse
-cargo x example bigquery
-cargo x example ducklake
-cargo x example snowflake
+docker compose -f scripts/docker/docker-compose.yaml up -d --wait source-postgres
+cargo --locked x seed
 ```
 
-This selects the package and feature, reads the exported `TESTS_DATABASE_*`
-variables, and defaults to database `etl_testdata` and publication `seed_pub`
-(matching `cargo x seed`).
+The examples use the local `etl_testdata` database and `seed_pub` publication
+(`users`, `orders`, `events`). They disable source TLS. Use a disposable local
+source. Flags override [environment variables](../../.env.example) and built-in
+defaults. Use `cargo --locked x example <name> --help` to inspect the options.
 
-Override any flag by passing it explicitly:
-
-```bash
-cargo x example snowflake --db-name mydb --publication my_pub
-```
-
-### Building Manually
-
-Each binary is feature-gated so you only compile the dependencies you need. Some
-destinations (for example `ducklake`) pull in heavy native dependencies that can
-take several minutes to compile.
-
-```bash
-cargo build --bin clickhouse -p etl-examples --features clickhouse
-cargo run --bin clickhouse -p etl-examples --features clickhouse -- [flags]
-```
-
-Replace `clickhouse` with `bigquery`, `ducklake`, or `snowflake` as needed.
-
-```bash
-cargo build -p etl-examples --all-features
-```
-
----
-
-## Prerequisites
-
-The examples use PostgreSQL 14 through 19 with logical WAL enabled and a user
-with the `REPLICATION` privilege. See
-[Configure Postgres](https://supabase.github.io/etl/guides/configure-postgres/)
-for production settings. Do not publish ETL-owned tables in the `etl` schema.
-
-### Quick Database Setup
-
-Start PostgreSQL 19 and seed a database:
-
-```bash
-# Start the dev Postgres primary (port 5430) and read replica (port 6430)
-cargo x init
-
-# Create and seed a database with 3 tables (users, orders, events) and a publication
-cargo x seed                          # defaults: etl_testdata, 1000 rows
-cargo x seed --rows 100000            # more data
-cargo x seed --database mydb --force  # custom name, recreate if exists
-```
-
-This creates `users`, `orders`, and `events` in the `public` schema and a
-`seed_pub` publication for them. The destination-specific commands below use
-that local default (`localhost:5430`, database `etl_testdata`, user `postgres`,
-publication `seed_pub`). Change the flags if you use a different database.
-
-### Manual Setup
-
-```sql
-CREATE PUBLICATION my_pub FOR TABLE orders, customers;
-```
-
-Avoid `FOR ALL TABLES` when the source database also stores ETL state; that
-publication would include the `etl` schema. Prefer an explicit table list or
-`FOR TABLES IN SCHEMA ...` for customer-owned schemas.
-
----
-
-## Start with ClickHouse
-
-`cargo x init` starts ClickHouse at `http://localhost:8123` (`etl` / `etl`).
-After `cargo x seed`:
-
-```bash
-cargo x example clickhouse
-```
-
-No cloud account is required. See the [ClickHouse destination guide][clickhouse-guide]
-for flags, requirements, and table engines. Use BigQuery, DuckLake, or Snowflake
-only when you already have those services.
-
-## BigQuery
-
-Replicates a Postgres publication to a Google BigQuery dataset.
-
-### Prerequisites
-
-1. A Google Cloud project with the BigQuery API enabled.
-2. A service account with the **BigQuery Data Editor** and **BigQuery Job
-   User** roles.
-3. The service account key file downloaded from the GCP Console
-   (`IAM & Admin → Service Accounts → Keys → Add Key → JSON`).
-4. A BigQuery dataset created in your project.
-
-### Run
-
-```bash
-cargo run --bin bigquery -p etl-examples --features bigquery -- \
-    --db-host localhost \
-    --db-port 5430 \
-    --db-name etl_testdata \
-    --db-username postgres \
-    --db-password postgres \
-    --bq-sa-key-file /path/to/service-account-key.json \
-    --bq-project-id your-gcp-project-id \
-    --bq-dataset-id your_bigquery_dataset_id \
-    --publication seed_pub
-```
-
-### All Flags
-
-| Flag                           | Default      | Description                              |
-| ------------------------------ | ------------ | ---------------------------------------- |
-| `--db-host`                    | _(required)_ | Postgres host                            |
-| `--db-port`                    | _(required)_ | Postgres port                            |
-| `--db-name`                    | _(required)_ | Postgres database name                   |
-| `--db-username`                | _(required)_ | Postgres user                            |
-| `--db-password`                | —            | Postgres password                        |
-| `--bq-sa-key-file`             | _(required)_ | Path to GCP service account key JSON     |
-| `--bq-project-id`              | _(required)_ | GCP project ID                           |
-| `--bq-dataset-id`              | _(required)_ | BigQuery dataset ID                      |
-| `--max-batch-fill-duration-ms` | `5000`       | Max time to wait before flushing a batch |
-| `--max-table-sync-workers`     | `4`          | Concurrent workers during initial copy   |
-| `--max-copy-connections-per-table` | `2`      | Parallel copy connections per table      |
-| `--publication`                | _(required)_ | Postgres publication name                |
-
----
+**Use a fresh stack for each destination.** The examples and local replicator
+share a pipeline ID, slots, and checkpoints. Ctrl+C stops the process and
+preserves progress for the same destination. Running `seed` again keeps
+existing data.
 
 ## ClickHouse
 
-**Public alpha.** This status applies to the managed service; local and
-self-hosted use of the open-source destination is unrestricted. Expect
-operational requirements to change.
-
-Replicates a Postgres publication to ClickHouse over HTTP(S). After
-[local setup](#quick-database-setup):
+The [quickstart](../../README.md#quickstart) tracks an order as it ships.
+On a prepared stack, start or resume the example with the same command.
 
 ```bash
-source .env
-cargo x example clickhouse
+cargo --locked x example clickhouse
 ```
 
-The example reads both passwords from `TESTS_DATABASE_PASSWORD` and
-`TESTS_CLICKHOUSE_PASSWORD`, keeping them out of process arguments.
+See the [Rust code](src/bin/clickhouse.rs) and [shared setup](src/bin/support/mod.rs).
+The default `replacing_merge_tree` engine requires a source primary key.
+For an append-only log, use `--clickhouse-engine merge_tree` on a fresh stack.
+See [table engines](../etl-destinations/src/clickhouse/README.md#table-engines).
 
-See the [ClickHouse destination guide][clickhouse-guide] for engine selection,
-requirements, CLI flags, queries, and upgrades.
+## BigQuery
 
-[clickhouse-guide]: ../etl-destinations/src/clickhouse/README.md
+Enable the BigQuery API and create a dataset. Give the service account
+BigQuery Data Editor and BigQuery Job User access. Set
+`TESTS_BIGQUERY_PROJECT_ID` and `TESTS_BIGQUERY_SA_KEY_PATH` to the project
+ID and the path to its service account JSON file. Pass the dataset separately.
 
----
+```bash
+cargo --locked x example bigquery --bq-dataset-id example_dataset
+```
+
+Read from the [logical view](https://supabase.github.io/etl/reference/destinations/#physical-table-versions-and-upgrades)
+so your query follows the active table after a fresh copy.
 
 ## DuckLake
 
-Replicates a Postgres publication into a DuckLake data lake. DuckLake separates
-storage into a **catalog** (metadata) and **data** (Parquet files). The
-destination module can use `file`, `s3`, or `gs` data paths; this example binary
-requires an `s3://` data path and S3-compatible credentials.
-
-| Component   | Role                                | Example                               |
-| ----------- | ----------------------------------- | ------------------------------------- |
-| **Catalog** | Metadata (tables, snapshots, stats) | PostgreSQL database or a `file://` DB |
-| **Data**    | Row data as Parquet files           | S3 / S3-compatible object storage     |
-
-Each batch of rows is committed as a single Parquet snapshot. Source tables map
-to DuckLake names with double-underscore escaping (`public.orders` →
-`public_orders`, `my_schema.events` → `my__schema_events`).
-
-### Prerequisites
-
-1. A PostgreSQL database to act as the DuckLake catalog:
-   ```sql
-   CREATE DATABASE ducklake_catalog;
-   ```
-2. An S3 or S3-compatible bucket for Parquet files.
-
-### Run
+Create a separate Postgres catalog. The example writes Parquet files under
+`target/ducklake/`. Keep those files with the catalog between runs.
+Running `cargo clean` removes them.
 
 ```bash
-cargo run --bin ducklake -p etl-examples --features ducklake -- \
-    --db-host localhost \
-    --db-port 5430 \
-    --db-name etl_testdata \
-    --db-username postgres \
-    --db-password postgres \
-    --catalog-url postgres://postgres:postgres@localhost:5430/ducklake_catalog \
-    --data-path s3://bucket/lake_data \
-    --publication seed_pub \
-    --s3-access-key-id placeholder-access-key \
-    --s3-secret-access-key placeholder-secret-key
+PGPASSWORD=postgres psql -h localhost -p 5430 -U postgres -d postgres \
+  -c 'create database ducklake_catalog'
+cargo --locked x example ducklake \
+  --catalog-url 'postgres://postgres:postgres@localhost:5430/ducklake_catalog?sslmode=disable' \
+  --metadata-schema ducklake
 ```
 
-### S3-Compatible Endpoint
+In DuckDB, attach the catalog read-only. The default seed has 1,000 orders.
 
-```bash
-cargo run --bin ducklake -p etl-examples --features ducklake -- \
-    --db-host localhost \
-    --db-port 5430 \
-    --db-name etl_testdata \
-    --db-username postgres \
-    --db-password postgres \
-    --catalog-url "postgres://postgres:postgres@localhost:5430/ducklake_catalog?sslmode=disable" \
-    --data-path s3://bucket-name/ \
-    --publication seed_pub \
-    --s3-access-key-id placeholder-access-key \
-    --s3-secret-access-key placeholder-secret-key \
-    --s3-region us-east-1 \
-    --s3-endpoint 127.0.0.1:5000/s3 \
-    --metadata-schema ducklake
+```sql
+load ducklake;
+load postgres;
+
+attach 'ducklake:postgres:host=localhost port=5430 dbname=ducklake_catalog user=postgres password=postgres sslmode=disable'
+  as lake (metadata_schema 'ducklake', read_only);
+
+select count(*) from lake.public.orders;
 ```
 
-Optional DuckDB logging on shutdown:
-
-```bash
-    --duckdb-log-storage-path /tmp/duckdb_logs \
-    --duckdb-log-dump-path /tmp/duckdb_logs_dump.csv
-```
-
-### Vendored DuckDB Extensions
-
-For offline local development on Linux or macOS:
-
-```bash
-cargo x vendor-duckdb
-ETL_DUCKDB_EXTENSION_ROOT="$(pwd)/vendor/duckdb/extensions" \
-  cargo run --bin ducklake -p etl-examples --features ducklake -- [flags]
-```
-
-If `ETL_DUCKDB_EXTENSION_ROOT` is unset, the destination also checks the
-repository-local `vendor/duckdb/extensions` directory. Docker images ship
-vendored extensions at `/app/duckdb_extensions`.
-
-### All Flags
-
-| Flag                           | Default      | Description                                                       |
-| ------------------------------ | ------------ | ----------------------------------------------------------------- |
-| `--db-host`                    | _(required)_ | Postgres host                                                     |
-| `--db-port`                    | `5432`       | Postgres port                                                     |
-| `--db-name`                    | _(required)_ | Postgres database name                                            |
-| `--db-username`                | _(required)_ | Postgres user (must have REPLICATION)                             |
-| `--db-password`                | —            | Postgres password (omit for trust auth)                           |
-| `--catalog-url`                | _(required)_ | DuckLake catalog URL (`postgres://...` or `file://...`)           |
-| `--data-path`                  | _(required)_ | `s3://` URI for Parquet files                                     |
-| `--pool-size`                  | `4`          | DuckDB connection pool size                                       |
-| `--max-batch-fill-duration-ms` | `5000`       | Max time to wait before flushing a batch                          |
-| `--max-table-sync-workers`     | `4`          | Concurrent workers during initial copy                            |
-| `--max-copy-connections-per-table` | `2`      | Parallel copy connections per table                               |
-| `--publication`                | _(required)_ | Postgres publication name                                         |
-| `--s3-access-key-id`           | _(required)_ | S3 access key ID                                                  |
-| `--s3-secret-access-key`       | _(required)_ | S3 secret access key                                              |
-| `--s3-region`                  | `us-east-1`  | S3 region                                                         |
-| `--s3-endpoint`                | —            | Custom S3 endpoint, e.g. `127.0.0.1:5000/s3` for Supabase Storage |
-| `--s3-url-style`               | `path`       | URL style: `path` (MinIO/Supabase) or `vhost` (AWS)               |
-| `--s3-use-ssl`                 | `false`      | Enable TLS for the S3 connection                                  |
-| `--metadata-schema`            | —            | Postgres schema for DuckLake metadata tables (e.g. `ducklake`)    |
-| `--duckdb-log-storage-path`    | —            | Enables DuckDB file-backed logging for each DuckDB connection     |
-| `--duckdb-log-dump-path`       | —            | CSV file written from `duckdb_logs` during graceful shutdown      |
-
-### Query the Replicated Data
-
-```bash
-duckdb :memory: -c "
-  INSTALL ducklake; LOAD ducklake;
-  ATTACH 'ducklake:postgres:host=''localhost'' port=''5430'' dbname=''ducklake_catalog'' user=''postgres'' password=''postgres'''
-    AS lake (DATA_PATH 's3://bucket/lake_data');
-  SELECT * FROM lake.public_orders;
-"
-```
-
-```bash
-RUST_LOG=debug cargo run --bin ducklake -p etl-examples --features ducklake -- [flags]
-```
-
----
-
+For S3, use `--data-path s3://example-bucket/orders/` and `--s3-use-ssl`.
+Set `DUCKLAKE_S3_ACCESS_KEY_ID` and `DUCKLAKE_S3_SECRET_ACCESS_KEY` in the
+example’s environment. Use `DUCKLAKE_CATALOG_URL` instead of `--catalog-url`
+to keep a catalog password out of command history. See
+`cargo --locked x example ducklake --help` for endpoint and region settings.
 
 ## Snowflake
 
-Replicates a Postgres publication to a Snowflake database via Snowpipe Streaming.
-
-### Prerequisites
-
-1. A Snowflake account with a user configured for **key-pair authentication**.
-2. `TESTS_SNOWFLAKE_CONNECTION` set with the Snowflake JSON connection string.
-3. A target database and schema created in Snowflake.
-4. A role with USAGE on warehouse/database/schema and CREATE TABLE, CREATE STAGE,
-   CREATE PIPE on the schema.
-
-See `crates/etl-destinations/src/snowflake/README.md` for setup instructions and SQL commands.
-
-### Run
+Configure [key-pair authentication and role grants](../etl-destinations/src/snowflake/README.md#key-pair-authentication-setup).
+Set [`TESTS_SNOWFLAKE_CONNECTION`](../etl-destinations/src/snowflake/README.md#connection-string)
+in your environment. Include `account`, `user`, `database`, `schema`, and
+`private_key`. The role and private key passphrase are optional.
 
 ```bash
-source .env
-cargo run --bin snowflake -p etl-examples --features snowflake -- \
-    --db-host localhost \
-    --db-port 5430 \
-    --db-name etl_testdata \
-    --db-username postgres \
-    --db-password postgres \
-    --publication seed_pub
+cargo --locked x example snowflake
 ```
 
-The Snowflake example reads credentials from `TESTS_SNOWFLAKE_CONNECTION` only.
-The JSON object must contain `account`, `user`, `database`, `schema`, and
-`private_key`; `role` and `private_key_passphrase` are optional. Put
-`private_key` last so the target account details remain easy to inspect before
-the secret material.
-
-### All Flags
-
-| Flag                           | Default      | Description                              |
-| ------------------------------ | ------------ | ---------------------------------------- |
-| `--db-host`                    | _(required)_ | Postgres host                            |
-| `--db-port`                    | _(required)_ | Postgres port                            |
-| `--db-name`                    | _(required)_ | Postgres database name                   |
-| `--db-username`                | _(required)_ | Postgres user                            |
-| `--db-password`                | —            | Postgres password                        |
-| `--max-batch-fill-duration-ms` | `5000`       | Max time to wait before flushing a batch |
-| `--max-table-sync-workers`     | `4`          | Concurrent workers during initial copy   |
-| `--max-copy-connections-per-table` | `2`      | Parallel copy connections per table      |
-| `--publication`                | _(required)_ | Postgres publication name                |
+Use the [companion view](../etl-destinations/src/snowflake/README.md#querying-current-state)
+to read current rows.

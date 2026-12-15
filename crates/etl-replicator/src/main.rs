@@ -134,12 +134,6 @@ fn run_async_runtime(
 
 /// Runs the replicator service and propagates typed errors.
 fn try_main() -> ReplicatorResult<()> {
-    // Phase 1: synchronous bootstrap before starting Tokio.
-    //
-    // Keep all fallible synchronous setup here so we fail fast without paying
-    // the cost of building the async runtime unless startup can actually
-    // proceed.
-
     // Install rustls crypto provider before any TLS operations.
     init::init_crypto();
 
@@ -150,7 +144,6 @@ fn try_main() -> ReplicatorResult<()> {
         return migration::run();
     }
 
-    // Load the replicator config.
     let replicator_config = init::init_config()?;
 
     // Keep the tracing and sentry guards alive until process shutdown.
@@ -159,12 +152,10 @@ fn try_main() -> ReplicatorResult<()> {
 
     debug!("replicator bootstrap initialized");
 
-    // Prepare the shared client for managed requests.
     let management_api = init::init_management_api(&replicator_config)?;
 
     debug!("starting tokio runtime");
 
-    // Phase 2: start Tokio only once synchronous bootstrap has succeeded.
     run_async_runtime(replicator_config, management_api)
 }
 
