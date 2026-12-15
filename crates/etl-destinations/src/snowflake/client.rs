@@ -2429,4 +2429,34 @@ mod tests {
         let mut next_setup = Box::pin(client.lock_table(table_id));
         assert!(poll_once(next_setup.as_mut()).is_ready());
     }
+
+    /// A full update that changes a materializable primary key fails closed
+    /// before any stream request is sent.
+    #[tokio::test]
+    async fn full_update_primary_key_change_fails_closed_before_append() {
+        let (destination, stream, schemas, _) = recording_destination(1, false).await;
+        let schema = &schemas[0];
+        let error = write_events(
+            &destination,
+            WriteEventsDurability::RequireDurable,
+            vec![
+                insert_event(schema, 0),
+                Event::Update(UpdateEvent {
+                    commit_lsn: 10.into(),
+                    tx_ordinal: 1,
+                    replicated_table_schema: schema.clone(),
+                    old_table_row: Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(1)]))),
+                    updated_table_row: UpdatedTableRow::Full(TableRow::new(vec![
+                        Cell::I32(2),
+                        Cell::String("updated".to_owned()),
+                    ])),
+                }),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), etl::error::ErrorKind::SourceReplicaIdentityError);
+        assert!(stream.requests.lock().unwrap().is_empty());
+        destination.shutdown().await.unwrap();
+    }
 }

@@ -444,19 +444,54 @@ pub(super) fn normalize_delete_row<'a>(
     }
 }
 
-/// Normalizes updates while preserving existing complete-row admission.
+/// Checks that a delivered old tuple preserves the replicated primary-key value.
+fn ensure_primary_key_unchanged(
+    schema: &ReplicatedTableSchema,
+    row: &TableRow,
+    old: OldTableRow,
+) -> Result<()> {
+    let (old, _) = normalize_delete_row(schema, Some(old), &key_only_missing_columns(schema))?;
+    for ((column, before), after) in schema.column_schemas().zip(old.values()).zip(row.values()) {
+        if column.primary_key() {
+            let before = serde_json::to_vec(&CellSerializer(before))
+                .map_err(|error| Error::Encoding(error.to_string()))?;
+            let after = serde_json::to_vec(&CellSerializer(after))
+                .map_err(|error| Error::Encoding(error.to_string()))?;
+            if before != after {
+                return Err(Error::UnsupportedIdentity(
+                    "Updates cannot change a primary-key value".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Normalizes updates while preserving complete-row schema admission.
 ///
 /// Partial rows require a supported, nondeferrable primary key with every key
-/// column replicated. An old tuple is allowed when its key has the same wire
-/// representation; no extra tombstone or event offset is introduced for a
-/// changed key.
+/// column replicated. Any update for a table with a supported primary-key
+/// identity rejects a delivered key change because no extra tombstone or event
+/// offset is introduced for a changed key.
 pub(super) fn normalize_update_row(
     schema: &ReplicatedTableSchema,
     row: UpdatedTableRow,
     old: Option<OldTableRow>,
 ) -> Result<(TableRow, Vec<usize>)> {
     match row {
-        UpdatedTableRow::Full(row) => Ok((row, Vec::new())),
+        UpdatedTableRow::Full(row) => {
+            if let Some(old) = old
+                && crate::snowflake::schema::validate_primary_key_identity(schema).is_ok()
+            {
+                if row.values().len() != schema.column_schemas().len() {
+                    return Err(Error::UnsupportedLayout(
+                        "Full row width does not match the replicated layout".to_owned(),
+                    ));
+                }
+                ensure_primary_key_unchanged(schema, &row, old)?;
+            }
+            Ok((row, Vec::new()))
+        }
         UpdatedTableRow::Partial(row) => {
             crate::snowflake::schema::validate_primary_key_identity(schema)?;
             if row.total_columns() != schema.column_schemas().len() {
@@ -476,23 +511,7 @@ pub(super) fn normalize_update_row(
                 ));
             }
             if let Some(old) = old {
-                let (old, _) =
-                    normalize_delete_row(schema, Some(old), &key_only_missing_columns(schema))?;
-                for ((column, before), after) in
-                    schema.column_schemas().zip(old.values()).zip(row.values())
-                {
-                    if column.primary_key() {
-                        let before = serde_json::to_vec(&CellSerializer(before))
-                            .map_err(|error| Error::Encoding(error.to_string()))?;
-                        let after = serde_json::to_vec(&CellSerializer(after))
-                            .map_err(|error| Error::Encoding(error.to_string()))?;
-                        if before != after {
-                            return Err(Error::UnsupportedIdentity(
-                                "Partial updates cannot change a primary-key value".to_owned(),
-                            ));
-                        }
-                    }
-                }
+                ensure_primary_key_unchanged(schema, &row, old)?;
             }
             Ok((row, missing))
         }
@@ -1008,6 +1027,63 @@ mod tests {
             .kind(),
             ErrorKind::DestinationLayoutUnsupported
         );
+    }
+
+    /// Complete updates with primary-key identity accept matching keys and
+    /// reject delivered primary-key changes, while raw-only schemas remain
+    /// permissive.
+    #[test]
+    fn full_updates_reject_primary_key_changes_for_materializable_identity() {
+        let schema = partial_update_schema();
+        let update = UpdatedTableRow::Full(TableRow::new(vec![
+            Cell::String("after".into()),
+            Cell::I32(7),
+            Cell::I32(2),
+        ]));
+        for old in [
+            None,
+            Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(7)]))),
+            Some(OldTableRow::Full(TableRow::new(vec![
+                Cell::String("before".into()),
+                Cell::I32(7),
+                Cell::I32(1),
+            ]))),
+        ] {
+            let (row, missing) = normalize_update_row(&schema, update.clone(), old).unwrap();
+            assert!(missing.is_empty());
+            assert_eq!(row.values()[1], Cell::I32(7));
+        }
+
+        for changed_old in [
+            OldTableRow::Key(TableRow::new(vec![Cell::I32(8)])),
+            OldTableRow::Full(TableRow::new(vec![
+                Cell::String("before".into()),
+                Cell::I32(8),
+                Cell::I32(1),
+            ])),
+        ] {
+            assert_eq!(
+                EtlError::from(
+                    normalize_update_row(&schema, update.clone(), Some(changed_old)).unwrap_err()
+                )
+                .kind(),
+                ErrorKind::SourceReplicaIdentityError
+            );
+        }
+
+        let alternative = ReplicatedTableSchema::from_masks(
+            Arc::new(schema.inner().clone()),
+            schema.replication_mask().clone(),
+            IdentityMask::from_bytes(vec![1, 0, 0]),
+        );
+        let (row, missing) = normalize_update_row(
+            &alternative,
+            update,
+            Some(OldTableRow::Key(TableRow::new(vec![Cell::String("before".into())]))),
+        )
+        .unwrap();
+        assert!(missing.is_empty());
+        assert_eq!(row.values()[1], Cell::I32(7));
     }
 
     /// Alternative replica identities remain valid for deletes, but not partial

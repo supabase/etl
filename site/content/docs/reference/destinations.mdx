@@ -479,9 +479,10 @@ diagnostics cannot rule out gaps. Keep the full history.
 - A coherent initial snapshot and all accepted history from that generation.
   Do not prune, manually edit or combine generations.
 
-ETL rejects key changes in partial updates. Successful ingestion of
-complete rows alone cannot guarantee valid history. ETL only sees changes
-emitted by Postgres. DDL reaches the view with the next row event.
+ETL rejects key changes on updates when the table uses a supported
+primary-key identity (for both partial and complete-row updates). Successful
+ingestion of complete rows alone cannot guarantee valid history. ETL only sees
+changes emitted by Postgres. DDL reaches the view with the next row event.
 [Default-value limitations](/explanation/schema-changes/#defaults-and-historical-rows)
 still apply.
 
