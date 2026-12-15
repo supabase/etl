@@ -19,8 +19,8 @@ use duckdb::{
 };
 use etl::{
     data::{
-        ArrayCell, Cell, Date, PgTime, TableRow, Timestamp, format_date, format_timestamp,
-        format_timestamptz,
+        ArrayCell, Cell, Date, PgNumeric, PgTime, TableRow, Timestamp, format_date,
+        format_timestamp, format_timestamptz,
     },
     error::{ErrorKind, EtlResult, Retryability},
     etl_error,
@@ -44,6 +44,59 @@ impl ClassifiedError for duckdb::arrow::error::ArrowError {
     }
 }
 
+/// Destination column names in write order and the subset that received a
+/// scalar numeric NaN. Track NaN while the cell is still typed, before the
+/// encoders turn it into ordinary text.
+#[derive(Default)]
+pub(super) struct BatchColumns {
+    names: Vec<String>,
+    numeric_nan: Vec<String>,
+}
+
+impl BatchColumns {
+    pub(super) fn new(schema: &ReplicatedTableSchema) -> Self {
+        let names = schema
+            .column_schemas()
+            .map(|column| DUCKLAKE_COLUMN_NAME_MAPPING.map_name(&column.name))
+            .collect();
+        Self { names, numeric_nan: Vec::new() }
+    }
+
+    pub(super) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub(super) fn numeric_nan_columns(&self) -> &[String] {
+        &self.numeric_nan
+    }
+
+    /// Predicates and partial assignments already know the destination name.
+    pub(super) fn observe(&mut self, name: &str, cell: &Cell) {
+        if matches!(cell, Cell::Numeric(PgNumeric::NaN)) {
+            record_numeric_nan(&mut self.numeric_nan, name);
+        }
+    }
+
+    /// Full rows use the same column order for all three encoders.
+    fn cells(&mut self, row: TableRow) -> impl Iterator<Item = Cell> + '_ {
+        row.into_values().into_iter().enumerate().map(|(index, cell)| {
+            if matches!(cell, Cell::Numeric(PgNumeric::NaN))
+                && let Some(name) = self.names.get(index)
+            {
+                record_numeric_nan(&mut self.numeric_nan, name);
+            }
+            cell
+        })
+    }
+}
+
+/// Keep a single projection entry per affected column across all mutations.
+fn record_numeric_nan(columns: &mut Vec<String>, name: &str) {
+    if !columns.iter().any(|column| column == name) {
+        columns.push(name.to_owned());
+    }
+}
+
 /// Prepared row payload reused across retry attempts.
 pub(super) enum PreparedRows {
     Appender(Vec<Vec<Value>>),
@@ -55,7 +108,7 @@ pub(super) enum PreparedRows {
 pub(super) fn prepare_copy_rows(
     replicated_table_schema: &ReplicatedTableSchema,
     table_rows: Vec<TableRow>,
-) -> EtlResult<PreparedRows> {
+) -> EtlResult<(PreparedRows, BatchColumns)> {
     let list_limit = usize::try_from(i32::MAX).expect("Arrow's list offset limit fits in usize");
     prepare_copy_rows_with_list_limit(replicated_table_schema, table_rows, list_limit)
 }
@@ -65,9 +118,10 @@ fn prepare_copy_rows_with_list_limit(
     replicated_table_schema: &ReplicatedTableSchema,
     table_rows: Vec<TableRow>,
     list_limit: usize,
-) -> EtlResult<PreparedRows> {
+) -> EtlResult<(PreparedRows, BatchColumns)> {
+    let mut columns = BatchColumns::new(replicated_table_schema);
     let Some(column_kinds) = arrow_column_kinds(replicated_table_schema) else {
-        return Ok(prepare_rows(table_rows));
+        return Ok((prepare_rows(table_rows, &mut columns), columns));
     };
 
     let mut child_capacities = if column_kinds.iter().any(|kind| kind.is_list()) {
@@ -76,30 +130,34 @@ fn prepare_copy_rows_with_list_limit(
         Vec::new()
     };
     if !copy_rows_match_arrow_kinds(&column_kinds, &table_rows, &mut child_capacities, list_limit) {
-        return Ok(prepare_rows(table_rows));
+        return Ok((prepare_rows(table_rows, &mut columns), columns));
     }
 
-    Ok(PreparedRows::ArrowRecordBatch(copy_rows_to_arrow_record_batch(
+    let batch = copy_rows_to_arrow_record_batch(
         replicated_table_schema,
         column_kinds,
         &child_capacities,
         table_rows,
-    )?))
+        &mut columns,
+    )?;
+    Ok((PreparedRows::ArrowRecordBatch(batch), columns))
 }
 
 /// Converts table rows into a retryable payload for DuckDB writes.
-pub(super) fn prepare_rows(table_rows: Vec<TableRow>) -> PreparedRows {
+pub(super) fn prepare_rows(table_rows: Vec<TableRow>, columns: &mut BatchColumns) -> PreparedRows {
     if table_rows.iter().any(|row| row.values().iter().any(cell_requires_sql_literals)) {
         return PreparedRows::SqlLiterals(
-            table_rows.into_iter().map(table_row_to_sql_literal).collect(),
+            table_rows
+                .into_iter()
+                .map(|row| {
+                    sql_row_literal(columns.cells(row).map(|cell| cell_to_sql_literal_ref(&cell)))
+                })
+                .collect(),
         );
     }
 
     PreparedRows::Appender(
-        table_rows
-            .into_iter()
-            .map(|row| row.into_values().into_iter().map(cell_to_value).collect())
-            .collect(),
+        table_rows.into_iter().map(|row| columns.cells(row).map(cell_to_value).collect()).collect(),
     )
 }
 
@@ -506,19 +564,14 @@ fn copy_rows_to_arrow_record_batch(
     column_kinds: Vec<ArrowColumnKind>,
     child_capacities: &[usize],
     table_rows: Vec<TableRow>,
+    columns: &mut BatchColumns,
 ) -> EtlResult<RecordBatch> {
     let row_count = table_rows.len();
-    let column_schemas = replicated_table_schema.column_schemas().collect::<Vec<_>>();
-    let fields = column_schemas
-        .iter()
-        .zip(column_kinds.iter())
-        .map(|(column_schema, kind)| {
-            Field::new(
-                DUCKLAKE_COLUMN_NAME_MAPPING.map_name(&column_schema.name),
-                kind.data_type(),
-                column_schema.nullable,
-            )
-        })
+    let fields = replicated_table_schema
+        .column_schemas()
+        .zip(columns.names())
+        .zip(&column_kinds)
+        .map(|((column, name), kind)| Field::new(name, kind.data_type(), column.nullable))
         .collect::<Vec<_>>();
     let mut column_values = column_kinds
         .iter()
@@ -532,7 +585,7 @@ fn copy_rows_to_arrow_record_batch(
 
     for row in table_rows {
         for ((column_value, field), cell) in
-            column_values.iter_mut().zip(fields.iter()).zip(row.into_values())
+            column_values.iter_mut().zip(fields.iter()).zip(columns.cells(row))
         {
             column_value.push_cell(field.name(), cell)?;
         }
@@ -550,9 +603,13 @@ fn time_micros_since_midnight(value: NaiveTime) -> i64 {
     i64::from(value.num_seconds_from_midnight()) * 1_000_000 + i64::from(value.nanosecond() / 1_000)
 }
 
+fn sql_row_literal(values: impl Iterator<Item = String>) -> String {
+    format!("({})", values.collect::<Vec<_>>().join(", "))
+}
+
 /// Serializes a borrowed row into a SQL `VALUES (...)` tuple.
 pub(super) fn table_row_to_sql_literal_ref(row: &TableRow) -> String {
-    format!("({})", row.values().iter().map(cell_to_sql_literal_ref).collect::<Vec<_>>().join(", "))
+    sql_row_literal(row.values().iter().map(cell_to_sql_literal_ref))
 }
 
 /// Returns whether a cell must bypass the DuckDB appender path.
@@ -565,11 +622,6 @@ fn cell_requires_sql_literals(cell: &Cell) -> bool {
             | Cell::Timestamp(Timestamp::PosInfinity | Timestamp::NegInfinity)
             | Cell::TimestampTz(Timestamp::PosInfinity | Timestamp::NegInfinity)
     )
-}
-
-/// Serializes a row into a SQL `VALUES (...)` tuple.
-fn table_row_to_sql_literal(row: TableRow) -> String {
-    table_row_to_sql_literal_ref(&row)
 }
 
 /// Serializes a borrowed cell into a DuckDB SQL literal expression.
@@ -767,7 +819,7 @@ fn cell_to_value(cell: Cell) -> Value {
         Cell::I64(i) => Value::BigInt(i),
         Cell::F32(f) => Value::Float(f),
         Cell::F64(f) => Value::Double(f),
-        // NUMERIC stored as VARCHAR to avoid precision loss.
+        // Stage NUMERIC as text so DuckDB can cast it to the target type.
         Cell::Numeric(n) => Value::Text(n.to_string()),
         Cell::Date(Date::Value(d)) => Value::Date32(d.to_epoch_days()),
         Cell::Time(PgTime::Value(t)) => {
@@ -954,11 +1006,51 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn numeric_nan_columns_follow_the_selected_encoder() {
+        let schema = copy_schema(&[
+            ("Tags", PgType::INT4_ARRAY, true),
+            ("First", PgType::NUMERIC, false),
+            ("Label", PgType::TEXT, false),
+            ("Score", PgType::FLOAT8, false),
+            ("Second", PgType::NUMERIC, false),
+        ]);
+        let row = |tags, second| {
+            TableRow::new(vec![
+                tags,
+                Cell::Numeric(PgNumeric::NaN),
+                Cell::String("NaN".to_owned()),
+                Cell::F64(f64::NAN),
+                Cell::Numeric(second),
+            ])
+        };
+        let rows = vec![row(Cell::Null, "1.25".parse().unwrap()), row(Cell::Null, PgNumeric::NaN)];
+
+        let (copy, columns) = prepare_copy_rows(&schema, rows.clone()).unwrap();
+        assert!(matches!(copy, PreparedRows::ArrowRecordBatch(_)));
+        assert_eq!(columns.numeric_nan_columns(), ["first", "second"]);
+
+        let mut columns = BatchColumns::new(&schema);
+        let appender = prepare_rows(rows, &mut columns);
+        assert!(matches!(appender, PreparedRows::Appender(_)));
+        assert_eq!(columns.numeric_nan_columns(), ["first", "second"]);
+
+        // The array selects SQL literals before either numeric cell is seen.
+        let mut columns = BatchColumns::new(&schema);
+        let tags = Cell::Array(ArrayCell::I32(vec![Some(1)]));
+        let sql = prepare_rows(vec![row(tags, PgNumeric::NaN)], &mut columns);
+        assert!(matches!(sql, PreparedRows::SqlLiterals(_)));
+        assert_eq!(columns.numeric_nan_columns(), ["first", "second"]);
+    }
+
+    #[test]
     fn prepare_rows_uses_sql_literals_for_arrays() {
-        let prepared = prepare_rows(vec![TableRow::new(vec![
-            Cell::I32(1),
-            Cell::Array(ArrayCell::I32(vec![Some(1), None, Some(3)])),
-        ])]);
+        let prepared = prepare_rows(
+            vec![TableRow::new(vec![
+                Cell::I32(1),
+                Cell::Array(ArrayCell::I32(vec![Some(1), None, Some(3)])),
+            ])],
+            &mut BatchColumns::default(),
+        );
 
         match prepared {
             PreparedRows::SqlLiterals(rows) => {
@@ -990,7 +1082,7 @@ pub(super) mod tests {
             TableRow::new(vec![Cell::I32(2), Cell::Null, Cell::Null]),
         ];
 
-        let prepared = prepare_copy_rows(&schema, rows).unwrap();
+        let (prepared, _) = prepare_copy_rows(&schema, rows).unwrap();
 
         match prepared {
             PreparedRows::ArrowRecordBatch(record_batch) => {
@@ -1023,8 +1115,8 @@ pub(super) mod tests {
             Cell::Array(ArrayCell::String(vec![Some("hello".to_owned()), None])),
         ])];
 
-        let expected = sql_literals(prepare_rows(rows.clone()));
-        let actual = sql_literals(prepare_copy_rows(&schema, rows).unwrap());
+        let expected = sql_literals(prepare_rows(rows.clone(), &mut BatchColumns::new(&schema)));
+        let actual = sql_literals(prepare_copy_rows(&schema, rows).unwrap().0);
 
         assert_eq!(actual, expected);
     }
@@ -1049,7 +1141,7 @@ pub(super) mod tests {
             ]),
         ];
 
-        let batch = arrow_batch(prepare_copy_rows(&schema, rows).unwrap());
+        let batch = arrow_batch(prepare_copy_rows(&schema, rows).unwrap().0);
 
         assert_eq!(batch.num_rows(), 6);
         assert_eq!(batch.num_columns(), 2);
@@ -1111,7 +1203,7 @@ pub(super) mod tests {
 
         // Three child values is exactly the limit for the right column. Each
         // column has its own limit, so the combined four child values fit.
-        let batch = arrow_batch(prepare_copy_rows_with_list_limit(&schema, rows, 3).unwrap());
+        let batch = arrow_batch(prepare_copy_rows_with_list_limit(&schema, rows, 3).unwrap().0);
         let left = list_column(&batch, 1);
         let right = list_column(&batch, 2);
 
@@ -1144,7 +1236,7 @@ pub(super) mod tests {
             ])
         };
 
-        let batch = arrow_batch(prepare_copy_rows(&schema(true), rows.clone()).unwrap());
+        let batch = arrow_batch(prepare_copy_rows(&schema(true), rows.clone()).unwrap().0);
 
         for column in batch.columns() {
             let list = column.as_any().downcast_ref::<ListArray>().unwrap();
@@ -1176,9 +1268,9 @@ pub(super) mod tests {
                 Cell::Array(ArrayCell::U32(vec![Some(u32::MAX)])),
             ]),
         ];
-        let expected = sql_literals(prepare_rows(rows.clone()));
+        let expected = sql_literals(prepare_rows(rows.clone(), &mut BatchColumns::new(&schema)));
 
-        let actual = sql_literals(prepare_copy_rows_with_list_limit(&schema, rows, 2).unwrap());
+        let actual = sql_literals(prepare_copy_rows_with_list_limit(&schema, rows, 2).unwrap().0);
 
         assert_eq!(actual, expected);
     }
@@ -1239,7 +1331,7 @@ pub(super) mod tests {
             .collect();
 
         let batch = arrow_batch(
-            prepare_copy_rows(&replicated_schema(columns), vec![TableRow::new(row)]).unwrap(),
+            prepare_copy_rows(&replicated_schema(columns), vec![TableRow::new(row)]).unwrap().0,
         );
         let schema = batch.schema();
 
@@ -1278,7 +1370,7 @@ pub(super) mod tests {
         )]);
         let rows = vec![TableRow::new(vec![Cell::Json(serde_json::json!({"id": 1}))])];
 
-        let prepared = prepare_copy_rows(&schema, rows).unwrap();
+        let (prepared, _) = prepare_copy_rows(&schema, rows).unwrap();
 
         match prepared {
             PreparedRows::Appender(rows) => {
@@ -1304,9 +1396,10 @@ pub(super) mod tests {
             Cell::Timestamp(Timestamp::PosInfinity),
             Cell::TimestampTz(Timestamp::NegInfinity),
         ]);
-        for prepared in
-            [prepare_copy_rows(&schema, vec![row.clone()]).unwrap(), prepare_rows(vec![row])]
-        {
+        for prepared in [
+            prepare_copy_rows(&schema, vec![row.clone()]).unwrap().0,
+            prepare_rows(vec![row], &mut BatchColumns::new(&schema)),
+        ] {
             let PreparedRows::SqlLiterals(rows) = prepared else {
                 panic!("expected SQL literals for special temporal values");
             };
@@ -1337,7 +1430,7 @@ pub(super) mod tests {
                 Cell::Date(Date::Value(date)),
                 Cell::Timestamp(Timestamp::Value(timestamp)),
             ]);
-            let literal = table_row_to_sql_literal(row);
+            let literal = table_row_to_sql_literal_ref(&row);
             let valid: bool = conn
                 .query_row(
                     &format!(
@@ -1935,14 +2028,14 @@ pub(super) mod tests {
                 .unwrap();
             let prepared_rows = match path {
                 EncoderPath::SqlLiteral => PreparedRows::SqlLiterals(
-                    rows.into_iter().map(table_row_to_sql_literal).collect(),
+                    rows.iter().map(table_row_to_sql_literal_ref).collect(),
                 ),
                 EncoderPath::Appender => PreparedRows::Appender(
                     rows.into_iter()
                         .map(|row| row.into_values().into_iter().map(cell_to_value).collect())
                         .collect(),
                 ),
-                EncoderPath::Copy => prepare_copy_rows(schema, rows).unwrap(),
+                EncoderPath::Copy => prepare_copy_rows(schema, rows).unwrap().0,
             };
             if matches!(path, EncoderPath::Copy) && is_array_type(&case.typ) {
                 let expected_arrow = matches!(
