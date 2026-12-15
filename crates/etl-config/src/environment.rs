@@ -1,4 +1,6 @@
-use std::{fmt, io::Error};
+use std::fmt;
+
+use thiserror::Error;
 
 /// Environment variable name containing the environment identifier.
 const APP_ENVIRONMENT_ENV_NAME: &str = "APP_ENVIRONMENT";
@@ -11,6 +13,14 @@ const STAGING_ENV_NAME: &str = "staging";
 
 /// Development environment identifier.
 const DEV_ENV_NAME: &str = "dev";
+
+/// An unsupported runtime environment was supplied.
+#[derive(Debug, Error)]
+#[error(
+    "Unsupported environment. Expected `{PROD_ENV_NAME}`, `{STAGING_ENV_NAME}`, or \
+     `{DEV_ENV_NAME}`."
+)]
+pub struct EnvironmentError;
 
 /// Runtime environment for the application.
 ///
@@ -30,9 +40,12 @@ impl Environment {
     /// Loads the environment from the `APP_ENVIRONMENT` environment variable.
     ///
     /// Defaults to [`Environment::Prod`] if the variable is not set.
-    pub fn load() -> Result<Environment, Error> {
-        // TODO: maybe we want to wrap this error with its own type to make the
-        // interface more usable.
+    /// Non-Unicode values also default to production.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvironmentError`] for unsupported environment names.
+    pub fn load() -> Result<Environment, EnvironmentError> {
         std::env::var(APP_ENVIRONMENT_ENV_NAME).unwrap_or_else(|_| PROD_ENV_NAME.into()).try_into()
     }
 
@@ -85,7 +98,7 @@ impl fmt::Display for Environment {
 }
 
 impl TryFrom<String> for Environment {
-    type Error = Error;
+    type Error = EnvironmentError;
 
     /// Creates an [`Environment`] from a string, case-insensitively.
     ///
@@ -96,10 +109,27 @@ impl TryFrom<String> for Environment {
             PROD_ENV_NAME => Ok(Self::Prod),
             STAGING_ENV_NAME => Ok(Self::Staging),
             DEV_ENV_NAME => Ok(Self::Dev),
-            other => Err(Error::other(format!(
-                "{other} is not a supported environment. Use either \
-                 `{PROD_ENV_NAME}`/`{STAGING_ENV_NAME}`/`{DEV_ENV_NAME}`.",
-            ))),
+            _ => Err(EnvironmentError),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Environment, EnvironmentError};
+
+    #[test]
+    fn parses_environment_names_case_insensitively() {
+        assert!(matches!(Environment::try_from(String::from("PrOd")), Ok(Environment::Prod)));
+        assert!(matches!(Environment::try_from(String::from("STAGING")), Ok(Environment::Staging)));
+        assert!(matches!(Environment::try_from(String::from("dev")), Ok(Environment::Dev)));
+    }
+
+    #[test]
+    fn rejects_unsupported_names_without_echoing_input() {
+        for name in [" dev ", "placeholder-secret"] {
+            let error: EnvironmentError = Environment::try_from(name.to_owned()).unwrap_err();
+            assert!(!error.to_string().contains(name));
         }
     }
 }
