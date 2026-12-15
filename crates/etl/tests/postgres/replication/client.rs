@@ -7,16 +7,19 @@ use std::{error::Error, time::Duration};
 
 use etl::{
     error::{ErrorKind, EtlError},
+    pipeline::PipelineId,
     postgres::client::{PgReplicationClient, SlotState},
+    schema::TableId,
+    store::{TableState, TableStates},
     test_utils::{
         database::{spawn_source_database, test_table_name},
-        pipeline::test_slot_name,
+        pipeline::{random_pipeline_id, test_slot_name},
     },
 };
 use etl_config::shared::{IntoConnectOptions, ReplicationSlotConfig, ReplicationSlotPersistence};
 use etl_postgres::{
-    below_version, source::connect_to_source_database, tokio::tls::MakeRustlsConnect,
-    version::POSTGRES_17,
+    below_version, slots::EtlReplicationSlot, source::connect_to_source_database,
+    tokio::tls::MakeRustlsConnect, version::POSTGRES_17,
 };
 use etl_telemetry::tracing::init_test_tracing;
 use rustls::{
@@ -85,6 +88,91 @@ async fn source_history_qualifies_positions_by_database() {
 
     let client = PgReplicationClient::connect(second.config.clone()).await.unwrap();
     assert!(!client.source().history().await.unwrap().is_compatible(old.branch(), old.tip()));
+}
+
+/// A missing slot must stay missing and a failed check must never advance it.
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_apply_slot_is_read_only_and_requires_durable_progress() {
+    let database = spawn_source_database().await;
+    let mut client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
+    let id = PipelineId::from(random_pipeline_id());
+    let slot: String = EtlReplicationSlot::for_apply_worker(&id).try_into().unwrap();
+    let states = TableStates::new([(TableId::new(1), TableState::Ready)].into());
+
+    let error = client.source().verify_apply_slot(&id, None, &states).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
+    assert_eq!(
+        client.get_slot(&slot).await.unwrap_err().kind(),
+        ErrorKind::ReplicationSlotNotFound
+    );
+
+    let lsn = client.create_slot(&slot, &Default::default()).await.unwrap().consistent_point;
+    for checkpoint in [None, Some(1.into())] {
+        let error = client.source().verify_apply_slot(&id, checkpoint, &states).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidState);
+    }
+
+    client.source().verify_apply_slot(&id, Some(lsn), &states).await.unwrap();
+    assert_eq!(client.get_slot(&slot).await.unwrap().confirmed_flush_lsn, lsn);
+}
+
+/// The table-sync handoff covers only that table before the first checkpoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_apply_slot_checks_every_synchronized_table() {
+    let database = spawn_source_database().await;
+    let mut client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
+    let id = PipelineId::from(random_pipeline_id());
+    let slot: String = EtlReplicationSlot::for_apply_worker(&id).try_into().unwrap();
+    let lsn = client.create_slot(&slot, &Default::default()).await.unwrap().consistent_point;
+    let mut states = TableStates::new(
+        [
+            (TableId::new(1), TableState::SyncDone { lsn, table_decoding_state: None }),
+            (TableId::new(2), TableState::DataSync),
+        ]
+        .into(),
+    );
+
+    client.source().verify_apply_slot(&id, None, &states).await.unwrap();
+
+    TableStates::make_mut(&mut states).insert(TableId::new(2), TableState::Ready);
+    let error = client.source().verify_apply_slot(&id, None, &states).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
+    client.source().verify_apply_slot(&id, Some(lsn), &states).await.unwrap();
+}
+
+/// Slot names are cluster-wide, so a matching name can belong to a different
+/// database even on the same running server.
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_apply_slot_rejects_another_database() {
+    let first = spawn_source_database().await;
+    let second = spawn_source_database().await;
+    let mut owner = PgReplicationClient::connect(first.config.clone()).await.unwrap();
+    let other = PgReplicationClient::connect(second.config.clone()).await.unwrap();
+    let id = PipelineId::from(random_pipeline_id());
+    let slot: String = EtlReplicationSlot::for_apply_worker(&id).try_into().unwrap();
+    let lsn = owner.create_slot(&slot, &Default::default()).await.unwrap().consistent_point;
+    let states = TableStates::new([(TableId::new(1), TableState::Ready)].into());
+
+    let error = other.source().verify_apply_slot(&id, Some(lsn), &states).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
+    owner.source().verify_apply_slot(&id, Some(lsn), &states).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_apply_slot_rejects_temporary_slots() {
+    let database = spawn_source_database().await;
+    let mut owner = PgReplicationClient::connect(database.config.clone()).await.unwrap();
+    let id = PipelineId::from(random_pipeline_id());
+    let slot: String = EtlReplicationSlot::for_apply_worker(&id).try_into().unwrap();
+    let config = ReplicationSlotConfig {
+        persistence: ReplicationSlotPersistence::Temporary,
+        ..Default::default()
+    };
+    let lsn = owner.create_slot(&slot, &config).await.unwrap().consistent_point;
+    let states = TableStates::new([(TableId::new(1), TableState::Ready)].into());
+
+    let error = owner.source().verify_apply_slot(&id, Some(lsn), &states).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidState);
 }
 
 #[tokio::test(flavor = "multi_thread")]

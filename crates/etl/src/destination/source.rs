@@ -2,12 +2,17 @@
 
 use std::fmt::Write;
 
+use etl_postgres::slots::EtlReplicationSlot;
+use pg_escape::quote_literal;
 use tokio_postgres::{Client, SimpleQueryMessage, SimpleQueryRow};
 
 use crate::{
+    bail,
     error::{ErrorKind, EtlError, EtlResult},
     etl_error,
+    pipeline::PipelineId,
     schema::PgLsn,
+    store::{TableState, TableStates},
 };
 
 /// Indicates missing or malformed WAL identity metadata without logging server
@@ -16,18 +21,17 @@ fn invalid_history() -> EtlError {
     etl_error!(ErrorKind::SourceSchemaError, "Invalid source WAL history")
 }
 
-/// Reads one protocol result row on the exact connection that will start
-/// replication.
+/// Reads the first row on the exact connection that will start replication.
+async fn first_row(client: &Client, command: &str) -> EtlResult<Option<SimpleQueryRow>> {
+    Ok(client.simple_query(command).await?.into_iter().find_map(|message| match message {
+        SimpleQueryMessage::Row(row) => Some(row),
+        _ => None,
+    }))
+}
+
+/// Identity commands must return a row.
 async fn query_row(client: &Client, command: &str) -> EtlResult<SimpleQueryRow> {
-    client
-        .simple_query(command)
-        .await?
-        .into_iter()
-        .find_map(|message| match message {
-            SimpleQueryMessage::Row(row) => Some(row),
-            _ => None,
-        })
-        .ok_or_else(invalid_history)
+    first_row(client, command).await?.ok_or_else(invalid_history)
 }
 
 /// Reads a required result field.
@@ -47,11 +51,33 @@ fn parse_lsn(value: &str) -> EtlResult<PgLsn> {
     Ok(PgLsn::from((u64::from(parse(hi)?) << 32) | u64::from(parse(lo)?)))
 }
 
+/// A synchronized table must be able to account for all progress reported
+/// by an existing slot. Before the first apply checkpoint, the handoff itself
+/// covers changes delivered by the table-sync worker.
+pub(crate) fn verify_slot_progress(
+    state: &TableState,
+    checkpoint: Option<PgLsn>,
+    confirmed: PgLsn,
+) -> EtlResult<()> {
+    let safe = match state {
+        TableState::Ready => checkpoint,
+        TableState::SyncDone { lsn, .. } => checkpoint.max(Some(*lsn)),
+        _ => return Ok(()),
+    };
+    if safe.is_none_or(|lsn| confirmed > lsn) {
+        bail!(
+            ErrorKind::InvalidState,
+            "Apply slot is ahead of durable progress",
+            "Reset all table states and the apply checkpoint for a full resync".to_owned()
+        );
+    }
+    Ok(())
+}
+
 /// A source connection offered to destinations before startup or worker resume.
 ///
-/// Reading its WAL history is opt-in. The handle exposes only source identity
-/// and uses the same session that ETL will use to inspect or consume the
-/// source.
+/// Identity and slot checks use the same session that ETL will use to
+/// inspect or consume the source. Neither check changes slot progress.
 #[derive(Clone, Copy)]
 pub struct ReplicationSource<'a> {
     client: &'a Client,
@@ -88,6 +114,46 @@ impl<'a> ReplicationSource<'a> {
         };
 
         SourceWalHistory::parse(system_id, database_oid, timeline, tip, &history, server_start)
+    }
+
+    /// Checks the existing permanent apply slot before adopting durable state.
+    ///
+    /// The slot must belong to this database, be idle and retain the WAL
+    /// required by every synchronized table. This neither creates nor advances
+    /// a slot. The apply worker must still recheck progress before streaming.
+    pub async fn verify_apply_slot(
+        self,
+        pipeline_id: &PipelineId,
+        checkpoint: Option<PgLsn>,
+        states: &TableStates,
+    ) -> EtlResult<()> {
+        let slot: String = EtlReplicationSlot::for_apply_worker(pipeline_id).try_into()?;
+        let sql = format!(
+            "select active, confirmed_flush_lsn from pg_catalog.pg_replication_slots s
+             where slot_name = {} and database = current_database()
+               and slot_type = 'logical' and plugin = 'pgoutput' and not temporary
+               and restart_lsn is not null and confirmed_flush_lsn is not null
+               and wal_status in ('reserved', 'extended')
+               and to_jsonb(s)->>'invalidation_reason' is null",
+            quote_literal(&slot)
+        );
+
+        let Some(row) = first_row(self.client, &sql).await? else {
+            bail!(
+                ErrorKind::InvalidState,
+                "No usable permanent apply slot for this source database"
+            );
+        };
+        if field(&row, "active")? == "t" {
+            bail!(ErrorKind::ReplicationSlotInUse, "The apply slot is still in use");
+        }
+
+        let confirmed = parse_lsn(field(&row, "confirmed_flush_lsn")?)?;
+        for state in states.values() {
+            verify_slot_progress(state, checkpoint, confirmed)?;
+        }
+
+        Ok(())
     }
 }
 

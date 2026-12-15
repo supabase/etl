@@ -26,5 +26,6 @@ pub use async_result::{
 pub use base::{Destination, UpdateRowRequirement};
 pub use capabilities::PipelineDestination;
 pub use metadata::{DestinationTableMetadata, DestinationTableSchema};
+pub(crate) use source::verify_slot_progress;
 pub use source::{ReplicationSource, SourceWalHistory};
 pub use table_copy::{TableCopyAttemptId, TableCopyBatchId};
