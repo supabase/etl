@@ -168,11 +168,18 @@ The catalog retains retired writer IDs to reject delayed work.
 
 #### Automatic upgrade of existing pipelines
 
-Stop the old writer before starting the new version. Keep the existing
-pipeline ID, namespace, store, permanent apply slot and catalog. The first
-startup upgrades eligible pipelines without a separate SQL step, a staging
-table or a new snapshot. Source writes during the cutover can catch up from
-the retained slot. Do not run old and new writers concurrently.
+Keep the same pipeline ID, namespace, store, permanent apply slot and catalog.
+Stop the previous writer before each upgrade. Never run two versions at once.
+
+1. Older writers could acknowledge idle WAL beyond the stored checkpoint.
+   Roll out the preparatory writer first. It persists decoded idle progress
+   before acknowledging it. Wait until the apply checkpoint covers the
+   permanent slot's `confirmed_flush_lsn`. Pipelines already covered can
+   upgrade directly.
+2. Roll out this version. Startup binds eligible pipelines automatically
+   without per-pipeline SQL, a staging table or a new snapshot. ETL catches up
+   with writes made during cutover from the retained slot. Never run the
+   preparatory writer on a bound catalog.
 
 This one-time upgrade **trusts the deployment at cutover**. Legacy catalogs
 cannot show whether the source was previously restored or a mapped table

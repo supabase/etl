@@ -23,7 +23,7 @@ pub use async_result::{
     DestinationWriteStatus, DropTableForCopyResult, WriteEventsDurability, WriteEventsResult,
     WriteTableRowsResult,
 };
-pub use base::{Destination, UpdateRowRequirement};
+pub use base::{ApplySlotPolicy, Destination, UpdateRowRequirement};
 pub use capabilities::PipelineDestination;
 pub use metadata::{DestinationTableMetadata, DestinationTableSchema};
 pub(crate) use source::verify_slot_progress;

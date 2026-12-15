@@ -12,9 +12,9 @@ use duckdb::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use etl::{
     data::{OldTableRow, PartialTableRow, TableRow, UpdatedTableRow},
     destination::{
-        Destination, DestinationTableMetadata, DestinationTableSchema, DestinationWriteStatus,
-        DropTableForCopyResult, ReplicationSource, TableCopyBatchId, WriteEventsDurability,
-        WriteEventsResult, WriteTableRowsResult,
+        ApplySlotPolicy, Destination, DestinationTableMetadata, DestinationTableSchema,
+        DestinationWriteStatus, DropTableForCopyResult, ReplicationSource, TableCopyBatchId,
+        WriteEventsDurability, WriteEventsResult, WriteTableRowsResult,
     },
     error::{ErrorKind, EtlResult, Retryability},
     etl_error,
@@ -1032,8 +1032,8 @@ where
         Ok(())
     }
 
-    fn requires_checkpointed_apply_slot(&self) -> bool {
-        true
+    fn apply_slot_policy(&self) -> ApplySlotPolicy {
+        ApplySlotPolicy::Strict
     }
 
     async fn begin_table_copy(&self, schema: &ReplicatedTableSchema) -> EtlResult<()> {
