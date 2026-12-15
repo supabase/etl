@@ -127,7 +127,7 @@ impl<'a> ReplicationSource<'a> {
         checkpoint: Option<PgLsn>,
         states: &TableStates,
     ) -> EtlResult<()> {
-        let (_, confirmed) = self.apply_slot_positions(pipeline_id).await?;
+        let confirmed = self.apply_slot_position(pipeline_id).await?;
         for state in states.values() {
             verify_slot_progress(state, checkpoint, confirmed)?;
         }
@@ -135,10 +135,11 @@ impl<'a> ReplicationSource<'a> {
         Ok(())
     }
 
-    /// During preparation only, trust the existing legacy writer's feedback.
-    /// A restart position beyond durable progress can indicate a new slot.
-    /// An older restart position alone cannot prove continuity, so this check
-    /// must never replace strict admission once ownership is established.
+    /// Trust the original slot only on the preparatory writer's first
+    /// connection. Both restart and confirmed positions can move beyond the
+    /// last stored commit on an idle legacy pipeline. Neither identifies a
+    /// replacement slot, so this exception requires a trusted deployment at
+    /// cutover.
     pub(crate) async fn verify_legacy_feedback(
         self,
         pipeline_id: &PipelineId,
@@ -146,23 +147,21 @@ impl<'a> ReplicationSource<'a> {
         states: &TableStates,
         expected: PgLsn,
     ) -> EtlResult<()> {
-        let (restart, confirmed) = self.apply_slot_positions(pipeline_id).await?;
-        if expected != confirmed {
+        if checkpoint.is_none() && states.values().any(|state| matches!(state, TableState::Ready)) {
+            bail!(ErrorKind::InvalidState, "Missing apply checkpoint for a ready table");
+        }
+        if expected != self.apply_slot_position(pipeline_id).await? {
             bail!(ErrorKind::InvalidState, "Apply slot changed during legacy startup");
         }
-        for state in states.values() {
-            verify_slot_progress(state, checkpoint, restart)?;
-        }
-
         Ok(())
     }
 
-    /// Reads the WAL retention and feedback positions from a single snapshot.
-    async fn apply_slot_positions(self, pipeline_id: &PipelineId) -> EtlResult<(PgLsn, PgLsn)> {
+    /// Reads feedback only from a usable, idle, permanent slot in this
+    /// database.
+    async fn apply_slot_position(self, pipeline_id: &PipelineId) -> EtlResult<PgLsn> {
         let slot: String = EtlReplicationSlot::for_apply_worker(pipeline_id).try_into()?;
         let sql = format!(
-            "select active, restart_lsn, confirmed_flush_lsn from pg_catalog.pg_replication_slots \
-             s
+            "select active, confirmed_flush_lsn from pg_catalog.pg_replication_slots s
              where slot_name = {} and database = current_database()
                and slot_type = 'logical' and plugin = 'pgoutput' and not temporary
                and restart_lsn is not null and confirmed_flush_lsn is not null
@@ -181,10 +180,7 @@ impl<'a> ReplicationSource<'a> {
             bail!(ErrorKind::ReplicationSlotInUse, "The apply slot is still in use");
         }
 
-        let restart = parse_lsn(field(&row, "restart_lsn")?)?;
-        let confirmed = parse_lsn(field(&row, "confirmed_flush_lsn")?)?;
-
-        Ok((restart, confirmed))
+        parse_lsn(field(&row, "confirmed_flush_lsn")?)
     }
 }
 

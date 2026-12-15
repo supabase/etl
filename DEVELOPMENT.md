@@ -153,10 +153,12 @@ Older writers can acknowledge idle WAL beyond the last stored commit.
 Start preparation only on a trusted deployment with its original slot.
 Stop the old writer before starting this version. Never run both at once.
 
-On first connection the preparatory writer preserves legacy idle feedback
-only if the slot still retains WAL through each synchronized table's
-durable position. Retention does not prove that the slot was never
-advanced manually. Use a fresh copy if you suspect earlier data loss.
+On its first connection the preparatory writer accepts feedback from the
+original, idle, permanent slot. Both its WAL retention position and its
+confirmed position can be ahead of the stored commit after idle traffic.
+Legacy metadata cannot distinguish this from a slot replaced or manually
+advanced before rollout. Use a fresh copy if the deployment is untrusted.
+A missing slot or a missing checkpoint for a ready table blocks preparation.
 Subsequent connections require checkpoint coverage.
 
 Wait until the apply checkpoint covers the permanent slot's
