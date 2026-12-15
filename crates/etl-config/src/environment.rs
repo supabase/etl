@@ -116,6 +116,8 @@ impl TryFrom<String> for Environment {
 
 #[cfg(test)]
 mod tests {
+    //! Tests case-insensitive environment parsing and invalid names.
+
     use super::{Environment, EnvironmentError};
 
     #[test]
