@@ -44,13 +44,34 @@ impl ClassifiedError for duckdb::arrow::error::ArrowError {
     }
 }
 
-/// Destination column names in write order and the subset that received a
-/// scalar numeric NaN. Track NaN while the cell is still typed, before the
-/// encoders turn it into ordinary text.
+/// Keep only the names of non-finite numeric values for diagnostics.
+fn non_finite_numeric(cell: &Cell) -> Option<&'static str> {
+    match cell {
+        Cell::Numeric(PgNumeric::NaN) => Some("NaN"),
+        Cell::Numeric(PgNumeric::PositiveInfinity) => Some("Infinity"),
+        Cell::Numeric(PgNumeric::NegativeInfinity) => Some("-Infinity"),
+        _ => None,
+    }
+}
+
+/// Keep the first non-finite value per column so the type lookup projects each
+/// column once.
+fn record_non_finite_numeric(
+    columns: &mut Vec<(String, &'static str)>,
+    name: &str,
+    value: &'static str,
+) {
+    if !columns.iter().any(|(column, _)| column == name) {
+        columns.push((name.to_owned(), value));
+    }
+}
+
+/// Destination column names in write order and non-finite numerics observed
+/// before the encoders turn them into ordinary text.
 #[derive(Default)]
 pub(super) struct BatchColumns {
     names: Vec<String>,
-    numeric_nan: Vec<String>,
+    non_finite_numerics: Vec<(String, &'static str)>,
 }
 
 impl BatchColumns {
@@ -59,41 +80,34 @@ impl BatchColumns {
             .column_schemas()
             .map(|column| DUCKLAKE_COLUMN_NAME_MAPPING.map_name(&column.name))
             .collect();
-        Self { names, numeric_nan: Vec::new() }
+        Self { names, non_finite_numerics: Vec::new() }
     }
 
     pub(super) fn names(&self) -> &[String] {
         &self.names
     }
 
-    pub(super) fn numeric_nan_columns(&self) -> &[String] {
-        &self.numeric_nan
+    pub(super) fn non_finite_numerics(&self) -> &[(String, &'static str)] {
+        &self.non_finite_numerics
     }
 
     /// Predicates and partial assignments already know the destination name.
     pub(super) fn observe(&mut self, name: &str, cell: &Cell) {
-        if matches!(cell, Cell::Numeric(PgNumeric::NaN)) {
-            record_numeric_nan(&mut self.numeric_nan, name);
+        if let Some(value) = non_finite_numeric(cell) {
+            record_non_finite_numeric(&mut self.non_finite_numerics, name, value);
         }
     }
 
     /// Full rows use the same column order for all three encoders.
     fn cells(&mut self, row: TableRow) -> impl Iterator<Item = Cell> + '_ {
         row.into_values().into_iter().enumerate().map(|(index, cell)| {
-            if matches!(cell, Cell::Numeric(PgNumeric::NaN))
+            if let Some(value) = non_finite_numeric(&cell)
                 && let Some(name) = self.names.get(index)
             {
-                record_numeric_nan(&mut self.numeric_nan, name);
+                record_non_finite_numeric(&mut self.non_finite_numerics, name, value);
             }
             cell
         })
-    }
-}
-
-/// Keep a single projection entry per affected column across all mutations.
-fn record_numeric_nan(columns: &mut Vec<String>, name: &str) {
-    if !columns.iter().any(|column| column == name) {
-        columns.push(name.to_owned());
     }
 }
 
@@ -1006,7 +1020,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn numeric_nan_columns_follow_the_selected_encoder() {
+    fn non_finite_numerics_follow_the_selected_encoder() {
         let schema = copy_schema(&[
             ("Tags", PgType::INT4_ARRAY, true),
             ("First", PgType::NUMERIC, false),
@@ -1023,23 +1037,28 @@ pub(super) mod tests {
                 Cell::Numeric(second),
             ])
         };
-        let rows = vec![row(Cell::Null, "1.25".parse().unwrap()), row(Cell::Null, PgNumeric::NaN)];
+        let rows = vec![
+            row(Cell::Null, "1.25".parse().unwrap()),
+            row(Cell::Null, PgNumeric::NegativeInfinity),
+            row(Cell::Null, PgNumeric::PositiveInfinity),
+        ];
+        let expected = [("first".to_owned(), "NaN"), ("second".to_owned(), "-Infinity")];
 
         let (copy, columns) = prepare_copy_rows(&schema, rows.clone()).unwrap();
         assert!(matches!(copy, PreparedRows::ArrowRecordBatch(_)));
-        assert_eq!(columns.numeric_nan_columns(), ["first", "second"]);
+        assert_eq!(columns.non_finite_numerics(), expected);
 
         let mut columns = BatchColumns::new(&schema);
         let appender = prepare_rows(rows, &mut columns);
         assert!(matches!(appender, PreparedRows::Appender(_)));
-        assert_eq!(columns.numeric_nan_columns(), ["first", "second"]);
+        assert_eq!(columns.non_finite_numerics(), expected);
 
         // The array selects SQL literals before either numeric cell is seen.
         let mut columns = BatchColumns::new(&schema);
         let tags = Cell::Array(ArrayCell::I32(vec![Some(1)]));
-        let sql = prepare_rows(vec![row(tags, PgNumeric::NaN)], &mut columns);
+        let sql = prepare_rows(vec![row(tags, PgNumeric::NegativeInfinity)], &mut columns);
         assert!(matches!(sql, PreparedRows::SqlLiterals(_)));
-        assert_eq!(columns.numeric_nan_columns(), ["first", "second"]);
+        assert_eq!(columns.non_finite_numerics(), expected);
     }
 
     #[test]

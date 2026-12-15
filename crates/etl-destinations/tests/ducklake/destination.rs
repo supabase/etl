@@ -6405,8 +6405,8 @@ async fn numeric_nan_in_decimal_reports_column_on_copy_and_streaming() {
     for error in [buffered_error, copy_error, streaming_error, update_error] {
         assert_eq!(error.kind(), ErrorKind::UnsupportedValueInDestination);
         assert_eq!(error.retryability(), Retryability::Permanent);
-        assert!(error.description().unwrap().contains("NaN"));
         let detail = error.detail().unwrap();
+        assert!(detail.contains("received NaN"));
         assert!(detail.contains("payments"));
         assert!(detail.contains("amount"));
         assert!(detail.contains("DECIMAL(10,2)"));
@@ -6417,6 +6417,62 @@ async fn numeric_nan_in_decimal_reports_column_on_copy_and_streaming() {
     assert_eq!(count_rows(&conn, &table), 0);
     assert_eq!(count_applied_batches(&conn, &table, "copy"), 0);
     assert_eq!(read_streaming_progress(&conn, &table), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn numeric_infinities_fail_in_decimal_after_relaxing_source_precision() {
+    use etl::{
+        data::PgNumeric,
+        event::{InsertEvent, RelationEvent},
+    };
+
+    let lake = create_test_lake("numeric_infinities").await;
+    let original = numeric_schema(numeric_typmod(10, 2), 1);
+    let relaxed = numeric_schema(-1, 2);
+    let store = MemoryStore::new();
+    store.store_table_schema(original.clone()).await.unwrap();
+    store.store_table_schema(relaxed.clone()).await.unwrap();
+    let destination =
+        new_unbuffered_test_destination(&lake.catalog_url, &lake.data_url, store).await;
+    let row = |id, value| TableRow::new(vec![Cell::I32(id), Cell::Null, Cell::Numeric(value)]);
+
+    destination
+        .write_table_rows_for_tests(
+            &make_replicated_table_schema(&original),
+            vec![row(1, "1.25".parse().unwrap())],
+        )
+        .await
+        .unwrap();
+
+    // Postgres now accepts infinities, but DuckLake still has DECIMAL(10,2).
+    let replicated = make_replicated_table_schema(&relaxed);
+    destination
+        .write_events(vec![Event::Relation(RelationEvent {
+            replicated_table_schema: replicated.clone(),
+        })])
+        .await
+        .unwrap();
+
+    for value in [PgNumeric::PositiveInfinity, PgNumeric::NegativeInfinity] {
+        let expected = format!("received {value}");
+        let error = destination
+            .write_events(vec![Event::Insert(InsertEvent {
+                commit_lsn: PgLsn::from(3_u64),
+                tx_ordinal: 0,
+                replicated_table_schema: replicated.clone(),
+                table_row: row(2, value),
+            })])
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::UnsupportedValueInDestination);
+        assert_eq!(error.retryability(), Retryability::Permanent);
+        let detail = error.detail().unwrap();
+        assert!(detail.contains(&expected));
+        assert!(detail.contains("DECIMAL(10,2)"));
+    }
+
+    destination.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -6514,6 +6570,8 @@ async fn full_identity_delete_matches_stored_value_on_every_write_path() {
         ("f8_subnormal", PgType::FLOAT8, -1, Cell::F64(5e-324)),
         ("f8_small", PgType::FLOAT8, -1, Cell::F64(1.2345e-25)),
         ("numeric_nan", PgType::NUMERIC, -1, numeric("NaN")),
+        ("numeric_infinity", PgType::NUMERIC, -1, numeric("Infinity")),
+        ("numeric_negative_infinity", PgType::NUMERIC, -1, numeric("-Infinity")),
         ("wide_numeric_nan", PgType::NUMERIC, numeric_typmod(39, 2), numeric("NaN")),
         ("numeric_10_2", PgType::NUMERIC, numeric_typmod(10, 2), numeric("1.10")),
         ("numeric_10_2_min", PgType::NUMERIC, numeric_typmod(10, 2), numeric("-99999999.99")),

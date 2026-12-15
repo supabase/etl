@@ -504,6 +504,15 @@ impl PreparedDuckLakeCopyBatch {
     }
 }
 
+/// Joins quoted column identifiers for insert/select lists.
+fn quoted_column_list<'a>(column_names: impl IntoIterator<Item = &'a String>) -> String {
+    column_names
+        .into_iter()
+        .map(|column_name| quote_identifier(column_name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl PreparedDuckLakeTableBatch {
     /// Returns the destination table this batch targets.
     pub(super) fn table_name(&self) -> &DuckLakeTableName {
@@ -512,15 +521,15 @@ impl PreparedDuckLakeTableBatch {
 
     /// Source type changes can leave a different physical type in DuckLake.
     /// Bind one projection for the affected columns without executing a query.
-    fn validate_numeric_nans(&self, conn: &duckdb::Connection) -> EtlResult<()> {
-        let numeric_nan_columns = self.columns.numeric_nan_columns();
-        if numeric_nan_columns.is_empty() {
+    fn validate_non_finite_numerics(&self, conn: &duckdb::Connection) -> EtlResult<()> {
+        let columns = self.columns.non_finite_numerics();
+        if columns.is_empty() {
             return Ok(());
         }
 
         let sql = format!(
             "select {} from {} limit 0",
-            quoted_column_list(numeric_nan_columns),
+            quoted_column_list(columns.iter().map(|(name, _)| name)),
             qualified_lake_table_name(&self.table_name),
         );
         let statement = conn.prepare(&sql).map_err(|error| {
@@ -531,16 +540,16 @@ impl PreparedDuckLakeTableBatch {
             )
         })?;
 
-        for (index, column) in (0..statement.column_count()).zip(numeric_nan_columns) {
+        for (index, (column, value)) in (0..statement.column_count()).zip(columns) {
             let typ = statement.column_logical_type(index);
             if typ.id() == LogicalTypeId::Decimal {
                 return Err(etl_error!(
                     ErrorKind::UnsupportedValueInDestination,
-                    "DuckLake DECIMAL cannot represent PostgreSQL numeric NaN",
+                    "DuckLake DECIMAL cannot represent non-finite PostgreSQL numeric values",
                     format!(
-                        "Table '{}', column '{}' uses DECIMAL({},{}). Correct the source value, \
-                         then reset the table with initial sync enabled to avoid replaying the \
-                         same change.",
+                        "Table '{}', column '{}' received {value} for DECIMAL({},{}). Correct the \
+                         source value, then reset the table with initial sync enabled to avoid \
+                         replaying the same change.",
                         self.table_name,
                         column,
                         typ.decimal_width(),
@@ -1982,15 +1991,6 @@ fn update_table_streaming_progress(
     Ok(())
 }
 
-/// Joins quoted column identifiers for insert/select lists.
-fn quoted_column_list(column_names: &[String]) -> String {
-    column_names
-        .iter()
-        .map(|column_name| quote_identifier(column_name))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// Reusable per-batch temp staging table for DuckLake upserts.
 struct ReusableStagingTable {
     table_name: DuckLakeTableName,
@@ -2251,7 +2251,7 @@ impl DuckLakeCopyAccumulator {
             return Ok(false);
         }
 
-        batch.batch.validate_numeric_nans(conn)?;
+        batch.batch.validate_non_finite_numerics(conn)?;
 
         let estimated_bytes = batch.estimated_bytes;
         let (batch_id, marker, prepared_rows) = batch.into_buffer_parts()?;
@@ -2416,7 +2416,7 @@ fn apply_table_batch_inner(
         if let Some(hook) = &batch.test_hook {
             hook(conn, operation_context)?;
         }
-        batch.validate_numeric_nans(conn)?;
+        batch.validate_non_finite_numerics(conn)?;
 
         match &batch.action {
             PreparedDuckLakeTableBatchAction::Mutation(prepared_mutations) => {
@@ -4247,7 +4247,7 @@ mod tests {
     }
 
     #[test]
-    fn numeric_nan_checks_physical_types_for_sql_rows_and_keys_after_replay_filtering() {
+    fn non_finite_numerics_check_physical_types_for_sql_rows_and_keys_after_replay_filtering() {
         use etl::data::{ArrayCell, PgNumeric};
 
         let conn = duckdb::Connection::open_in_memory().unwrap();
@@ -4266,17 +4266,17 @@ mod tests {
                 .with_primary_key(1),
             ColumnSchema::new("tags".to_owned(), PgType::TEXT_ARRAY, -1, 3, true),
         ]);
-        let nan = Cell::Numeric(PgNumeric::NaN);
+        let infinity = Cell::Numeric(PgNumeric::PositiveInfinity);
         let row = TableRow::new(vec![
-            nan.clone(),
-            nan.clone(),
+            Cell::Numeric(PgNumeric::NaN),
+            infinity.clone(),
             Cell::Array(ArrayCell::String(vec![Some("private".to_owned())])),
         ]);
         let position = EventPosition::new(PgLsn::from(1), 0);
         let context = DuckLakeBlockingOperationContext::for_tests();
         for mutation in [
             TableMutation::Insert(row),
-            TableMutation::Delete(OldTableRow::Key(TableRow::new(vec![nan]))),
+            TableMutation::Delete(OldTableRow::Key(TableRow::new(vec![infinity]))),
         ] {
             let batches = prepare_mutation_table_batches(
                 &schema,
@@ -4295,7 +4295,7 @@ mod tests {
             progress.progress = Some(None);
             let error = apply_table_batches(&conn, &batches, &context, &mut progress).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::UnsupportedValueInDestination);
-            assert!(error.detail().unwrap().contains("amount"));
+            assert!(error.detail().unwrap().contains("column 'amount' received Infinity"));
             assert!(!error.to_string().contains("private"));
             assert!(matches!(progress.progress, Some(None)));
         }
