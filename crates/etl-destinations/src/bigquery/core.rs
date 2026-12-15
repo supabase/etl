@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Display,
+    fmt::{self, Display},
     num::NonZeroU16,
     str::FromStr,
     sync::Arc,
@@ -843,11 +843,7 @@ where
         let table_rows = table_rows
             .into_iter()
             .map(|row| {
-                bigquery_upsert_row(
-                    replicated_table_schema,
-                    row,
-                    BIGQUERY_COPY_SEQUENCE_NUMBER.to_owned(),
-                )
+                bigquery_upsert_row(replicated_table_schema, row, BIGQUERY_COPY_SEQUENCE_NUMBER)
             })
             .collect::<EtlResult<Vec<BigQueryTableRow>>>()?;
 
@@ -1772,9 +1768,11 @@ where
 /// the same source event position without this extra section. The internal
 /// ordinal makes the ordering within generated rows explicit instead of relying
 /// on append order or BigQuery ingestion-time tie-breaking.
-fn bigquery_sequence_number(event_position: EventPosition, internal_ordinal: u64) -> String {
+fn bigquery_sequence_number(event_position: EventPosition, internal_ordinal: u64) -> impl Display {
     let commit_lsn = u64::from(event_position.commit_lsn);
-    format!("{commit_lsn:016x}/{:016x}/{internal_ordinal:016x}", event_position.tx_ordinal)
+    let tx_ordinal = event_position.tx_ordinal;
+
+    fmt::from_fn(move |f| write!(f, "{commit_lsn:016x}/{tx_ordinal:016x}/{internal_ordinal:016x}"))
 }
 
 /// Checks a complete row before positional fields or CDC metadata are encoded.
@@ -1803,7 +1801,7 @@ fn ensure_bigquery_full_row_matches_schema(
 fn bigquery_upsert_row(
     replicated_table_schema: &ReplicatedTableSchema,
     table_row: TableRow,
-    sequence_number: String,
+    sequence_number: impl Display,
 ) -> EtlResult<BigQueryTableRow> {
     ensure_bigquery_full_row_matches_schema(replicated_table_schema, &table_row)?;
 
@@ -2122,7 +2120,7 @@ fn bigquery_primary_key_tagged_cells_from_old_row(
 fn bigquery_delete_row(
     replicated_table_schema: &ReplicatedTableSchema,
     old_table_row: OldTableRow,
-    sequence_number: String,
+    sequence_number: impl Display,
 ) -> EtlResult<BigQueryTableRow> {
     let source_column_count = replicated_table_schema.column_schemas().len();
     let tagged_cells =
@@ -3384,7 +3382,7 @@ mod tests {
         let row = bigquery_delete_row(
             &replicated_table_schema,
             OldTableRow::Key(TableRow::new(vec![Cell::I32(42), Cell::I32(7)])),
-            "lsn:1".to_owned(),
+            "lsn:1",
         )
         .unwrap();
 
@@ -3423,7 +3421,7 @@ mod tests {
                 Cell::String("alice".to_owned()),
                 Cell::I32(7),
             ])),
-            "lsn:1".to_owned(),
+            "lsn:1",
         )
         .unwrap();
 
@@ -3438,11 +3436,31 @@ mod tests {
     }
 
     #[test]
+    fn copy_sequence_is_encoded_separately_from_the_last_formatted_cell() {
+        let row = BigQueryTableRow::try_from_cdc_cells(
+            [(1, Cell::Uuid(Uuid::nil()))],
+            1,
+            BigQueryOperationType::Upsert.as_str(),
+            BIGQUERY_COPY_SEQUENCE_NUMBER,
+        )
+        .unwrap();
+
+        assert_eq!(
+            row.encode_to_vec(),
+            expected_row_bytes(vec![
+                (1, Cell::String("00000000-0000-0000-0000-000000000000".to_owned())),
+                (2, Cell::String("UPSERT".to_owned())),
+                (3, Cell::String("0/0/0".to_owned())),
+            ])
+        );
+    }
+
+    #[test]
     fn bigquery_sequence_number_uses_three_64_bit_hex_sections() {
         let event_position = EventPosition::new(PgLsn::from(u64::MAX), u64::MAX);
 
         assert_eq!(
-            bigquery_sequence_number(event_position, u64::MAX),
+            bigquery_sequence_number(event_position, u64::MAX).to_string(),
             "ffffffffffffffff/ffffffffffffffff/ffffffffffffffff"
         );
     }
@@ -3799,12 +3817,8 @@ mod tests {
             let mut rows = model
                 .iter()
                 .map(|(id, value)| {
-                    bigquery_upsert_row(
-                        &schema,
-                        row(*id, value),
-                        BIGQUERY_COPY_SEQUENCE_NUMBER.to_owned(),
-                    )
-                    .unwrap()
+                    bigquery_upsert_row(&schema, row(*id, value), BIGQUERY_COPY_SEQUENCE_NUMBER)
+                        .unwrap()
                 })
                 .collect::<Vec<_>>();
             let old_image = |id: i32, value: &Option<String>| {
@@ -4009,10 +4023,8 @@ mod tests {
             let a = Some("a".to_owned());
             let b = Some("b".to_owned());
             let mut rows = vec![
-                bigquery_upsert_row(&schema, row(1, &a), BIGQUERY_COPY_SEQUENCE_NUMBER.to_owned())
-                    .unwrap(),
-                bigquery_upsert_row(&schema, row(2, &b), BIGQUERY_COPY_SEQUENCE_NUMBER.to_owned())
-                    .unwrap(),
+                bigquery_upsert_row(&schema, row(1, &a), BIGQUERY_COPY_SEQUENCE_NUMBER).unwrap(),
+                bigquery_upsert_row(&schema, row(2, &b), BIGQUERY_COPY_SEQUENCE_NUMBER).unwrap(),
             ];
             let key = |id| Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(id)])));
             let position = |ordinal| EventPosition::new(PgLsn::from(u64::MAX), ordinal);
