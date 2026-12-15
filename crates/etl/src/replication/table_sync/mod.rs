@@ -316,7 +316,7 @@ where
             warn_if_partial_updates_rejected::<D>(&replicated_table_schema);
 
             let ShutdownResult::Ok(prepared) = with_shutdown!(
-                destination.begin_table_copy(&replicated_table_schema, slot.consistent_point),
+                destination.begin_table_copy(&replicated_table_schema),
                 shutdown_token
             ) else {
                 return Ok(TableSyncResult::Stopped);

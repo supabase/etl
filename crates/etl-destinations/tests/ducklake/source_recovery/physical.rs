@@ -231,7 +231,7 @@ async fn restored_branch(overtake_old_tip: bool) {
         .unwrap();
     assert_ne!(recovered.branch(), history.branch());
     assert_eq!(recovered.tip() > history.tip(), overtake_old_tip);
-    assert!(!recovered.contains(history.branch(), history.tip()));
+    assert!(!recovered.is_compatible(history.branch(), history.tip()));
 
     // The source-side state rewinds with the backup. Only the lake remembers
     // writes from beyond the fork.
@@ -239,7 +239,7 @@ async fn restored_branch(overtake_old_tip: bool) {
     let restored_checkpoint =
         store.get_replication_checkpoint(WorkerType::Apply).await.unwrap().unwrap();
     assert!(restored_checkpoint >= baseline);
-    assert!(recovered.contains(history.branch(), restored_checkpoint));
+    assert!(recovered.is_compatible(history.branch(), restored_checkpoint));
     let (mut stale, _) = pipeline(&lake, &restored.config, &store, &id).await;
     let error = stale.start().await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidState);
@@ -322,11 +322,11 @@ async fn independent_clusters_replace_snapshot_with_overlapping_wal() {
     second.stop().await;
 }
 
-/// A backup containing the last durable transaction can resume on a child
-/// timeline without resetting the table or duplicating the shared history.
+/// A compatible fork without a surviving slot can hide writes committed
+/// before ETL reconnects. A full copy must include that interval.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires initdb, postgres, pg_ctl, and pg_basebackup on PATH as a non-root user"]
-async fn compatible_promotion_preserves_table_and_epoch() {
+async fn promotion_without_slot_requires_copy_including_preconnect_writes() {
     let first = Cluster::fresh().await;
     let (source, table) = seed(&first.config).await;
     let lake = create_test_lake("compatible_promotion").await;
@@ -343,28 +343,99 @@ async fn compatible_promotion_preserves_table_and_epoch() {
 
     let promoted = Cluster::start(backup).await;
     let source = connect_to_source_database(&promoted.config, 0, 2, None).await.unwrap();
-    let (mut resumed, target) = pipeline(&lake, &promoted.config, &store, &id).await;
-    resumed.start().await.unwrap();
-    // Base backups omit replication slots. Wait for the new slot before
-    // issuing writes whose WAL must remain available for replication.
-    timeout(Duration::from_secs(30), async {
-        while !sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from pg_replication_slots where active)",
-        )
-        .fetch_one(&source)
+    sqlx::query("insert into public.items values (3, 'before reconnect')")
+        .execute(&source)
         .await
-        .unwrap()
-        {
-            sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap();
+        .unwrap();
+
+    let (mut stale, _) = pipeline(&lake, &promoted.config, &store, &id).await;
+    assert_eq!(stale.start().await.unwrap_err().kind(), ErrorKind::InvalidState);
+    drop(stale);
+
+    store.reset_table_states_for_resync().await.unwrap();
+    let (mut resumed, target) = pipeline(&lake, &promoted.config, &store, &id).await;
+    start_copy(&mut resumed, &store, table).await;
     write_new_future(&source, &target, table).await;
     resumed.shutdown_and_wait().await.unwrap();
-    assert!(!target.was_table_dropped_for_copy(table).await);
     drop(target);
-    assert_eq!(rows(&lake), [(1, "updated".into()), (2, "new".into()), (9, "abandoned".into())]);
+
+    assert_eq!(
+        rows(&lake),
+        [
+            (1, "updated".into()),
+            (2, "new".into()),
+            (3, "before reconnect".into()),
+            (9, "abandoned".into())
+        ]
+    );
     source.close().await;
     promoted.stop().await;
+}
+
+/// Two independent promotions of exactly the same backup have the same
+/// ancestry. A later numeric WAL tip cannot establish continuity.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires local PostgreSQL server tools as a non-root user"]
+async fn identical_fork_coordinates_cannot_authorize_an_independent_restore() {
+    let origin = Cluster::fresh().await;
+    let (source, table) = seed(&origin.config).await;
+    let backup = origin.backup().await;
+    let twin = tempdir().unwrap();
+    fs::set_permissions(twin.path(), fs::metadata(backup.path()).unwrap().permissions()).unwrap();
+    utility(Command::new("cp").arg("-R").arg(backup.path().join(".")).arg(twin.path())).await;
+    source.close().await;
+    origin.stop().await;
+
+    let first = Cluster::start(backup).await;
+    let lake = create_test_lake("identical_forks").await;
+    let id = random_pipeline_id();
+    let store = TestStore::new();
+    let (mut original, target) = pipeline(&lake, &first.config, &store, &id).await;
+    start_copy(&mut original, &store, table).await;
+    let source = connect_to_source_database(&first.config, 0, 2, None).await.unwrap();
+    write_old_future(&source, &target, table).await;
+    original.shutdown_and_wait().await.unwrap();
+    drop(target);
+    let old = PgReplicationClient::connect(first.config.clone())
+        .await
+        .unwrap()
+        .source()
+        .history()
+        .await
+        .unwrap();
+    source.close().await;
+    first.stop().await;
+
+    let second = Cluster::start(twin).await;
+    let source = connect_to_source_database(&second.config, 0, 2, None).await.unwrap();
+    sqlx::query("insert into public.items values (2, 'independent')")
+        .execute(&source)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        advance_wal(&source).await;
+    }
+    let new = PgReplicationClient::connect(second.config.clone())
+        .await
+        .unwrap()
+        .source()
+        .history()
+        .await
+        .unwrap();
+    assert_eq!(new.branch(), old.branch());
+    assert!(new.is_compatible(old.branch(), old.tip()));
+    assert_ne!(new.server_start(), old.server_start());
+
+    let (mut stale, _) = pipeline(&lake, &second.config, &store, &id).await;
+    assert_eq!(stale.start().await.unwrap_err().kind(), ErrorKind::InvalidState);
+    drop(stale);
+    store.reset_table_states_for_resync().await.unwrap();
+
+    let (mut clean, _) = pipeline(&lake, &second.config, &store, &id).await;
+    start_copy(&mut clean, &store, table).await;
+    clean.shutdown_and_wait().await.unwrap();
+
+    assert_eq!(rows(&lake), [(1, "snapshot".into()), (2, "independent".into())]);
+    source.close().await;
+    second.stop().await;
 }

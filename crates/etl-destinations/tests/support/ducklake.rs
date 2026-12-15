@@ -275,6 +275,9 @@ fn postgres_catalog_attach_target(catalog_url: &Url) -> String {
         let password = std::str::from_utf8(password).expect("catalog password must be valid utf-8");
         push_conninfo_pair(&mut parts, "password", password);
     }
+    if let Some(options) = config.get_options() {
+        push_conninfo_pair(&mut parts, "options", options);
+    }
     if config.get_ssl_mode() != SslMode::Prefer {
         parts.push(format!("sslmode={}", ssl_mode_to_str(config.get_ssl_mode())));
     }

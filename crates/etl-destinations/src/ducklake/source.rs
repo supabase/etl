@@ -1,5 +1,4 @@
-//! Durable source WAL ownership and progress outside the source's restore
-//! domain.
+//! Source continuity and commit-time ownership for DuckLake replication.
 
 use etl::{
     destination::SourceWalHistory,
@@ -11,10 +10,11 @@ use etl::{
 use pg_escape::quote_identifier;
 use rand::Rng;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
+use url::Url;
 
 use crate::retry::classified_error;
 
-/// A catalog error while establishing or advancing source replay history.
+/// A catalog error while establishing or checking replay ownership.
 pub(super) fn catalog_error(error: sqlx::Error) -> EtlError {
     classified_error(
         ErrorKind::DestinationQueryFailed,
@@ -23,7 +23,7 @@ pub(super) fn catalog_error(error: sqlx::Error) -> EtlError {
     )
 }
 
-/// Requires a full synchronization before replacing the replay source.
+/// A source cannot resume from the saved lake state.
 fn resync_required() -> EtlError {
     etl_error!(
         ErrorKind::InvalidState,
@@ -33,29 +33,65 @@ fn resync_required() -> EtlError {
     )
 }
 
-/// Returns the qualified pipeline source binding table.
-fn source_table(schema: &str) -> String {
-    format!("{}.__etl_replay_sources", quote_identifier(schema))
+/// Tags both libpq and direct SQLx sessions with the same per-instance ID.
+/// The direct catalog endpoint preserves PostgreSQL startup options.
+pub(super) fn writer_catalog_url(url: &Url, writer: &str) -> Url {
+    let mut tagged = url.clone();
+    let mut options = String::new();
+    tagged.query_pairs_mut().clear().extend_pairs(url.query_pairs().filter(|(key, value)| {
+        if key == "options" {
+            options = value.to_string();
+            return false;
+        }
+        true
+    }));
+    tagged.query_pairs_mut().append_pair("options", &format!("{options} -c etl.writer={writer}"));
+    // libpq and tokio-postgres decode percent escapes but treat '+' literally.
+    let encoded = tagged.query().unwrap_or_default().replace('+', "%20");
+    tagged.set_query(Some(&encoded));
+    tagged
 }
 
-/// A catalog connection exclusively held by a running pipeline.
-///
-/// A session advisory lock fences a second process pointed at the same lake
-/// from resetting ownership while this process still has accepted writes.
+/// Holds the admission lock. A lost session can be replaced only if another
+/// writer has not taken ownership in the meantime.
+async fn acquire(pool: &PgPool, key: &str) -> EtlResult<PgConnection> {
+    let mut connection = pool.acquire().await.map_err(catalog_error)?.detach();
+    // Bound half-open sessions when a worker host disappears without a FIN.
+    sqlx::raw_sql(
+        "set tcp_keepalives_idle = 30; set tcp_keepalives_interval = 10; set tcp_keepalives_count \
+         = 3",
+    )
+    .execute(&mut connection)
+    .await
+    .map_err(catalog_error)?;
+    let locked: bool = sqlx::query_scalar("select pg_try_advisory_lock(hashtextextended($1, 0))")
+        .bind(key)
+        .fetch_one(&mut connection)
+        .await
+        .map_err(catalog_error)?;
+
+    if !locked {
+        return Err(etl_error!(
+            ErrorKind::ReplicationSlotInUse,
+            "Another process owns this DuckLake replay source"
+        ));
+    }
+
+    Ok(connection)
+}
+
+/// A pipeline's current replay generation and writer admission session.
 pub(super) struct ReplaySource {
     connection: PgConnection,
-    table: String,
-    namespace: String,
+    lock_key: String,
     pub(super) pipeline_id: PipelineId,
-    /// Identifies tables bound since the last divergent full resync.
     pub(super) generation: String,
     branch: String,
-    through: PgLsn,
+    server_start: String,
 }
 
 impl ReplaySource {
-    /// Validates durable progress before binding this pipeline to the current
-    /// branch.
+    /// Validates continuity and transfers write authority in one transaction.
     pub(super) async fn open(
         pool: &PgPool,
         schema: &str,
@@ -65,144 +101,147 @@ impl ReplaySource {
         full_copy: bool,
         checkpoint: Option<PgLsn>,
     ) -> EtlResult<Self> {
-        let table = source_table(schema);
-        let namespace = namespace.unwrap_or_default().to_owned();
-        // Detaching closes the underlying session on drop, including startup
-        // errors.
-        let mut connection = pool.acquire().await.map_err(catalog_error)?.detach();
-        let lock_key = serde_json::to_string(&(schema, &namespace, pipeline_id.as_str()))
+        let namespace = namespace.unwrap_or_default();
+        let lock_key = serde_json::to_string(&(schema, namespace, pipeline_id.as_str()))
             .expect("a tuple of strings is serializable");
-        let locked: bool =
-            sqlx::query_scalar("select pg_try_advisory_lock(hashtextextended($1, 0))")
-                .bind(lock_key)
-                .fetch_one(&mut connection)
-                .await
-                .map_err(catalog_error)?;
-        if !locked {
-            return Err(etl_error!(
-                ErrorKind::ReplicationSlotInUse,
-                "Another process owns this DuckLake replay source"
-            ));
-        }
+        let mut connection = acquire(pool, &lock_key).await?;
+        let mut tx = connection.begin().await.map_err(catalog_error)?;
+        let schema = quote_identifier(schema);
+        let table = format!("{schema}.__etl_replay_sources");
         let query = format!(
-            "select branch, through_lsn::text, generation from {table} where namespace = $1 and \
-             pipeline_id = $2"
+            "select branch, server_start, generation from {table}
+            where namespace = $1 and pipeline_id = $2 and through_lsn <= $3::text::pg_lsn"
         );
-        let prior: Option<(String, String, String)> = sqlx::query_as(AssertSqlSafe(query))
-            .bind(&namespace)
+        let prior: Option<(String, Option<String>, String)> = sqlx::query_as(AssertSqlSafe(query))
+            .bind(namespace)
             .bind(pipeline_id.as_str())
-            .fetch_optional(&mut connection)
+            .bind(history.tip().to_string())
+            .fetch_optional(&mut *tx)
             .await
             .map_err(catalog_error)?;
-        let new_generation = || format!("{:032x}", rand::rng().random::<u128>());
-        let (through, generation) = match prior {
-            Some((branch, lsn, generation)) => {
-                let durable: PgLsn = lsn.parse().map_err(|_| {
-                    etl_error!(ErrorKind::InvalidState, "Invalid catalog WAL position")
-                })?;
-                let required = durable.max(checkpoint.unwrap_or(PgLsn::from(0)));
-                if history.contains(&branch, required) {
-                    (required, generation)
-                } else if full_copy && checkpoint.is_none() {
-                    (PgLsn::from(0), new_generation())
-                } else {
-                    return Err(resync_required());
-                }
+
+        // Two restorations of one backup can share even their fork point.
+        // Require the same running server and exact branch on automatic resume.
+        let generation = match prior {
+            Some((branch, Some(start), generation))
+                if branch == history.branch()
+                    && start == history.server_start()
+                    && checkpoint.is_none_or(|lsn| lsn <= history.tip()) =>
+            {
+                generation
             }
-            None if full_copy && checkpoint.is_none() => (PgLsn::from(0), new_generation()),
-            None => return Err(resync_required()),
+            _ if full_copy && checkpoint.is_none() => {
+                format!("{:032x}", rand::rng().random::<u128>())
+            }
+            _ => return Err(resync_required()),
         };
+
+        // This UPDATE conflicts with the shared row lock taken by each snapshot
+        // and epoch transaction. Old transactions finish first or fail closed.
+        let retire = format!(
+            "update {schema}.__etl_replay_writers set retired = true
+            where writer = (select writer from {table} where namespace = $1 and pipeline_id = $2)
+            and writer <> current_setting('etl.writer')"
+        );
+        sqlx::query(AssertSqlSafe(retire))
+            .bind(namespace)
+            .bind(pipeline_id.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(catalog_error)?;
+        let register = format!(
+            "insert into {schema}.__etl_replay_writers (writer, backend)
+            values (current_setting('etl.writer'), pg_backend_pid())
+            on conflict (writer) do update set backend = excluded.backend where not \
+             __etl_replay_writers.retired"
+        );
+        if sqlx::query(AssertSqlSafe(register))
+            .execute(&mut *tx)
+            .await
+            .map_err(catalog_error)?
+            .rows_affected()
+            != 1
+        {
+            return Err(resync_required());
+        }
+
+        // Keep the last observed startup tip as a lower bound for this
+        // server. The apply checkpoint covers later durable stream progress.
         let query = format!(
-            "insert into {table} (namespace, pipeline_id, branch, through_lsn, generation)
-            values ($1, $2, $3, $4::text::pg_lsn, $5) on conflict (namespace, pipeline_id)
-            do update set branch = excluded.branch, through_lsn = excluded.through_lsn, generation \
-             = excluded.generation"
+            "insert into {table} (namespace, pipeline_id, branch, server_start, generation, \
+             writer, through_lsn)
+            values ($1, $2, $3, $4, $5, current_setting('etl.writer'), $6::text::pg_lsn)
+            on conflict (namespace, pipeline_id) do update set branch = excluded.branch,
+            through_lsn = excluded.through_lsn,
+            server_start = excluded.server_start, generation = excluded.generation, writer = \
+             excluded.writer"
         );
         sqlx::query(AssertSqlSafe(query))
-            .bind(&namespace)
+            .bind(namespace)
             .bind(pipeline_id.as_str())
             .bind(history.branch())
-            .bind(through.to_string())
+            .bind(history.server_start())
             .bind(&generation)
-            .execute(&mut connection)
+            .bind(history.tip().to_string())
+            .execute(&mut *tx)
             .await
             .map_err(catalog_error)?;
+        tx.commit().await.map_err(catalog_error)?;
+
         Ok(Self {
             connection,
-            table,
-            namespace,
+            lock_key,
             pipeline_id: pipeline_id.clone(),
-            branch: history.branch().to_owned(),
-            through,
             generation,
+            branch: history.branch().to_owned(),
+            server_start: history.server_start().to_owned(),
         })
     }
 
-    /// Rejects a changed worker endpoint before it can consume a slot.
-    ///
-    /// Re-enter pipeline startup to adopt a compatible new timeline after
-    /// all work from the previous connection has drained.
-    pub(super) fn verify_worker(
-        &self,
+    /// Rechecks the worker endpoint and replaces a dead admission session
+    /// only while this writer still owns its fence.
+    pub(super) async fn verify_worker(
+        &mut self,
+        pool: &PgPool,
+        schema: &str,
         id: &PipelineId,
         history: &SourceWalHistory,
     ) -> EtlResult<()> {
         if id != &self.pipeline_id
             || history.branch() != self.branch
-            || !history.contains(&self.branch, self.through)
+            || history.server_start() != self.server_start
         {
-            return Err(etl_error!(
-                ErrorKind::InvalidState,
-                "DuckLake worker source changed",
-                "Restart the pipeline to validate the source history before resuming"
-            ));
-        }
-        Ok(())
-    }
-
-    /// Records a required WAL prefix before any dependent lake mutation.
-    ///
-    /// A crash between this update and the lake commit can require a
-    /// conservative resync. It cannot authorize applying an old watermark
-    /// to a divergent branch.
-    pub(super) async fn observe(&mut self, through: PgLsn) -> EtlResult<()> {
-        if through <= self.through {
-            // A disconnected session loses its advisory lock. Replayed work
-            // must observe that loss even when the frontier already covers it.
-            self.connection.ping().await.map_err(catalog_error)?;
-            return Ok(());
-        }
-        let query = format!(
-            "update {} set through_lsn = $3::text::pg_lsn where namespace = $1 and pipeline_id = \
-             $2",
-            self.table
-        );
-        let updated = sqlx::query(AssertSqlSafe(query))
-            .bind(&self.namespace)
-            .bind(self.pipeline_id.as_str())
-            .bind(through.to_string())
-            .execute(&mut self.connection)
-            .await
-            .map_err(catalog_error)?;
-        if updated.rows_affected() != 1 {
             return Err(resync_required());
         }
-        self.through = through;
+        if self.connection.ping().await.is_ok() {
+            return Ok(());
+        }
+
+        let mut connection = acquire(pool, &self.lock_key).await?;
+        let query = format!(
+            "update {}.__etl_replay_writers set backend = pg_backend_pid()
+            where writer = current_setting('etl.writer') and not retired",
+            quote_identifier(schema)
+        );
+        if sqlx::query(AssertSqlSafe(query))
+            .execute(&mut connection)
+            .await
+            .map_err(catalog_error)?
+            .rows_affected()
+            != 1
+        {
+            return Err(resync_required());
+        }
+        self.connection = connection;
         Ok(())
     }
 }
 
-/// Creates the catalog binding for new and existing installations.
+/// Installs commit guards on the catalog tables mutated by ETL. Catalog
+/// maintenance and unbound destination setup run without a registered writer.
 pub(super) async fn ensure_replay_sources(pool: &PgPool, schema: &str) -> EtlResult<()> {
-    let table = source_table(schema);
-    sqlx::query(AssertSqlSafe(format!(
-        "create table if not exists {table} (
-        namespace text not null, pipeline_id text not null, branch text not null,
-        through_lsn pg_lsn not null, generation text not null, primary key (namespace, \
-         pipeline_id))"
-    )))
-    .execute(pool)
-    .await
-    .map_err(catalog_error)?;
+    let schema = quote_identifier(schema);
+    let ddl = include_str!("replay_source.sql").replace("@schema@", &schema);
+    sqlx::raw_sql(AssertSqlSafe(ddl)).execute(pool).await.map_err(catalog_error)?;
     Ok(())
 }

@@ -25,7 +25,7 @@ use etl::{
     error::EtlResult,
     event::Event,
     pipeline::PipelineId,
-    schema::{PgLsn, ReplicatedTableSchema, TableId},
+    schema::{ReplicatedTableSchema, TableId},
     test_utils::store::TestStore,
 };
 use etl_config::{
@@ -427,20 +427,16 @@ where
         self.inner.verify_source(pipeline_id, source).await
     }
 
-    async fn verify_apply_slot(&self, confirmed: Option<PgLsn>) -> EtlResult<()> {
-        self.inner.verify_apply_slot(confirmed).await
+    fn requires_checkpointed_apply_slot(&self) -> bool {
+        self.inner.requires_checkpointed_apply_slot()
     }
 
     fn update_row_requirement() -> UpdateRowRequirement {
         D::update_row_requirement()
     }
 
-    async fn begin_table_copy(
-        &self,
-        schema: &ReplicatedTableSchema,
-        consistent_point: PgLsn,
-    ) -> EtlResult<()> {
-        self.inner.begin_table_copy(schema, consistent_point).await
+    async fn begin_table_copy(&self, schema: &ReplicatedTableSchema) -> EtlResult<()> {
+        self.inner.begin_table_copy(schema).await
     }
 
     async fn shutdown(&self) -> EtlResult<()> {
@@ -829,43 +825,31 @@ impl Destination for BenchDestination {
         }
     }
 
-    async fn begin_table_copy(
-        &self,
-        schema: &ReplicatedTableSchema,
-        consistent_point: PgLsn,
-    ) -> EtlResult<()> {
+    async fn begin_table_copy(&self, schema: &ReplicatedTableSchema) -> EtlResult<()> {
         match self {
-            Self::Null(destination) => destination.begin_table_copy(schema, consistent_point).await,
+            Self::Null(destination) => destination.begin_table_copy(schema).await,
             #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => {
-                destination.begin_table_copy(schema, consistent_point).await
-            }
+            Self::BigQuery(destination) => destination.begin_table_copy(schema).await,
             #[cfg(feature = "clickhouse")]
-            Self::ClickHouse(destination) => {
-                destination.begin_table_copy(schema, consistent_point).await
-            }
+            Self::ClickHouse(destination) => destination.begin_table_copy(schema).await,
             #[cfg(feature = "ducklake")]
-            Self::DuckLake(destination) => {
-                destination.begin_table_copy(schema, consistent_point).await
-            }
+            Self::DuckLake(destination) => destination.begin_table_copy(schema).await,
             #[cfg(feature = "snowflake")]
-            Self::Snowflake(destination) => {
-                destination.begin_table_copy(schema, consistent_point).await
-            }
+            Self::Snowflake(destination) => destination.begin_table_copy(schema).await,
         }
     }
 
-    async fn verify_apply_slot(&self, confirmed: Option<PgLsn>) -> EtlResult<()> {
+    fn requires_checkpointed_apply_slot(&self) -> bool {
         match self {
-            Self::Null(destination) => destination.verify_apply_slot(confirmed).await,
+            Self::Null(destination) => destination.requires_checkpointed_apply_slot(),
             #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => destination.verify_apply_slot(confirmed).await,
+            Self::BigQuery(destination) => destination.requires_checkpointed_apply_slot(),
             #[cfg(feature = "clickhouse")]
-            Self::ClickHouse(destination) => destination.verify_apply_slot(confirmed).await,
+            Self::ClickHouse(destination) => destination.requires_checkpointed_apply_slot(),
             #[cfg(feature = "ducklake")]
-            Self::DuckLake(destination) => destination.verify_apply_slot(confirmed).await,
+            Self::DuckLake(destination) => destination.requires_checkpointed_apply_slot(),
             #[cfg(feature = "snowflake")]
-            Self::Snowflake(destination) => destination.verify_apply_slot(confirmed).await,
+            Self::Snowflake(destination) => destination.requires_checkpointed_apply_slot(),
         }
     }
 

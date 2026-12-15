@@ -6,6 +6,7 @@ use etl::{
     error::{ErrorKind, EtlResult},
     etl_error,
     pipeline::PipelineId,
+    schema::TableId,
 };
 use pg_escape::quote_identifier;
 use rand::Rng;
@@ -61,7 +62,10 @@ pub(super) async fn ensure_replay_epoch_table_exists(
     let sql = format!(
         "alter table {table_name} add column if not exists pending_replay_epoch text, add column \
          if not exists owner_pipeline text, add column if not exists source_generation text, add \
-         column if not exists physical_key text;"
+         column if not exists physical_key text,
+         add column if not exists source_relation bigint,
+         add column if not exists claim_generation text,
+         add column if not exists object_id bigint;"
     );
     sqlx::query(AssertSqlSafe(sql)).execute(pool).await.map_err(|source| {
         classified_error(
@@ -84,8 +88,8 @@ pub(super) async fn ensure_replay_epoch_table_exists(
 
 /// Claims a destination table before its first copy or reset.
 ///
-/// A stored ETL mapping identifies a legacy managed table. Without one, an
-/// existing physical table must already belong to this pipeline. A missing
+/// Replacement requires both the original DuckLake object and the source
+/// relation that claimed it. A new source generation may remap OIDs. A missing
 /// physical table can still have old replay markers, so the caller starts a
 /// fresh epoch even when there is nothing to drop.
 pub(super) async fn claim_copy_target(
@@ -93,7 +97,8 @@ pub(super) async fn claim_copy_target(
     schema: &str,
     table: &DuckLakeTableName,
     owner: &PipelineId,
-    mapped: bool,
+    generation: &str,
+    relation: TableId,
 ) -> EtlResult<bool> {
     let epochs = replay_epochs_table_name(schema);
     let physical_key = serde_json::to_string(&(
@@ -105,8 +110,8 @@ pub(super) async fn claim_copy_target(
     let schema = quote_identifier(schema);
     let sql = format!(
         r#"with target as (
-            select exists (
-                select 1 from {schema}.ducklake_table t
+            select (
+                select t.table_id from {schema}.ducklake_table t
                 join {schema}.ducklake_schema s on s.schema_id = t.schema_id
                 left join {schema}.ducklake_schema parent
                     on parent.schema_id = (to_jsonb(s)->>'parent_schema_id')::bigint
@@ -116,23 +121,31 @@ pub(super) async fn claim_copy_target(
                     and lower(parent.schema_name collate "C") is not distinct from lower($3 collate "C")
                     and to_jsonb(parent)->>'parent_schema_id' is null
                     and t.end_snapshot is null and s.end_snapshot is null
-            ) as present
+            ) as object_id
         ), claimed as (
-            insert into {epochs} as e (table_name, replay_epoch, owner_pipeline, physical_key)
-            select $4, $5, $6, $8 from target
-            where $7 or not present or exists (
-                select 1 from {epochs} where table_name = $4 and owner_pipeline = $6 and physical_key = $8
+            insert into {epochs} as e (table_name, replay_epoch, owner_pipeline, physical_key,
+                                       source_relation, claim_generation, object_id)
+            select $4, $5, $6, $8, $9, $7, object_id from target
+            where object_id is null or exists (
+                select from {epochs} old where old.table_name = $4 and old.owner_pipeline = $6
+                  and old.physical_key = $8 and old.object_id = target.object_id
             )
             on conflict (table_name) do update set
                 owner_pipeline = excluded.owner_pipeline,
                 physical_key = excluded.physical_key,
+                source_relation = excluded.source_relation,
+                claim_generation = excluded.claim_generation,
+                object_id = excluded.object_id,
                 source_generation = null
             where (e.physical_key is null or e.physical_key = excluded.physical_key)
-              and (e.owner_pipeline = excluded.owner_pipeline
-                or (e.owner_pipeline is null and ($7 or not (select present from target))))
+              and (e.owner_pipeline = excluded.owner_pipeline or
+                   (e.owner_pipeline is null and excluded.object_id is null))
+              and (e.claim_generation is distinct from excluded.claim_generation
+                   or e.source_relation = excluded.source_relation)
+              and (excluded.object_id is null or e.object_id = excluded.object_id)
             returning table_name
         )
-        select present from target where exists (select 1 from claimed)"#
+        select object_id is not null from target where exists (select from claimed)"#
     );
     sqlx::query_scalar(AssertSqlSafe(sql))
         .bind(table.table())
@@ -141,8 +154,9 @@ pub(super) async fn claim_copy_target(
         .bind(table.id())
         .bind(LEGACY_REPLAY_EPOCH)
         .bind(owner.as_str())
-        .bind(mapped)
+        .bind(generation)
         .bind(physical_key)
+        .bind(i64::from(relation.into_inner()))
         .fetch_optional(pool)
         .await
         .map_err(catalog_error)?
@@ -150,8 +164,7 @@ pub(super) async fn claim_copy_target(
             etl_error!(
                 ErrorKind::InvalidState,
                 "DuckLake copy target belongs to another or unknown owner",
-                "Use the original destination mapping or move the existing table aside before \
-                 resync"
+                "Move the existing table aside before resync"
             )
         })
 }
@@ -168,7 +181,8 @@ pub(super) async fn finish_source_copy(
     let epochs = replay_epochs_table_name(schema);
     let query = format!(
         "update {epochs} set source_generation = $3 where table_name = $1
-        and owner_pipeline = $2 and pending_replay_epoch is null"
+        and owner_pipeline = $2 and claim_generation = $3 and object_id is not null and \
+         pending_replay_epoch is null"
     );
     let result = sqlx::query(AssertSqlSafe(query))
         .bind(table.id())
@@ -195,18 +209,30 @@ pub(super) async fn validate_resumed_tables(
     owner: &PipelineId,
     generation: &str,
     tables: &[String],
+    relations: &[i64],
 ) -> EtlResult<()> {
     if tables.is_empty() {
         return Ok(());
     }
     let epochs = replay_epochs_table_name(schema);
-    let sql = format!("select exists (select 1 from unnest($1::text[]) as target(name)
-        where not exists (select 1 from {epochs} e where e.table_name = target.name
-        and e.owner_pipeline = $2 and e.source_generation = $3 and e.pending_replay_epoch is null))");
+    let schema = quote_identifier(schema);
+    let sql = format!(
+        r#"select exists (select from unnest($1::text[], $4::bigint[]) as target(name, relation)
+        where not exists (select from {epochs} e
+        join {schema}.ducklake_table t on t.table_id = e.object_id and t.end_snapshot is null
+        join {schema}.ducklake_schema s on s.schema_id = t.schema_id and s.end_snapshot is null
+        left join {schema}.ducklake_schema parent
+          on parent.schema_id = (to_jsonb(s)->>'parent_schema_id')::bigint and parent.end_snapshot is null
+        where e.table_name = target.name and e.source_relation = target.relation
+        and e.physical_key::jsonb = jsonb_build_array(lower(parent.schema_name collate "C"),
+             lower(s.schema_name collate "C"), lower(t.table_name collate "C"))
+        and e.owner_pipeline = $2 and e.source_generation = $3 and e.pending_replay_epoch is null))"#
+    );
     let stale: bool = sqlx::query_scalar(AssertSqlSafe(sql))
         .bind(tables)
         .bind(owner.as_str())
         .bind(generation)
+        .bind(relations)
         .fetch_one(pool)
         .await
         .map_err(catalog_error)?;

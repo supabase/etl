@@ -21,9 +21,8 @@ use etl::{
     event::{Event, EventPosition},
     pipeline::PipelineId,
     schema::{
-        ColumnAlterationKind, ColumnPresenceChangeReason, ColumnSchema, PgLsn,
-        ReplicatedTableSchema, SchemaDiff, SchemaOperation, SchemaPlan, SnapshotId, TableId,
-        TableName, TableSchema,
+        ColumnAlterationKind, ColumnPresenceChangeReason, ColumnSchema, ReplicatedTableSchema,
+        SchemaDiff, SchemaOperation, SchemaPlan, SnapshotId, TableId, TableName, TableSchema,
     },
     store::{DestinationStore, TableStateType, WorkerType},
     task::{TaskGroup, TaskRegistry, abort_and_join},
@@ -108,7 +107,7 @@ use crate::{
             build_reset_sorted_by_sql_ducklake, build_set_default_sql_ducklake,
             build_set_sorted_by_sql_ducklake, ducklake_default_expression,
         },
-        source::{ReplaySource, ensure_replay_sources},
+        source::{ReplaySource, ensure_replay_sources, writer_catalog_url},
         sql::{qualified_lake_table_name, quote_identifier},
     },
     recovery::{
@@ -618,21 +617,6 @@ impl DuckLakePoolHandle {
     }
 }
 
-/// Exclusive WAL prefix required by an event, including a split transaction
-/// whose commit framing arrives in a later batch.
-fn event_wal_end(event: &Event) -> PgLsn {
-    let commit = match event {
-        Event::Begin(e) => e.commit_lsn,
-        Event::Commit(e) => return e.end_lsn,
-        Event::Insert(e) => e.commit_lsn,
-        Event::Update(e) => e.commit_lsn,
-        Event::Delete(e) => e.commit_lsn,
-        Event::Truncate(e) => e.commit_lsn,
-        Event::Relation(e) => e.replicated_table_schema.inner().snapshot_id.commit_lsn(),
-    };
-    PgLsn::from(u64::from(commit).saturating_add(1))
-}
-
 /// A DuckLake destination that implements the ETL [`Destination`] trait.
 ///
 /// Writes data to a DuckLake data lake. DuckDB connections are pre-initialized,
@@ -1009,15 +993,22 @@ where
     }
 
     async fn verify_source(&self, id: &PipelineId, source: ReplicationSource<'_>) -> EtlResult<()> {
-        // Sample the source while progress is locked so a concurrent write
-        // cannot advance the comparison point past the observed tip.
         let mut binding = self.replay_source.lock().await;
         let history = source.history().await?;
-        if let Some(active) = binding.as_ref() {
-            return active.verify_worker(id, &history);
+
+        if let Some(active) = binding.as_mut() {
+            return active
+                .verify_worker(&self.direct_pg_pool, &self.metadata_schema, id, &history)
+                .await;
         }
+
         let states = self.store.get_table_states().await?;
-        let full_copy = states.values().all(|state| state.as_type() == TableStateType::Init);
+        let full_copy = states.values().all(|state| {
+            matches!(
+                state.as_type(),
+                TableStateType::Init | TableStateType::DataSync | TableStateType::FinishedCopy
+            )
+        });
         let checkpoint = self.store.get_replication_checkpoint(WorkerType::Apply).await?;
         let active = ReplaySource::open(
             &self.direct_pg_pool,
@@ -1030,6 +1021,7 @@ where
         )
         .await?;
         let mut resumed = Vec::new();
+        let mut relations = Vec::new();
         for (table_id, state) in states.iter() {
             if matches!(state.as_type(), TableStateType::Ready | TableStateType::SyncDone) {
                 let metadata =
@@ -1042,6 +1034,7 @@ where
                         },
                     )?;
                 resumed.push(self.stored_table_name(metadata.table_id())?.id());
+                relations.push(i64::from(table_id.into_inner()));
             }
         }
         validate_resumed_tables(
@@ -1050,29 +1043,22 @@ where
             id,
             &active.generation,
             &resumed,
+            &relations,
         )
         .await?;
         *binding = Some(active);
         Ok(())
     }
 
-    async fn begin_table_copy(
-        &self,
-        schema: &ReplicatedTableSchema,
-        consistent_point: PgLsn,
-    ) -> EtlResult<()> {
-        let owner = {
-            let mut binding = self.replay_source.lock().await;
-            let Some(source) = binding.as_mut() else {
-                return Ok(());
-            };
-            source.observe(consistent_point).await?;
-            source.pipeline_id.clone()
+    fn requires_checkpointed_apply_slot(&self) -> bool {
+        true
+    }
+
+    async fn begin_table_copy(&self, schema: &ReplicatedTableSchema) -> EtlResult<()> {
+        let Some(present) = self.claim_table_for_copy(schema).await? else {
+            return Ok(());
         };
         let table = self.resolve_destination_table_name(schema).await?;
-        let present =
-            claim_copy_target(&self.direct_pg_pool, &self.metadata_schema, &table, &owner, false)
-                .await?;
         if present {
             self.drop_table_for_copy_inner(schema).await?;
         } else {
@@ -1123,12 +1109,7 @@ where
         replicated_table_schema: &ReplicatedTableSchema,
         async_result: DropTableForCopyResult<()>,
     ) -> EtlResult<()> {
-        if let Some(owner) = self.replay_source.lock().await.as_ref().map(|s| s.pipeline_id.clone())
-        {
-            let table = self.resolve_destination_table_name(replicated_table_schema).await?;
-            claim_copy_target(&self.direct_pg_pool, &self.metadata_schema, &table, &owner, true)
-                .await?;
-        }
+        self.claim_table_for_copy(replicated_table_schema).await?;
         let result = self.drop_table_for_copy_inner(replicated_table_schema).await;
         async_result.send(result);
 
@@ -2256,6 +2237,8 @@ where
         {
             info!(platform = platform_dir, "using vendored duckdb extensions");
         }
+        let writer = format!("{:032x}", rand::rng().random::<u128>());
+        let catalog_url = writer_catalog_url(&catalog_url, &writer);
         let setup_plan = Arc::new(build_setup_plan(
             &catalog_url,
             &data_path,
@@ -2581,6 +2564,30 @@ where
         );
 
         Ok(())
+    }
+
+    /// Checks the relation and physical object before either copy-drop path.
+    /// Direct destination calls outside a pipeline have no source binding.
+    async fn claim_table_for_copy(
+        &self,
+        schema: &ReplicatedTableSchema,
+    ) -> EtlResult<Option<bool>> {
+        let binding = self.replay_source.lock().await;
+        let Some(source) = binding.as_ref() else {
+            return Ok(None);
+        };
+
+        let table = self.resolve_destination_table_name(schema).await?;
+        claim_copy_target(
+            &self.direct_pg_pool,
+            &self.metadata_schema,
+            &table,
+            &source.pipeline_id,
+            &source.generation,
+            schema.id(),
+        )
+        .await
+        .map(Some)
     }
 
     /// Drops the destination table and rotates replay state before restarting a
@@ -3930,11 +3937,6 @@ where
     /// streaming replay watermark so retries can safely detect already
     /// committed work.
     async fn write_events_inner(&self, events: Vec<Event>) -> EtlResult<()> {
-        if let Some(source) = self.replay_source.lock().await.as_mut()
-            && let Some(through) = events.iter().map(event_wal_end).max()
-        {
-            source.observe(through).await?;
-        }
         let mut event_iter = events.into_iter().peekable();
 
         while event_iter.peek().is_some() {

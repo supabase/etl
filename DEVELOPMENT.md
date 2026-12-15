@@ -206,21 +206,45 @@ and set `ETL_DUCKDB_EXTENSION_ROOT` to the absolute path of
 
 ### DuckLake source recovery
 
-DuckLake binds each pipeline and namespace to its PostgreSQL database and WAL
-history in the destination catalog. A source rebuild or divergent restore
-requires a full resync if tables are ready or an apply checkpoint exists.
-A promoted primary can resume if its WAL history contains the recorded
-position. If a running worker detects a timeline change, restart the pipeline
-so it checks the new timeline before admitting work.
+DuckLake records the pipeline, namespace, source database, timeline ancestry
+and PostgreSQL server start time in the destination catalog. Independent
+restores can have identical timeline and WAL coordinates. Automatic resume
+therefore requires the same running source server and branch. A PostgreSQL
+restart, promotion or restore requires a full resync of synchronized tables.
+Restarting only the ETL process can reuse a surviving apply slot whose
+confirmed position is covered by durable ETL progress. A missing or advanced
+slot stops replication before ETL clears the checkpoint or creates a slot.
+While the pipeline is idle, ETL records safe progress before advancing slot
+feedback, with at most one extra checkpoint per second.
 
-Stop the pipeline and use the store's `reset_table_states_for_resync()`
-operation. It clears the apply checkpoint and queues all tables for copy while
-preserving the destination mappings needed to replace existing tables. Enable
-initial copy for any tables that need their rows rebuilt. Restart with the same
-pipeline ID and namespace. Old installations with ready tables require this
-one-time resync because their stored replay positions have no source identity.
-A fresh store can replace a target already owned by that pipeline. For a legacy
-target without a mapping, move the table aside or select a fresh namespace.
+Use the direct PostgreSQL catalog endpoint for writes. It must preserve
+session startup options and allow creating functions and triggers on the
+DuckLake metadata schema. The catalog checks the writer inside each snapshot
+and replay-epoch transaction. A replacement waits for transactions already
+holding the old writer row and rejects later commits under the old identity.
+The catalog retains retired writer IDs to reject delayed work.
+
+#### Upgrade and recovery
+
+1. Schedule one pipeline at a time. Budget for a snapshot of every selected
+   table and WAL retention during copy. Stop the old writer before upgrading.
+   Keep the old binary and a backup of the store and catalog for rollback.
+2. On the first upgrade, move the existing tables aside before copying or
+   create a fresh destination and store in a new namespace. Legacy mappings
+   have no physical object IDs.
+   Preserve those tables until the new copy is verified. For a later resync,
+   ETL can replace a table whose recorded source relation and DuckLake
+   object still match. A new source generation can remap relation OIDs.
+3. Call the store's `reset_table_states_for_resync()` with the pipeline stopped.
+   This resets all tables together and clears the pipeline apply checkpoint.
+   Enable initial copy for any tables that need historical rows. A fresh
+   store or a restartable incomplete copy with no apply checkpoint can start
+   directly. A partial table reset preserves shared apply progress.
+4. Restart and verify each table reaches synchronization, compare row counts
+   and primary keys, and check a subsequent insert and update before cutover.
+   If verification fails, stop the new writer and restore the old deployment
+   with its matching store, catalog and source slot, or repeat the full copy.
+   Avoid concurrent runs of old and new binaries against the same targets.
 
 The physical recovery tests launch temporary loopback PostgreSQL servers and
 take online base backups. With the local ETL test stack running, put
