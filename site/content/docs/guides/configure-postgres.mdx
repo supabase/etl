@@ -83,9 +83,13 @@ needs. This lets ETL catch up after a temporary disconnect.
 **ETL creates its logical slots automatically.** Do not pre-create a slot for
 the pipeline. The apply worker uses `supabase_etl_apply_{pipeline_id}`; table
 sync workers create `supabase_etl_table_sync_{pipeline_id}_{table_id}` slots
-for initial sync and drop them after catch-up completes. By default, both use
-permanent PostgreSQL slots. Table-sync slots can remain after a failed or
-interrupted sync.
+for initial sync. Both use permanent PostgreSQL slots by default.
+
+After catch-up, ETL saves the handoff to the apply worker before it tries to
+drop the table-sync slot. If cleanup fails or the worker exits between these
+steps, the table can be `Ready` while the old slot still retains WAL. If disk
+usage keeps growing, [check all replication slots](#viewing-replication-slots),
+including inactive ones.
 
 After a host or network failure, PostgreSQL keeps the previous session's slot
 active until it detects the lost connection. ETL retries while that slot is
