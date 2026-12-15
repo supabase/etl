@@ -74,15 +74,10 @@ struct AppArgs {
     #[arg(long, default_value = "4")]
     pool_size: NonZeroU16,
     /// S3 access key ID.
-    #[arg(long, env = "DUCKLAKE_S3_ACCESS_KEY_ID", hide_env_values = true, requires = "data_path")]
+    #[arg(long, env = "DUCKLAKE_S3_ACCESS_KEY_ID", hide_env_values = true)]
     s3_access_key_id: Option<String>,
     /// S3 secret access key.
-    #[arg(
-        long,
-        env = "DUCKLAKE_S3_SECRET_ACCESS_KEY",
-        hide_env_values = true,
-        requires = "data_path"
-    )]
+    #[arg(long, env = "DUCKLAKE_S3_SECRET_ACCESS_KEY", hide_env_values = true)]
     s3_secret_access_key: Option<String>,
     /// S3 region.
     #[arg(long, default_value = "us-east-1")]
@@ -116,20 +111,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
     config.memory_backpressure = None;
     let store = PostgresStore::new(&config.id, config.store_pg_connection().clone()).await?;
 
-    let data_path = match args.data_path {
-        Some(url) => url,
-        None => parse_ducklake_url("target/ducklake/")?,
-    };
-    let s3 = args.s3_access_key_id.zip(args.s3_secret_access_key).map(
-        |(access_key_id, secret_access_key)| S3Config {
+    let s3 = match (&args.data_path, args.s3_access_key_id, args.s3_secret_access_key) {
+        (Some(_), Some(access_key_id), Some(secret_access_key)) => Some(S3Config {
             access_key_id,
             secret_access_key,
             region: args.s3_region,
             endpoint: args.s3_endpoint,
             url_style: args.s3_url_style,
             use_ssl: args.s3_use_ssl,
-        },
-    );
+        }),
+        _ => None,
+    };
+    let data_path = match args.data_path {
+        Some(url) => url,
+        None => parse_ducklake_url("target/ducklake/")?,
+    };
 
     let destination =
         DuckLakeDestination::builder(args.catalog_url, data_path, args.pool_size, store.clone())
@@ -157,14 +153,22 @@ mod tests {
     }
 
     #[test]
-    fn local_storage_needs_no_s3_credentials() {
-        let args = ["ducklake", "--catalog-url", "postgres://localhost/catalog"];
-        let local = parse(args).unwrap();
-        assert!(local.data_path.is_none());
+    fn only_s3_storage_requires_both_credentials() {
+        let local = ["ducklake", "--catalog-url", "postgres://localhost/catalog"];
+        let key = ["--s3-access-key-id", "placeholder-id"];
+        let secret = ["--s3-secret-access-key", "placeholder-secret"];
 
-        let s3 = args.into_iter().chain(["--data-path", "s3://example-bucket/data"]);
-        let error = parse(s3).err().unwrap();
-        assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        for credentials in [&[][..], &key, &secret] {
+            let args = local.into_iter().chain(credentials.iter().copied());
+            assert!(parse(args.clone()).unwrap().data_path.is_none());
+
+            let s3 = args.chain(["--data-path", "s3://example-bucket/data"]);
+            let error = parse(s3).err().unwrap();
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument);
+        }
+
+        let args = local.into_iter().chain(key).chain(secret);
+        assert!(parse(args).unwrap().data_path.is_none());
     }
 
     /// URL validation retains the flag and reason without echoing credentials.
