@@ -128,8 +128,11 @@ impl SourceWalHistory {
     ///
     /// Independently restored copies can have identical system identifiers,
     /// database OIDs, timelines and fork points while containing different WAL.
-    /// A match only rules out known divergences. Destinations must establish
-    /// source and slot continuity independently before reusing a watermark.
+    /// A match only rules out known divergences. Before reusing a watermark,
+    /// independently verify the source history through that position (for
+    /// example, with a content check) and check the replication slot for gaps.
+    /// Neither a matching branch nor a later tip proves that the WAL is
+    /// identical.
     pub fn is_compatible(&self, branch: &str, through: PgLsn) -> bool {
         through <= self.tip
             && (self.branch == branch
@@ -176,6 +179,7 @@ impl SourceWalHistory {
         }
 
         write!(branch, "/{timeline}").unwrap();
+
         Ok(Self { branch, ancestors, tip, server_start: server_start.to_owned() })
     }
 }
@@ -226,6 +230,16 @@ mod tests {
 
         assert!(restored.is_compatible(old.branch(), old.tip()));
         assert_ne!(restored.server_start(), old.server_start());
+    }
+
+    #[test]
+    fn crash_recovery_clones_can_match_without_a_timeline_switch() {
+        let original = history(1, "");
+        let clone = SourceWalHistory::parse(9, 20, 1, 512.into(), "", "second").unwrap();
+
+        assert_eq!(original.branch(), clone.branch());
+        assert!(clone.is_compatible(original.branch(), original.tip()));
+        assert_ne!(original.server_start(), clone.server_start());
     }
 
     #[test]
