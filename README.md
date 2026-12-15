@@ -1,10 +1,24 @@
-# Supabase ETL
+<p align="center">
+  <img alt="" width="76" height="76" src="site/public/assets/etl-favicon.svg">
+</p>
 
-An open-source Postgres replication engine written in Rust. Copy existing
-rows to ClickHouse, BigQuery, DuckLake, or Snowflake, then stream changes
-as they happen.
+<h1 align="center">Supabase ETL</h1>
 
-[Run the replicator](https://supabase.github.io/etl/guides/standalone-replicator/) · [Embed ETL in Rust](https://supabase.github.io/etl/guides/first-pipeline/) · [Browse examples](crates/etl-examples/README.md)
+<p align="center">
+  <strong>Open-source Postgres replication in Rust</strong><br>
+  Copy existing rows and stream changes to ClickHouse, BigQuery, DuckLake, or Snowflake.
+</p>
+
+<p align="center">
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="https://supabase.github.io/etl/">Docs</a> ·
+  <a href="crates/etl-examples/README.md">Rust&nbsp;examples</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/supabase/etl/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/supabase/etl/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://coveralls.io/github/supabase/etl?branch=main"><img alt="Coverage" src="https://coveralls.io/repos/github/supabase/etl/badge.svg?branch=main"></a>
+</p>
 
 ## Quickstart
 
@@ -47,12 +61,14 @@ docker compose -p etl-quickstart -f scripts/docker/docker-compose.yaml stop
 
 ## Next steps
 
-Explore the [docs](https://supabase.github.io/etl/) to run ETL yourself.
+[Run the standalone replicator](https://supabase.github.io/etl/guides/standalone-replicator/)
+or [embed ETL in Rust](https://supabase.github.io/etl/guides/first-pipeline/).
 [Supabase Pipelines](https://supabase.com/docs/guides/database/replication/pipelines)
 is the managed version of Supabase ETL.
 
 [Configure Postgres](https://supabase.github.io/etl/guides/configure-postgres/) · [Compare destinations](https://supabase.github.io/etl/reference/destinations/) · [Write a destination](https://supabase.github.io/etl/guides/custom-implementations/)
 
+> [!NOTE]
 > Supabase ETL is under active development. We’re refining the API and setup
 > before the first versioned release.
 
