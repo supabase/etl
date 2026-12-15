@@ -991,9 +991,9 @@ where
 
     async fn verify_source(&self, id: &PipelineId, source: ReplicationSource<'_>) -> EtlResult<()> {
         let mut binding = self.replay_source.lock().await;
-        let history = source.history().await?;
-
         if let Some(active) = binding.as_mut() {
+            let history = source.history().await?;
+
             return active
                 .verify_worker(&self.direct_pg_pool, &self.metadata_schema, id, &history)
                 .await;
@@ -1001,7 +1001,7 @@ where
 
         let states = self.store.get_table_states().await?;
         let checkpoint = self.store.get_replication_checkpoint(WorkerType::Apply).await?;
-        let mut resumed = ResumedTables::default();
+        let mut resumed = ResumedTables::new(&states);
         for (table_id, state) in states.iter() {
             if state.as_type().has_completed_table_sync() {
                 let metadata =
@@ -1023,7 +1023,7 @@ where
             &self.metadata_schema,
             self.table_namespace.as_deref(),
             id,
-            &history,
+            source,
             &resumed,
             checkpoint,
         )

@@ -53,6 +53,11 @@ pub(crate) const ETL_DUCKLAKE_INLINE_FLUSH_ROWS: &str = "etl_ducklake_inline_flu
 pub(crate) const ETL_DUCKLAKE_INLINE_FLUSH_DURATION_SECONDS: &str =
     "etl_ducklake_inline_flush_duration_seconds";
 pub(crate) const ETL_DUCKLAKE_RETRIES_TOTAL: &str = "etl_ducklake_retries_total";
+/// Attempts to bind an unowned legacy pipeline to its current source.
+pub(super) const ETL_DUCKLAKE_LEGACY_ADOPTION_ATTEMPTS_TOTAL: &str =
+    "etl_ducklake_legacy_adoption_attempts_total";
+/// Legacy ownership transactions committed successfully.
+pub(super) const ETL_DUCKLAKE_LEGACY_ADOPTIONS_TOTAL: &str = "etl_ducklake_legacy_adoptions_total";
 /// Transitions from pooled catalog reads to the direct catalog connection.
 pub(super) const ETL_DUCKLAKE_CATALOG_POOLER_FALLBACKS_TOTAL: &str =
     "etl_ducklake_catalog_pooler_fallbacks_total";
@@ -243,6 +248,16 @@ pub(crate) fn register_metrics() {
             ETL_DUCKLAKE_RETRIES_TOTAL,
             Unit::Count,
             "Retry attempts for DuckLake write paths, labeled by batch_kind and retry_scope."
+        );
+        describe_counter!(
+            ETL_DUCKLAKE_LEGACY_ADOPTION_ATTEMPTS_TOTAL,
+            Unit::Count,
+            "Attempts to adopt an existing DuckLake pipeline on first startup, including retries."
+        );
+        describe_counter!(
+            ETL_DUCKLAKE_LEGACY_ADOPTIONS_TOTAL,
+            Unit::Count,
+            "Committed first-time DuckLake replay ownership upgrades."
         );
         describe_counter!(
             ETL_DUCKLAKE_CATALOG_POOLER_FALLBACKS_TOTAL,

@@ -1,19 +1,26 @@
 //! Source continuity and commit-time ownership for DuckLake replication.
 
 use etl::{
-    destination::SourceWalHistory,
+    destination::{ReplicationSource, SourceWalHistory},
     error::{ErrorKind, EtlError, EtlResult},
     etl_error,
     pipeline::PipelineId,
     schema::PgLsn,
 };
+use metrics::counter;
 use pg_escape::quote_identifier;
 use rand::Rng;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
+use tracing::info;
 use url::Url;
 
 use crate::{
-    ducklake::replay_epoch::{ResumedTables, validate_resumed_tables},
+    ducklake::{
+        metrics::{
+            ETL_DUCKLAKE_LEGACY_ADOPTION_ATTEMPTS_TOTAL, ETL_DUCKLAKE_LEGACY_ADOPTIONS_TOTAL,
+        },
+        replay_epoch::{ResumedTables, validate_resumed_tables},
+    },
     retry::classified_error,
 };
 
@@ -100,10 +107,11 @@ impl ReplaySource {
         schema: &str,
         namespace: Option<&str>,
         pipeline_id: &PipelineId,
-        history: &SourceWalHistory,
-        resumed: &ResumedTables,
+        source: ReplicationSource<'_>,
+        resumed: &ResumedTables<'_>,
         checkpoint: Option<PgLsn>,
     ) -> EtlResult<Self> {
+        let history = source.history().await?;
         let namespace = namespace.unwrap_or_default();
         let lock_key = serde_json::to_string(&(schema, namespace, pipeline_id.as_str()))
             .expect("a tuple of strings is serializable");
@@ -125,6 +133,7 @@ impl ReplaySource {
 
         // Two restorations of one backup can share even their fork point.
         // Require the same running server and exact branch on automatic resume.
+        let legacy = prior.is_none() && !resumed.is_empty();
         let generation = match prior {
             Some((branch, Some(start), generation, true))
                 if branch == history.branch()
@@ -136,20 +145,20 @@ impl ReplaySource {
             _ if resumed.is_empty() && checkpoint.is_none() => {
                 format!("{:032x}", rand::rng().random::<u128>())
             }
-            None if !resumed.is_empty() => {
-                let checkpoint =
-                    checkpoint.filter(|lsn| *lsn <= history.tip()).ok_or_else(resync_required)?;
+            None if legacy => {
+                // Older catalogs never recorded a source identity. Accept this
+                // deployment as the baseline only during its first binding.
+                counter!(ETL_DUCKLAKE_LEGACY_ADOPTION_ATTEMPTS_TOTAL).increment(1);
+                if checkpoint.is_some_and(|lsn| lsn > history.tip())
+                    || !resumed.covers_handoffs(history.tip())
+                {
+                    return Err(resync_required());
+                }
+
+                source.verify_apply_slot(pipeline_id, checkpoint, resumed.states()).await?;
                 let generation = format!("{:032x}", rand::rng().random::<u128>());
-                resumed
-                    .adopt_legacy(
-                        &mut tx,
-                        schema,
-                        (namespace, pipeline_id),
-                        history,
-                        checkpoint,
-                        &generation,
-                    )
-                    .await?;
+                resumed.adopt_legacy(&mut tx, schema, pipeline_id, &generation).await?;
+
                 generation
             }
             _ => return Err(resync_required()),
@@ -211,6 +220,11 @@ impl ReplaySource {
             .await
             .map_err(catalog_error)?;
         tx.commit().await.map_err(catalog_error)?;
+
+        if legacy {
+            counter!(ETL_DUCKLAKE_LEGACY_ADOPTIONS_TOTAL).increment(1);
+            info!(%pipeline_id, "adopted existing DuckLake replay state");
+        }
 
         Ok(Self {
             connection,

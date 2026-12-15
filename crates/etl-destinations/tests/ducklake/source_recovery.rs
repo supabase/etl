@@ -1,6 +1,7 @@
 //! End-to-end recovery of DuckLake targets across source replacement and
 //! rewind.
 
+mod legacy;
 mod physical;
 
 use std::{num::NonZeroU16, time::Duration};
@@ -219,6 +220,7 @@ async fn slot_gap(recreated: bool) {
 async fn strip_ownership(catalog: &PgPool, schema: &str) {
     sqlx::raw_sql(AssertSqlSafe(format!(
         "drop table {schema}.__etl_replay_sources;
+        truncate {schema}.__etl_replay_writers;
         alter table {schema}.__etl_replay_epochs drop column owner_pipeline, drop column \
          source_generation, drop column physical_key, drop column source_relation, drop column \
          claim_generation, drop column object_id"
@@ -226,52 +228,6 @@ async fn strip_ownership(catalog: &PgPool, schema: &str) {
     .execute(catalog)
     .await
     .unwrap();
-}
-
-/// Stages the known fixture mappings using only information available to an
-/// operator on the legacy release.
-async fn stage_upgrade(
-    catalog: &PgPool,
-    schema: &str,
-    store: &TestStore,
-    config: &PgConnectionConfig,
-    id: &str,
-    tables: &[(TableId, &str)],
-) {
-    strip_ownership(catalog, schema).await;
-    let client = PgReplicationClient::connect(config.clone()).await.unwrap();
-    let history = client.source().history().await.unwrap();
-    let checkpoint = store.get_replication_checkpoint(WorkerType::Apply).await.unwrap().unwrap();
-    let ddl = include_str!("../../../../scripts/ducklake-legacy-adoptions.sql");
-    let mut tx = catalog.begin().await.unwrap();
-    sqlx::raw_sql(AssertSqlSafe(format!("set local search_path = {schema}; {ddl}")))
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-
-    for (relation, name) in tables {
-        let staged = sqlx::query(
-            "insert into __etl_legacy_adoptions
-             select '', $1, $2, $3, $4::text::pg_lsn, $5, $6, t.table_id,
-                    coalesce(e.replay_epoch, '__legacy__')
-             from ducklake_table t join ducklake_schema s using (schema_id)
-             left join __etl_replay_epochs e on e.table_name = $6
-             where s.schema_name = 'public' and t.table_name = $7
-               and s.end_snapshot is null and t.end_snapshot is null",
-        )
-        .bind(id)
-        .bind(history.branch())
-        .bind(history.server_start())
-        .bind(checkpoint.to_string())
-        .bind(i64::from(relation.into_inner()))
-        .bind(format!("public.{name}"))
-        .bind(name)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-        assert_eq!(staged.rows_affected(), 1);
-    }
-    tx.commit().await.unwrap();
 }
 
 /// Terminates only the admission backend of this isolated lake.
@@ -355,6 +311,9 @@ async fn namespaced_sources_resume_only_their_own_physical_table() {
     start_copy(&mut neighbor, &other, table).await;
     neighbor.shutdown_and_wait().await.unwrap();
 
+    let (catalog, schema) = catalog(&lake).await;
+    strip_ownership(&catalog, &schema).await;
+
     let (mut resumed, target) =
         pipeline_in_namespace(&lake, &db.config, &store, &id, Some("project_a")).await;
     resumed.start().await.unwrap();
@@ -436,153 +395,6 @@ async fn live_writer_fences_a_concurrent_source_replacement() {
     assert_eq!(rows(&lake), [(1, "snapshot".into())]);
 }
 
-/// An independently verified legacy mapping reuses its snapshot and epoch.
-/// Changes committed during cutover must arrive exactly once.
-#[tokio::test(flavor = "multi_thread")]
-async fn verified_legacy_upgrade_resumes_without_copy_and_consumes_approval() {
-    let db = spawn_source_database().await;
-    let (source, table) = seed(&db.config).await;
-    let lake = create_test_lake("verified_upgrade").await;
-    let id = random_pipeline_id();
-    let store = TestStore::new();
-    let (mut original, target) = pipeline(&lake, &db.config, &store, &id).await;
-    start_copy(&mut original, &store, table).await;
-    write_old_future(&source, &target, table).await;
-    original.shutdown_and_wait().await.unwrap();
-    drop(target);
-
-    let (catalog, schema) = catalog(&lake).await;
-    stage_upgrade(&catalog, &schema, &store, &db.config, &id, &[(table, "items")]).await;
-    sqlx::query("insert into public.items values (3, 'cutover')").execute(&source).await.unwrap();
-    let (mut upgraded, target) = pipeline(&lake, &db.config, &store, &id).await;
-    let applied =
-        target.wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table, 1)]).await;
-
-    upgraded.start().await.unwrap();
-
-    applied.notified().await;
-    upgraded.shutdown_and_wait().await.unwrap();
-    assert_eq!(target.write_table_rows_called().await, 0);
-    drop(target);
-    let remaining: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-        "select count(*) from {schema}.__etl_legacy_adoptions"
-    )))
-    .fetch_one(&catalog)
-    .await
-    .unwrap();
-    assert_eq!(remaining, 0);
-
-    let (mut resumed, target) = pipeline(&lake, &db.config, &store, &id).await;
-    resumed.start().await.unwrap();
-    write_new_future(&source, &target, table).await;
-    resumed.shutdown_and_wait().await.unwrap();
-    assert_eq!(target.write_table_rows_called().await, 0);
-    assert_eq!(
-        rows(&lake),
-        [(1, "updated".into()), (2, "new".into()), (3, "cutover".into()), (9, "abandoned".into())]
-    );
-}
-
-/// A failed adoption must leave the approval, source and all epochs untouched.
-#[tokio::test(flavor = "multi_thread")]
-async fn stale_legacy_approval_rolls_back_without_claiming_tables() {
-    let db = spawn_source_database().await;
-    let (source, table) = seed(&db.config).await;
-    sqlx::raw_sql(
-        "create table public.second(id integer primary key);
-         alter publication source_recovery_pub add table public.second",
-    )
-    .execute(&source)
-    .await
-    .unwrap();
-    let oid: Oid = sqlx::query_scalar("select 'public.second'::regclass::oid")
-        .fetch_one(&source)
-        .await
-        .unwrap();
-    let second = TableId::new(oid.0);
-    let lake = create_test_lake("stale_upgrade").await;
-    let id = random_pipeline_id();
-    let store = TestStore::new();
-    let (mut original, target) = pipeline(&lake, &db.config, &store, &id).await;
-    let copied = store.notify_on_table_sync_complete(second).await;
-
-    start_copy(&mut original, &store, table).await;
-
-    copied.notified().await;
-    write_old_future(&source, &target, table).await;
-    original.shutdown_and_wait().await.unwrap();
-    drop(target);
-
-    let (catalog, schema) = catalog(&lake).await;
-    stage_upgrade(
-        &catalog,
-        &schema,
-        &store,
-        &db.config,
-        &id,
-        &[(table, "items"), (second, "second")],
-    )
-    .await;
-    let (_, target) = pipeline(&lake, &db.config, &store, &id).await;
-    let client = PgReplicationClient::connect(db.config.clone()).await.unwrap();
-    let approvals = format!("{schema}.__etl_legacy_adoptions");
-    sqlx::query(AssertSqlSafe(format!("create table {schema}.verified as table {approvals}")))
-        .execute(&catalog)
-        .await
-        .unwrap();
-    for change in [
-        "namespace = 'other'",
-        "branch = 'another'",
-        "server_start = 'previous'",
-        "checkpoint = checkpoint + 1",
-        "source_relation = source_relation + 1000",
-        "table_name = 'other'",
-        "object_id = object_id + 1000",
-        "replay_epoch = 'previous'",
-    ] {
-        sqlx::raw_sql(AssertSqlSafe(format!(
-            "truncate {approvals};
-             insert into {approvals} table {schema}.verified;
-             update {approvals} set {change} where table_name = 'public.items'"
-        )))
-        .execute(&catalog)
-        .await
-        .unwrap();
-
-        let error = target.verify_source(&id.as_str().into(), client.source()).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidState, "{change}");
-
-        let counts: (i64, i64, i64) = sqlx::query_as(AssertSqlSafe(format!(
-            "select (select count(*) from {approvals}),
-                    (select count(*) from {schema}.__etl_replay_sources),
-                    (select count(*) from {schema}.__etl_replay_epochs where owner_pipeline is not \
-             null)"
-        )))
-        .fetch_one(&catalog)
-        .await
-        .unwrap();
-        assert_eq!(counts, (2, 0, 0), "{change}");
-    }
-
-    // Even valid approvals cannot override a binding ahead of the live tip.
-    sqlx::raw_sql(AssertSqlSafe(format!(
-        "truncate {approvals};
-         insert into {approvals} table {schema}.verified;
-         insert into {schema}.__etl_replay_sources
-             (namespace, pipeline_id, branch, server_start, through_lsn, generation)
-         select namespace, pipeline_id, branch, server_start, 'FFFFFFFF/FFFFFFFF', 'old'
-         from {approvals} limit 1"
-    )))
-    .execute(&catalog)
-    .await
-    .unwrap();
-
-    let error = target.verify_source(&id.as_str().into(), client.source()).await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidState);
-    target.shutdown().await.unwrap();
-    assert_eq!(rows(&lake), [(1, "snapshot".into()), (9, "abandoned".into())]);
-}
-
 /// A failed or interrupted copy has no usable CDC snapshot. An apply
 /// checkpoint still prevents starting over on a different database.
 #[tokio::test(flavor = "multi_thread")]
@@ -623,43 +435,6 @@ async fn incomplete_copy_can_change_source_only_without_an_apply_checkpoint() {
         target.shutdown().await.unwrap();
         assert_eq!(store.get_table_states().await.unwrap()[&table].as_type(), state.as_type());
     }
-}
-
-/// Older catalogs have replay markers but no durable assertion about their
-/// source.
-#[tokio::test(flavor = "multi_thread")]
-async fn legacy_ready_table_requires_resync_and_an_explicitly_vacated_target() {
-    let db = spawn_source_database().await;
-    let (source, table) = seed(&db.config).await;
-    let lake = create_test_lake("legacy_source").await;
-    let id = random_pipeline_id();
-    let store = TestStore::new();
-    let (mut original, target) = pipeline(&lake, &db.config, &store, &id).await;
-    start_copy(&mut original, &store, table).await;
-    write_old_future(&source, &target, table).await;
-    original.shutdown_and_wait().await.unwrap();
-    drop(target);
-
-    let (catalog, schema) = catalog(&lake).await;
-    strip_ownership(&catalog, &schema).await;
-    sqlx::query("delete from public.items where id = 9").execute(&source).await.unwrap();
-    let (mut legacy, _) = pipeline(&lake, &db.config, &store, &id).await;
-    assert_eq!(legacy.start().await.unwrap_err().kind(), ErrorKind::InvalidState);
-    drop(legacy);
-    assert_eq!(rows(&lake), [(1, "snapshot".into()), (9, "abandoned".into())]);
-
-    // A legacy name mapping cannot prove physical ownership. Preserve the old
-    // object for comparison until the fresh copy is verified.
-    open_lake_conn(&lake.catalog_url, &lake.data_url)
-        .execute_batch("alter table lake.public.items rename to previous_items")
-        .unwrap();
-    store.reset_table_states_for_resync().await.unwrap();
-    let (mut clean, target) = pipeline(&lake, &db.config, &store, &id).await;
-    start_copy(&mut clean, &store, table).await;
-    write_new_future(&source, &target, table).await;
-    clean.shutdown_and_wait().await.unwrap();
-    drop(target);
-    assert_eq!(rows(&lake), [(1, "updated".into()), (2, "new".into())]);
 }
 
 /// A crash after the physical drop leaves a pending epoch. A restored Ready

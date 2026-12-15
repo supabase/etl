@@ -166,50 +166,44 @@ and replay-epoch transaction. A replacement waits for transactions already
 holding the old writer row and rejects later commits under the old identity.
 The catalog retains retired writer IDs to reject delayed work.
 
-#### Upgrading a verified legacy pipeline without copying
+#### Automatic upgrade of existing pipelines
 
-A legacy checkpoint alone cannot identify the original source or a table
-replaced under the same name. Use this path only if you can independently
-verify the last healthy deployment, its source, its slot, and every physical
-target. If any identity is uncertain, use the full copy procedure below.
+Stop the old writer before starting the new version. Keep the existing
+pipeline ID, namespace, store, permanent apply slot and catalog. The first
+startup upgrades eligible pipelines without a separate SQL step, a staging
+table or a new snapshot. Source writes during the cutover can catch up from
+the retained slot. Do not run old and new writers concurrently.
 
-1. Drain writes, verify the lake against the source, then stop the old writer.
-   Preserve the store and catalog, keep the same PostgreSQL process running,
-   and prevent catalog changes until cutover. Check that the original apply
-   slot is present and its `confirmed_flush_lsn` does not exceed the durable
-   apply checkpoint. Resolve pending schema or copy operations first.
-2. Run [the optional staging script](scripts/ducklake-legacy-adoptions.sql)
-   once with the DuckLake metadata schema first on the catalog connection's
-   search path. Restrict writes to the upgrade operator and ETL. Insert one
-   row per `Ready` or `SyncDone` table in a single transaction using the
-   verified values below. Never generate approvals from a restored database
-   or matching table names alone.
+This one-time upgrade **trusts the deployment at cutover**. Legacy catalogs
+cannot show whether the source was previously restored or a mapped table
+was previously replaced under the same name. Use the full copy procedure
+if you suspect an earlier inconsistency.
 
-   | Column | Value from the verified deployment |
-   | --- | --- |
-   | `namespace`, `pipeline_id` | Destination namespace (empty string for a flat catalog) and pipeline ID |
-   | `branch`, `server_start` | Exact `SourceWalHistory::branch()` and `server_start()` from `PgReplicationClient::source().history()` |
-   | `checkpoint` | Apply LSN from the store, e.g. `etl.replication_progress.flush_lsn` for this pipeline with `table_id is null` |
-   | `source_relation`, `table_name` | Source table OID and its mapped `DuckLakeTableName::id()` replay key |
-   | `object_id` | ID of the original live object in `ducklake_table.table_id` |
-   | `replay_epoch` | Current `__etl_replay_epochs.replay_epoch` for this key, or `__legacy__` only if no epoch row exists |
+When no source binding exists, ETL checks the current database's idle
+permanent apply slot against the saved checkpoint and each table's sync
+handoff. Every `Ready` or `SyncDone` table needs an applied mapping to
+exactly one live, unclaimed DuckLake object. Pending copies or schema
+changes on those tables block adoption. An incomplete initial copy with
+no synchronized tables and no checkpoint can start fresh.
 
-3. Start the new writer. On the first binding ETL checks the complete set,
-   preserves the existing epochs and consumes the approval rows in one
-   catalog transaction. A mismatch rolls back the transaction. An existing
-   binding always takes precedence. The apply worker still rejects missing
-   slots or gaps before streaming.
-4. Verify catch-up and a subsequent insert and update. Remove any unused
-   approvals if you abandon the cutover. Drop `__etl_legacy_adoptions` once
-   all pipelines using it have finished. ETL never creates this staging
-   table on its own.
+ETL records the source identity and all table owners in one catalog
+transaction. It preserves existing replay epochs and treats a missing
+epoch row as the legacy epoch. A failed transaction leaves no partial
+claims. A retry after commit uses the recorded identity, even if the
+previous process exited before streaming. The apply worker checks the slot
+again on its own connection.
+
+An existing binding always takes precedence. A changed source, a missing
+slot or feedback ahead of durable progress requires investigation before
+resuming. Never delete ownership records or advance a checkpoint to force
+an upgrade.
 
 #### Full copy and recovery
 
 1. Schedule one pipeline at a time. Budget for a snapshot of every selected
    table and WAL retention during copy. Stop the old writer before upgrading.
    Keep the old binary and a backup of the store and catalog for rollback.
-2. On the first upgrade, move the existing tables aside before copying or
+2. For unowned legacy targets, move the existing tables aside before copying or
    create a fresh destination and store in a new namespace. Legacy mappings
    have no physical object IDs.
    Preserve those tables until the new copy is verified. For a later resync,

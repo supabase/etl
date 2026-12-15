@@ -19,6 +19,15 @@ concurrency limits even when individual operations are fast.
 `etl_ducklake_catalog_pooler_fallbacks_total` counts a switch to direct
 catalog reads after a pooler read failure, once per destination instance.
 
+### Legacy upgrades
+
+`etl_ducklake_legacy_adoption_attempts_total` counts first binding attempts
+for existing synchronized pipelines, including retries. ETL increments
+`etl_ducklake_legacy_adoptions_total` only after the catalog commit.
+Repeated attempts without a commit warrant checking the startup errors
+for slot gaps, pending schema changes or conflicting table ownership.
+Restarts with an existing binding increment neither counter.
+
 ### Batch and retry metrics
 
 - `etl_ducklake_batch_commit_duration_seconds`

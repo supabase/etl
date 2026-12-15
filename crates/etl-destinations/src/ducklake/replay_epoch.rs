@@ -3,11 +3,11 @@
 //! avoid explicit transaction round trips in copy and streaming replay checks.
 
 use etl::{
-    destination::SourceWalHistory,
     error::{ErrorKind, EtlResult},
     etl_error,
     pipeline::PipelineId,
     schema::{PgLsn, TableId},
+    store::{TableState, TableStates},
 };
 use pg_escape::quote_identifier;
 use rand::Rng;
@@ -61,7 +61,7 @@ pub(super) async fn ensure_replay_epoch_table_exists(
         )
     })?;
 
-    // A copy or a verified upgrade must establish ownership for older rows.
+    // A copy or the first upgrade establishes ownership for older rows.
     let sql = format!(
         "alter table {table_name} add column if not exists pending_replay_epoch text, add column \
          if not exists owner_pipeline text, add column if not exists source_generation text, add \
@@ -101,15 +101,26 @@ fn physical_key(table: &DuckLakeTableName) -> String {
 
 /// Parallel arrays for joining the store's synchronized mappings with catalog
 /// ownership in a single query.
-#[derive(Default)]
-pub(super) struct ResumedTables {
+pub(super) struct ResumedTables<'a> {
+    states: &'a TableStates,
     names: Vec<String>,
     relations: Vec<i64>,
     keys: Vec<String>,
     pending: bool,
 }
 
-impl ResumedTables {
+impl<'a> ResumedTables<'a> {
+    /// Keeps the slot check and destination mappings on the same store
+    /// snapshot.
+    pub(super) fn new(states: &'a TableStates) -> Self {
+        Self { states, names: Vec::new(), relations: Vec::new(), keys: Vec::new(), pending: false }
+    }
+
+    /// Returns the saved table states used to check slot progress.
+    pub(super) fn states(&self) -> &TableStates {
+        self.states
+    }
+
     /// Records a table that could receive CDC without another copy.
     pub(super) fn push(&mut self, table: &DuckLakeTableName, relation: TableId, pending: bool) {
         self.names.push(table.id());
@@ -123,48 +134,43 @@ impl ResumedTables {
         self.names.is_empty()
     }
 
-    /// Imports a one-time operator record only for an unbound legacy pipeline.
-    /// The caller validates every live object before committing this
-    /// transaction.
+    /// Checks handoff positions even if no apply checkpoint exists yet.
+    pub(super) fn covers_handoffs(&self, tip: PgLsn) -> bool {
+        self.states
+            .values()
+            .all(|state| !matches!(state, TableState::SyncDone {lsn, ..} if *lsn > tip))
+    }
+
+    /// Binds the existing live targets once, preserving any replay progress.
+    /// A partial match is rolled back with the entire ownership transaction.
     pub(super) async fn adopt_legacy(
         &self,
         connection: &mut PgConnection,
         schema: &str,
-        owner: (&str, &PipelineId),
-        history: &SourceWalHistory,
-        checkpoint: PgLsn,
+        pipeline_id: &PipelineId,
         generation: &str,
     ) -> EtlResult<()> {
-        let schema = quote_identifier(schema);
-        let staged: bool = sqlx::query_scalar("select to_regclass($1) is not null")
-            .bind(format!("{schema}.__etl_legacy_adoptions"))
-            .fetch_one(&mut *connection)
-            .await
-            .map_err(catalog_error)?;
-        if !staged || self.pending {
+        if self.pending {
             return Err(resync_required());
         }
 
-        let (namespace, pipeline_id) = owner;
-        let sql = include_str!("adopt_legacy.sql").replace("@schema@", &schema);
-        let (approved, adopted): (i64, i64) = sqlx::query_as(AssertSqlSafe(sql))
-            .bind(namespace)
-            .bind(pipeline_id.as_str())
-            .bind(history.branch())
-            .bind(history.server_start())
-            .bind(checkpoint.to_string())
-            .bind(generation)
+        let sql = include_str!("adopt_legacy.sql").replace("@schema@", &quote_identifier(schema));
+        let adopted = sqlx::query(AssertSqlSafe(sql))
             .bind(&self.names)
             .bind(&self.relations)
             .bind(&self.keys)
+            .bind(pipeline_id.as_str())
+            .bind(generation)
             .bind(LEGACY_REPLAY_EPOCH)
-            .fetch_one(connection)
+            .execute(connection)
             .await
-            .map_err(catalog_error)?;
+            .map_err(catalog_error)?
+            .rows_affected();
 
-        if approved != adopted || usize::try_from(adopted).ok() != Some(self.names.len()) {
+        if usize::try_from(adopted).ok() != Some(self.names.len()) {
             return Err(resync_required());
         }
+
         Ok(())
     }
 }
@@ -285,7 +291,7 @@ pub(super) async fn validate_resumed_tables(
     schema: &str,
     owner: &PipelineId,
     generation: &str,
-    tables: &ResumedTables,
+    tables: &ResumedTables<'_>,
 ) -> EtlResult<()> {
     if tables.is_empty() {
         return Ok(());
