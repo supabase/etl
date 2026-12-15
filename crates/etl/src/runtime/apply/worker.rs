@@ -612,7 +612,6 @@ async fn handle_invalidated_slot<S: TableStateLifecycleStore>(
                  invalidated slot recovery"
             );
 
-            // We delete and recreate the main apply worker slot.
             replication_client.delete_slot_if_exists(slot_name).await?;
             let create_result = replication_client.create_slot(slot_name, replication_slot).await?;
 

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, slice, sync::Arc};
 
 use tokio::sync::Mutex;
 use tracing::info;
@@ -21,16 +21,8 @@ struct Inner {
     table_rows: HashMap<TableId, Vec<TableRow>>,
 }
 
-/// In-memory destination for testing and development purposes.
-///
-/// [`MemoryDestination`] stores all replicated data in memory, making it ideal
-/// for testing ETL pipelines, debugging replication behavior, and development
-/// workflows. All data is held in memory and will be lost when the process
-/// terminates.
-///
-/// Like real destinations (BigQuery), this destination tracks table
-/// metadata (snapshot IDs and replication masks) in a state store to mirror
-/// destinations that persist table-copy state.
+/// Records copied rows and change events separately for pipeline tests.
+/// Only the destination table metadata is written to the supplied store.
 #[derive(Clone)]
 pub struct MemoryDestination<S> {
     inner: Arc<Mutex<Inner>>,
@@ -41,43 +33,26 @@ impl<S> MemoryDestination<S>
 where
     S: SharedStateStore,
 {
-    /// Creates a new memory destination with a state store.
-    ///
-    /// The state store is used to track table metadata (snapshot IDs and
-    /// replication masks), mirroring the behavior of real destinations like
-    /// BigQuery.
+    /// Creates an empty destination backed by the given metadata store.
     pub fn new(store: S) -> Self {
         let inner = Inner { events: Vec::new(), table_rows: HashMap::new() };
 
         Self { inner: Arc::new(Mutex::new(inner)), store }
     }
 
-    /// Returns a copy of all events stored in this destination.
-    ///
-    /// This method is useful for testing and verification of pipeline behavior.
-    /// It provides access to all replication events that have been written to
-    /// this destination since creation or the last clear operation.
-    #[cfg(any(test, feature = "test-utils"))]
+    /// Returns all events written since creation or the last clear.
     pub async fn events(&self) -> Vec<Event> {
         let inner = self.inner.lock().await;
         inner.events.clone()
     }
 
-    /// Returns a copy of all table rows stored in this destination.
-    ///
-    /// This method is useful for testing and verification of pipeline behavior.
-    /// It provides access to all table row data that has been written to this
-    /// destination, organized by table ID.
-    #[cfg(any(test, feature = "test-utils"))]
+    /// Returns copied rows grouped by source table.
     pub async fn table_rows(&self) -> HashMap<TableId, Vec<TableRow>> {
         let inner = self.inner.lock().await;
         inner.table_rows.clone()
     }
 
-    /// Clears all stored events and table rows.
-    ///
-    /// This method is useful for resetting the destination state between tests
-    /// or during development workflows.
+    /// Clears recorded rows and events, keeping table metadata intact.
     pub async fn clear(&self) {
         let mut inner = self.inner.lock().await;
         inner.events.clear();
@@ -90,38 +65,17 @@ where
         replicated_table_schema: &ReplicatedTableSchema,
     ) -> EtlResult<()> {
         let table_id = replicated_table_schema.id();
-        let existing_metadata = self.store.get_destination_table_metadata(table_id).await?;
-        let metadata = match existing_metadata {
-            Some(metadata)
-                if metadata.snapshot_id() == replicated_table_schema.inner().snapshot_id
-                    && metadata.replication_mask()
-                        == replicated_table_schema.replication_mask() =>
-            {
-                metadata.to_applied()
-            }
-            Some(metadata) => DestinationTableMetadata::new_applied(
-                metadata.table_id().to_owned(),
-                replicated_table_schema.inner().snapshot_id,
-                replicated_table_schema.replication_mask().clone(),
-            ),
-            None => Self::build_destination_table_metadata(replicated_table_schema),
+        let destination_id = match self.store.get_destination_table_metadata(table_id).await? {
+            Some(metadata) => metadata.table_id().to_owned(),
+            None => format!("memory_{}", table_id.into_inner()),
         };
+        let metadata = DestinationTableMetadata::new_applied(
+            destination_id,
+            replicated_table_schema.inner().snapshot_id,
+            replicated_table_schema.replication_mask().clone(),
+        );
 
-        self.store.store_destination_table_metadata(table_id, metadata).await?;
-
-        Ok(())
-    }
-
-    /// Builds applied destination table metadata for a memory-backed table.
-    fn build_destination_table_metadata(
-        replicated_table_schema: &ReplicatedTableSchema,
-    ) -> DestinationTableMetadata {
-        let table_id = replicated_table_schema.id();
-        let snapshot_id = replicated_table_schema.inner().snapshot_id;
-        let replication_mask = replicated_table_schema.replication_mask().clone();
-        let destination_table_id = format!("memory_{}", table_id.into_inner());
-
-        DestinationTableMetadata::new_applied(destination_table_id, snapshot_id, replication_mask)
+        self.store.store_destination_table_metadata(table_id, metadata).await
     }
 }
 
@@ -138,8 +92,6 @@ where
         replicated_table_schema: &ReplicatedTableSchema,
         async_result: DropTableForCopyResult<()>,
     ) -> EtlResult<()> {
-        // For table drops, we simulate removing all table rows for a specific
-        // table and also the events of that table.
         let mut inner = self.inner.lock().await;
 
         let table_id = replicated_table_schema.id();
@@ -176,14 +128,11 @@ where
     ) -> EtlResult<()> {
         let table_id = replicated_table_schema.id();
 
-        // Store destination table metadata on first write, like real
-        // destinations (BigQuery) do.
         self.sync_destination_table_metadata(replicated_table_schema).await?;
 
         let mut inner = self.inner.lock().await;
         info!(%table_id, row_count = table_rows.len(), "writing table rows");
-        // Copies arrive in several batches; append them like a real table.
-        // A recopy starts clean only if the table was dropped first.
+        // Only a drop starts the next copy from scratch.
         inner.table_rows.entry(table_id).or_default().extend(table_rows);
 
         async_result.send(Ok(DestinationWriteStatus::Durable));
@@ -197,45 +146,24 @@ where
         _durability: WriteEventsDurability,
         async_result: WriteEventsResult,
     ) -> EtlResult<()> {
+        // Persist the last schema seen for each table in the batch.
         let mut table_schemas = HashMap::new();
         for event in &events {
-            match event {
-                Event::Insert(event) => {
-                    table_schemas.insert(
-                        event.replicated_table_schema.id(),
-                        event.replicated_table_schema.clone(),
-                    );
-                }
-                Event::Update(event) => {
-                    table_schemas.insert(
-                        event.replicated_table_schema.id(),
-                        event.replicated_table_schema.clone(),
-                    );
-                }
-                Event::Delete(event) => {
-                    table_schemas.insert(
-                        event.replicated_table_schema.id(),
-                        event.replicated_table_schema.clone(),
-                    );
-                }
-                Event::Relation(event) => {
-                    table_schemas.insert(
-                        event.replicated_table_schema.id(),
-                        event.replicated_table_schema.clone(),
-                    );
-                }
-                Event::Truncate(event) => {
-                    for replicated_table_schema in &event.truncated_tables {
-                        table_schemas
-                            .insert(replicated_table_schema.id(), replicated_table_schema.clone());
-                    }
-                }
-                Event::Begin(_) | Event::Commit(_) => {}
+            let schemas = match event {
+                Event::Insert(event) => slice::from_ref(&event.replicated_table_schema),
+                Event::Update(event) => slice::from_ref(&event.replicated_table_schema),
+                Event::Delete(event) => slice::from_ref(&event.replicated_table_schema),
+                Event::Relation(event) => slice::from_ref(&event.replicated_table_schema),
+                Event::Truncate(event) => event.truncated_tables.as_slice(),
+                Event::Begin(_) | Event::Commit(_) => continue,
+            };
+            for schema in schemas {
+                table_schemas.insert(schema.id(), schema);
             }
         }
 
-        for replicated_table_schema in table_schemas.into_values() {
-            self.sync_destination_table_metadata(&replicated_table_schema).await?;
+        for schema in table_schemas.into_values() {
+            self.sync_destination_table_metadata(schema).await?;
         }
 
         let mut inner = self.inner.lock().await;

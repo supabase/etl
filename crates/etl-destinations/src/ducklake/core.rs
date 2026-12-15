@@ -493,9 +493,6 @@ fn active_sort_order_matches(
         })
 }
 
-// ── destination
-// ───────────────────────────────────────────────────────────────
-
 /// Shared handle to one initialized DuckDB connection pool.
 type DuckLakePool = Arc<r2d2::Pool<DuckLakeConnectionManager>>;
 
@@ -2026,7 +2023,6 @@ where
     ///   `target_file_size` value (e.g. `"256MiB"`). Defaults to `"256MiB"`.
     /// - `expire_snapshots_older_than`: Optional DuckLake snapshot-retention
     ///   interval (e.g. `"7 days"`). Defaults to `7 days`.
-    /// - `duckdb_log`: Optional DuckDB log storage and shutdown dump paths.
     /// - On Linux and macOS, DuckDB extensions are loaded from vendored local
     ///   files when a vendored directory is available. The root directory can
     ///   be forced with `ETL_DUCKDB_EXTENSION_ROOT`. Otherwise, DuckDB uses the

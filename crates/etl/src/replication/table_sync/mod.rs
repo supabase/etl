@@ -159,41 +159,15 @@ where
 
     let state_type = table_sync_worker_state.lock().await.table_state().as_type();
 
-    // There are three states from which table sync can start:
-    // - `Init` -> the table sync was never done or the table was reset, so we
-    //   perform it.
-    // - `DataSync` -> a previous copy did not complete, so we restart the copy
-    //   from a clean snapshot.
-    // - `FinishedCopy` -> the copy completed, but the table sync worker did not
-    //   finish the ownership handoff. This is a narrow crash window, so we
-    //   intentionally restart the copy instead of trying to resume catchup.
-    //   Resuming soundly would require persisting the exact runtime relation
-    //   decoding state, including identity masks, and making handoff safe when
-    //   no further `RELATION` message arrives.
+    // Even FinishedCopy needs a fresh snapshot after a crash. Until SyncDone
+    // we lack the durable decoder needed to resume without a new RELATION.
     let (start_lsn, replicated_table_schema, _copy_lag) = match state_type {
         TableStateType::Init | TableStateType::DataSync | TableStateType::FinishedCopy => {
             let slot_name: String =
                 EtlReplicationSlot::for_table_sync_worker(pipeline_id, table_id).try_into()?;
 
-            // We must drop the destination table before starting a copy to
-            // avoid data inconsistencies when there is a previous table.
-            //
-            // Example scenario:
-            // 1. The source table has a single row (id = 1) that is copied to
-            //    the destination during the initial copy.
-            // 2. Before the table's state is set to `FinishedCopy`, the process
-            //    crashes.
-            // 3. While down, the source deletes row id = 1 and inserts row id =
-            //    2.
-            // 4. When restarted, the process sees the table in the `DataSync`
-            //    state, deletes the slot, and copies again.
-            // 5. This time, only row id = 2 is copied, but row id = 1 still
-            //    exists in the destination.
-            //
-            // Result: the destination has two rows (id = 1 and id = 2) instead
-            // of only one (id = 2).
-            //
-            // Fix: Always drop the destination table before starting a copy.
+            // A fresh snapshot omits rows deleted since the previous attempt.
+            // Leaving the partial copy in place would resurrect those rows.
             if let Some((current_metadata, current_replication_table_schema)) =
                 get_existing_replicated_table_schema(&store, table_id).await?
             {
@@ -216,9 +190,6 @@ where
                 completed_drop_result.into_result()?;
             }
 
-            // We try to delete the slot if it already exists, since we might be
-            // starting a table copy after a previous one was reset or didn't
-            // complete successfully.
             replication_client.delete_slot_if_exists(&slot_name).await?;
 
             // Prepare durable table-copy state only after the destination drop
@@ -226,14 +197,11 @@ where
             store.prepare_table_state_for_copy(table_id).await?;
             debug!(table_id = table_id.0, "prepared table state before copy");
 
-            // We are ready to start copying table data, and we update the state
-            // accordingly.
             {
                 let mut inner = table_sync_worker_state.lock().await;
                 inner.set_and_store(TableState::DataSync, &store).await?;
             }
 
-            // Fail point to test when the table sync fails before copying data.
             #[cfg(feature = "failpoints")]
             etl_fail_point(TABLE_SYNC_BEFORE_SLOT_CREATION_FP)?;
 
@@ -264,24 +232,11 @@ where
                 ActivityRegistration::register(ActivityKind::InitialTableCopy);
             let activity_handle = activity_registration.handle();
 
-            // We copy the table schema and write it both to the state store and
-            // destination.
-            //
-            // Note that we write the schema in both places:
-            // - State store -> we write here because the table schema is used
-            //   across table copying and cdc
-            //  for correct decoding, thus we rely on our own state store to
-            // preserve this information.
-            // - Destination -> we write here because some consumers might want
-            //   to have the schema of incoming
-            //  data.
             info!(%table_id, "fetching table schema");
             let (table_schema, identity) =
                 replication_transaction.get_table_schema_with_identity(table_id).await?;
 
-            // We store the table schema in the schema store to be able to
-            // retrieve it even when the pipeline is restarted, since it's
-            // outside the lifecycle of the pipeline.
+            // Catch-up and replay need the schema that decoded this snapshot.
             let table_schema = store.store_table_schema(table_schema).await?;
 
             // Read publication column lists from the slot's MVCC snapshot.
@@ -291,10 +246,7 @@ where
                 .get_replicated_column_names(table_id, &table_schema, &config.publication_name)
                 .await?;
 
-            // Build and store the per-table protocol state for use during CDC.
-            // We use `try_build` here because the schema was just loaded and
-            // should match the publication's column filter. Any mismatch
-            // indicates a schema inconsistency.
+            // The fresh schema must match the publication filter.
             let replication_mask =
                 ReplicationMask::try_build(&table_schema, &replicated_column_names).map_err(
                     |err: SchemaError| {
@@ -329,7 +281,6 @@ where
                 let mut total_table_copy_duration_secs = 0.0;
                 let mut table_copy_barrier_required = false;
 
-                // We check if the table should be copied, or we can skip it.
                 if config.table_sync_copy.should_copy_table(table_id.into_inner()) {
                     let result = table_copy(
                         &activity_handle,
@@ -374,15 +325,12 @@ where
                     info!(table_id = table_id.0, "skipping table copy");
                 }
 
-                // We commit the transaction before starting the apply loop,
-                // otherwise it will fail since no transactions can be running
-                // while replication is started.
+                // Postgres cannot start replication inside the copy
+                // transaction.
                 replication_transaction.commit().await?;
 
-                // If no table rows were written, call the method nonetheless to
-                // kickstart table creation. Additionally, if any copy write was
-                // only accepted (and not durably committed), the empty write is
-                // also the terminal table-wide durability barrier.
+                // An empty write creates empty tables and confirms durability
+                // for any previously accepted batches.
                 if total_table_copy_rows == 0 || table_copy_barrier_required {
                     let (flush_result, pending_flush_result) = WriteTableRowsResult::new(());
                     // The copy is still incomplete, so both the method call and
@@ -435,7 +383,6 @@ where
                 total_table_copy_rows, total_table_copy_duration_secs, "completed table copy"
             );
 
-            // We mark that we finished the copy of the table schema and data.
             {
                 let mut inner = table_sync_worker_state.lock().await;
                 inner.set_and_store(TableState::FinishedCopy, &store).await?;

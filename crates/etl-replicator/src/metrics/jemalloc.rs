@@ -129,7 +129,6 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// Reads and logs opt.* values to verify the malloc_conf settings were applied.
 /// Uses raw mallctl for decay settings not exposed by the typed API.
 fn log_jemalloc_config() {
-    // Read typed opt values.
     let background_thread = opt::background_thread::read().ok();
     let opt_narenas = opt::narenas::read().ok(); // 0 = auto
     let tcache = opt::tcache::read().ok();
@@ -277,7 +276,6 @@ pub(super) fn spawn_jemalloc_metrics_task(tasks: &mut TaskGroup<()>) {
                 continue;
             }
 
-            // Read all statistics.
             let allocated = allocated_mib.read().unwrap_or(0) as f64;
             let active = active_mib.read().unwrap_or(0) as f64;
             let resident = resident_mib.read().unwrap_or(0) as f64;
@@ -285,7 +283,6 @@ pub(super) fn spawn_jemalloc_metrics_task(tasks: &mut TaskGroup<()>) {
             let retained = retained_mib.read().unwrap_or(0) as f64;
             let metadata = metadata_mib.read().unwrap_or(0) as f64;
 
-            // Update gauges with app_type labels.
             gauge!(JEMALLOC_ALLOCATED_BYTES, APP_TYPE_LABEL => APP_TYPE_VALUE).set(allocated);
             gauge!(JEMALLOC_ACTIVE_BYTES, APP_TYPE_LABEL => APP_TYPE_VALUE).set(active);
             gauge!(JEMALLOC_RESIDENT_BYTES, APP_TYPE_LABEL => APP_TYPE_VALUE).set(resident);

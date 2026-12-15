@@ -1,22 +1,19 @@
-import { getAgentDocSection, getAgentPageGroups, getPageMarkdownUrl, source } from '@/lib/source';
+import { getAgentPageGroups, getPageMarkdownUrl } from '@/lib/source';
 import { absoluteUrl, siteConfig } from '@/lib/site';
 
 export const dynamic = 'force-static';
 
 export function GET() {
-  const home = source.getPage([]);
-  const orderedPages = [
-    ...(home ? [home] : []),
-    ...getAgentPageGroups().flatMap(({ pages }) => pages),
-  ];
-  const pages = orderedPages.map((page) => ({
-    title: page.data.title,
-    description: page.data.description ?? '',
-    section: page.slugs.length === 0 ? 'Overview' : getAgentDocSection(page),
-    html_url: absoluteUrl(page.url),
-    markdown_url: absoluteUrl(getPageMarkdownUrl(page).url),
-    source_url: `${siteConfig.repository}/blob/main/site/content/docs/${page.path}`,
-  }));
+  const pages = getAgentPageGroups().flatMap(({ section, pages }) =>
+    pages.map((page) => ({
+      title: page.data.title,
+      description: page.data.description ?? '',
+      section,
+      html_url: absoluteUrl(page.url),
+      markdown_url: absoluteUrl(getPageMarkdownUrl(page).url),
+      source_url: `${siteConfig.repository}/blob/main/site/content/docs/${page.path}`,
+    })),
+  );
 
   return Response.json({
     schema_version: '1.0',

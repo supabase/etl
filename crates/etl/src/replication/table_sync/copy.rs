@@ -169,18 +169,13 @@ fn target_ctid_partition_count(
     max_copy_connections: NonZeroU16,
     total_estimated_rows: Option<u128>,
 ) -> u16 {
-    // If we have just one copy connection, we just load everything as one
-    // partition.
     if max_copy_connections == NonZeroU16::MIN {
         return 1;
     }
 
-    // We try to estimate the number of partitions given the worker count.
     let worker_target =
         max_copy_connections.get().saturating_mul(CTID_PARTITIONS_PER_COPY_WORKER).max(1);
 
-    // We try to estimate the number of partitions also using the total number
-    // of estimated rows for the table(s).
     let row_target = total_estimated_rows.filter(|estimated_rows| *estimated_rows > 0).map_or(
         1,
         |estimated_rows| {
@@ -192,8 +187,6 @@ fn target_ctid_partition_count(
         },
     );
 
-    // We take the biggest number of partitions between the two, while remaining
-    // within sane limits.
     worker_target.max(row_target).clamp(1, MAX_CTID_COPY_PARTITIONS)
 }
 
@@ -424,7 +417,6 @@ async fn plan_table_copy_partitions(
     // Empty physical tables need no COPY work.
     table_estimates.retain(|_, estimate| !estimate.is_empty());
 
-    // If there are no estimates, we don't need to copy any partitions.
     if table_estimates.is_empty() {
         histogram!(ETL_TABLE_COPY_PLANNED_PARTITIONS).record(0.0);
         histogram!(ETL_TABLE_COPY_EFFECTIVE_PARTITIONS).record(0.0);

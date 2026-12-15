@@ -36,7 +36,7 @@ clickhouse = [
     "etl-destinations/benchmarking",
     "etl-destinations/clickhouse",
 ]
-ducklake = ["dep:etl-destinations", "etl-destinations/ducklake"]
+ducklake = ["dep:etl-destinations", "dep:k8s-openapi", "etl-destinations/ducklake"]
 # Tokio lock wait profiling. Tokio emits the profiled spans only with its
 # `tracing` feature and `--cfg tokio_unstable`. scripts/lock-contention.sh
 # enables `tokio/tracing` on the command line instead of here, so
@@ -58,9 +58,8 @@ clickhouse = { workspace = true, optional = true }
 etl = { workspace = true, features = ["benchmarking", "test-utils", "tls-rustls-ring"] }
 etl-config = { workspace = true }
 etl-destinations = { workspace = true, optional = true, features = ["tls-rustls-ring"] }
-etl-postgres = { workspace = true, features = ["sqlx", "tls-rustls-ring"] }
 etl-telemetry = { workspace = true }
-k8s-openapi = { workspace = true, features = ["latest"] }
+k8s-openapi = { workspace = true, features = ["latest"], optional = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, features = ["aws-lc-rs", "logging"] }
 serde = { workspace = true, features = ["derive"] }

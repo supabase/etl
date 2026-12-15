@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Display,
+    fmt::{self, Display},
     num::NonZeroU16,
     str::FromStr,
     sync::Arc,
@@ -715,7 +715,6 @@ where
             }
         }
 
-        // We validate that the table is compatible with BigQuery.
         validate_bigquery_table_shape(replicated_table_schema)?;
 
         // A Creating target is abandoned without deletion here. Truncate or
@@ -843,11 +842,7 @@ where
         let table_rows = table_rows
             .into_iter()
             .map(|row| {
-                bigquery_upsert_row(
-                    replicated_table_schema,
-                    row,
-                    BIGQUERY_COPY_SEQUENCE_NUMBER.to_owned(),
-                )
+                bigquery_upsert_row(replicated_table_schema, row, BIGQUERY_COPY_SEQUENCE_NUMBER)
             })
             .collect::<EtlResult<Vec<BigQueryTableRow>>>()?;
 
@@ -856,14 +851,11 @@ where
         let (table_target, table_descriptor) =
             self.prepare_table_for_writes(replicated_table_schema, false).await?;
 
-        // Calculate optimal target batches based on estimated row size.
         let target_batches = calculate_target_batches_for_table_copy(&table_rows);
 
-        // Split table rows into optimal batches for parallel execution.
         let table_rows_batches = split_table_rows(table_rows, target_batches);
         let physical_table_id = &table_target.physical_id;
 
-        // Create append requests from the split rows.
         let mut append_requests = Vec::with_capacity(table_rows_batches.len());
         for (request_index, table_rows) in table_rows_batches.into_iter().enumerate() {
             if !table_rows.is_empty() {
@@ -940,7 +932,6 @@ where
 
         // The guard above proves that equal snapshots have equal masks.
         if current_snapshot_id == new_snapshot_id {
-            // Schema hasn't changed, nothing to do.
             debug!(
                 table_id = %table_id,
                 snapshot_id = %new_snapshot_id,
@@ -960,7 +951,6 @@ where
             "bigquery table schema change detected"
         );
 
-        // Get the current schema from the schema store to compute the diff.
         let current_table_schema =
             self.state_store.get_table_schema(&table_id, current_snapshot_id).await?.ok_or_else(
                 || {
@@ -976,7 +966,6 @@ where
                 },
             )?;
 
-        // Build a ReplicatedTableSchema using the stored replication mask.
         let current_schema =
             ReplicatedTableSchema::from_mask(current_table_schema, current_replication_mask);
         ensure_bigquery_primary_key_unchanged(&current_schema, new_replicated_table_schema)?;
@@ -1210,10 +1199,7 @@ where
                 (ReplicatedTableSchema, Vec<BigQueryTableRow>),
             > = HashMap::new();
 
-            // Process events until we hit a truncate or relation event, or run
-            // out of events. Truncate and Relation events require flushing all
-            // batched data first before they can be processed, to maintain
-            // correct ordering.
+            // Flush earlier rows before applying a truncate or schema change.
             while let Some(event) = events_iter.peek() {
                 if matches!(event, Event::Truncate(_) | Event::Relation(_)) {
                     break;
@@ -1279,13 +1265,11 @@ where
                         )?);
                     }
                     event => {
-                        // Every other event type is currently not supported.
                         debug!(event_type = %event.event_type(), "skipping unsupported event type");
                     }
                 }
             }
 
-            // Process accumulated events for each table.
             if !table_id_to_data.is_empty() {
                 let mut append_requests = Vec::with_capacity(table_id_to_data.len());
 
@@ -1313,9 +1297,6 @@ where
                 }
             }
 
-            // Process any Relation events (schema changes) that caused the
-            // batch to flush. Multiple consecutive Relation events are
-            // processed sequentially.
             while let Some(Event::Relation(_)) = events_iter.peek() {
                 if let Some(Event::Relation(relation)) = events_iter.next() {
                     self.handle_relation_event(&relation.replicated_table_schema).await?;
@@ -1409,10 +1390,8 @@ where
                 )
                 .await?;
 
-            // Update the view to point to the new table.
             self.ensure_view_points_to_table(&mut table, &next_table_target).await?;
 
-            // Update the metadata to point to the new table.
             let metadata = DestinationTableMetadata::new_applied(
                 next_table_target.physical_id.clone(),
                 replicated_table_schema.inner().snapshot_id,
@@ -1772,9 +1751,11 @@ where
 /// the same source event position without this extra section. The internal
 /// ordinal makes the ordering within generated rows explicit instead of relying
 /// on append order or BigQuery ingestion-time tie-breaking.
-fn bigquery_sequence_number(event_position: EventPosition, internal_ordinal: u64) -> String {
+fn bigquery_sequence_number(event_position: EventPosition, internal_ordinal: u64) -> impl Display {
     let commit_lsn = u64::from(event_position.commit_lsn);
-    format!("{commit_lsn:016x}/{:016x}/{internal_ordinal:016x}", event_position.tx_ordinal)
+    let tx_ordinal = event_position.tx_ordinal;
+
+    fmt::from_fn(move |f| write!(f, "{commit_lsn:016x}/{tx_ordinal:016x}/{internal_ordinal:016x}"))
 }
 
 /// Checks a complete row before positional fields or CDC metadata are encoded.
@@ -1803,7 +1784,7 @@ fn ensure_bigquery_full_row_matches_schema(
 fn bigquery_upsert_row(
     replicated_table_schema: &ReplicatedTableSchema,
     table_row: TableRow,
-    sequence_number: String,
+    sequence_number: impl Display,
 ) -> EtlResult<BigQueryTableRow> {
     ensure_bigquery_full_row_matches_schema(replicated_table_schema, &table_row)?;
 
@@ -2122,7 +2103,7 @@ fn bigquery_primary_key_tagged_cells_from_old_row(
 fn bigquery_delete_row(
     replicated_table_schema: &ReplicatedTableSchema,
     old_table_row: OldTableRow,
-    sequence_number: String,
+    sequence_number: impl Display,
 ) -> EtlResult<BigQueryTableRow> {
     let source_column_count = replicated_table_schema.column_schemas().len();
     let tagged_cells =
@@ -2148,7 +2129,6 @@ fn calculate_target_batches_for_table_copy(table_rows: &[BigQueryTableRow]) -> u
 
     let estimated_row_size = encoded_row.encoded_len();
 
-    // Calculate how many rows would fit in target batch size.
     let rows_per_batch = MAX_BATCH_SIZE_BYTES.checked_div(estimated_row_size).unwrap_or(total_rows);
 
     // Calculate target number of batches, ensuring at least 1. We don't care
@@ -2185,7 +2165,6 @@ fn split_table_rows(
         return vec![table_rows];
     }
 
-    // Calculate optimal rows per batch to maximize parallelism.
     let optimal_rows_per_batch = total_rows.div_ceil(target_batches);
 
     if optimal_rows_per_batch == 0 {
@@ -3384,7 +3363,7 @@ mod tests {
         let row = bigquery_delete_row(
             &replicated_table_schema,
             OldTableRow::Key(TableRow::new(vec![Cell::I32(42), Cell::I32(7)])),
-            "lsn:1".to_owned(),
+            "lsn:1",
         )
         .unwrap();
 
@@ -3423,7 +3402,7 @@ mod tests {
                 Cell::String("alice".to_owned()),
                 Cell::I32(7),
             ])),
-            "lsn:1".to_owned(),
+            "lsn:1",
         )
         .unwrap();
 
@@ -3438,11 +3417,31 @@ mod tests {
     }
 
     #[test]
+    fn copy_sequence_is_encoded_separately_from_the_last_formatted_cell() {
+        let row = BigQueryTableRow::try_from_cdc_cells(
+            [(1, Cell::Uuid(Uuid::nil()))],
+            1,
+            BigQueryOperationType::Upsert.as_str(),
+            BIGQUERY_COPY_SEQUENCE_NUMBER,
+        )
+        .unwrap();
+
+        assert_eq!(
+            row.encode_to_vec(),
+            expected_row_bytes(vec![
+                (1, Cell::String("00000000-0000-0000-0000-000000000000".to_owned())),
+                (2, Cell::String("UPSERT".to_owned())),
+                (3, Cell::String("0/0/0".to_owned())),
+            ])
+        );
+    }
+
+    #[test]
     fn bigquery_sequence_number_uses_three_64_bit_hex_sections() {
         let event_position = EventPosition::new(PgLsn::from(u64::MAX), u64::MAX);
 
         assert_eq!(
-            bigquery_sequence_number(event_position, u64::MAX),
+            bigquery_sequence_number(event_position, u64::MAX).to_string(),
             "ffffffffffffffff/ffffffffffffffff/ffffffffffffffff"
         );
     }
@@ -3799,12 +3798,8 @@ mod tests {
             let mut rows = model
                 .iter()
                 .map(|(id, value)| {
-                    bigquery_upsert_row(
-                        &schema,
-                        row(*id, value),
-                        BIGQUERY_COPY_SEQUENCE_NUMBER.to_owned(),
-                    )
-                    .unwrap()
+                    bigquery_upsert_row(&schema, row(*id, value), BIGQUERY_COPY_SEQUENCE_NUMBER)
+                        .unwrap()
                 })
                 .collect::<Vec<_>>();
             let old_image = |id: i32, value: &Option<String>| {
@@ -4009,10 +4004,8 @@ mod tests {
             let a = Some("a".to_owned());
             let b = Some("b".to_owned());
             let mut rows = vec![
-                bigquery_upsert_row(&schema, row(1, &a), BIGQUERY_COPY_SEQUENCE_NUMBER.to_owned())
-                    .unwrap(),
-                bigquery_upsert_row(&schema, row(2, &b), BIGQUERY_COPY_SEQUENCE_NUMBER.to_owned())
-                    .unwrap(),
+                bigquery_upsert_row(&schema, row(1, &a), BIGQUERY_COPY_SEQUENCE_NUMBER).unwrap(),
+                bigquery_upsert_row(&schema, row(2, &b), BIGQUERY_COPY_SEQUENCE_NUMBER).unwrap(),
             ];
             let key = |id| Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(id)])));
             let position = |ordinal| EventPosition::new(PgLsn::from(u64::MAX), ordinal);

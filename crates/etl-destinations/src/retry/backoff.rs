@@ -31,17 +31,7 @@ pub(crate) struct RetryAttempt<'a, E> {
     pub(crate) retry_index: u32,
     /// Configured retry limit.
     pub(crate) max_retries: u32,
-    /// Exponential backoff delay before caller-specific shaping.
-    #[cfg_attr(not(test), expect(dead_code, reason = "base delay is inspected by retry tests"))]
-    pub(crate) base_delay: Duration,
-    /// Final delay that will be slept.
-    #[cfg_attr(
-        all(
-            not(test),
-            not(any(feature = "bigquery", feature = "clickhouse", feature = "snowflake"))
-        ),
-        expect(dead_code, reason = "DuckLake logs its own retry delay")
-    )]
+    /// Delay after applying jitter or other destination-specific adjustments.
     pub(crate) sleep_delay: Duration,
     /// Error that triggered the retry.
     pub(crate) error: &'a E,
@@ -99,7 +89,6 @@ where
                 on_retry(RetryAttempt {
                     retry_index,
                     max_retries: policy.max_retries,
-                    base_delay,
                     sleep_delay,
                     error: &error,
                 });
@@ -161,9 +150,7 @@ mod tests {
                 |_| false,
                 |delay| delay,
                 move |attempt: RetryAttempt<'_, TestError>| {
-                    seen_retries_tx
-                        .send((attempt.retry_index, attempt.base_delay, attempt.sleep_delay))
-                        .unwrap();
+                    seen_retries_tx.send((attempt.retry_index, attempt.sleep_delay)).unwrap();
                 },
                 move || {
                     let attempts = Arc::clone(&attempts_for_task);
@@ -190,10 +177,7 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
         assert_eq!(
             seen_retries.try_iter().collect::<Vec<_>>(),
-            vec![
-                (1, Duration::from_millis(5), Duration::from_millis(5),),
-                (2, Duration::from_millis(10), Duration::from_millis(10),),
-            ]
+            vec![(1, Duration::from_millis(5)), (2, Duration::from_millis(10))]
         );
     }
 
@@ -201,7 +185,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn retry_with_backoff_caps_delay_growth() {
         let mut attempt_times = Vec::new();
-        let mut base_delays = Vec::new();
+        let mut delays = Vec::new();
         let started = Instant::now();
 
         let failure = retry_with_backoff(
@@ -212,7 +196,7 @@ mod tests {
             },
             |_| false,
             |delay| delay,
-            |attempt: RetryAttempt<'_, TestError>| base_delays.push(attempt.base_delay),
+            |attempt: RetryAttempt<'_, TestError>| delays.push(attempt.sleep_delay),
             || {
                 attempt_times.push(started.elapsed());
 
@@ -224,7 +208,7 @@ mod tests {
 
         assert_eq!(failure, retryable(0));
         assert_eq!(
-            base_delays,
+            delays,
             [Duration::from_millis(5), Duration::from_millis(8), Duration::from_millis(8)]
         );
         assert_eq!(

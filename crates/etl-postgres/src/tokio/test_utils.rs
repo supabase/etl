@@ -1,3 +1,10 @@
+//! Postgres fixtures for tests using [`tokio_postgres::Client`].
+//!
+//! [`PgDatabase::new`] creates an empty database and owns its cleanup.
+//! [`PgDatabase::try_connect`] connects to an existing database without taking
+//! ownership. Use [`PgDatabase::duplicate`] for a second session in the same
+//! database. Keep the owner alive until all sessions finish.
+
 use std::{num::NonZeroI32, time::Duration};
 
 use etl_config::shared::{IntoConnectOptions, PgConnectionConfig};
@@ -204,7 +211,6 @@ impl<G: GenericClient> PgDatabase<G> {
             format!("create table {} ({pk_col}{columns_str})", table_name.as_quoted_identifier(),);
         self.client.as_ref().unwrap().execute(&create_table_query, &[]).await?;
 
-        // Get the OID of the newly created table
         let row = self
             .client
             .as_ref()
@@ -872,17 +878,14 @@ async fn try_connect_with_config(
 /// # Panics
 /// Panics if connection or database creation fails.
 pub async fn create_pg_database(config: &PgConnectionConfig) -> (Client, Option<NonZeroI32>) {
-    // Create the database via a single connection
     let admin_config: tokio_postgres::Config = config.without_db(None);
     let (client, _) = connect_with_config(admin_config, config).await;
 
-    // Create the database
     client
         .execute(&*format!(r#"create database "{}";"#, config.name), &[])
         .await
         .expect("failed to create database");
 
-    // Connects to the actual Postgres database
     let (client, server_version) = connect_to_pg_database(config).await;
 
     (client, server_version)
@@ -896,7 +899,6 @@ pub async fn create_pg_database(config: &PgConnectionConfig) -> (Client, Option<
 /// # Panics
 /// Panics if connection fails.
 pub async fn connect_to_pg_database(config: &PgConnectionConfig) -> (Client, Option<NonZeroI32>) {
-    // Create a new client connected to the created database
     let database_config: tokio_postgres::Config = config.with_db(None);
     connect_with_config(database_config, config).await
 }

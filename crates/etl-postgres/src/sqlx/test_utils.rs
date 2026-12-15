@@ -1,3 +1,9 @@
+//! Disposable databases for tests that need a SQLx [`sqlx::PgPool`].
+//!
+//! Pass a unique database name to [`create_pg_database`]. It creates an
+//! empty database without ETL migrations. Close the pool and explicitly call
+//! [`drop_pg_database`] with the same configuration after the test.
+
 use etl_config::shared::{IntoConnectOptions, PgConnectionConfig};
 use pg_escape::{quote_identifier, quote_literal};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
@@ -10,7 +16,6 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 /// # Panics
 /// Panics if connection or database creation fails.
 pub async fn create_pg_database(config: &PgConnectionConfig) -> PgPool {
-    // Create the database via a single connection.
     let mut connection = PgConnection::connect_with(&config.without_db(None))
         .await
         .expect("Failed to connect to Postgres");
@@ -20,7 +25,6 @@ pub async fn create_pg_database(config: &PgConnectionConfig) -> PgPool {
         .await
         .expect("Failed to create database");
 
-    // Create a connection pool to the database.
     PgPool::connect_with(config.with_db(None)).await.expect("Failed to connect to Postgres")
 }
 
@@ -33,7 +37,6 @@ pub async fn create_pg_database(config: &PgConnectionConfig) -> PgPool {
 /// ensures test cleanup doesn't fail when databases are already gone or
 /// connections can't be established.
 pub async fn drop_pg_database(config: &PgConnectionConfig) {
-    // Connect to the default database.
     let mut connection = match PgConnection::connect_with(&config.without_db(None)).await {
         Ok(conn) => conn,
         Err(e) => {
@@ -57,7 +60,6 @@ pub async fn drop_pg_database(config: &PgConnectionConfig) {
         eprintln!("warning: failed to terminate connections for test database: {e}");
     }
 
-    // Drop the database.
     let drop_database_query =
         format!("drop database if exists {};", quote_identifier(&config.name));
     if let Err(e) = sqlx::query(AssertSqlSafe(drop_database_query)).execute(&mut connection).await {

@@ -4,8 +4,6 @@
 //! Verification uses blocking DuckDB APIs. Async destination code uses
 //! `run_duckdb_blocking` for equivalent work.
 
-#![allow(dead_code)]
-
 use std::{
     env,
     path::{Path, PathBuf},

@@ -65,9 +65,6 @@ impl ChaosArgs {
     }
 }
 
-// ─── CRD types
-// ────────────────────────────────────────────────────────────────
-
 #[derive(CustomResource, Serialize, Deserialize, Clone, Debug, JsonSchema)]
 #[kube(
     group = "chaos-mesh.org",
@@ -137,9 +134,6 @@ pub(crate) struct BandwidthSpec {
     pub(crate) limit: u32,
     pub(crate) buffer: u32,
 }
-
-// ─── Chaos client
-// ─────────────────────────────────────────────────────────────
 
 #[derive(Clone)]
 pub(crate) struct ChaosClient {
@@ -237,9 +231,6 @@ impl ChaosClient {
         tokio::time::sleep(Duration::from_millis(800)).await;
         Ok(())
     }
-
-    // ── Convenience constructors
-    // ──────────────────────────────────────────────
 
     /// Inject packet loss from `source` pods toward `target`.
     ///
@@ -360,9 +351,6 @@ impl ChaosClient {
     }
 }
 
-// ─── Target
-// ───────────────────────────────────────────────────────────────────
-
 /// Specifies the destination for a [`ChaosClient::drop_to`] call.
 pub(crate) enum Target {
     /// All traffic in the given direction — no specific destination filter.
@@ -403,9 +391,6 @@ impl Target {
         }
     }
 }
-
-// ─── Helpers
-// ──────────────────────────────────────────────────────────────────
 
 pub(crate) type Labels = Vec<(String, String)>;
 
