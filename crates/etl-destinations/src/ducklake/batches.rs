@@ -19,6 +19,7 @@ use std::{
     time::Duration,
 };
 
+use duckdb::core::LogicalTypeId;
 use etl::{
     data::{Cell, OldTableRow, PartialTableRow, SizeHint, TableRow, UpdatedTableRow},
     destination::TableCopyBatchId,
@@ -49,7 +50,7 @@ use crate::{
         core::{DuckLakeWriteGuard, is_create_table_conflict},
         duckdb_error::{DuckDbErrorType, duckdb_error_retryability, duckdb_error_type},
         encoding::{
-            PreparedRows, cell_to_sql_literal_ref, prepare_copy_rows, prepare_rows,
+            BatchColumns, PreparedRows, cell_to_sql_literal_ref, prepare_copy_rows, prepare_rows,
             table_row_to_sql_literal_ref,
         },
         metrics::{
@@ -412,14 +413,6 @@ struct DuckLakeBatchIdentity {
     last_commit_lsn: Option<PgLsn>,
 }
 
-/// Returns destination-visible column names in replicated write order.
-fn replicated_column_names(replicated_table_schema: &ReplicatedTableSchema) -> Vec<String> {
-    replicated_table_schema
-        .column_schemas()
-        .map(|column| DUCKLAKE_COLUMN_NAME_MAPPING.map_name(&column.name))
-        .collect()
-}
-
 /// Prepared per-table work executed atomically in one DuckLake transaction.
 enum PreparedDuckLakeTableBatchAction {
     Mutation(Vec<PreparedTableMutation>),
@@ -445,7 +438,7 @@ pub(super) struct PreparedDuckLakeTableBatch {
     last_commit_lsn: Option<PgLsn>,
     first_event_position: Option<EventPosition>,
     last_event_position: Option<EventPosition>,
-    insert_column_names: Vec<String>,
+    columns: BatchColumns,
     action: PreparedDuckLakeTableBatchAction,
 }
 
@@ -511,10 +504,62 @@ impl PreparedDuckLakeCopyBatch {
     }
 }
 
+/// Joins quoted column identifiers for insert/select lists.
+fn quoted_column_list<'a>(column_names: impl IntoIterator<Item = &'a String>) -> String {
+    column_names
+        .into_iter()
+        .map(|column_name| quote_identifier(column_name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 impl PreparedDuckLakeTableBatch {
     /// Returns the destination table this batch targets.
     pub(super) fn table_name(&self) -> &DuckLakeTableName {
         &self.table_name
+    }
+
+    /// Source type changes can leave a different physical type in DuckLake.
+    /// Bind one projection for the affected columns without executing a query.
+    fn validate_non_finite_numerics(&self, conn: &duckdb::Connection) -> EtlResult<()> {
+        let columns = self.columns.non_finite_numerics();
+        if columns.is_empty() {
+            return Ok(());
+        }
+
+        let sql = format!(
+            "select {} from {} limit 0",
+            quoted_column_list(columns.iter().map(|(name, _)| name)),
+            qualified_lake_table_name(&self.table_name),
+        );
+        let statement = conn.prepare(&sql).map_err(|error| {
+            classified_error(
+                ErrorKind::DestinationQueryFailed,
+                "Failed to inspect DuckLake numeric columns",
+                RedactedDuckDbError::from(error),
+            )
+        })?;
+
+        for (index, (column, value)) in (0..statement.column_count()).zip(columns) {
+            let typ = statement.column_logical_type(index);
+            if typ.id() == LogicalTypeId::Decimal {
+                return Err(etl_error!(
+                    ErrorKind::UnsupportedValueInDestination,
+                    "DuckLake DECIMAL cannot represent non-finite PostgreSQL numeric values",
+                    format!(
+                        "Table '{}', column '{}' received {value} for DECIMAL({},{}). Correct the \
+                         source value, then reset the table with initial sync enabled to avoid \
+                         replaying the same change.",
+                        self.table_name,
+                        column,
+                        typ.decimal_width(),
+                        typ.decimal_scale()
+                    )
+                ));
+            }
+        }
+
+        Ok(())
     }
 
     /// Returns whether this batch uses the streaming progress replay path.
@@ -946,6 +991,11 @@ async fn apply_table_batch_with_policy(
             RETRY_SCOPE_LABEL => "single_batch",
         )
         .increment(1);
+
+        if error.kind() == ErrorKind::UnsupportedValueInDestination {
+            return error;
+        }
+
         classified_error_with_detail(
             ErrorKind::DestinationQueryFailed,
             "DuckLake atomic table batch failed after retries",
@@ -1003,6 +1053,8 @@ pub(super) fn prepare_copy_table_batch(
 ) -> EtlResult<PreparedDuckLakeCopyBatch> {
     let estimated_bytes =
         table_rows.iter().map(SizeHint::size_hint).fold(0usize, usize::saturating_add);
+    let (rows, columns) = prepare_copy_rows(replicated_table_schema, table_rows)?;
+
     Ok(PreparedDuckLakeCopyBatch {
         batch: PreparedDuckLakeTableBatch {
             #[cfg(test)]
@@ -1015,12 +1067,9 @@ pub(super) fn prepare_copy_table_batch(
             last_commit_lsn: None,
             first_event_position: None,
             last_event_position: None,
-            insert_column_names: replicated_column_names(replicated_table_schema),
+            columns,
             action: PreparedDuckLakeTableBatchAction::Mutation(vec![
-                PreparedTableMutation::Upsert(prepare_copy_rows(
-                    replicated_table_schema,
-                    table_rows,
-                )?),
+                PreparedTableMutation::Upsert(rows),
             ]),
         },
         estimated_bytes: u64::try_from(estimated_bytes).unwrap_or(u64::MAX),
@@ -1044,7 +1093,7 @@ pub(super) fn prepare_copy_complete_table_batch(
         last_commit_lsn: None,
         first_event_position: None,
         last_event_position: None,
-        insert_column_names: Vec::new(),
+        columns: BatchColumns::default(),
         action: PreparedDuckLakeTableBatchAction::Mutation(Vec::new()),
     }
 }
@@ -1067,7 +1116,7 @@ pub(super) fn prepare_truncate_table_batch(
         last_commit_lsn: identity.last_commit_lsn,
         first_event_position: tracked_truncates.first().map(TrackedTruncateEvent::event_position),
         last_event_position: tracked_truncates.last().map(TrackedTruncateEvent::event_position),
-        insert_column_names: Vec::new(),
+        columns: BatchColumns::default(),
         action: PreparedDuckLakeTableBatchAction::Truncate,
     }
 }
@@ -1276,24 +1325,7 @@ fn apply_table_batches(
                 record_replayed_batch_skip(batch);
                 continue;
             }
-
-            apply_table_batch(conn, batch, operation_context).map_err(|error| {
-                classified_error_with_detail(
-                    ErrorKind::DestinationQueryFailed,
-                    "DuckLake atomic table batch failed",
-                    format!(
-                        "table={}, batch_id={}, batch_kind={}",
-                        batch.table_name,
-                        batch.batch_id,
-                        batch.batch_kind.as_str()
-                    ),
-                    error,
-                )
-            })?;
-            continue;
-        }
-
-        if let Some(Some(progress)) = streaming_progress.progress {
+        } else if let Some(Some(progress)) = streaming_progress.progress {
             match streaming_replay_decision(progress, batch)? {
                 StreamingReplayDecision::Skip => {
                     record_replayed_batch_skip(batch);
@@ -1304,6 +1336,10 @@ fn apply_table_batches(
         }
 
         apply_table_batch(conn, batch, operation_context).map_err(|error| {
+            if error.kind() == ErrorKind::UnsupportedValueInDestination {
+                return error;
+            }
+
             classified_error_with_detail(
                 ErrorKind::DestinationQueryFailed,
                 "DuckLake atomic table batch failed",
@@ -1317,11 +1353,13 @@ fn apply_table_batches(
             )
         })?;
 
-        streaming_progress.progress = Some(
-            batch
-                .last_event_position
-                .map(|last_event_position| TableStreamingProgress { last_event_position }),
-        );
+        if batch.uses_streaming_progress() {
+            streaming_progress.progress = Some(
+                batch
+                    .last_event_position
+                    .map(|last_event_position| TableStreamingProgress { last_event_position }),
+            );
+        }
     }
 
     Ok(())
@@ -1344,6 +1382,7 @@ fn push_prepared_mutation_batch(
     let first_event_position = tracked_mutations.first().map(TrackedTableMutation::event_position);
     let last_event_position = tracked_mutations.last().map(TrackedTableMutation::event_position);
     let mutations = tracked_mutations.into_iter().map(|tracked| tracked.mutation).collect();
+    let (mutations, columns) = prepare_table_mutations(replicated_table_schema, mutations)?;
 
     prepared_batches.push(PreparedDuckLakeTableBatch {
         #[cfg(test)]
@@ -1356,11 +1395,8 @@ fn push_prepared_mutation_batch(
         last_commit_lsn: identity.last_commit_lsn,
         first_event_position,
         last_event_position,
-        insert_column_names: replicated_column_names(replicated_table_schema),
-        action: PreparedDuckLakeTableBatchAction::Mutation(prepare_table_mutations(
-            replicated_table_schema,
-            mutations,
-        )?),
+        columns,
+        action: PreparedDuckLakeTableBatchAction::Mutation(mutations),
     });
 
     Ok(())
@@ -1370,7 +1406,8 @@ fn push_prepared_mutation_batch(
 fn prepare_table_mutations(
     replicated_table_schema: &ReplicatedTableSchema,
     mutations: Vec<TableMutation>,
-) -> EtlResult<Vec<PreparedTableMutation>> {
+) -> EtlResult<(Vec<PreparedTableMutation>, BatchColumns)> {
+    let mut columns = BatchColumns::new(replicated_table_schema);
     let row_match = RowMatch::for_schema(replicated_table_schema);
     let mut prepared_mutations = Vec::new();
     let mut upsert_rows = Vec::new();
@@ -1392,14 +1429,20 @@ fn prepare_table_mutations(
                 if !upsert_rows.is_empty() {
                     prepared_mutations.push(PreparedTableMutation::Upsert(prepare_rows(
                         std::mem::take(&mut upsert_rows),
+                        &mut columns,
                     )));
                 }
-                delete_predicates.push(delete_predicate_from_row(replicated_table_schema, &row)?);
+                delete_predicates.push(delete_predicate_from_row(
+                    replicated_table_schema,
+                    &row,
+                    Some(&mut columns),
+                )?);
             }
             TableMutation::Update { delete_row, new_row } => {
                 if !upsert_rows.is_empty() {
                     prepared_mutations.push(PreparedTableMutation::Upsert(prepare_rows(
                         std::mem::take(&mut upsert_rows),
+                        &mut columns,
                     )));
                 }
                 if !delete_predicates.is_empty() {
@@ -1415,22 +1458,27 @@ fn prepare_table_mutations(
                             predicates: vec![delete_predicate_from_row(
                                 replicated_table_schema,
                                 &delete_row,
+                                Some(&mut columns),
                             )?],
                             row_match,
                             origin: "update",
                         });
-                        prepared_mutations
-                            .push(PreparedTableMutation::Upsert(prepare_rows(vec![upsert_row])));
+                        prepared_mutations.push(PreparedTableMutation::Upsert(prepare_rows(
+                            vec![upsert_row],
+                            &mut columns,
+                        )));
                     }
                     UpdatedTableRow::Partial(partial_row) => {
                         prepared_mutations.push(PreparedTableMutation::Update {
                             assignments: update_assignments_from_partial_row(
                                 replicated_table_schema,
                                 &partial_row,
+                                &mut columns,
                             )?,
                             predicate: delete_predicate_from_row(
                                 replicated_table_schema,
                                 &delete_row,
+                                Some(&mut columns),
                             )?,
                             row_match,
                         });
@@ -1441,6 +1489,7 @@ fn prepare_table_mutations(
                 if !upsert_rows.is_empty() {
                     prepared_mutations.push(PreparedTableMutation::Upsert(prepare_rows(
                         std::mem::take(&mut upsert_rows),
+                        &mut columns,
                     )));
                 }
                 if !delete_predicates.is_empty() {
@@ -1452,17 +1501,23 @@ fn prepare_table_mutations(
                 }
 
                 prepared_mutations.push(PreparedTableMutation::Delete {
-                    predicates: vec![delete_predicate_from_row(replicated_table_schema, &row)?],
+                    predicates: vec![delete_predicate_from_row(
+                        replicated_table_schema,
+                        &row,
+                        Some(&mut columns),
+                    )?],
                     row_match,
                     origin: "replace",
                 });
-                prepared_mutations.push(PreparedTableMutation::Upsert(prepare_rows(vec![row])));
+                prepared_mutations
+                    .push(PreparedTableMutation::Upsert(prepare_rows(vec![row], &mut columns)));
             }
         }
     }
 
     if !upsert_rows.is_empty() {
-        prepared_mutations.push(PreparedTableMutation::Upsert(prepare_rows(upsert_rows)));
+        prepared_mutations
+            .push(PreparedTableMutation::Upsert(prepare_rows(upsert_rows, &mut columns)));
     }
     if !delete_predicates.is_empty() {
         prepared_mutations.push(PreparedTableMutation::Delete {
@@ -1472,13 +1527,15 @@ fn prepare_table_mutations(
         });
     }
 
-    Ok(prepared_mutations)
+    Ok((prepared_mutations, columns))
 }
 
 /// Builds a `WHERE` clause from the replica-identity values stored in `row`.
+/// Fingerprinting uses the same SQL without collecting columns for a write.
 fn delete_predicate_from_row<'a>(
     replicated_table_schema: &ReplicatedTableSchema,
     row: impl Into<DeletePredicateRowRef<'a>>,
+    mut columns: Option<&mut BatchColumns>,
 ) -> EtlResult<String> {
     let row = row.into();
     let replicated_column_schemas: Vec<_> = replicated_table_schema.column_schemas().collect();
@@ -1554,8 +1611,11 @@ fn delete_predicate_from_row<'a>(
 
     let mut predicates = Vec::new();
     for (column_schema, value) in key_values {
-        let quoted_column =
-            quote_identifier(&DUCKLAKE_COLUMN_NAME_MAPPING.map_name(&column_schema.name));
+        let name = DUCKLAKE_COLUMN_NAME_MAPPING.map_name(&column_schema.name);
+        if let Some(columns) = &mut columns {
+            columns.observe(&name, value);
+        }
+        let quoted_column = quote_identifier(&name);
         let predicate = match value {
             Cell::Null => format!("{quoted_column} IS NULL"),
             _ => format!("{quoted_column} = {}", cell_to_sql_literal_ref(value)),
@@ -1570,6 +1630,7 @@ fn delete_predicate_from_row<'a>(
 fn update_assignments_from_partial_row(
     replicated_table_schema: &ReplicatedTableSchema,
     partial_row: &PartialTableRow,
+    columns: &mut BatchColumns,
 ) -> EtlResult<Vec<String>> {
     let replicated_column_schemas: Vec<_> = replicated_table_schema.column_schemas().collect();
     if partial_row.total_columns() != replicated_column_schemas.len() {
@@ -1631,8 +1692,9 @@ fn update_assignments_from_partial_row(
                 )
             ));
         };
-        let quoted_column =
-            quote_identifier(&DUCKLAKE_COLUMN_NAME_MAPPING.map_name(&column_schema.name));
+        let name = DUCKLAKE_COLUMN_NAME_MAPPING.map_name(&column_schema.name);
+        columns.observe(&name, value);
+        let quoted_column = quote_identifier(&name);
         assignments.push(format!("{quoted_column} = {}", cell_to_sql_literal_ref(value)));
     }
 
@@ -1671,11 +1733,12 @@ fn build_mutation_batch_identity(
             }
             TableMutation::Delete(row) => {
                 "delete".hash(&mut hasher);
-                delete_predicate_from_row(replicated_table_schema, row)?.hash(&mut hasher);
+                delete_predicate_from_row(replicated_table_schema, row, None)?.hash(&mut hasher);
             }
             TableMutation::Update { delete_row, new_row } => {
                 "update".hash(&mut hasher);
-                delete_predicate_from_row(replicated_table_schema, delete_row)?.hash(&mut hasher);
+                delete_predicate_from_row(replicated_table_schema, delete_row, None)?
+                    .hash(&mut hasher);
                 match new_row {
                     UpdatedTableRow::Full(row) => hash_table_row_ref(&mut hasher, row),
                     UpdatedTableRow::Partial(row) => hash_partial_table_row_ref(&mut hasher, row)?,
@@ -1683,7 +1746,7 @@ fn build_mutation_batch_identity(
             }
             TableMutation::Replace(row) => {
                 "replace".hash(&mut hasher);
-                delete_predicate_from_row(replicated_table_schema, row)?.hash(&mut hasher);
+                delete_predicate_from_row(replicated_table_schema, row, None)?.hash(&mut hasher);
                 hash_table_row_ref(&mut hasher, row);
             }
         }
@@ -1928,15 +1991,6 @@ fn update_table_streaming_progress(
     Ok(())
 }
 
-/// Joins quoted column identifiers for insert/select lists.
-fn quoted_column_list(column_names: &[String]) -> String {
-    column_names
-        .iter()
-        .map(|column_name| quote_identifier(column_name))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
 /// Reusable per-batch temp staging table for DuckLake upserts.
 struct ReusableStagingTable {
     table_name: DuckLakeTableName,
@@ -2158,7 +2212,7 @@ impl DuckLakeCopyAccumulator {
             replay_epoch: batch.batch.replay_epoch.clone(),
             staging: ReusableStagingTable::new(
                 &batch.batch.table_name,
-                batch.batch.insert_column_names.clone(),
+                batch.batch.columns.names().to_vec(),
             ),
             pending_markers: HashMap::new(),
             staged_bytes: 0,
@@ -2181,7 +2235,7 @@ impl DuckLakeCopyAccumulator {
     ) -> EtlResult<bool> {
         if batch.batch.table_name != self.table_name
             || batch.batch.replay_epoch != self.replay_epoch
-            || batch.batch.insert_column_names != self.staging.insert_column_names
+            || batch.batch.columns.names() != self.staging.insert_column_names
         {
             return Err(etl_error!(
                 ErrorKind::InvalidState,
@@ -2196,6 +2250,8 @@ impl DuckLakeCopyAccumulator {
             record_replayed_batch_skip(&batch.batch);
             return Ok(false);
         }
+
+        batch.batch.validate_non_finite_numerics(conn)?;
 
         let estimated_bytes = batch.estimated_bytes;
         let (batch_id, marker, prepared_rows) = batch.into_buffer_parts()?;
@@ -2354,12 +2410,14 @@ fn apply_table_batch_inner(
     })?;
 
     let mut reusable_staging_table =
-        ReusableStagingTable::new(&batch.table_name, batch.insert_column_names.clone());
+        ReusableStagingTable::new(&batch.table_name, batch.columns.names().to_vec());
     let result = (|| -> EtlResult<()> {
         #[cfg(test)]
         if let Some(hook) = &batch.test_hook {
             hook(conn, operation_context)?;
         }
+        batch.validate_non_finite_numerics(conn)?;
+
         match &batch.action {
             PreparedDuckLakeTableBatchAction::Mutation(prepared_mutations) => {
                 for prepared_mutation in prepared_mutations {
@@ -3188,7 +3246,7 @@ mod tests {
             ReplicationMask::from_bytes(vec![1, 0, 1]),
         );
 
-        assert_eq!(replicated_column_names(&schema), ["id", "display_État"]);
+        assert_eq!(BatchColumns::new(&schema).names(), ["id", "display_État"]);
     }
 
     fn ducklake_table_name() -> DuckLakeTableName {
@@ -3211,7 +3269,7 @@ mod tests {
             last_commit_lsn: None,
             first_event_position: None,
             last_event_position: None,
-            insert_column_names: vec![],
+            columns: BatchColumns::default(),
             action: PreparedDuckLakeTableBatchAction::Mutation(vec![]),
         }
     }
@@ -3382,7 +3440,7 @@ mod tests {
             ColumnSchema::new("name".to_owned(), PgType::TEXT, -1, 2, true),
             ColumnSchema::new("created_at".to_owned(), PgType::TIMESTAMP, -1, 3, true),
         ]);
-        let prepared_rows = prepare_copy_rows(
+        let (prepared_rows, _) = prepare_copy_rows(
             &replicated_table_schema,
             vec![
                 TableRow::new(vec![
@@ -3483,7 +3541,7 @@ mod tests {
             TableRow::new(vec![Cell::I32(7), Cell::I32(42), Cell::String("alice".to_owned())]);
 
         assert_eq!(
-            delete_predicate_from_row(&replicated_table_schema, &row).unwrap(),
+            delete_predicate_from_row(&replicated_table_schema, &row, None).unwrap(),
             "\"tenant_id\" = 7 AND \"id\" = 42"
         );
     }
@@ -3511,7 +3569,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            delete_predicate_from_row(&replicated_table_schema, &row).unwrap(),
+            delete_predicate_from_row(&replicated_table_schema, &row, None).unwrap(),
             "\"email\" = 'alice@example.com'"
         );
     }
@@ -3591,7 +3649,7 @@ mod tests {
         ]);
 
         assert_eq!(
-            delete_predicate_from_row(&replicated_table_schema, &row).unwrap(),
+            delete_predicate_from_row(&replicated_table_schema, &row, None).unwrap(),
             "\"id\" = 7 AND \"email\" = 'alice@example.com' AND \"name\" = 'alice'"
         );
     }
@@ -3606,7 +3664,7 @@ mod tests {
         );
         let row = TableRow::new(vec![Cell::I32(1), Cell::String("alice".to_owned())]);
 
-        let error = delete_predicate_from_row(&replicated_table_schema, &row).unwrap_err();
+        let error = delete_predicate_from_row(&replicated_table_schema, &row, None).unwrap_err();
 
         assert_eq!(error.kind(), ErrorKind::SourceReplicaIdentityError);
         assert_eq!(error.description(), Some("DuckLake delete requires a replica identity"));
@@ -3617,7 +3675,7 @@ mod tests {
         let replicated_table_schema = make_replicated_schema();
         let row = TableRow::new(vec![Cell::I32(1), Cell::String("alice".to_owned())]);
 
-        let prepared =
+        let (prepared, _) =
             prepare_table_mutations(&replicated_table_schema, vec![TableMutation::Replace(row)])
                 .unwrap();
 
@@ -3650,7 +3708,7 @@ mod tests {
     #[test]
     fn prepare_table_mutations_update_emits_update_statement() {
         let replicated_table_schema = make_replicated_schema();
-        let prepared = prepare_table_mutations(
+        let (prepared, _) = prepare_table_mutations(
             &replicated_table_schema,
             vec![TableMutation::Update {
                 delete_row: OldTableRow::Key(TableRow::new(vec![Cell::I32(1)])),
@@ -3696,7 +3754,7 @@ mod tests {
             IdentityMask::from_bytes(vec![0, 1, 0, 0]),
         );
 
-        let prepared = prepare_table_mutations(
+        let (prepared, _) = prepare_table_mutations(
             &replicated_table_schema,
             vec![TableMutation::Update {
                 delete_row: OldTableRow::Key(TableRow::new(vec![Cell::String(
@@ -3752,7 +3810,7 @@ mod tests {
             IdentityMask::from_bytes(vec![1, 1, 1, 1]),
         );
 
-        let prepared = prepare_table_mutations(
+        let (prepared, _) = prepare_table_mutations(
             &replicated_table_schema,
             vec![TableMutation::Update {
                 delete_row: OldTableRow::Full(TableRow::new(vec![
@@ -4185,6 +4243,61 @@ mod tests {
                 skipped, expected_skip,
                 "ordinals={ordinals:?}, watermark_ordinal={watermark_ordinal}"
             );
+        }
+    }
+
+    #[test]
+    fn non_finite_numerics_check_physical_types_for_sql_rows_and_keys_after_replay_filtering() {
+        use etl::data::{ArrayCell, PgNumeric};
+
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        attach_lake_catalog(&conn);
+        conn.execute_batch(
+            "create schema lake.public;
+             create table lake.public.users (label varchar, amount decimal(8,3), tags varchar[]);",
+        )
+        .unwrap();
+
+        // The source no longer specifies precision, but the key still uses
+        // DECIMAL.
+        let schema = make_replicated_schema_with_columns(vec![
+            ColumnSchema::new("label".to_owned(), PgType::NUMERIC, -1, 1, true),
+            ColumnSchema::new("Amount".to_owned(), PgType::NUMERIC, -1, 2, false)
+                .with_primary_key(1),
+            ColumnSchema::new("tags".to_owned(), PgType::TEXT_ARRAY, -1, 3, true),
+        ]);
+        let infinity = Cell::Numeric(PgNumeric::PositiveInfinity);
+        let row = TableRow::new(vec![
+            Cell::Numeric(PgNumeric::NaN),
+            infinity.clone(),
+            Cell::Array(ArrayCell::String(vec![Some("private".to_owned())])),
+        ]);
+        let position = EventPosition::new(PgLsn::from(1), 0);
+        let context = DuckLakeBlockingOperationContext::for_tests();
+        for mutation in [
+            TableMutation::Insert(row),
+            TableMutation::Delete(OldTableRow::Key(TableRow::new(vec![infinity]))),
+        ] {
+            let batches = prepare_mutation_table_batches(
+                &schema,
+                ducklake_table_name(),
+                LEGACY_REPLAY_EPOCH.to_owned(),
+                vec![TrackedTableMutation::new(position, mutation)],
+            )
+            .unwrap();
+
+            let mut progress = TableStreamingProgressCache {
+                progress: Some(Some(TableStreamingProgress { last_event_position: position })),
+                ..Default::default()
+            };
+            apply_table_batches(&conn, &batches, &context, &mut progress).unwrap();
+
+            progress.progress = Some(None);
+            let error = apply_table_batches(&conn, &batches, &context, &mut progress).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnsupportedValueInDestination);
+            assert!(error.detail().unwrap().contains("column 'amount' received Infinity"));
+            assert!(!error.to_string().contains("private"));
+            assert!(matches!(progress.progress, Some(None)));
         }
     }
 
@@ -4690,7 +4803,7 @@ mod tests {
             let old_row = case.old_row(target_row);
             let matching =
                 case.rows.iter().filter(|row| case.identity_equal(row, target_row)).count();
-            let predicate = delete_predicate_from_row(&schema, &old_row).unwrap();
+            let predicate = delete_predicate_from_row(&schema, &old_row, None).unwrap();
             let count: i64 = conn
                 .query_row(
                     &format!(
