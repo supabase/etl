@@ -1,10 +1,10 @@
 ---
 title: Schema Changes
-description: How beta schema-change handling uses snapshots and publication masks, protects initial copies, and where its guarantees stop.
+description: Which column changes ETL replicates and how to plan migrations during a copy.
 icon: RefreshCw
 ---
 
-<Callout className="etl-callout" type="warn" title="Schema-change handling is in public beta">
+<Callout className="etl-callout" type="warn" title="Plan concurrent schema changes carefully">
   Review the [schema-capture cautions](#current-limitations) before scheduling
   concurrent DDL. Initial-copy locks protect table layout while copying, but
   schema capture can still observe inconsistent catalog metadata. Schema
@@ -351,7 +351,7 @@ which affects only future inserts.
 | **[DuckLake](https://ducklake.select/docs/stable/duckdb/usage/schema_evolution)** | Applies add, drop, rename, `NOT NULL` relaxation, and supported literal defaults transactionally. Publication-added columns are nullable and omit DuckLake initial defaults. ETL does not emit `DEFAULT(NULL)`; some catalog clients display an omitted default as `NULL`. Type DDL is skipped. |
 | **[Snowflake](https://docs.snowflake.com/en/sql-reference/sql/alter-table)** | Applies add, drop, rename, create-time defaults, and supported literal add-column defaults. Destination columns remain nullable. Publication-added columns omit defaults because Snowflake would populate old rows. Later existing-column default changes are skipped. Type DDL is skipped. |
 
-See [Destinations](/reference/destinations/) for maturity, setup requirements,
+See [Destinations](/reference/destinations/) for setup requirements
 and broader destination limitations.
 
 ## Recovery and safety
@@ -382,10 +382,8 @@ replication mask as one logical recovery endpoint.
 Initial table setup uses a separate `Creating` state. If setup is interrupted,
 ETL retries the destination's idempotent write-path setup for that exact target
 schema and records `Applied` only after the destination is ready for writes.
-Ancillary objects that are not required for writes, such as BigQuery's
-customer-facing view, have their own idempotent reconciliation. This keeps
-creation recovery separate from partially applied schema changes, which may
-require operator recovery.
+ETL reconciles objects outside the write path, such as BigQuery views,
+separately. Partially applied schema changes may still need manual recovery.
 
 `Applied` metadata is authoritative. It records that ETL completed setup for
 the destination table and logical schema, so a process restart or empty local
@@ -481,7 +479,7 @@ repeatability is not needed for that consistency. A fresh `REPEATABLE READ`
 transaction can also capture preceding committed DDL correctly if it has not
 already acquired an older snapshot. Serializing DDL statements alone does not
 ensure that freshness, and the trigger cannot choose a separate isolation level
-inside the customer's transaction.
+inside the transaction that ran the DDL.
 
 Streaming capture adds no relation locks. Concurrent table, publication, or
 shared-object DDL remains unsupported; serialize these changes in short, fresh

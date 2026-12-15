@@ -168,7 +168,6 @@ where
         // Use the absolute path provided by APP_CONFIG_DIR
         PathBuf::from(config_dir)
     } else {
-        // Fallback to <current_dir>/configuration
         let base_path = std::env::current_dir().map_err(LoadConfigError::CurrentDir)?;
         base_path.join(CONFIGURATION_DIR)
     };

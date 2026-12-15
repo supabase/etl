@@ -108,7 +108,6 @@ pub async fn setup_test_database_schema<G: GenericClient>(
         ));
     }
 
-    // Create publication for selected tables
     let publication_name = "test_pub";
     database
         .create_publication(publication_name, &tables_to_publish)
@@ -361,7 +360,6 @@ pub fn events_equal_excluding_fields(left: &Event, right: &Event) -> bool {
                 return false;
             }
 
-            // Compare table IDs of truncated tables
             let left_ids: Vec<_> =
                 left.truncated_tables.iter().map(ReplicatedTableSchema::id).collect();
             let right_ids: Vec<_> =
@@ -386,7 +384,6 @@ pub fn build_expected_users_inserts(
 ) -> Vec<Event> {
     let mut events = Vec::new();
 
-    // We build the replicated table schema with a mask for all columns.
     let replicated_table_schema = ReplicatedTableSchema::all(Arc::new(users_table_schema.clone()));
 
     for (name, age) in expected_rows {
@@ -414,7 +411,6 @@ pub fn build_expected_orders_inserts(
 ) -> Vec<Event> {
     let mut events = Vec::new();
 
-    // We build the replicated table schema with a mask for all columns.
     let replicated_table_schema = ReplicatedTableSchema::all(Arc::new(orders_table_schema.clone()));
 
     for name in expected_rows {

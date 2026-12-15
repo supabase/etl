@@ -236,13 +236,9 @@ pub fn init_tracing_for_environment(
     app_name: &str,
     environment: Environment,
 ) -> Result<LogFlusher, TracingError> {
-    // Initialize the log tracer to capture logs from the `log` crate and send
-    // them to the `tracing` subscriber. This captures logs from libraries that
-    // use the `log` crate.
+    // Forward dependency logs from `log` to `tracing`.
     LogTracer::init()?;
 
-    // Set the default log level to `info` if not specified in the `RUST_LOG`
-    // environment variable.
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
 
     let log_flusher = if environment.is_prod() {
@@ -253,8 +249,7 @@ pub fn init_tracing_for_environment(
 
     set_tracing_panic_hook();
 
-    // Return the log flusher to ensure logs are flushed before the application
-    // exits without this the logs in memory may not be flushed to the file.
+    // The caller keeps the guard alive until buffered logs have flushed.
     Ok(log_flusher)
 }
 
@@ -267,12 +262,10 @@ pub fn init_tracing_with_top_level_fields(
     project_ref: Option<&str>,
     pipeline_id: Option<&str>,
 ) -> Result<LogFlusher, TracingError> {
-    // Set a global project reference if provided.
     if let Some(project) = project_ref {
         set_global_project_ref(project);
     }
 
-    // Set global pipeline id if provided.
     if let Some(pipeline_id) = pipeline_id {
         set_global_pipeline_id(pipeline_id);
     }
@@ -303,8 +296,6 @@ fn configure_prod_tracing(filter: EnvFilter, app_name: &str) -> Result<LogFlushe
         .max_log_files(5)
         .build(log_dir)?;
 
-    // Create a non-blocking appender to avoid blocking the logging thread when
-    // writing to the file. This is important for performance.
     let (file_appender, guard) = tracing_appender::non_blocking(file_appender);
 
     let subscriber = fmt()

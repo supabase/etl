@@ -9,9 +9,8 @@
 //! from its PostgreSQL `RELATION` metadata. This lets publication column-list
 //! changes use the same logical schema-planning path as table DDL.
 //!
-//! Schema-change handling is in public beta. Catalog-helper visibility,
-//! concurrent DDL under an older transaction snapshot, and relation-mask
-//! ambiguity remain [documented limitations](https://supabase.github.io/etl/explanation/schema-changes/#current-limitations).
+//! Catalog-helper visibility, concurrent DDL under an older transaction
+//! snapshot, and relation-mask ambiguity remain [documented limitations](https://supabase.github.io/etl/explanation/schema-changes/#current-limitations).
 
 use std::{
     cmp::Ordering,

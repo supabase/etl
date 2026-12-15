@@ -1291,9 +1291,6 @@ fn convert_tuple_data_to_cell(
 ) -> EtlResult<ConvertedTupleCell> {
     match tuple_data {
         protocol::TupleData::Null => {
-            // If a column schema is nullable and there is no value, it's fine,
-            // but if it's not nullable this is a problem, and we need to raise
-            // it.
             if column_schema.nullable {
                 Ok(ConvertedTupleCell::Present(Cell::Null))
             } else {

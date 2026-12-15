@@ -232,12 +232,12 @@ pub(crate) fn register_metrics() {
         describe_histogram!(
             ETL_DUCKLAKE_INLINE_FLUSH_ROWS,
             Unit::Count,
-            "Rows materialized by ducklake_flush_inlined_data, labeled by batch_kind and result."
+            "Rows materialized by ducklake_flush_inlined_data, labeled by result."
         );
         describe_histogram!(
             ETL_DUCKLAKE_INLINE_FLUSH_DURATION_SECONDS,
             Unit::Seconds,
-            "Duration of ducklake_flush_inlined_data, labeled by batch_kind and result."
+            "Duration of ducklake_flush_inlined_data, labeled by result."
         );
         describe_counter!(
             ETL_DUCKLAKE_RETRIES_TOTAL,

@@ -44,8 +44,6 @@ export const source = loader({
 
 type SourcePage = (typeof source)['$inferPage'];
 
-export type AgentDocSection = 'Get started' | 'Guides' | 'Concepts' | 'Reference';
-
 /** Returns the public, stable Markdown URL for an agent-readable page. */
 export function getPageMarkdownUrl(page: SourcePage) {
   return {
@@ -72,79 +70,58 @@ export function getPageImageUrl(page: (typeof source)['$inferPage']) {
   };
 }
 
-/** Groups documentation by the reader intent used in the sidebar. */
-export function getAgentDocSection(page: SourcePage): AgentDocSection {
-  if (page.slugs[0] === 'guides') {
-    return ['first-pipeline', 'standalone-replicator'].includes(page.slugs[1] ?? '')
-      ? 'Get started'
-      : 'Guides';
+/** Use the sidebar order for every export, with the landing page first. */
+export function getAgentPageGroups() {
+  const home = source.getPage([]);
+  if (!home) throw new Error('Missing documentation home page.');
+
+  const groups = [{ section: 'Overview', pages: [home] }];
+  for (const node of source.getPageTree().children) {
+    if (node.type === 'separator' && typeof node.name === 'string') {
+      groups.push({ section: node.name, pages: [] });
+    } else if (node.type === 'page') {
+      const page = source.getNodePage(node);
+      if (page && page.slugs.length > 0) groups[groups.length - 1].pages.push(page);
+    }
   }
 
-  if (page.slugs[0] === 'reference') return 'Reference';
-
-  return ['events', 'traits'].includes(page.slugs[1] ?? '') ? 'Reference' : 'Concepts';
+  return groups;
 }
 
-/** Returns agent-readable pages in a deterministic, task-first order. */
-export function getAgentPageGroups() {
-  const sectionOrder: AgentDocSection[] = [
-    'Get started',
-    'Guides',
-    'Concepts',
-    'Reference',
-  ];
-  const pages = source.getPages().filter((page) => page.slugs.length > 0);
-  const pageOrder = new Map([
-    ['/guides/first-pipeline', 0],
-    ['/guides/standalone-replicator', 1],
-    ['/guides/configure-postgres', 2],
-    ['/guides/custom-implementations', 3],
-    ['/explanation/concepts', 4],
-    ['/explanation/architecture', 5],
-    ['/explanation/schema-changes', 6],
-    ['/reference/destinations', 7],
-    ['/explanation/events', 8],
-    ['/explanation/traits', 9],
-    ['/reference/benchmarks', 10],
-  ]);
-
-  return sectionOrder.map((section) => ({
-    section,
-    pages: pages
-      .filter((page) => getAgentDocSection(page) === section)
-      .sort((left, right) => (pageOrder.get(left.url) ?? 99) - (pageOrder.get(right.url) ?? 99)),
-  }));
+/** Link each sidebar section to the Markdown versions of its pages. */
+export function getAgentIndex(heading: '##' | '###') {
+  return getAgentPageGroups()
+    .slice(1)
+    .map(({ section, pages }) => {
+      const links = pages.map(
+        (page) =>
+          `- [${page.data.title}](${absoluteUrl(getPageMarkdownUrl(page).url)}): ${page.data.description ?? ''}`,
+      );
+      return `${heading} ${section}\n\n${links.join('\n')}`;
+    })
+    .join('\n\n');
 }
 
 /** Returns clean standalone Markdown with canonical and source provenance. */
 export async function getLLMText(page: SourcePage) {
-  const processed = rewriteAgentLinks(
-    rewriteAgentLayout(
-      rewriteAgentCallouts(
-        page.slugs.length === 0 ? getAgentHomeMarkdown() : await page.data.getText('processed'),
-      ),
-    ),
-  ).trim();
+  const content = await page.data.getText('processed');
+  const body = page.slugs.length === 0 ? getAgentHomeMarkdown(content) : content;
+  const processed = rewriteAgentLinks(rewriteAgentLayout(rewriteAgentCallouts(body))).trim();
   const sourceUrl = `${siteConfig.repository}/blob/main/site/content/docs/${page.path}`;
 
   return `# ${page.data.title}\n\n> ${page.data.description ?? ''}\n\n- Canonical HTML: ${absoluteUrl(page.url)}\n- Agent-readable Markdown: ${absoluteUrl(getPageMarkdownUrl(page).url)}\n- Source: ${sourceUrl}\n\n${processed}`;
 }
 
-function getAgentHomeMarkdown() {
-  const groups = getAgentPageGroups()
-    .map(({ section, pages }) => {
-      const links = pages
-        .map(
-          (page) =>
-            `- [${page.data.title}](${absoluteUrl(getPageMarkdownUrl(page).url)}): ${page.data.description ?? ''}`,
-        )
-        .join('\n');
+function getAgentHomeMarkdown(content: string) {
+  return `${siteConfig.projectStatus}
 
-      return `### ${section}\n\n${links}`;
-    })
-    .join('\n\n');
+${content.trim()}
 
-  return `${siteConfig.description} For each published table, it performs an initial sync of existing rows, then replicates changes to a destination. ${siteConfig.projectStatus}\n\nFor the managed Supabase product, use [Supabase Pipelines](${siteConfig.supabaseDocs}).\n\n## Documentation map\n\n${groups}\n\n## Replication phases\n\n1. **Initial sync:** Copy the existing rows selected by the publication, then catch up changes that occurred while the copy was running.\n2. **Ongoing replication:** Capture subsequent inserts, updates, deletes, and truncates, then deliver those changes as ordered events.\n\nStreaming describes a transfer mode that may be used within either phase; it is not a separate replication phase. Across both phases, a store persists checkpoints, schemas, destination metadata, and table state so replication can recover safely after a restart. Copy and change data capture (CDC) are replication paths, not customer-visible phases.`;
+## Documentation map
+
+${getAgentIndex('###')}
+
+[Supabase Pipelines](${siteConfig.supabaseDocs}) is the managed version of Supabase ETL.`;
 }
 
 function rewriteAgentLinks(markdown: string) {
@@ -171,17 +148,8 @@ function rewriteAgentCallouts(markdown: string) {
   );
 }
 
-/** Plain-text labels for `<DestinationStatus>` badges in the agent Markdown export. */
-const destinationStatusLabels: Record<string, string> = {
-  'public-alpha': 'Public alpha',
-};
-
 function rewriteAgentLayout(markdown: string) {
   return markdown
-    .replace(
-      /<DestinationStatus status="(public-alpha)"\s*\/>/g,
-      (_match, status: string) => `**Status: ${destinationStatusLabels[status]}**`,
-    )
     .replace(/^\s*<div className="fd-(?:steps|step)">\s*$/gm, '')
     .replace(/^\s*<\/div>\s*$/gm, '')
     .replace(/^ {4}/gm, '');

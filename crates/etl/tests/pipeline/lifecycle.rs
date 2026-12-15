@@ -477,7 +477,6 @@ async fn pipeline_processes_concurrent_inserts_during_startup() {
         .await;
 
     let update_delete_handle = tokio::spawn(async move {
-        // Update rows 1-5 for both tables.
         for i in 1..=rows_to_update {
             duplicate_database
                 .update_with_expressions(

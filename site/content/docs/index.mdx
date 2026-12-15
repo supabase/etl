@@ -1,79 +1,20 @@
 ---
 title: Home
-description: A high-performance Postgres replication engine written in Rust. Embed it in your Rust application or run it as a standalone binary.
+description: An open-source Postgres replication engine written in Rust. Embed it in your Rust application or run it as a standalone binary.
 icon: House
 ---
 
-**Supabase ETL** replicates Postgres tables to built-in and custom destinations.
-Embed it in a Rust application or run the standalone replicator.
+Try the [local ClickHouse example](https://github.com/supabase/etl#quickstart),
+[embed ETL in Rust](/guides/first-pipeline/), or
+[run the standalone replicator](/guides/standalone-replicator/).
 
-For the managed service in the Supabase Dashboard, see the
-[Supabase Pipelines documentation](https://supabase.com/docs/guides/database/replication/pipelines).
+## Replication phases
 
-## Start Here
+1. **Initial sync** copies existing rows in the publication and catches up
+   with changes made during the copy.
+2. **Ongoing replication** delivers subsequent inserts, updates, deletes,
+   and truncates as ordered [events](/explanation/events/).
 
-<div className="doc-path-grid">
-  <a className="doc-path-card" href="/etl/guides/first-pipeline/">
-    <span className="doc-path-symbol" aria-hidden="true"><DocPathIcon name="Rocket" /></span>
-    <span className="doc-path-kicker">Start</span>
-    <strong>First Pipeline</strong>
-    <span>Run an initial sync, replicate changes, or start locally with ClickHouse.</span>
-  </a>
-  <a className="doc-path-card" href="/etl/guides/configure-postgres/">
-    <span className="doc-path-symbol" aria-hidden="true"><DocPathIcon name="Database" /></span>
-    <span className="doc-path-kicker">Prepare</span>
-    <strong>Configure Postgres</strong>
-    <span>Set WAL, publications, slots, and retention for reliable replication.</span>
-  </a>
-  <a className="doc-path-card" href="/etl/guides/standalone-replicator/">
-    <span className="doc-path-symbol" aria-hidden="true"><DocPathIcon name="Terminal" /></span>
-    <span className="doc-path-kicker">Run</span>
-    <strong>Standalone Replicator</strong>
-    <span>Run the packaged ETL process, starting with local ClickHouse.</span>
-  </a>
-  <a className="doc-path-card" href="/etl/reference/destinations/">
-    <span className="doc-path-symbol" aria-hidden="true"><DocPathIcon name="DatabaseZap" /></span>
-    <span className="doc-path-kicker">Reference</span>
-    <strong>Destinations</strong>
-    <span>Compare official modules, maturity, requirements, and limitations.</span>
-  </a>
-  <a className="doc-path-card" href="/etl/guides/custom-implementations/">
-    <span className="doc-path-symbol" aria-hidden="true"><DocPathIcon name="Blocks" /></span>
-    <span className="doc-path-kicker">Extend</span>
-    <strong>Custom Implementations</strong>
-    <span>Bring your own persistence and write replicated events anywhere.</span>
-  </a>
-  <a className="doc-path-card" href="/etl/explanation/concepts/">
-    <span className="doc-path-symbol" aria-hidden="true"><DocPathIcon name="BookOpenText" /></span>
-    <span className="doc-path-kicker">Learn</span>
-    <strong>Logical Replication</strong>
-    <span>Understand WAL, publications, slots, pgoutput, and replica identity.</span>
-  </a>
-  <a className="doc-path-card" href="/etl/explanation/schema-changes/">
-    <span className="doc-path-symbol" aria-hidden="true"><DocPathIcon name="RefreshCw" /></span>
-    <span className="doc-path-kicker">Operate</span>
-    <strong>Schema Changes</strong>
-    <span>Check supported changes, destination behavior, and when to resync.</span>
-  </a>
-  <a className="doc-path-card" href="https://supabase.com/docs/guides/database/replication/pipelines">
-    <span className="doc-path-symbol" aria-hidden="true"><DocPathIcon name="Pipelines" /></span>
-    <span className="doc-path-kicker">Supabase</span>
-    <strong>Supabase Pipelines</strong>
-    <span>Configure and operate the managed product in the Supabase Dashboard.</span>
-  </a>
-</div>
-
-## How It Works
-
-Supabase ETL replicates each table in two phases:
-
-1. **Initial sync:** Copy the existing rows selected by the publication, then
-   catch up changes that occurred while the copy was running.
-2. **Ongoing replication:** Capture subsequent inserts, updates, deletes, and
-   truncates, then deliver those changes as ordered [events](/explanation/events/).
-
-A [store](/explanation/traits/) persists checkpoints, schemas, destination
-metadata, and table state for recovery after a restart.
-
-Continue with the [First Pipeline tutorial](/guides/first-pipeline/), or read the
-[architecture overview](/explanation/architecture/) before integrating ETL.
+Streaming describes a transfer mode available during both phases. A durable
+[store](/explanation/traits/) saves checkpoints, schemas, destination metadata,
+and table state for recovery.

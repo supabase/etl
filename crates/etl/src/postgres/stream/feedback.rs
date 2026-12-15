@@ -271,20 +271,9 @@ where
             )?
             .as_micros() as i64;
 
-        // We will send the `flush_lsn` as `apply_lsn` since in our case, we
-        // don't distinguish between them as Postgres does. The reason is that
-        // `apply_lsn` is used to mark when an LSN is both durable and visible,
-        // but from ETL's perspective we are fine with just it being durable,
-        // which is marked via the `flush_lsn`.
-        //
-        // This outgoing request flag is separate from `force`. For a primary
-        // keepalive, `force` mirrors PostgreSQL's incoming reply-request flag.
-        // Background periodic updates are forced and request a reply.
-        // PostgreSQL answers with a primary keepalive carrying reply_requested
-        // = false. The apply loop may still enqueue an optional KeepAlive
-        // response, subject to debouncing, but that response also has
-        // reply_requested = false. Neither response requests another answer, so
-        // this exchange cannot sustain an infinite keepalive request loop.
+        // ETL tracks durability, so report the flush position as applied too.
+        // Only periodic feedback requests a reply. A forced response to a
+        // keepalive must not start another exchange.
         let request_reply: u8 = status_update_type.request_reply().into();
         // CopyBoth supplies the framing; this is the standby-status payload.
         let mut message = BytesMut::with_capacity(34);
@@ -312,7 +301,6 @@ where
             "status update sent"
         );
 
-        // Update the state after successful send.
         self.last_update = Some(Instant::now());
         self.last_sent_flush_lsn = Some(flush_lsn);
 

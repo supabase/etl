@@ -74,22 +74,18 @@ fn parse_table_row_from_postgres_copy_str(
     let expected_column_count = column_schemas.len();
     let bytes = row_str.as_bytes();
 
-    // Parsed cells in schema order.
     let mut values = Vec::with_capacity(expected_column_count);
     // Escaped fields are unescaped into `field_buffer`; unescaped fields borrow
     // from `row_str`. A previous row that failed mid-field leaves its partial
     // value behind, so start empty.
     field_buffer.clear();
 
-    // Row-level cursor and termination state.
     let mut pos = 0;
     let mut column_index = 0;
     let mut row_terminated = false;
     let mut done = false;
 
-    // Main parsing loop - continues until the whole row has been consumed.
     while !done {
-        // Field bounds and escape state for the current column.
         let field_start = pos;
         // First unbuffered byte after the previous escape. COPY escapes are
         // ASCII, so these offsets stay on UTF-8 boundaries.
@@ -97,9 +93,6 @@ fn parse_table_row_from_postgres_copy_str(
         let mut field_end = field_start;
         let mut field_escaped = false;
 
-        // Inner loop parses a single field value until tab, newline, or end of
-        // input. `find_next_special` uses vectorized search for long literal
-        // runs.
         loop {
             let Some(offset) = find_next_special(&bytes[pos..]) else {
                 // No delimiter, terminator, or escape anywhere in the rest of
@@ -129,13 +122,11 @@ fn parse_table_row_from_postgres_copy_str(
             }
 
             match bytes[special_pos] {
-                // Field separator - end current field parsing.
                 b'\t' => {
                     field_end = special_pos;
                     pos = special_pos + 1;
                     break;
                 }
-                // Row terminator - end current field and mark row complete.
                 b'\n' => {
                     field_end = special_pos;
                     pos = special_pos + 1;
@@ -158,8 +149,7 @@ fn parse_table_row_from_postgres_copy_str(
                         // without `chars()` decoding.
                         Some(&escaped) if escaped.is_ascii() => {
                             match escaped {
-                                // Standard Postgres escape sequences.
-                                b'b' => field_buffer.push(8 as char), // backspace
+                                b'b' => field_buffer.push(8 as char),  // backspace
                                 b'f' => field_buffer.push(12 as char), // form feed
                                 b'n' => field_buffer.push('\n'),
                                 b'r' => field_buffer.push('\r'),
@@ -197,8 +187,6 @@ fn parse_table_row_from_postgres_copy_str(
             break;
         }
 
-        // Get the next column schema - error if we have more fields than
-        // expected.
         let Some(column_schema) = column_schemas.get(column_index) else {
             let actual_column_count = column_index + 1;
             bail!(
@@ -222,9 +210,6 @@ fn parse_table_row_from_postgres_copy_str(
         } else {
             let field_value = if field_escaped { field_buffer.as_str() } else { raw_field_value };
 
-            // Convert non-null field value to the appropriate Cell type based
-            // on the column's Postgres type, covering all supported data types
-            // (integers, floats, strings, booleans, etc.).
             match parse_cell_from_postgres_text(&column_schema.typ, field_value) {
                 Ok(value) => value,
                 Err(e) => {
@@ -240,10 +225,8 @@ fn parse_table_row_from_postgres_copy_str(
             }
         };
 
-        // Add the converted value to the row.
         values.push(value);
 
-        // Reset the buffer for the next field.
         if field_escaped {
             field_buffer.clear();
         }
@@ -383,7 +366,7 @@ mod tests {
     #[test]
     fn try_from_not_terminated() {
         let column_schemas = create_single_column_schema("value", Type::INT4);
-        let row_data = b"42"; // Missing newline
+        let row_data = b"42";
 
         let result = parse_copy_row(row_data, &column_schemas);
 
@@ -396,7 +379,7 @@ mod tests {
     #[test]
     fn try_from_trailing_backslash_with_no_terminator() {
         let column_schemas = create_single_column_schema("value", Type::TEXT);
-        let row_data = b"text\\"; // Dangling escape byte, no following character at all
+        let row_data = b"text\\";
 
         let result = parse_copy_row(row_data, &column_schemas);
 
@@ -452,7 +435,7 @@ mod tests {
     #[test]
     fn try_from_invalid_utf8() {
         let column_schemas = create_single_column_schema("value", Type::TEXT);
-        let row_data = &[0xFF, 0xFE, 0xFD, b'\n']; // Invalid UTF-8
+        let row_data = &[0xFF, 0xFE, 0xFD, b'\n'];
 
         let result = parse_copy_row(row_data, &column_schemas);
 
@@ -489,7 +472,7 @@ mod tests {
 
         assert_eq!(result.values().len(), 3);
         assert_eq!(result.values()[0], Cell::I32(123));
-        assert_eq!(result.values()[1], Cell::String(" John Doe ".to_owned())); // Spaces preserved
+        assert_eq!(result.values()[1], Cell::String(" John Doe ".to_owned()));
         assert_eq!(result.values()[2], Cell::Bool(true));
     }
 
@@ -518,7 +501,7 @@ mod tests {
     #[test]
     fn try_from_empty_row_with_columns() {
         let column_schemas = create_test_column_schemas();
-        let row_data = b"\t\t\n"; // Empty values but correct number of tabs
+        let row_data = b"\t\t\n";
 
         let result = parse_copy_row(row_data, &column_schemas);
 
@@ -583,18 +566,18 @@ mod tests {
             (b"\\v\n", "\u{000B}"), // vertical tab
             (b"\\\\\n", "\\"),      // backslash
             // Non-special characters (backslash removed, character kept)
-            (b"\\x\n", "x"),   // letter
-            (b"\\1\n", "1"),   // digit
-            (b"\\!\n", "!"),   // punctuation
-            (b"\\@\n", "@"),   // symbol
-            (b"\\\"\n", "\""), // quote
+            (b"\\x\n", "x"),
+            (b"\\1\n", "1"),
+            (b"\\!\n", "!"),
+            (b"\\@\n", "@"),
+            (b"\\\"\n", "\""),
             (b"value\\Ntail\n", "valueNtail"),
             (b"\\\\A\n", "\\A"),
             ("Text\\bwith\\bbackspaces\n".as_bytes(), "Text\u{0008}with\u{0008}backspaces"),
             ("Form\\ffeed\\ftest\n".as_bytes(), "Form\u{000C}feed\u{000C}test"),
             ("Vertical\\vtab\\vtest\n".as_bytes(), "Vertical\u{000B}tab\u{000B}test"),
             ("Path\\\\to\\\\file.txt\n".as_bytes(), "Path\\to\\file.txt"),
-            ("\\n\\n\\t\\t\\r\\r\n".as_bytes(), "\n\n\t\t\r\r"), // consecutive escapes
+            ("\\n\\n\\t\\t\\r\\r\n".as_bytes(), "\n\n\t\t\r\r"),
             ("Line1\\nTab:\\tBackslash:\\\\End\n".as_bytes(), "Line1\nTab:\tBackslash:\\End"),
         ];
 

@@ -475,8 +475,6 @@ fn summarize_column_names<'a>(column_names: impl IntoIterator<Item = &'a str>) -
 
 /// Rejects the previous MergeTree column layout without attempting repair.
 ///
-/// This check is only relevant to tables created during the closed alpha.
-///
 /// Only the missing transaction ordinal is recognized: other name/order drift,
 /// metadata types, and an existing source column with that name are not treated
 /// as this upgrade.
@@ -1724,11 +1722,7 @@ where
                 new_schema,
             )?;
         }
-        // Applied metadata proves the table is at the current layout, so the
-        // current endpoint alone identifies a closed-alpha MergeTree table.
-        // Reject it before any cache, metadata, or DDL mutation so the operator
-        // sees the upgrade instruction with the table and metadata untouched,
-        // exactly as the DML and recovery paths behave.
+        // Reject legacy layouts before mutating cached or persisted state.
         let actual_columns = self.client.table_columns(clickhouse_table_name).await?;
         reject_legacy_merge_tree_layout(
             clickhouse_table_name,
@@ -1762,7 +1756,6 @@ where
             return Err(err);
         }
 
-        // Mark as Applied.
         self.store
             .store_destination_table_metadata(table_id, updated_metadata.to_applied())
             .await?;
@@ -2060,7 +2053,6 @@ where
 
             self.flush_pending_rows(pending).await?;
 
-            // Process Relation events (schema changes) sequentially.
             while let Some(Event::Relation(_)) = event_iter.peek() {
                 if let Some(Event::Relation(relation)) = event_iter.next() {
                     self.handle_relation_event(&relation.replicated_table_schema).await?;

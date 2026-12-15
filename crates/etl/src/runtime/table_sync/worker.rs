@@ -612,10 +612,7 @@ where
             "waiting to acquire a running permit for table sync worker"
         );
 
-        // We acquire a permit to run the table sync worker. This helps us limit
-        // the number of table sync workers running in parallel which in turn
-        // helps limit the max number of concurrent connections to the source
-        // database.
+        // Acquire the permit before connecting to bound source connections.
         let ShutdownResult::Ok(permit) =
             with_shutdown!(Arc::clone(&self.run_permit).acquire_owned(), self.shutdown_token)
         else {
@@ -639,12 +636,7 @@ where
         // Keep the owned permit alive for the full worker run so concurrency
         // stays bounded until the worker fully exits.
 
-        // We create a new replication connection specifically for this table
-        // sync worker.
-        //
-        // Note that this connection must be tied to the lifetime of this
-        // worker, otherwise there will be problems when cleaning up the
-        // replication slot.
+        // The connection must exit with its worker to release the slot.
         let ShutdownResult::Ok(replication_client) = with_shutdown!(
             PgReplicationClient::connect_for_table_sync_worker(
                 self.config.pg_connection.clone(),

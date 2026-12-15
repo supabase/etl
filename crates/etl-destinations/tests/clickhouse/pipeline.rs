@@ -263,25 +263,17 @@ async fn all_types_table_copy_inner(engine: ClickHouseEngine) {
     assert_eq!(r1.timestamp_col, TS_2024_01_15_12_00_US, "timestamp round-trip failed");
     assert_eq!(r1.timestamptz_col, TS_2024_01_15_12_00_US, "timestamptz round-trip failed");
     assert_eq!(r1.time_col, "14:30:00");
+    assert_eq!(r1.interval_col, "1 day");
+    assert_eq!(r1.jsonb_col, r#"{"key":"value"}"#);
+    assert_eq!(r1.json_col, r#"{"simple":42}"#);
     assert_eq!(r1.bytea_col, "deadbeef");
     assert_eq!(r1.inet_col, "192.168.1.1");
     assert_eq!(r1.cidr_col, "192.168.0.0/16");
     assert_eq!(r1.macaddr_col, "aa:bb:cc:dd:ee:ff");
     assert_eq!(r1.uuid_col.to_lowercase(), "f47ac10b-58cc-4372-a567-0e02b2c3d479");
-    // Empty arrays -- the regression case that accidentally worked before the
-    // fix.
-    assert_eq!(
-        r1.integer_array_col,
-        Vec::<Option<i32>>::new(),
-        "row 1 integer_array_col should be empty"
-    );
-    assert_eq!(
-        r1.text_array_col,
-        Vec::<Option<String>>::new(),
-        "row 1 text_array_col should be empty"
-    );
+    assert!(r1.integer_array_col.is_empty());
+    assert!(r1.text_array_col.is_empty());
 
-    // Row 2: boundary values, non-empty arrays (the regression case).
     let r2 = &rows[1];
     assert_eq!(r2.id, 2);
     assert_eq!(r2.smallint_col, -32768);
@@ -291,18 +283,11 @@ async fn all_types_table_copy_inner(engine: ClickHouseEngine) {
     assert_eq!(r2.numeric_col, "-99999.99");
     assert_eq!(r2.bytea_col, "cafebabe");
     assert_eq!(r2.uuid_col.to_lowercase(), "a1b2c3d4-e5f6-7890-abcd-ef1234567890");
-    // Non-empty arrays -- the regression case that triggered the bug before the
-    // fix.
-    assert_eq!(
-        r2.integer_array_col,
-        vec![Some(1), Some(2), Some(3)],
-        "row 2 integer_array_col mismatch -- array encoding bug likely present"
-    );
-    assert_eq!(
-        r2.text_array_col,
-        vec![Some("alpha".to_owned()), Some("beta".to_owned())],
-        "row 2 text_array_col mismatch -- array encoding bug likely present"
-    );
+    assert_eq!(r2.interval_col, "30 days 23:00:00");
+    assert_eq!(r2.jsonb_col, r#"{"arr":[1,2,3]}"#);
+    assert_eq!(r2.json_col, r#"{"n":0}"#);
+    assert_eq!(r2.integer_array_col, [Some(1), Some(2), Some(3)]);
+    assert_eq!(r2.text_array_col, [Some("alpha".to_owned()), Some("beta".to_owned())]);
 }
 
 /// Tests that UPDATE events are streamed to ClickHouse after initial table
@@ -1250,7 +1235,8 @@ async fn boundary_values_table_copy_inner(engine: ClickHouseEngine) {
         "id",
     );
     let rows: Vec<BoundaryValuesRow> = clickhouse_db.query(&query).await;
-    assert_eq!(rows.len(), 4, "expected 4 rows in ClickHouse");
+
+    assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [1, 2, 3, 4]);
 
     let r = &rows[0];
     assert_eq!(r.nullable_text, None, "NULL text must not become empty string");
@@ -1355,7 +1341,8 @@ async fn pre_1970_and_far_future_dates_round_trip_inner(engine: ClickHouseEngine
 
     let query = current_state_query(engine, "test_date__boundaries", "id, date_col", &["id"], "id");
     let rows: Vec<DateBoundariesRow> = clickhouse_db.query(&query).await;
-    assert_eq!(rows.len(), 5, "expected 5 rows in ClickHouse");
+
+    assert_eq!(rows.iter().map(|row| row.id).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
 
     assert_eq!(
         rows[0].date_col, DATE32_MIN_DAYS_FROM_UNIX_EPOCH,
