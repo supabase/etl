@@ -69,6 +69,18 @@ pub trait Destination {
         async { Ok(()) }
     }
 
+    /// Checks the permanent apply slot before using its confirmed position.
+    ///
+    /// A missing slot is reported as `None` before any checkpoint is cleared
+    /// or a replacement slot is created. Destinations can reject a gap when
+    /// synchronized tables still depend on the old slot.
+    fn verify_apply_slot(
+        &self,
+        _confirmed: Option<PgLsn>,
+    ) -> impl Future<Output = EtlResult<()>> + Send {
+        async { Ok(()) }
+    }
+
     /// Finishes destination-owned work and releases resources during shutdown.
     ///
     /// Called after workers complete successfully or are cancelled and joined

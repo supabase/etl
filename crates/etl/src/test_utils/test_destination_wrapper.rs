@@ -263,6 +263,11 @@ where
         destination.verify_source(pipeline_id, source).await
     }
 
+    async fn verify_apply_slot(&self, confirmed: Option<PgLsn>) -> EtlResult<()> {
+        let destination = self.inner.read().await.wrapped_destination.clone();
+        destination.verify_apply_slot(confirmed).await
+    }
+
     fn update_row_requirement() -> UpdateRowRequirement {
         D::update_row_requirement()
     }

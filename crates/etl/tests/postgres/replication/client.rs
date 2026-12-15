@@ -81,10 +81,10 @@ async fn source_history_qualifies_positions_by_database() {
     drop(client);
 
     let client = PgReplicationClient::connect(first.config.clone()).await.unwrap();
-    assert!(client.source().history().await.unwrap().contains(old.branch(), old.tip()));
+    assert!(client.source().history().await.unwrap().is_compatible(old.branch(), old.tip()));
 
     let client = PgReplicationClient::connect(second.config.clone()).await.unwrap();
-    assert!(!client.source().history().await.unwrap().contains(old.branch(), old.tip()));
+    assert!(!client.source().history().await.unwrap().is_compatible(old.branch(), old.tip()));
 }
 
 #[tokio::test(flavor = "multi_thread")]

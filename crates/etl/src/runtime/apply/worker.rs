@@ -314,6 +314,7 @@ where
                     self.pipeline_id.clone(),
                     &mut replication_client,
                     &self.store,
+                    &self.destination,
                     &self.config.invalidated_slot_behavior,
                     &self.config.replication_slot,
                     *entered_apply_loop,
@@ -401,6 +402,7 @@ where
 /// - [`InvalidatedSlotBehavior::Recreate`]: Deletes the slot, resets all tables
 ///   to Init, clears the stale apply checkpoint, and creates a new slot
 ///
+/// Destinations may reject a missing or advanced permanent slot.
 /// When creating a new slot, this function warns if any tables already depend
 /// on the apply worker for replication. Those tables can miss changes between
 /// the previous slot stopping and the new slot being created.
@@ -411,6 +413,7 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
     pipeline_id: PipelineId,
     replication_client: &mut PgReplicationClient,
     store: &S,
+    destination: &impl PipelineDestination,
     invalidated_slot_behavior: &InvalidatedSlotBehavior,
     replication_slot: &ReplicationSlotConfig,
     entered_apply_loop: bool,
@@ -466,6 +469,7 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
     let slot = match replication_client.get_slot(&slot_name).await {
         Ok(slot) => GetOrCreateSlotResult::GetSlot(slot),
         Err(err) if err.kind() == ErrorKind::ReplicationSlotNotFound => {
+            destination.verify_apply_slot(None).await?;
             validate_new_apply_slot_state(store).await?;
             store.delete_replication_checkpoint(worker_type).await?;
 
@@ -512,6 +516,8 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
             )
             .await;
         }
+
+        destination.verify_apply_slot(Some(slot_start_lsn)).await?;
 
         // An apply slot may predate this setting. Reconcile a valid slot before
         // reuse so enabling failover does not leave it ineligible for standby
