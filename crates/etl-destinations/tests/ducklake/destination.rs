@@ -4836,6 +4836,70 @@ async fn benchmark_bulk_deletes() {
     }
 }
 
+/// A replay can arrive with different batch boundaries after a smaller
+/// prefix was committed. Retry a lost acknowledgement of the larger suffix.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn staged_delete_replays_only_uncommitted_keys() {
+    use etl::event::InsertEvent;
+
+    let _guard = acquire_ducklake_test_hook_guard().await;
+    reset_ducklake_test_hooks();
+    let lake = create_test_lake("staged_delete_replay").await;
+    let schema = make_schema(1, "public", "staged_delete_replay");
+    let replicated = make_replicated_table_schema(&schema);
+    let name = table_name_to_ducklake_table_name(&schema.name).unwrap();
+    let store = MemoryStore::new();
+    store.store_table_schema(schema).await.unwrap();
+    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+    let rows = (0..65)
+        .map(|key| TableRow::new(vec![Cell::I32(key), Cell::String("payload".to_owned())]))
+        .collect();
+    destination.write_table_rows_for_tests(&replicated, rows).await.unwrap();
+
+    let deletes = |count: i32| {
+        (0..count)
+            .map(|key| {
+                Event::Delete(DeleteEvent {
+                    commit_lsn: PgLsn::from(200_u64),
+                    tx_ordinal: u64::try_from(key).unwrap(),
+                    replicated_table_schema: replicated.clone(),
+                    old_table_row: Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(key)]))),
+                })
+            })
+            .collect()
+    };
+    destination.write_events(deletes(16)).await.unwrap();
+    destination.shutdown().await.unwrap();
+
+    // Reusing a deleted key must leave the later insert intact, even on replay.
+    let mut replay = deletes(65);
+    replay.push(Event::Insert(InsertEvent {
+        commit_lsn: PgLsn::from(200_u64),
+        tx_ordinal: 65,
+        replicated_table_schema: replicated.clone(),
+        table_row: TableRow::new(vec![Cell::I32(42), Cell::String("new".to_owned())]),
+    }));
+    let restarted = new_test_destination(&lake.catalog_url, &lake.data_url, store).await;
+    arm_fail_after_atomic_batch_commit_once_for_tests(&name.id());
+    restarted.write_events(replay.clone()).await.unwrap();
+    restarted.write_events(replay).await.unwrap();
+    restarted.shutdown().await.unwrap();
+    reset_ducklake_test_hooks();
+
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    assert_eq!(count_streaming_progress_rows(&conn, &name), 3);
+    assert_eq!(read_streaming_progress(&conn, &name), Some((200, 65)));
+    assert_eq!(count_rows(&conn, &name), 1);
+    let survivor: i32 = conn
+        .query_row(&format!("select id from {}", qualified_lake_table_name(&name)), [], |row| {
+            row.get(0)
+        })
+        .map_err(RedactedDuckDbError::from)
+        .unwrap();
+    assert_eq!(survivor, 42);
+}
+
 /// Replaying the same CDC batch should be a no-op after the progress row is
 /// committed.
 #[tokio::test(flavor = "multi_thread")]
