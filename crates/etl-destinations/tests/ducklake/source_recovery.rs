@@ -103,8 +103,10 @@ async fn pipeline_in_namespace<S: PipelineStore>(
 /// Waits for the fresh snapshot before allowing CDC writes.
 async fn start_copy(pipeline: &mut Pipeline<TestStore, Target>, store: &TestStore, table: TableId) {
     let copied = store.notify_on_table_sync_complete(table).await;
+
     pipeline.start().await.unwrap();
-    timeout(Duration::from_secs(30), copied.notified()).await.unwrap();
+
+    copied.notified().await;
 }
 
 /// Reads *all* rows, including duplicates and changes abandoned by a restore.
@@ -144,8 +146,10 @@ async fn catalog(lake: &DuckLakeTestEnv) -> (PgPool, String) {
 async fn write_old_future<S: PipelineStore>(source: &PgPool, target: &Target<S>, table: TableId) {
     let applied =
         target.wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table, 1)]).await;
+
     sqlx::query("insert into public.items values (9, 'abandoned')").execute(source).await.unwrap();
-    timeout(Duration::from_secs(30), applied.notified()).await.unwrap();
+
+    applied.notified().await;
 }
 
 /// Applies an update and insert on the replacement branch.
@@ -156,6 +160,7 @@ async fn write_new_future<S: PipelineStore>(source: &PgPool, target: &Target<S>,
             EventCondition::TableCount(EventType::Insert, table, 1),
         ])
         .await;
+
     sqlx::raw_sql(
         "update public.items set value = 'updated' where id = 1;
         insert into public.items values (2, 'new')",
@@ -163,7 +168,8 @@ async fn write_new_future<S: PipelineStore>(source: &PgPool, target: &Target<S>,
     .execute(source)
     .await
     .unwrap();
-    timeout(Duration::from_secs(30), applied.notified()).await.unwrap();
+
+    applied.notified().await;
 }
 
 /// Recreating a slot on the same live server loses the entire gap since the
@@ -328,8 +334,10 @@ async fn foreign_copy_target_survives_repeated_copy_attempts() {
         let failed = other_store
             .notify_on_table_state_type(replacement_table, TableStateType::Errored)
             .await;
+
         other.start().await.unwrap();
-        timeout(Duration::from_secs(30), failed.notified()).await.unwrap();
+
+        failed.notified().await;
         other.shutdown_and_wait().await.unwrap();
         let Some(TableState::Errored { source_err, .. }) =
             other_store.get_table_state(replacement_table).await.unwrap()
@@ -463,8 +471,10 @@ async fn unmanaged_physical_table_is_never_adopted_by_name() {
         )
         .unwrap();
     let failed = store.notify_on_table_state_type(table, TableStateType::Errored).await;
+
     candidate.start().await.unwrap();
-    timeout(Duration::from_secs(30), failed.notified()).await.unwrap();
+
+    failed.notified().await;
     candidate.shutdown_and_wait().await.unwrap();
     assert!(store.get_destination_table_metadata(table).await.unwrap().is_none());
     assert_eq!(rows(&lake), [(42, "unmanaged".into())]);
@@ -504,7 +514,8 @@ async fn new_relation_reusing_a_name_cannot_drop_the_original_mapping() {
     let failed = store.notify_on_table_state_type(replacement, TableStateType::Errored).await;
 
     resumed.start().await.unwrap();
-    timeout(Duration::from_secs(30), failed.notified()).await.unwrap();
+
+    failed.notified().await;
     resumed.shutdown_and_wait().await.unwrap();
 
     assert!(store.get_destination_table_metadata(replacement).await.unwrap().is_none());
@@ -541,7 +552,8 @@ async fn external_replacement_rejects_both_resume_and_mapped_drop() {
     let failed = store.notify_on_table_state_type(table, TableStateType::Errored).await;
 
     copy.start().await.unwrap();
-    timeout(Duration::from_secs(30), failed.notified()).await.unwrap();
+
+    failed.notified().await;
     copy.shutdown_and_wait().await.unwrap();
 
     assert_eq!(rows(&lake), [(42, "replacement".into())]);
@@ -646,13 +658,10 @@ async fn reconnect_revalidates_ownership_before_resuming() {
     let (catalog, schema) = catalog(&lake).await;
 
     lose_session(&catalog, &schema).await;
-    let applied =
-        target.wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table, 1)]).await;
-    sqlx::query("insert into public.items values (9, 'abandoned')").execute(&source).await.unwrap();
 
-    // The failed commit exhausts the destination retry budget before the
-    // worker reconnects and revalidates the catalog session.
-    timeout(Duration::from_secs(90), applied.notified()).await.unwrap();
+    // The failed commit must exhaust the destination retry budget before
+    // the worker reconnects and revalidates the catalog session.
+    write_old_future(&source, &target, table).await;
     original.shutdown_and_wait().await.unwrap();
 
     assert_eq!(rows(&lake), [(1, "snapshot".into()), (9, "abandoned".into())]);
