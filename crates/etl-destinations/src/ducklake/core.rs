@@ -95,9 +95,9 @@ use crate::{
             resolve_ducklake_metadata_schema_blocking, spawn_ducklake_metrics_sampler,
         },
         replay_epoch::{
-            begin_table_replay_epoch_transition, claim_copy_target,
+            ResumedTables, begin_table_replay_epoch_transition, claim_copy_target,
             complete_table_replay_epoch_transition, ensure_replay_epoch_table_exists,
-            finish_source_copy, read_table_replay_epoch, validate_resumed_tables,
+            finish_source_copy, read_table_replay_epoch,
         },
         schema::{
             build_add_column_sql_ducklake, build_create_table_sql_ducklake,
@@ -1003,27 +1003,10 @@ where
         }
 
         let states = self.store.get_table_states().await?;
-        let full_copy = states.values().all(|state| {
-            matches!(
-                state.as_type(),
-                TableStateType::Init | TableStateType::DataSync | TableStateType::FinishedCopy
-            )
-        });
         let checkpoint = self.store.get_replication_checkpoint(WorkerType::Apply).await?;
-        let active = ReplaySource::open(
-            &self.direct_pg_pool,
-            &self.metadata_schema,
-            self.table_namespace.as_deref(),
-            id,
-            &history,
-            full_copy,
-            checkpoint,
-        )
-        .await?;
-        let mut resumed = Vec::new();
-        let mut relations = Vec::new();
+        let mut resumed = ResumedTables::default();
         for (table_id, state) in states.iter() {
-            if matches!(state.as_type(), TableStateType::Ready | TableStateType::SyncDone) {
+            if state.as_type().has_completed_table_sync() {
                 let metadata =
                     self.store.get_destination_table_metadata(*table_id).await?.ok_or_else(
                         || {
@@ -1033,17 +1016,19 @@ where
                             )
                         },
                     )?;
-                resumed.push(self.stored_table_name(metadata.table_id())?.id());
-                relations.push(i64::from(table_id.into_inner()));
+                let table = self.stored_table_name(metadata.table_id())?;
+                resumed.push(&table, *table_id, metadata.is_pending());
             }
         }
-        validate_resumed_tables(
+
+        let active = ReplaySource::open(
             &self.direct_pg_pool,
             &self.metadata_schema,
+            self.table_namespace.as_deref(),
             id,
-            &active.generation,
+            &history,
             &resumed,
-            &relations,
+            checkpoint,
         )
         .await?;
         *binding = Some(active);
@@ -3770,15 +3755,9 @@ where
 
         let states = self.store.get_table_states().await?;
         for table_id in table_ids {
-            // A fresh copy will replace the old physical object. Replaying a
-            // pending DDL operation here could mutate it before the ownership
-            // check.
-            if states.get(&table_id).is_some_and(|s| {
-                matches!(
-                    s.as_type(),
-                    TableStateType::Init | TableStateType::DataSync | TableStateType::FinishedCopy
-                )
-            }) {
+            // A fresh copy checks ownership before replacing the old object.
+            // Errored tables are skipped until explicitly reactivated.
+            if states.get(&table_id).is_some_and(|s| !s.as_type().has_completed_table_sync()) {
                 continue;
             }
             let Some(metadata) = self.store.get_destination_table_metadata(table_id).await? else {
@@ -6610,7 +6589,36 @@ mod tests {
         use super::*;
         use crate::ducklake::{
             config::build_setup_sql, external_maintenance::run_external_maintenance_watcher,
+            source::acquire_writer_session,
         };
+
+        /// A host that vanishes without closing TCP must not retain the
+        /// admission lock for the server's default keepalive interval.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn admission_session_bounds_idle_tcp_failure_detection() {
+            let (_database, catalog) = create_catalog_database().await;
+            let pool = PgPool::connect(catalog.as_str()).await.unwrap();
+            let mut session = acquire_writer_session(&pool, "test-admission").await.unwrap();
+
+            let settings: Vec<(String, i32)> = sqlx::query_as(
+                "select name, setting::integer from pg_settings
+                 where name in ('tcp_keepalives_count', 'tcp_keepalives_idle', \
+                 'tcp_keepalives_interval')
+                 order by name",
+            )
+            .fetch_all(&mut session)
+            .await
+            .unwrap();
+
+            assert_eq!(
+                settings,
+                [
+                    ("tcp_keepalives_count".to_owned(), 3),
+                    ("tcp_keepalives_idle".to_owned(), 30),
+                    ("tcp_keepalives_interval".to_owned(), 10),
+                ]
+            );
+        }
 
         /// Verifies the configured DNS identity even when libpq dials a pinned
         /// IP.

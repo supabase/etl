@@ -224,7 +224,45 @@ and replay-epoch transaction. A replacement waits for transactions already
 holding the old writer row and rejects later commits under the old identity.
 The catalog retains retired writer IDs to reject delayed work.
 
-#### Upgrade and recovery
+#### Upgrading a verified legacy pipeline without copying
+
+A legacy checkpoint alone cannot identify the original source or a table
+replaced under the same name. Use this path only if you can independently
+verify the last healthy deployment, its source, its slot, and every physical
+target. If any identity is uncertain, use the full copy procedure below.
+
+1. Drain writes, verify the lake against the source, then stop the old writer.
+   Preserve the store and catalog, keep the same PostgreSQL process running,
+   and prevent catalog changes until cutover. Check that the original apply
+   slot is present and its `confirmed_flush_lsn` does not exceed the durable
+   apply checkpoint. Resolve pending schema or copy operations first.
+2. Run [the optional staging script](scripts/ducklake-legacy-adoptions.sql)
+   once with the DuckLake metadata schema first on the catalog connection's
+   search path. Restrict writes to the upgrade operator and ETL. Insert one
+   row per `Ready` or `SyncDone` table in a single transaction using the
+   verified values below. Never generate approvals from a restored database
+   or matching table names alone.
+
+   | Column | Value from the verified deployment |
+   | --- | --- |
+   | `namespace`, `pipeline_id` | Destination namespace (empty string for a flat catalog) and pipeline ID |
+   | `branch`, `server_start` | Exact `SourceWalHistory::branch()` and `server_start()` from `PgReplicationClient::source().history()` |
+   | `checkpoint` | Apply LSN from the store, e.g. `etl.replication_progress.flush_lsn` for this pipeline with `table_id is null` |
+   | `source_relation`, `table_name` | Source table OID and its mapped `DuckLakeTableName::id()` replay key |
+   | `object_id` | ID of the original live object in `ducklake_table.table_id` |
+   | `replay_epoch` | Current `__etl_replay_epochs.replay_epoch` for this key, or `__legacy__` only if no epoch row exists |
+
+3. Start the new writer. On the first binding ETL checks the complete set,
+   preserves the existing epochs and consumes the approval rows in one
+   catalog transaction. A mismatch rolls back the transaction. An existing
+   binding always takes precedence. The apply worker still rejects missing
+   slots or gaps before streaming.
+4. Verify catch-up and a subsequent insert and update. Remove any unused
+   approvals if you abandon the cutover. Drop `__etl_legacy_adoptions` once
+   all pipelines using it have finished. ETL never creates this staging
+   table on its own.
+
+#### Full copy and recovery
 
 1. Schedule one pipeline at a time. Budget for a snapshot of every selected
    table and WAL retention during copy. Stop the old writer before upgrading.

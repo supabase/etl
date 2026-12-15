@@ -3,17 +3,21 @@
 //! avoid explicit transaction round trips in copy and streaming replay checks.
 
 use etl::{
+    destination::SourceWalHistory,
     error::{ErrorKind, EtlResult},
     etl_error,
     pipeline::PipelineId,
-    schema::TableId,
+    schema::{PgLsn, TableId},
 };
 use pg_escape::quote_identifier;
 use rand::Rng;
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 
 use crate::{
-    ducklake::{DuckLakeTableName, source::catalog_error},
+    ducklake::{
+        DuckLakeTableName,
+        source::{catalog_error, resync_required},
+    },
     retry::{classified_error, classified_error_with_detail},
 };
 
@@ -57,8 +61,7 @@ pub(super) async fn ensure_replay_epoch_table_exists(
         )
     })?;
 
-    // Leave older ownership fields null until a full copy establishes their
-    // source.
+    // A copy or a verified upgrade must establish ownership for older rows.
     let sql = format!(
         "alter table {table_name} add column if not exists pending_replay_epoch text, add column \
          if not exists owner_pipeline text, add column if not exists source_generation text, add \
@@ -86,6 +89,86 @@ pub(super) async fn ensure_replay_epoch_table_exists(
     Ok(())
 }
 
+/// Identifies the physical object independently of case or embedded dots.
+fn physical_key(table: &DuckLakeTableName) -> String {
+    serde_json::to_string(&(
+        table.namespace().map(str::to_ascii_lowercase),
+        table.schema().to_ascii_lowercase(),
+        table.table().to_ascii_lowercase(),
+    ))
+    .expect("a tuple of identifier strings is serializable")
+}
+
+/// Parallel arrays for joining the store's synchronized mappings with catalog
+/// ownership in a single query.
+#[derive(Default)]
+pub(super) struct ResumedTables {
+    names: Vec<String>,
+    relations: Vec<i64>,
+    keys: Vec<String>,
+    pending: bool,
+}
+
+impl ResumedTables {
+    /// Records a table that could receive CDC without another copy.
+    pub(super) fn push(&mut self, table: &DuckLakeTableName, relation: TableId, pending: bool) {
+        self.names.push(table.id());
+        self.relations.push(i64::from(relation.into_inner()));
+        self.keys.push(physical_key(table));
+        self.pending |= pending;
+    }
+
+    /// Whether a new source generation can start without reusing any tables.
+    pub(super) fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Imports a one-time operator record only for an unbound legacy pipeline.
+    /// The caller validates every live object before committing this
+    /// transaction.
+    pub(super) async fn adopt_legacy(
+        &self,
+        connection: &mut PgConnection,
+        schema: &str,
+        owner: (&str, &PipelineId),
+        history: &SourceWalHistory,
+        checkpoint: PgLsn,
+        generation: &str,
+    ) -> EtlResult<()> {
+        let schema = quote_identifier(schema);
+        let staged: bool = sqlx::query_scalar("select to_regclass($1) is not null")
+            .bind(format!("{schema}.__etl_legacy_adoptions"))
+            .fetch_one(&mut *connection)
+            .await
+            .map_err(catalog_error)?;
+        if !staged || self.pending {
+            return Err(resync_required());
+        }
+
+        let (namespace, pipeline_id) = owner;
+        let sql = include_str!("adopt_legacy.sql").replace("@schema@", &schema);
+        let (approved, adopted): (i64, i64) = sqlx::query_as(AssertSqlSafe(sql))
+            .bind(namespace)
+            .bind(pipeline_id.as_str())
+            .bind(history.branch())
+            .bind(history.server_start())
+            .bind(checkpoint.to_string())
+            .bind(generation)
+            .bind(&self.names)
+            .bind(&self.relations)
+            .bind(&self.keys)
+            .bind(LEGACY_REPLAY_EPOCH)
+            .fetch_one(connection)
+            .await
+            .map_err(catalog_error)?;
+
+        if approved != adopted || usize::try_from(adopted).ok() != Some(self.names.len()) {
+            return Err(resync_required());
+        }
+        Ok(())
+    }
+}
+
 /// Claims a destination table before its first copy or reset.
 ///
 /// Replacement requires both the original DuckLake object and the source
@@ -101,12 +184,6 @@ pub(super) async fn claim_copy_target(
     relation: TableId,
 ) -> EtlResult<bool> {
     let epochs = replay_epochs_table_name(schema);
-    let physical_key = serde_json::to_string(&(
-        table.namespace().map(str::to_ascii_lowercase),
-        table.schema().to_ascii_lowercase(),
-        table.table().to_ascii_lowercase(),
-    ))
-    .expect("a tuple of identifier strings is serializable");
     let schema = quote_identifier(schema);
     let sql = format!(
         r#"with target as (
@@ -155,7 +232,7 @@ pub(super) async fn claim_copy_target(
         .bind(LEGACY_REPLAY_EPOCH)
         .bind(owner.as_str())
         .bind(generation)
-        .bind(physical_key)
+        .bind(physical_key(table))
         .bind(i64::from(relation.into_inner()))
         .fetch_optional(pool)
         .await
@@ -204,12 +281,11 @@ pub(super) async fn finish_source_copy(
 /// A store restored independently of the lake may still report Ready for a
 /// table whose binding predates the last resynchronization.
 pub(super) async fn validate_resumed_tables(
-    pool: &PgPool,
+    connection: &mut PgConnection,
     schema: &str,
     owner: &PipelineId,
     generation: &str,
-    tables: &[String],
-    relations: &[i64],
+    tables: &ResumedTables,
 ) -> EtlResult<()> {
     if tables.is_empty() {
         return Ok(());
@@ -217,23 +293,25 @@ pub(super) async fn validate_resumed_tables(
     let epochs = replay_epochs_table_name(schema);
     let schema = quote_identifier(schema);
     let sql = format!(
-        r#"select exists (select from unnest($1::text[], $4::bigint[]) as target(name, relation)
+        r#"select exists (select from unnest($1::text[], $4::bigint[], $5::text[]) as target(name, relation, key)
         where not exists (select from {epochs} e
         join {schema}.ducklake_table t on t.table_id = e.object_id and t.end_snapshot is null
         join {schema}.ducklake_schema s on s.schema_id = t.schema_id and s.end_snapshot is null
         left join {schema}.ducklake_schema parent
           on parent.schema_id = (to_jsonb(s)->>'parent_schema_id')::bigint and parent.end_snapshot is null
         where e.table_name = target.name and e.source_relation = target.relation
+        and e.physical_key = target.key and to_jsonb(parent)->>'parent_schema_id' is null
         and e.physical_key::jsonb = jsonb_build_array(lower(parent.schema_name collate "C"),
              lower(s.schema_name collate "C"), lower(t.table_name collate "C"))
         and e.owner_pipeline = $2 and e.source_generation = $3 and e.pending_replay_epoch is null))"#
     );
     let stale: bool = sqlx::query_scalar(AssertSqlSafe(sql))
-        .bind(tables)
+        .bind(&tables.names)
         .bind(owner.as_str())
         .bind(generation)
-        .bind(relations)
-        .fetch_one(pool)
+        .bind(&tables.relations)
+        .bind(&tables.keys)
+        .fetch_one(connection)
         .await
         .map_err(catalog_error)?;
     if stale {

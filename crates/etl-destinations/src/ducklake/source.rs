@@ -12,7 +12,10 @@ use rand::Rng;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use url::Url;
 
-use crate::retry::classified_error;
+use crate::{
+    ducklake::replay_epoch::{ResumedTables, validate_resumed_tables},
+    retry::classified_error,
+};
 
 /// A catalog error while establishing or checking replay ownership.
 pub(super) fn catalog_error(error: sqlx::Error) -> EtlError {
@@ -24,7 +27,7 @@ pub(super) fn catalog_error(error: sqlx::Error) -> EtlError {
 }
 
 /// A source cannot resume from the saved lake state.
-fn resync_required() -> EtlError {
+pub(super) fn resync_required() -> EtlError {
     etl_error!(
         ErrorKind::InvalidState,
         "DuckLake replay source requires a full resync",
@@ -54,7 +57,7 @@ pub(super) fn writer_catalog_url(url: &Url, writer: &str) -> Url {
 
 /// Holds the admission lock. A lost session can be replaced only if another
 /// writer has not taken ownership in the meantime.
-async fn acquire(pool: &PgPool, key: &str) -> EtlResult<PgConnection> {
+pub(super) async fn acquire_writer_session(pool: &PgPool, key: &str) -> EtlResult<PgConnection> {
     let mut connection = pool.acquire().await.map_err(catalog_error)?.detach();
     // Bound half-open sessions when a worker host disappears without a FIN.
     sqlx::raw_sql(
@@ -98,48 +101,65 @@ impl ReplaySource {
         namespace: Option<&str>,
         pipeline_id: &PipelineId,
         history: &SourceWalHistory,
-        full_copy: bool,
+        resumed: &ResumedTables,
         checkpoint: Option<PgLsn>,
     ) -> EtlResult<Self> {
         let namespace = namespace.unwrap_or_default();
         let lock_key = serde_json::to_string(&(schema, namespace, pipeline_id.as_str()))
             .expect("a tuple of strings is serializable");
-        let mut connection = acquire(pool, &lock_key).await?;
+        let mut connection = acquire_writer_session(pool, &lock_key).await?;
         let mut tx = connection.begin().await.map_err(catalog_error)?;
-        let schema = quote_identifier(schema);
-        let table = format!("{schema}.__etl_replay_sources");
+        let table = format!("{}.__etl_replay_sources", quote_identifier(schema));
         let query = format!(
-            "select branch, server_start, generation from {table}
-            where namespace = $1 and pipeline_id = $2 and through_lsn <= $3::text::pg_lsn"
+            "select branch, server_start, generation, through_lsn <= $3::text::pg_lsn from {table}
+            where namespace = $1 and pipeline_id = $2"
         );
-        let prior: Option<(String, Option<String>, String)> = sqlx::query_as(AssertSqlSafe(query))
-            .bind(namespace)
-            .bind(pipeline_id.as_str())
-            .bind(history.tip().to_string())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(catalog_error)?;
+        let prior: Option<(String, Option<String>, String, bool)> =
+            sqlx::query_as(AssertSqlSafe(query))
+                .bind(namespace)
+                .bind(pipeline_id.as_str())
+                .bind(history.tip().to_string())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(catalog_error)?;
 
         // Two restorations of one backup can share even their fork point.
         // Require the same running server and exact branch on automatic resume.
         let generation = match prior {
-            Some((branch, Some(start), generation))
+            Some((branch, Some(start), generation, true))
                 if branch == history.branch()
                     && start == history.server_start()
                     && checkpoint.is_none_or(|lsn| lsn <= history.tip()) =>
             {
                 generation
             }
-            _ if full_copy && checkpoint.is_none() => {
+            _ if resumed.is_empty() && checkpoint.is_none() => {
                 format!("{:032x}", rand::rng().random::<u128>())
+            }
+            None if !resumed.is_empty() => {
+                let checkpoint =
+                    checkpoint.filter(|lsn| *lsn <= history.tip()).ok_or_else(resync_required)?;
+                let generation = format!("{:032x}", rand::rng().random::<u128>());
+                resumed
+                    .adopt_legacy(
+                        &mut tx,
+                        schema,
+                        (namespace, pipeline_id),
+                        history,
+                        checkpoint,
+                        &generation,
+                    )
+                    .await?;
+                generation
             }
             _ => return Err(resync_required()),
         };
 
+        let catalog = quote_identifier(schema);
         // This UPDATE conflicts with the shared row lock taken by each snapshot
         // and epoch transaction. Old transactions finish first or fail closed.
         let retire = format!(
-            "update {schema}.__etl_replay_writers set retired = true
+            "update {catalog}.__etl_replay_writers set retired = true
             where writer = (select writer from {table} where namespace = $1 and pipeline_id = $2)
             and writer <> current_setting('etl.writer')"
         );
@@ -150,7 +170,7 @@ impl ReplaySource {
             .await
             .map_err(catalog_error)?;
         let register = format!(
-            "insert into {schema}.__etl_replay_writers (writer, backend)
+            "insert into {catalog}.__etl_replay_writers (writer, backend)
             values (current_setting('etl.writer'), pg_backend_pid())
             on conflict (writer) do update set backend = excluded.backend where not \
              __etl_replay_writers.retired"
@@ -164,6 +184,10 @@ impl ReplaySource {
         {
             return Err(resync_required());
         }
+
+        // Wait for earlier writers before validating their last committed
+        // changes. A failed check also rolls back the ownership transfer.
+        validate_resumed_tables(&mut tx, schema, pipeline_id, &generation, resumed).await?;
 
         // Keep the last observed startup tip as a lower bound for this
         // server. The apply checkpoint covers later durable stream progress.
@@ -217,7 +241,7 @@ impl ReplaySource {
             return Ok(());
         }
 
-        let mut connection = acquire(pool, &self.lock_key).await?;
+        let mut connection = acquire_writer_session(pool, &self.lock_key).await?;
         let query = format!(
             "update {}.__etl_replay_writers set backend = pg_backend_pid()
             where writer = current_setting('etl.writer') and not retired",
