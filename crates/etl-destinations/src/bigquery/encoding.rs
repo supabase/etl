@@ -103,23 +103,19 @@ impl BigQueryTableRow {
         tagged_cells: impl IntoIterator<Item = (usize, Cell)>,
         source_column_count: usize,
         operation: &'static str,
-        sequence_number: String,
+        sequence_number: impl Display,
     ) -> Result<Self, EtlError> {
-        Self::try_from_cells_with_tail(tagged_cells, move |row| {
+        Self::try_from_cells_with_tail(tagged_cells, move |EncodeScratch { row, text }| {
             let operation = bytes::Bytes::from_static(operation.as_bytes());
             prost::encoding::bytes::encode((source_column_count + 1) as u32, &operation, row);
-            prost::encoding::string::encode(
-                (source_column_count + 2) as u32,
-                &sequence_number,
-                row,
-            );
+            encode_display(sequence_number, (source_column_count + 2) as u32, text, row);
         })
     }
 
     /// Reuses thread-local buffers for source cells and any trailing fields.
     fn try_from_cells_with_tail(
         tagged_cells: impl IntoIterator<Item = (usize, Cell)>,
-        encode_tail: impl FnOnce(&mut Vec<u8>),
+        encode_tail: impl FnOnce(&mut EncodeScratch),
     ) -> Result<Self, EtlError> {
         ENCODE_SCRATCH.with_borrow_mut(|scratch| {
             let encoded = Self::encode(tagged_cells, scratch, encode_tail);
@@ -133,7 +129,7 @@ impl BigQueryTableRow {
     fn encode(
         tagged_cells: impl IntoIterator<Item = (usize, Cell)>,
         scratch: &mut EncodeScratch,
-        encode_tail: impl FnOnce(&mut Vec<u8>),
+        encode_tail: impl FnOnce(&mut EncodeScratch),
     ) -> Result<Self, EtlError> {
         let EncodeScratch { row, text } = scratch;
         row.clear();
@@ -149,9 +145,9 @@ impl BigQueryTableRow {
             })?;
         }
 
-        encode_tail(row);
+        encode_tail(scratch);
 
-        Ok(BigQueryTableRow(row.as_slice().to_vec()))
+        Ok(BigQueryTableRow(scratch.row.as_slice().to_vec()))
     }
 }
 
