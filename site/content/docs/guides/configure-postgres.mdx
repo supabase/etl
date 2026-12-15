@@ -423,15 +423,19 @@ replication progress there. Sending those writes back through the pipeline
 can cause unpredictable behavior. Database-wide publications, including
 PostgreSQL 19's `FOR ALL TABLES EXCEPT`, can pick up new state tables.
 
-In [Supabase Pipelines](https://supabase.com/docs/guides/database/replication/pipelines),
-the managed version of ETL, **only `etl` blocks startup among protected
-schemas**. Pipelines rejects publications that include an `etl` table,
-`FOR TABLES IN SCHEMA etl`, or `FOR ALL TABLES`, even if the schema is empty.
+In [Supabase Pipelines](https://supabase.com/docs/guides/database/replication/pipelines#protected-schemas),
+the **New publication** table picker hides some protected schemas, including
+`storage` and `realtime`, to prevent accidental replication of sensitive
+data. You can still publish eligible tables in these schemas. Review which
+rows and columns will reach the destination, create a publication in the SQL
+Editor, then select that publication in the Dashboard.
 
-The managed table picker hides other protected schemas such as `storage`
-to prevent accidental replication of sensitive data. To include a hidden
-table, review which rows and columns will reach the destination, create a
-publication in the SQL Editor, and select it when setting up the pipeline.
+Among protected schemas, only `etl` prevents you from starting a new pipeline
+through Dashboard setup. Validation rejects publications that include an
+`etl` table, `FOR TABLES IN SCHEMA etl`, or `FOR ALL TABLES`. The latter two
+can include future tables even if `etl` is empty. If you edit a publication
+later, check its scope yourself before restarting. A restart does not repeat
+the setup checks.
 
 For example, to replicate only Storage object metadata, publish
 `storage.objects` if you have permission to do so. Check that the query
