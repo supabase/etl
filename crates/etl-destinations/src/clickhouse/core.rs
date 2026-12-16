@@ -42,6 +42,7 @@ use crate::{
             CDC_LSN_COLUMN_NAME, CDC_OPERATION_COLUMN_NAME, CDC_TX_ORDINAL_COLUMN_NAME,
             CURRENT_VIEW_SUFFIX, clickhouse_type, create_current_view_sql, create_table_sql,
             drop_current_view_sql, supports_column_default, trailing_cdc_columns,
+            validate_type_changes,
         },
     },
     recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
@@ -261,75 +262,6 @@ fn clickhouse_add_column_definition(
             },
         );
     (destination_column_schema, !preserve_not_null)
-}
-
-/// Returns whether `typ` holds wall-clock timestamps without a time zone.
-fn is_wall_clock_timestamp(typ: &Type) -> bool {
-    matches!(*typ, Type::TIMESTAMP | Type::TIMESTAMP_ARRAY)
-}
-
-/// Rejects source type changes that change the mapped ClickHouse type before
-/// any metadata or DDL mutation.
-///
-/// ETL does not alter ClickHouse column types. Postgres rewrites existing rows
-/// with its own cast or `USING` expression and emits no row events for that
-/// rewrite, so a ClickHouse `CAST` of the stored rows could disagree with the
-/// source. Writing new rows into the old column would instead reinterpret
-/// RowBinary bytes or fail every insert. Changes that keep the mapped type,
-/// such as `varchar(50)` to `varchar(100)`, need no DDL and are accepted.
-///
-/// `timestamp` and `timestamptz` share a ClickHouse type, but a change between
-/// them is still rejected: Postgres converts existing values through the
-/// session time zone, so stored ClickHouse rows would no longer match.
-fn ensure_clickhouse_type_changes_are_supported(
-    table_name: &str,
-    plan: &SchemaPlan,
-) -> EtlResult<()> {
-    for operation in plan.ordered_operations() {
-        let SchemaOperation::AlterColumn { alteration } = operation else {
-            continue;
-        };
-        if alteration.kind() != ColumnAlterationKind::Type {
-            continue;
-        }
-
-        let before = alteration.before_column_schema();
-        let after = alteration.after_column_schema();
-        // Nullability is a separate alteration kind, so compare the types
-        // alone.
-        let before_type = clickhouse_type(&before.typ, false, false);
-        let after_type = clickhouse_type(&after.typ, false, false);
-        if before_type != after_type {
-            return Err(etl_error!(
-                ErrorKind::SourceSchemaError,
-                "ClickHouse cannot apply a source column type change",
-                format!(
-                    "Table '{table_name}' changes column '{}' from {} to {}, which changes its \
-                     ClickHouse type from '{before_type}' to '{after_type}'. ETL does not convert \
-                     existing ClickHouse rows. Resynchronize the table.",
-                    after.name,
-                    before.typ.name(),
-                    after.typ.name(),
-                )
-            ));
-        }
-        if is_wall_clock_timestamp(&before.typ) != is_wall_clock_timestamp(&after.typ) {
-            return Err(etl_error!(
-                ErrorKind::SourceSchemaError,
-                "ClickHouse cannot apply a source column type change",
-                format!(
-                    "Table '{table_name}' changes column '{}' from {} to {}. Postgres converts \
-                     existing values through the session time zone, and ETL does not convert \
-                     existing ClickHouse rows. Resynchronize the table.",
-                    after.name,
-                    before.typ.name(),
-                    after.typ.name(),
-                )
-            ));
-        }
-    }
-
-    Ok(())
 }
 
 /// Returns physical user columns after validating the trailing ETL columns.
@@ -1713,7 +1645,7 @@ where
         let clickhouse_table_name = metadata.table_id();
         let plan = current_schema.plan_schema_change(new_schema, CLICKHOUSE_COLUMN_NAME_MAPPING)?;
         ensure_clickhouse_renames_are_supported(clickhouse_table_name, &plan)?;
-        ensure_clickhouse_type_changes_are_supported(clickhouse_table_name, &plan)?;
+        validate_type_changes(clickhouse_table_name, &plan)?;
         if matches!(self.inserter_config.engine, ClickHouseEngine::ReplacingMergeTree) {
             reject_pk_alters_under_replacing_merge_tree(
                 clickhouse_table_name,
@@ -1788,7 +1720,7 @@ where
     ) -> EtlResult<()> {
         let is_replacing_merge_tree =
             matches!(self.inserter_config.engine, ClickHouseEngine::ReplacingMergeTree);
-        ensure_clickhouse_type_changes_are_supported(clickhouse_table_name, plan)?;
+        validate_type_changes(clickhouse_table_name, plan)?;
         if plan.is_empty() {
             if is_replacing_merge_tree {
                 self.refresh_current_view(clickhouse_table_name, after_schema).await?;
@@ -2915,14 +2847,22 @@ mod tests {
             ColumnSchema, IdentityMask, PgLsn, ReplicationMask, SnapshotId, TableName, TableSchema,
         },
     };
+    use etl_config::shared::DestinationKind;
 
     use super::*;
-    use crate::clickhouse::{
-        encoding::{ColumnEncoding, encode_cell, encode_row},
-        schema::{
-            CDC_LSN_COLUMN_NAME, CDC_OPERATION_COLUMN_NAME, CDC_TX_ORDINAL_COLUMN_NAME,
-            ETL_DELETED_COLUMN_NAME, ETL_VERSION_COLUMN_NAME, clickhouse_column_type,
+    use crate::{
+        clickhouse::{
+            encoding::{ColumnEncoding, encode_cell, encode_row},
+            schema::{
+                CDC_LSN_COLUMN_NAME, CDC_OPERATION_COLUMN_NAME, CDC_TX_ORDINAL_COLUMN_NAME,
+                ETL_DELETED_COLUMN_NAME, ETL_VERSION_COLUMN_NAME, clickhouse_column_type,
+            },
         },
+        test_utils::{
+            replicated_schema, replicated_schema_with_column_name,
+            replicated_schema_with_partial_primary_key, replicated_schema_with_primary_key_type,
+        },
+        type_change::tests::assert_type_change_matrix,
     };
 
     /// Creates a synthetic composite snapshot ID for tests.
@@ -2932,6 +2872,15 @@ mod tests {
 
     fn clickhouse_column(name: &str, type_name: &str) -> ClickHouseTableColumn {
         ClickHouseTableColumn { name: name.to_owned(), type_name: type_name.to_owned() }
+    }
+
+    #[test]
+    fn type_change_matrix() {
+        assert_type_change_matrix(
+            DestinationKind::ClickHouse,
+            CLICKHOUSE_COLUMN_NAME_MAPPING,
+            |_, plan| validate_type_changes("events", plan),
+        );
     }
 
     /// Builds a minimal replicated schema for `table_id`; only the id matters.
@@ -3216,50 +3165,6 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::DestinationSchemaRewind);
     }
 
-    fn replicated_schema(identity_type: IdentityType) -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 2, true),
-            ],
-        ));
-        let replication_mask = ReplicationMask::all(&table_schema);
-        let identity_mask = match identity_type {
-            IdentityType::Full => IdentityMask::from_bytes(vec![1, 1]),
-            IdentityType::PrimaryKey => IdentityMask::from_bytes(vec![1, 0]),
-            IdentityType::AlternativeKey => IdentityMask::from_bytes(vec![0, 1]),
-            IdentityType::Missing => IdentityMask::from_bytes(vec![0, 0]),
-        };
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
-    }
-
-    /// Builds a schema with the requested primary-key type and identity.
-    fn replicated_schema_with_primary_key_type(
-        primary_key_type: Type,
-        identity_type: IdentityType,
-    ) -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), primary_key_type, -1, 1, false)
-                    .with_primary_key(1),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 2, true),
-            ],
-        ));
-        let replication_mask = ReplicationMask::all(&table_schema);
-        let identity_mask = match identity_type {
-            IdentityType::Full => IdentityMask::from_bytes(vec![1, 1]),
-            IdentityType::PrimaryKey => IdentityMask::from_bytes(vec![1, 0]),
-            IdentityType::AlternativeKey => IdentityMask::from_bytes(vec![0, 1]),
-            IdentityType::Missing => IdentityMask::from_bytes(vec![0, 0]),
-        };
-
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
-    }
-
     /// Builds a primary-key identity schema with two key columns whose physical
     /// order differs from primary-key ordinal order.
     fn replicated_composite_primary_key_schema() -> ReplicatedTableSchema {
@@ -3295,36 +3200,6 @@ mod tests {
         let identity_mask = IdentityMask::from_bytes(vec![0, 1, 1]);
 
         ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
-    }
-
-    fn replicated_schema_with_partial_primary_key() -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("tenant_id".to_owned(), Type::INT4, -1, 1, false)
-                    .with_primary_key(1),
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 2, false).with_primary_key(2),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 3, true),
-            ],
-        ));
-        let replication_mask = ReplicationMask::from_bytes(vec![0, 1, 1]);
-        let identity_mask = IdentityMask::from_bytes(vec![0, 1, 0]);
-
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
-    }
-
-    fn replicated_schema_with_column_name(column_name: &str) -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
-                ColumnSchema::new(column_name.to_owned(), Type::TEXT, -1, 2, true),
-            ],
-        ));
-
-        ReplicatedTableSchema::all(table_schema)
     }
 
     #[test]

@@ -7,14 +7,17 @@ use std::{collections::HashSet, sync::Arc};
 use etl::{
     data::{Cell, Date, OldTableRow, TableRow, UpdatedTableRow},
     destination::{Destination as _, TableCopyAttemptId, TableCopyBatchId, WriteEventsDurability},
-    event::{DeleteEvent, Event, InsertEvent, RelationEvent, TruncateEvent, UpdateEvent},
+    event::{DeleteEvent, Event, InsertEvent, RelationEvent, UpdateEvent},
     schema::{
         ColumnSchema, PgLsn, ReplicatedTableSchema, SnapshotId, TableId, TableName, TableSchema,
         Type,
     },
     store::{MemoryStore, SchemaStore, StateStore, TableStateLifecycleStore},
-    test_utils::destination::{
-        drop_table_for_copy, write_events, write_table_rows, write_table_rows_with_batch_id,
+    test_utils::{
+        destination::{
+            drop_table_for_copy, write_events, write_table_rows, write_table_rows_with_batch_id,
+        },
+        store::TestStore,
     },
 };
 use etl_config::shared::{
@@ -27,9 +30,10 @@ use etl_destinations::bigquery::test_utils::{
 use etl_telemetry::tracing::init_test_tracing;
 
 use crate::support::{
-    bigquery::{BigQueryUser, parse_bigquery_table_rows},
+    bigquery::{BigQueryOrder, BigQueryUser, parse_bigquery_table_rows},
     crypto::install_crypto_provider,
-    table_name::table_name_schemas,
+    schema::write_varchar_changes,
+    table_name::{insert_after_restart, table_name_schemas, truncate_and_insert},
 };
 
 fn make_users_schema(table_name: &str) -> TableSchema {
@@ -78,6 +82,32 @@ fn table_options(
             cluster_by: cluster_by.iter().map(|column| (*column).to_owned()).collect(),
         }],
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn varchar_type_change_applies_widening_and_rejects_narrowing() {
+    if skip_if_missing_bigquery_env_vars() {
+        return;
+    }
+    install_crypto_provider();
+    init_test_tracing();
+
+    let database = setup_bigquery_database().await;
+    let table = TableName::new("public".into(), "orders".into());
+    let store = TestStore::new();
+    let destination = database.build_destination("1".into(), store.clone()).await;
+
+    write_varchar_changes(&destination, &store, &table).await;
+
+    database
+        .query_table_schema(table.clone())
+        .await
+        .unwrap()
+        .assert_columns(&["id", "description"]);
+    let rows =
+        parse_bigquery_table_rows::<BigQueryOrder>(database.query_table(table).await.unwrap());
+
+    assert_eq!(rows, vec![BigQueryOrder::new(1, "old"), BigQueryOrder::new(2, "longer")]);
 }
 
 /// Parallel copy and retries preserve distinct keys, and partial transaction
@@ -230,18 +260,8 @@ async fn boundary_underscore_names_survive_destination_lifecycle() {
 
     let restarted = database.build_destination(1.to_string().into(), store.clone()).await;
     for ((schema, _), metadata) in cases.iter().zip(&original_metadata) {
-        write_events(
-            &restarted,
-            WriteEventsDurability::RequireDurable,
-            vec![Event::Insert(InsertEvent {
-                commit_lsn: PgLsn::from(10_u64),
-                tx_ordinal: 1,
-                replicated_table_schema: schema.clone(),
-                table_row: TableRow::new(vec![Cell::I32(2), Cell::String("streamed".to_owned())]),
-            })],
-        )
-        .await
-        .unwrap();
+        insert_after_restart(&restarted, schema).await;
+
         assert_eq!(
             store.get_destination_table_metadata(schema.id()).await.unwrap().as_ref(),
             Some(metadata)
@@ -250,26 +270,8 @@ async fn boundary_underscore_names_survive_destination_lifecycle() {
         assert_eq!(rows.len(), 2);
     }
     let (schema, name) = &cases[0];
-    write_events(
-        &restarted,
-        WriteEventsDurability::RequireDurable,
-        vec![
-            Event::Truncate(TruncateEvent {
-                commit_lsn: PgLsn::from(20_u64),
-                tx_ordinal: 1,
-                options: 0,
-                truncated_tables: vec![schema.clone()],
-            }),
-            Event::Insert(InsertEvent {
-                commit_lsn: PgLsn::from(20_u64),
-                tx_ordinal: 2,
-                replicated_table_schema: schema.clone(),
-                table_row: TableRow::new(vec![Cell::I32(3), Cell::String("after".to_owned())]),
-            }),
-        ],
-    )
-    .await
-    .unwrap();
+    truncate_and_insert(&restarted, schema).await;
+
     // Wait for version cleanup before shutdown can cancel it.
     restarted.wait_for_background_tasks_for_tests().await.unwrap();
     restarted.shutdown().await.unwrap();

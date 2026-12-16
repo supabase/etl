@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use duckdb::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
+use duckdb::{
+    Connection,
+    types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
+};
 use etl::{
     data::{OldTableRow, PartialTableRow, TableRow, UpdatedTableRow},
     destination::{
@@ -104,14 +107,13 @@ use crate::{
             build_drop_default_sql_ducklake, build_drop_not_null_sql_ducklake,
             build_partition_by_sql_ducklake, build_rename_column_sql_ducklake,
             build_reset_sorted_by_sql_ducklake, build_set_default_sql_ducklake,
-            build_set_sorted_by_sql_ducklake, ducklake_default_expression,
+            build_set_sorted_by_sql_ducklake, build_set_type_sql_ducklake,
+            ducklake_default_expression, postgres_column_type_to_ducklake_sql,
+            validate_type_changes,
         },
         sql::{qualified_lake_table_name, quote_identifier},
     },
-    recovery::{
-        ensure_destination_schema_matches_metadata, ensure_relation_schema_transition,
-        warn_unsupported_column_type_change,
-    },
+    recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
     retry::{classified_error, classified_error_with_detail},
 };
 
@@ -1106,110 +1108,76 @@ fn validate_ducklake_replica_identity(
 }
 
 /// Builds the query used to inspect a DuckLake table shape.
-fn ducklake_table_columns_sql(table_name: &DuckLakeTableName, nullable_only: bool) -> String {
+fn ducklake_table_columns_sql(table_name: &DuckLakeTableName) -> String {
     let parent_filter = match table_name.namespace() {
         None => "s.parent_schema_oid is null".to_owned(),
         Some(namespace) => {
             format!("p.schema_name = {} and p.parent_schema_oid is null", quote_literal(namespace))
         }
     };
-    let nullable_filter = if nullable_only { " and c.is_nullable" } else { "" };
     format!(
-        "select c.column_name from duckdb_columns() c join duckdb_schemas() s on c.database_oid = \
-         s.database_oid and c.schema_oid = s.oid left join duckdb_schemas() p on s.database_oid = \
-         p.database_oid and s.parent_schema_oid = p.oid where c.database_name = {} and \
-         s.schema_name = {} and c.table_name = {} and {parent_filter}{nullable_filter} order by \
-         c.column_index",
+        "select c.column_name, c.data_type, c.is_nullable from duckdb_columns() c join \
+         duckdb_schemas() s on c.database_oid = s.database_oid and c.schema_oid = s.oid left join \
+         duckdb_schemas() p on s.database_oid = p.database_oid and s.parent_schema_oid = p.oid \
+         where c.database_name = {} and s.schema_name = {} and c.table_name = {} and \
+         {parent_filter} order by c.column_index",
         quote_literal(LAKE_CATALOG),
         quote_literal(table_name.schema()),
         quote_literal(table_name.table())
     )
 }
 
-/// Reads DuckLake table column names using blocking DuckDB APIs.
-///
-/// Call only from a [`run_duckdb_blocking`] closure.
-fn read_ducklake_table_column_names_blocking(
-    conn: &duckdb::Connection,
-    table_name: &DuckLakeTableName,
-) -> EtlResult<Vec<String>> {
-    let sql = ducklake_table_columns_sql(table_name, false);
-    let mut statement = conn.prepare(&sql).map_err(|source| {
-        classified_error_with_detail(
-            ErrorKind::DestinationQueryFailed,
-            "DuckLake table schema lookup failed",
-            format_query_error_detail(&sql),
-            RedactedDuckDbError::from(source),
-        )
-    })?;
-    let mut rows = statement.query([]).map_err(|source| {
-        classified_error_with_detail(
-            ErrorKind::DestinationQueryFailed,
-            "DuckLake table schema lookup failed",
-            format_query_error_detail(&sql),
-            RedactedDuckDbError::from(source),
-        )
-    })?;
-    let mut column_names = Vec::new();
-    while let Some(row) = rows.next().map_err(|source| {
-        classified_error_with_detail(
-            ErrorKind::DestinationQueryFailed,
-            "DuckLake table schema lookup failed",
-            format_query_error_detail(&sql),
-            RedactedDuckDbError::from(source),
-        )
-    })? {
-        column_names.push(row.get(0).map_err(|source| {
-            classified_error_with_detail(
-                ErrorKind::DestinationQueryFailed,
-                "DuckLake table schema lookup failed",
-                format_query_error_detail(&sql),
-                RedactedDuckDbError::from(source),
-            )
-        })?);
-    }
-
-    Ok(column_names)
+/// Live column properties needed to distinguish pending DDL from committed DDL.
+struct DuckLakeTableColumn {
+    name: String,
+    type_name: String,
+    nullable: bool,
 }
 
-/// Reads names of currently nullable DuckLake columns.
-///
-/// Call only from a [`run_duckdb_blocking`] closure.
-fn read_ducklake_nullable_column_names_blocking(
-    conn: &duckdb::Connection,
+/// Reads the table shape in a single catalog query, in physical column order.
+fn read_ducklake_table_columns_blocking(
+    conn: &Connection,
     table_name: &DuckLakeTableName,
-) -> EtlResult<HashSet<String>> {
-    let sql = ducklake_table_columns_sql(table_name, true);
-    let mut statement = conn.prepare(&sql).map_err(|source| {
+) -> EtlResult<Vec<DuckLakeTableColumn>> {
+    let sql = ducklake_table_columns_sql(table_name);
+    let lookup_error = |source| {
         classified_error_with_detail(
             ErrorKind::DestinationQueryFailed,
-            "DuckLake table nullability lookup failed",
+            "DuckLake table schema lookup failed",
             format_query_error_detail(&sql),
             RedactedDuckDbError::from(source),
         )
-    })?;
-    let rows = statement.query_map([], |row| row.get(0)).map_err(|source| {
-        classified_error_with_detail(
-            ErrorKind::DestinationQueryFailed,
-            "DuckLake table nullability lookup failed",
-            format_query_error_detail(&sql),
-            RedactedDuckDbError::from(source),
-        )
-    })?;
+    };
+    let mut statement = conn.prepare(&sql).map_err(lookup_error)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(DuckLakeTableColumn {
+                name: row.get(0)?,
+                type_name: row.get(1)?,
+                nullable: row.get(2)?,
+            })
+        })
+        .map_err(lookup_error)?;
 
-    rows.collect::<Result<_, _>>().map_err(|source| {
-        classified_error_with_detail(
-            ErrorKind::DestinationQueryFailed,
-            "DuckLake table nullability lookup failed",
-            format_query_error_detail(&sql),
-            RedactedDuckDbError::from(source),
-        )
-    })
+    rows.collect::<Result<_, _>>().map_err(lookup_error)
+}
+
+/// Reads column names for tombstone cleanup and missing-column reconciliation.
+fn read_ducklake_table_column_names_blocking(
+    conn: &Connection,
+    table_name: &DuckLakeTableName,
+) -> EtlResult<Vec<String>> {
+    Ok(read_ducklake_table_columns_blocking(conn, table_name)?
+        .into_iter()
+        .map(|column| column.name)
+        .collect())
 }
 
 /// Finds a destination column using DuckLake identifier semantics.
-fn find_ducklake_column(column_names: &[String], column_name: &str) -> Option<usize> {
-    column_names.iter().position(|name| DUCKLAKE_COLUMN_NAME_MAPPING.equivalent(name, column_name))
+fn find_ducklake_column(columns: &[DuckLakeTableColumn], column_name: &str) -> Option<usize> {
+    columns
+        .iter()
+        .position(|column| DUCKLAKE_COLUMN_NAME_MAPPING.equivalent(&column.name, column_name))
 }
 
 /// One planned DuckLake DDL statement.
@@ -1368,11 +1336,10 @@ fn plan_ducklake_column_default(
     })
 }
 
-/// Renders a shared plan using live DuckLake name and nullability state.
-fn plan_ducklake_schema_ddl_with_nullability(
+/// Renders a shared plan using the live DuckLake table shape.
+fn plan_ducklake_schema_ddl_for_columns(
     table_name: &DuckLakeTableName,
-    mut column_names: Vec<String>,
-    mut nullable_column_names: HashSet<String>,
+    mut columns: Vec<DuckLakeTableColumn>,
     plan: &SchemaPlan,
 ) -> EtlResult<DuckLakeSchemaDdlPlan> {
     let diff = plan.diff();
@@ -1409,8 +1376,8 @@ fn plan_ducklake_schema_ddl_with_nullability(
                 // durable. This makes same-name replacement replayable without
                 // changing the shared operation order.
                 let tombstone_name = dropped_column_tombstone_name_ducklake(before_column_schema);
-                let before_index = find_ducklake_column(&column_names, &before_column_schema.name);
-                let tombstone_index = find_ducklake_column(&column_names, &tombstone_name);
+                let before_index = find_ducklake_column(&columns, &before_column_schema.name);
+                let tombstone_index = find_ducklake_column(&columns, &tombstone_name);
 
                 match (before_index, tombstone_index) {
                     (Some(index), None) => {
@@ -1422,10 +1389,7 @@ fn plan_ducklake_schema_ddl_with_nullability(
                             ),
                             error_description: "DuckLake alter table rename dropped column failed",
                         });
-                        if nullable_column_names.remove(&before_column_schema.name) {
-                            nullable_column_names.insert(tombstone_name.clone());
-                        }
-                        column_names[index] = tombstone_name;
+                        columns[index].name = tombstone_name;
                     }
                     (Some(_), Some(_)) => {
                         debug!(
@@ -1456,8 +1420,7 @@ fn plan_ducklake_schema_ddl_with_nullability(
                 }
             }
             SchemaOperation::DropColumn { before_column_schema, reason: _ } => {
-                let Some(index) = find_ducklake_column(&column_names, &before_column_schema.name)
-                else {
+                let Some(index) = find_ducklake_column(&columns, &before_column_schema.name) else {
                     debug!(
                         table = %table_name,
                         column = %before_column_schema.name,
@@ -1470,8 +1433,7 @@ fn plan_ducklake_schema_ddl_with_nullability(
                     sql: build_drop_column_sql_ducklake(table_name, &before_column_schema.name),
                     error_description: "DuckLake alter table drop column failed",
                 });
-                nullable_column_names.remove(&before_column_schema.name);
-                column_names.remove(index);
+                columns.remove(index);
             }
             SchemaOperation::AddColumn { after_column_schema, reason } => {
                 if !after_column_schema.nullable {
@@ -1495,7 +1457,7 @@ fn plan_ducklake_schema_ddl_with_nullability(
                     );
                 }
 
-                if find_ducklake_column(&column_names, &after_column_schema.name).is_some() {
+                if find_ducklake_column(&columns, &after_column_schema.name).is_some() {
                     debug!(
                         table = %table_name,
                         column = %after_column_schema.name,
@@ -1566,16 +1528,23 @@ fn plan_ducklake_schema_ddl_with_nullability(
                     }
                 }
 
-                column_names.push(after_column_schema.name.clone());
-                nullable_column_names.insert(after_column_schema.name.clone());
+                columns.push(DuckLakeTableColumn {
+                    name: after_column_schema.name.clone(),
+                    type_name: postgres_column_type_to_ducklake_sql(
+                        &after_column_schema.typ,
+                        after_column_schema.modifier,
+                    )
+                    .into_owned(),
+                    nullable: true,
+                });
             }
             SchemaOperation::AlterColumn { alteration }
                 if alteration.kind() == ColumnAlterationKind::Rename =>
             {
                 let before = alteration.before_column_schema();
                 let after = alteration.after_column_schema();
-                let before_index = find_ducklake_column(&column_names, &before.name);
-                let after_index = find_ducklake_column(&column_names, &after.name);
+                let before_index = find_ducklake_column(&columns, &before.name);
+                let after_index = find_ducklake_column(&columns, &after.name);
 
                 match (before_index, after_index) {
                     (Some(index), None) => {
@@ -1587,10 +1556,7 @@ fn plan_ducklake_schema_ddl_with_nullability(
                             ),
                             error_description: "DuckLake alter table rename column failed",
                         });
-                        if nullable_column_names.remove(&before.name) {
-                            nullable_column_names.insert(after.name.clone());
-                        }
-                        column_names[index] = after.name.clone();
+                        columns[index].name.clone_from(&after.name);
                     }
                     (None, Some(_)) => {
                         debug!(
@@ -1640,32 +1606,51 @@ fn plan_ducklake_schema_ddl_with_nullability(
                             error_description: "DuckLake alter table drop stale rename before \
                                                 column failed",
                         });
-                        nullable_column_names.remove(&before.name);
-                        column_names.remove(index);
+                        columns.remove(index);
                     }
                 }
             }
             SchemaOperation::AlterColumn { alteration }
                 if alteration.kind() == ColumnAlterationKind::Type =>
             {
-                warn_unsupported_column_type_change("ducklake", table_name, alteration);
+                let before = alteration.before_column_schema();
+                let after = alteration.after_column_schema();
+                let index = find_ducklake_column(&columns, &after.name).ok_or_else(|| {
+                    etl_error!(
+                        ErrorKind::CorruptedTableSchema,
+                        "DuckLake destination column for type change is missing",
+                        format!("Table '{table_name}', column '{}'", after.name)
+                    )
+                })?;
+
+                if let Some(sql) = build_set_type_sql_ducklake(
+                    table_name,
+                    before,
+                    after,
+                    &columns[index].type_name,
+                )? {
+                    statements.push(DuckLakeSchemaDdlStatement {
+                        sql,
+                        error_description: "DuckLake alter table set type failed",
+                    });
+                }
             }
             SchemaOperation::AlterColumn { alteration }
                 if alteration.kind() == ColumnAlterationKind::Nullability =>
             {
                 let before = alteration.before_column_schema();
                 let after = alteration.after_column_schema();
-                if find_ducklake_column(&column_names, &before.name).is_none() {
+                let Some(index) = find_ducklake_column(&columns, &before.name) else {
                     debug!(
                         table = %table_name,
                         column = %before.name,
                         "ducklake column update skipped because destination column is absent"
                     );
                     continue;
-                }
+                };
 
                 if !before.nullable && after.nullable {
-                    if nullable_column_names.contains(&before.name) {
+                    if columns[index].nullable {
                         debug!(
                             table = %table_name,
                             column = %before.name,
@@ -1676,7 +1661,7 @@ fn plan_ducklake_schema_ddl_with_nullability(
                             sql: build_drop_not_null_sql_ducklake(table_name, &before.name),
                             error_description: "DuckLake alter table drop not null failed",
                         });
-                        nullable_column_names.insert(before.name.clone());
+                        columns[index].nullable = true;
                     }
                 } else {
                     warn!(
@@ -1692,7 +1677,7 @@ fn plan_ducklake_schema_ddl_with_nullability(
             {
                 let before = alteration.before_column_schema();
                 let after = alteration.after_column_schema();
-                if find_ducklake_column(&column_names, &before.name).is_none() {
+                if find_ducklake_column(&columns, &before.name).is_none() {
                     debug!(
                         table = %table_name,
                         column = %before.name,
@@ -1735,6 +1720,7 @@ fn plan_ducklake_schema_ddl_with_nullability(
         }
     }
 
+    let column_names = columns.into_iter().map(|column| column.name).collect();
     Ok(DuckLakeSchemaDdlPlan { statements, column_names })
 }
 
@@ -1745,7 +1731,11 @@ fn missing_replicated_columns_ducklake(
 ) -> Vec<ColumnSchema> {
     target_schema
         .column_schemas()
-        .filter(|column| find_ducklake_column(ducklake_columns, &column.name).is_none())
+        .filter(|column| {
+            !ducklake_columns
+                .iter()
+                .any(|name| DUCKLAKE_COLUMN_NAME_MAPPING.equivalent(name, &column.name))
+        })
         .cloned()
         .collect()
 }
@@ -3084,6 +3074,7 @@ where
         );
         let plan = current_schema
             .plan_schema_change(new_replicated_table_schema, DUCKLAKE_COLUMN_NAME_MAPPING)?;
+        validate_type_changes(&table_name, &plan)?;
         self.cleanup_tombstone_columns_after_applied(&table_name, &current_schema).await;
 
         let updated_metadata = DestinationTableMetadata::new_applied(
@@ -3171,16 +3162,9 @@ where
             execute_ddl("begin transaction", "DuckLake DDL transaction failed")?;
 
             let apply_result = (|| -> EtlResult<()> {
-                let column_names = read_ducklake_table_column_names_blocking(conn, &table_name)?;
-                let nullable_column_names =
-                    read_ducklake_nullable_column_names_blocking(conn, &table_name)?;
+                let columns = read_ducklake_table_columns_blocking(conn, &table_name)?;
                 let DuckLakeSchemaDdlPlan { statements, column_names: _column_names } =
-                    plan_ducklake_schema_ddl_with_nullability(
-                        &table_name,
-                        column_names,
-                        nullable_column_names,
-                        &plan,
-                    )?;
+                    plan_ducklake_schema_ddl_for_columns(&table_name, columns, &plan)?;
 
                 for statement in statements {
                     execute_ddl(&statement.sql, statement.error_description)?;
@@ -4279,6 +4263,7 @@ where
                 );
                 let plan =
                     old_schema.plan_schema_change(&target_schema, DUCKLAKE_COLUMN_NAME_MAPPING)?;
+                validate_type_changes(table_name, &plan)?;
                 ensure_ducklake_schema_plan_recoverable(table_name, &plan)?;
                 self.apply_schema_plan(table_name, &plan).await?;
             }
@@ -4898,7 +4883,7 @@ where
     async fn run_duckdb_blocking<R, F>(&self, operation: F) -> EtlResult<R>
     where
         R: Send + 'static,
-        F: FnOnce(&duckdb::Connection) -> EtlResult<R> + Send + 'static,
+        F: FnOnce(&Connection) -> EtlResult<R> + Send + 'static,
     {
         run_duckdb_blocking(self.streaming_pool()?, Arc::clone(&self.blocking_slots), operation)
             .await
@@ -5122,6 +5107,7 @@ mod tests {
         },
         store::{MemoryStore, SchemaStore},
     };
+    use etl_config::shared::DestinationKind;
     use etl_maintenance::ducklake::{
         CleanupOldFilesMaintenanceConfig, DuckLakeMaintenanceConfig,
         ExpireSnapshotsMaintenanceConfig, InlineFlushMaintenanceConfig,
@@ -5146,6 +5132,7 @@ mod tests {
             config::catalog_conninfo_from_url,
             metrics::{query_catalog_maintenance_metrics, query_table_storage_metrics},
         },
+        type_change::tests::assert_type_change_matrix,
         verification_connection,
     };
 
@@ -5170,7 +5157,7 @@ mod tests {
             ErrorKind::DestinationQueryFailed,
             "Synthetic DuckLake inlining failure",
             RedactedDuckDbError::from(
-                duckdb::Connection::open_in_memory()
+                Connection::open_in_memory()
                     .unwrap()
                     .execute_batch("call missing_procedure()")
                     .unwrap_err(),
@@ -5571,6 +5558,16 @@ mod tests {
         ColumnMetadataChange::between(&before_column_schema, &after_column_schema).unwrap()
     }
 
+    #[test]
+    fn type_change_matrix() {
+        let table = ducklake_table_name();
+        assert_type_change_matrix(
+            DestinationKind::Ducklake,
+            DUCKLAKE_COLUMN_NAME_MAPPING,
+            |_, plan| validate_type_changes(&table, plan),
+        );
+    }
+
     fn shared_schema_plan<I, S, J, T>(
         diff: SchemaDiff,
         current_column_names: I,
@@ -5598,7 +5595,16 @@ mod tests {
         column_names: Vec<String>,
         plan: &SchemaPlan,
     ) -> EtlResult<DuckLakeSchemaDdlPlan> {
-        plan_ducklake_schema_ddl_with_nullability(table_name, column_names, HashSet::new(), plan)
+        let columns = column_names
+            .into_iter()
+            .map(|name| DuckLakeTableColumn {
+                name,
+                type_name: "VARCHAR".to_owned(),
+                nullable: false,
+            })
+            .collect();
+
+        plan_ducklake_schema_ddl_for_columns(table_name, columns, plan)
     }
 
     #[test]
@@ -5612,17 +5618,23 @@ mod tests {
             ["value"],
         );
 
-        let old_state = plan_ducklake_schema_ddl_with_nullability(
+        let old_state = plan_ducklake_schema_ddl_for_columns(
             &ducklake_table_name(),
-            vec!["value".to_owned()],
-            HashSet::new(),
+            vec![DuckLakeTableColumn {
+                name: "value".to_owned(),
+                type_name: "VARCHAR".to_owned(),
+                nullable: false,
+            }],
             &plan,
         )
         .unwrap();
-        let target_state = plan_ducklake_schema_ddl_with_nullability(
+        let target_state = plan_ducklake_schema_ddl_for_columns(
             &ducklake_table_name(),
-            vec!["value".to_owned()],
-            HashSet::from(["value".to_owned()]),
+            vec![DuckLakeTableColumn {
+                name: "value".to_owned(),
+                type_name: "VARCHAR".to_owned(),
+                nullable: true,
+            }],
             &plan,
         )
         .unwrap();
@@ -5743,8 +5755,63 @@ mod tests {
         }
     }
 
+    /// One source column is renamed, widened, made nullable and given a new
+    /// default. A different column takes its old name before the promotion.
     #[test]
-    fn plan_ducklake_schema_ddl_skips_planned_type_change() {
+    fn type_promotion_uses_the_mapped_rename_target_in_operation_order() {
+        let before = ColumnSchema::new("Amount".to_owned(), PgType::INT4, -1, 1, false)
+            .with_default_expression("1".to_owned());
+        let after = ColumnSchema::new("Total".to_owned(), PgType::INT8, -1, 1, true)
+            .with_default_expression("2".to_owned());
+        let plan = shared_schema_plan(
+            SchemaDiff::new(
+                vec![ColumnSchema::new("Amount".to_owned(), PgType::TEXT, -1, 3, true)],
+                vec![ColumnSchema::new("Removed".to_owned(), PgType::TEXT, -1, 2, true)],
+                vec![ColumnMetadataChange::between(&before, &after).unwrap()],
+            ),
+            ["Amount", "Removed"],
+            ["Total", "Amount"],
+        );
+        let column = |name: &str, typ: &str, nullable| DuckLakeTableColumn {
+            name: name.to_owned(),
+            type_name: typ.to_owned(),
+            nullable,
+        };
+        let table = ducklake_table_name();
+
+        validate_type_changes(&table, &plan).unwrap();
+        let ddl = plan_ducklake_schema_ddl_for_columns(
+            &table,
+            vec![column("amount", "INTEGER", false), column("removed", "VARCHAR", true)],
+            &plan,
+        )
+        .unwrap();
+
+        assert_eq!(
+            ddl.statements.iter().map(|statement| statement.sql.as_str()).collect::<Vec<_>>(),
+            [
+                r#"alter table "lake"."public"."users" drop column "removed""#,
+                r#"alter table "lake"."public"."users" rename column "amount" to "total""#,
+                r#"alter table "lake"."public"."users" add column "amount" varchar"#,
+                r#"alter table "lake"."public"."users" alter column "total" set type bigint"#,
+                r#"alter table "lake"."public"."users" alter column "total" drop not null"#,
+                r#"alter table "lake"."public"."users" alter column "total" drop default"#,
+                r#"alter table "lake"."public"."users" alter column "total" set default 2"#,
+            ]
+        );
+
+        // On replay only the idempotent default replacement is needed.
+        let replay = plan_ducklake_schema_ddl_for_columns(
+            &table,
+            vec![column("total", "BIGINT", true), column("amount", "VARCHAR", true)],
+            &plan,
+        )
+        .unwrap();
+        assert_eq!(replay.statements, ddl.statements[5..]);
+    }
+
+    #[test]
+    fn type_promotion_skips_an_already_committed_change() {
         let before_column_schema = ColumnSchema::new("value".to_owned(), PgType::INT4, -1, 1, true);
         let after_column_schema = ColumnSchema::new("value".to_owned(), PgType::INT8, -1, 1, true);
         let shared_plan = shared_schema_plan(
@@ -5760,15 +5827,28 @@ mod tests {
             ["value"],
         );
 
-        let plan = plan_ducklake_schema_ddl(
-            &ducklake_table_name(),
-            vec!["value".to_owned()],
-            &shared_plan,
-        )
-        .unwrap();
+        let plan = |type_name: &str| {
+            plan_ducklake_schema_ddl_for_columns(
+                &ducklake_table_name(),
+                vec![DuckLakeTableColumn {
+                    name: "value".to_owned(),
+                    type_name: type_name.to_owned(),
+                    nullable: true,
+                }],
+                &shared_plan,
+            )
+        };
 
-        assert!(plan.statements.is_empty());
-        assert_eq!(plan.column_names, ["value"]);
+        assert_eq!(
+            plan("INTEGER").unwrap().statements,
+            vec![DuckLakeSchemaDdlStatement {
+                sql: r#"alter table "lake"."public"."users" alter column "value" set type bigint"#
+                    .to_owned(),
+                error_description: "DuckLake alter table set type failed",
+            }]
+        );
+        assert!(plan("BIGINT").unwrap().statements.is_empty());
+        assert_eq!(plan("VARCHAR").unwrap_err().kind(), ErrorKind::CorruptedTableSchema);
     }
 
     #[test]

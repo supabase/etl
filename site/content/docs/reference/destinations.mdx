@@ -20,6 +20,11 @@ destination in your configuration. In Rust, enable the matching feature on
 ## Row value handling
 
 ETL checks keys, replica identity, column mappings, and schema transitions.
+See [Column type changes](/explanation/schema-changes/#column-type-changes)
+for the supported conversions. For **all four destinations**, resynchronize
+after a PostgreSQL `USING` expression transforms historical values beyond
+the ordinary cast. ETL can accept the new type without seeing those changes.
+
 For copies, inserts, and updates, it sends values it can encode and reports
 an error when representation is impossible. The destination applies its
 native rounding, conversion, and rejection rules.
@@ -70,8 +75,8 @@ Check ownership before cleanup or use an empty database.
   `integer` to `bigint`, fails the schema change before ETL alters anything, as
   does `timestamp` to `timestamptz`, which shares a ClickHouse type but
   converts existing values through the session time zone. Replication stops
-  until you resynchronize the table. Changes that keep the ClickHouse type,
-  such as a longer `varchar`, continue without DDL. Every insert names its
+  until you resynchronize the table. Compatible changes such as a longer
+  `varchar` continue without DDL. Every insert names its
   columns and types, so ClickHouse also rejects writes to a column whose type
   changed outside ETL.
 - PostgreSQL `timestamp` and `timestamptz` columns, and their arrays, map to
@@ -263,10 +268,9 @@ or table resynchronization; deploying a new replicator alone does not rewrite it
 - A source type change that changes the mapped BigQuery type, such as
   `timestamp` to `timestamptz` or `integer` to `numeric`, fails the schema
   change before ETL alters anything. Replication stops until you resynchronize
-  the table. Changes that keep the BigQuery type, such as `integer` to
-  `bigint` or `varchar(50)` to `text`, continue without DDL. PostgreSQL data
-  rewrites from casts or `USING` expressions are not replicated, so
-  resynchronize after a kept-type change that transforms existing values.
+  the table. Compatible changes such as `integer` to `bigint` or
+  `varchar(50)` to `text` continue without DDL. ETL rejects `integer` to
+  `oid` even though both use `INT64`, because negative values change sign.
 - BigQuery column renames are subject to BigQuery's row-access-policy and
   metadata limitations. Review [BigQuery schema change
   behavior](https://cloud.google.com/bigquery/docs/managing-table-schemas)

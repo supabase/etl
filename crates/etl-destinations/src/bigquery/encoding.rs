@@ -422,57 +422,56 @@ mod tests {
         error::ErrorKind,
     };
     use prost::Message;
+    use serde_json::from_str;
 
     use super::*;
 
+    /// One mixed row exercises the field positions around an omitted NULL
+    /// and a repeated field. The wire property below checks decoded values.
     #[test]
-    fn bigquery_table_row_try_from_valid() {
-        let table_row = TableRow::new(vec![
+    fn encodes_mixed_scalar_array_and_temporal_fields() {
+        let date = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
+        let time = NaiveTime::from_hms_opt(12, 30, 45).unwrap();
+        let row = TableRow::new(vec![
             Cell::I32(42),
-            Cell::String("test".to_owned()),
+            Cell::String("test".into()),
             Cell::Bool(true),
             Cell::Null,
+            Cell::Array(ArrayCell::I32(vec![Some(1), Some(2), Some(3)])),
+            Cell::Date(Date::Value(date)),
+            Cell::Time(PgTime::Value(time)),
+            Cell::Timestamp(Timestamp::Value(NaiveDateTime::new(date, time))),
         ]);
 
-        let result = BigQueryTableRow::try_from(table_row);
-        assert!(result.is_ok());
+        BigQueryTableRow::try_from(row).unwrap();
     }
 
+    /// BigQuery decides whether to round or reject representable inputs.
     #[test]
-    fn bigquery_table_row_try_from_delegates_numeric_nan_behavior_to_bigquery() {
-        let table_row = TableRow::new(vec![Cell::I32(42), Cell::Numeric(PgNumeric::NaN)]);
-
-        let result = BigQueryTableRow::try_from(table_row);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn bigquery_table_row_try_from_delegates_numeric_infinity_behavior_to_bigquery() {
-        let table_row = TableRow::new(vec![
-            Cell::String("valid".to_owned()),
-            Cell::Numeric(PgNumeric::PositiveInfinity),
+    fn delegates_numeric_domain_checks_to_bigquery() {
+        let over_scale = PgNumeric::from_str("0.000000000000000000000000000000000000001").unwrap();
+        let array = ArrayCell::Numeric(vec![
+            Some(PgNumeric::from_str("123.456").unwrap()),
+            Some(over_scale.clone()),
+            Some(PgNumeric::from_str("789.012").unwrap()),
         ]);
 
-        let result = BigQueryTableRow::try_from(table_row);
-        assert!(result.is_ok());
+        for value in
+            [PgNumeric::NaN, PgNumeric::PositiveInfinity, PgNumeric::NegativeInfinity, over_scale]
+        {
+            let row = TableRow::new(vec![Cell::Numeric(value), Cell::Array(array.clone())]);
+
+            BigQueryTableRow::try_from(row).unwrap();
+        }
     }
 
     #[test]
-    fn bigquery_table_row_try_from_delegates_json_number_behavior_to_bigquery() {
-        let json = serde_json::from_str(r#"{"value":1e309}"#).unwrap();
-        let table_row = TableRow::new(vec![Cell::Json(json)]);
+    fn delegates_out_of_range_json_numbers_to_bigquery() {
+        for literal in [r#"{"value":1e309}"#, r#"{"value":18446744073709551616}"#] {
+            let row = TableRow::new(vec![Cell::Json(from_str(literal).unwrap())]);
 
-        let result = BigQueryTableRow::try_from(table_row);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn bigquery_table_row_try_from_delegates_wide_json_integer_to_bigquery() {
-        let json = serde_json::from_str(r#"{"value":18446744073709551616}"#).unwrap();
-        let table_row = TableRow::new(vec![Cell::Json(json)]);
-
-        let result = BigQueryTableRow::try_from(table_row);
-        assert!(result.is_ok());
+            BigQueryTableRow::try_from(row).unwrap();
+        }
     }
 
     #[test]
@@ -518,64 +517,6 @@ mod tests {
     }
 
     #[test]
-    fn bigquery_table_row_try_from_delegates_array_numeric_domain_to_bigquery() {
-        let array_with_rounding_risk = etl::data::ArrayCell::Numeric(vec![
-            Some(PgNumeric::from_str("123.456").unwrap()),
-            Some(PgNumeric::from_str("0.000000000000000000000000000000000000001").unwrap()),
-            Some(PgNumeric::from_str("789.012").unwrap()),
-        ]);
-
-        let table_row = TableRow::new(vec![Cell::Array(array_with_rounding_risk)]);
-
-        let result = BigQueryTableRow::try_from(table_row);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn bigquery_table_row_try_from_valid_array() {
-        let valid_array = etl::data::ArrayCell::I32(vec![Some(1), Some(2), Some(3)]);
-        let table_row = TableRow::new(vec![
-            Cell::String("prefix".to_owned()),
-            Cell::Array(valid_array),
-            Cell::String("suffix".to_owned()),
-        ]);
-
-        let result = BigQueryTableRow::try_from(table_row);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn bigquery_table_row_try_from_delegates_multiple_numeric_domains_to_bigquery() {
-        let table_row = TableRow::new(vec![
-            Cell::Numeric(
-                PgNumeric::from_str("0.000000000000000000000000000000000000001").unwrap(),
-            ),
-            Cell::Array(etl::data::ArrayCell::Numeric(vec![Some(
-                PgNumeric::from_str("0.000000000000000000000000000000000000002").unwrap(),
-            )])),
-        ]);
-
-        let result = BigQueryTableRow::try_from(table_row);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn bigquery_table_row_try_from_valid_temporal_values() {
-        let valid_date = NaiveDate::from_ymd_opt(2024, 6, 15).unwrap();
-        let valid_time = NaiveTime::from_hms_opt(12, 30, 45).unwrap();
-        let valid_datetime = NaiveDateTime::new(valid_date, valid_time);
-
-        let table_row = TableRow::new(vec![
-            Cell::Date(Date::Value(valid_date)),
-            Cell::Time(PgTime::Value(valid_time)),
-            Cell::Timestamp(Timestamp::Value(valid_datetime)),
-        ]);
-
-        let result = BigQueryTableRow::try_from(table_row);
-        assert!(result.is_ok());
-    }
-
-    #[test]
     fn timestamptz_values_encode_as_epoch_microseconds() {
         let timestamptz = Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap();
         let expected_micros = timestamptz.timestamp_micros();
@@ -611,16 +552,6 @@ mod tests {
         assert_eq!(array_row.encoded_len(), expected_array.len());
     }
 
-    #[test]
-    fn bigquery_table_row_try_from_delegates_numeric_rounding_to_bigquery() {
-        let over_scale_numeric =
-            PgNumeric::from_str("0.000000000000000000000000000000000000001").unwrap();
-
-        let table_row = TableRow::new(vec![Cell::Numeric(over_scale_numeric)]);
-
-        let result = BigQueryTableRow::try_from(table_row);
-        assert!(result.is_ok());
-    }
     #[test]
     fn infinite_timestamps_fail_scalar_and_array_wire_encoding() {
         for value in [Timestamp::PosInfinity, Timestamp::NegInfinity] {

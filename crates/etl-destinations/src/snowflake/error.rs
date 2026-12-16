@@ -89,6 +89,11 @@ pub enum Error {
         source: Box<Error>,
     },
 
+    /// Preserves the schema validator's classification and diagnostics for
+    /// callers of the public client.
+    #[error("{0}")]
+    SchemaChange(#[from] EtlError),
+
     #[error("Configuration error: {0}")]
     Config(String),
 
@@ -192,7 +197,8 @@ impl Error {
             Self::Snowpipe(SnowpipeError::HttpStatus { .. }) => AppendFailureType::Provider,
             Self::Encoding(_) | Self::NullJsonArrayElement { .. } => AppendFailureType::Encoding,
             Self::RowTooLarge { .. } => AppendFailureType::RowTooLarge,
-            Self::UnsupportedIdentity(_)
+            Self::SchemaChange(_)
+            | Self::UnsupportedIdentity(_)
             | Self::UnsupportedLayout(_)
             | Self::CompanionViewUnsupported { .. }
             | Self::Config(_)
@@ -223,6 +229,7 @@ fn http_status_retryability(status: StatusCode) -> Retryability {
 impl ClassifiedError for Error {
     fn retryability(&self) -> Retryability {
         match self {
+            Self::SchemaChange(source) => source.retryability(),
             Self::HttpTransport(_) => Retryability::Retryable,
             Self::HttpStatus { status, .. } => http_status_retryability(*status),
             Self::Snowpipe(error) => error.retryability(),
@@ -246,7 +253,8 @@ impl ClassifiedError for Error {
 
 impl From<Error> for EtlError {
     fn from(err: Error) -> Self {
-        let (kind, description) = match &err {
+        let (kind, description) = match err {
+            Error::SchemaChange(source) => return source,
             Error::HttpTransport(_) => {
                 (ErrorKind::DestinationError, "Snowflake HTTP transport error")
             }
