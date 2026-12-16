@@ -5,7 +5,7 @@
 //! deadline. The SQL callers must never interpret HTTP acceptance as
 //! completion.
 
-use std::{error::Error as _, future::Future};
+use std::future::Future;
 
 use etl::{
     error::{ErrorKind, EtlError, EtlResult},
@@ -25,7 +25,10 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
-    bigquery::client::{REST_REQUEST_TIMEOUT, bq_error_to_etl_error},
+    bigquery::{
+        client::REST_REQUEST_TIMEOUT,
+        error::{provider_error, query_retry_requires_new_request_id, requires_new_job},
+    },
     retry::{RetryPolicy, retry_with_backoff},
 };
 
@@ -80,29 +83,10 @@ const QUERY_JOB_RETRY_POLICY: RetryPolicy = RetryPolicy {
     max_delay: QUERY_MAX_RETRY_DELAY,
 };
 
-/// BigQuery response reasons documented as identifying a created, failed query
-/// job that should be retried as a new job.
-/// See <https://cloud.google.com/bigquery/docs/error-messages#jobBackendError>.
-const FAILED_BIGQUERY_QUERY_JOB_REASONS: &[&str] =
-    &["jobBackendError", "jobInternalError", "jobRateLimitExceeded"];
-
 /// Adds up to one second of jitter without shortening Google's base delay.
 fn query_retry_delay(delay: Duration) -> Duration {
     let jitter = Duration::from_millis(random_range(0..=1000));
     delay.saturating_add(jitter).min(QUERY_MAX_RETRY_DELAY)
-}
-
-/// Returns whether retrying a query error requires creating a new query job.
-fn query_retry_requires_new_request_id(error: &BQError) -> bool {
-    let BQError::ResponseError { error } = error else {
-        return false;
-    };
-
-    error.error.errors.iter().any(|nested_error| {
-        nested_error
-            .get("reason")
-            .is_some_and(|reason| FAILED_BIGQUERY_QUERY_JOB_REASONS.contains(&reason.as_str()))
-    })
 }
 
 /// Generates an idempotency key accepted by BigQuery request-ID fields.
@@ -121,21 +105,34 @@ fn log_query_retry(attempt: crate::retry::RetryAttempt<'_, BQError>) {
     );
 }
 
-/// Reports an ambiguous query outcome without authorizing automatic replay.
-///
-/// A local deadline does not cancel remote DDL. `DestinationTimeout` would
-/// trigger a worker retry that could race a still-running view replacement.
-fn query_timeout_error(request_id: &str, reference: Option<&JobReference>) -> EtlError {
-    let job_id = reference.and_then(|reference| reference.job_id.as_deref()).unwrap_or("unknown");
-    let location =
-        reference.and_then(|reference| reference.location.as_deref()).unwrap_or("unknown");
+/// Keep job correlation identifiers while excluding malformed values, URLs
+/// and unbounded provider text from timeout diagnostics.
+fn diagnostic_id(id: Option<&str>) -> &str {
+    id.filter(|value| {
+        !value.is_empty()
+            && value.len() <= 1024
+            && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
+    .unwrap_or("unknown")
+}
+
+/// A local deadline does not cancel remote DDL. Keep the job identity and
+/// avoid automatic replay of an operation that could still be running.
+fn query_timeout_error(
+    context: &str,
+    request_id: &str,
+    reference: Option<&JobReference>,
+) -> EtlError {
+    let request_id = diagnostic_id(Some(request_id));
+    let job_id = diagnostic_id(reference.and_then(|reference| reference.job_id.as_deref()));
+    let location = diagnostic_id(reference.and_then(|reference| reference.location.as_deref()));
     etl_error!(
         ErrorKind::DestinationQueryFailed,
         "BigQuery query completion timed out",
         format!(
-            "Completion was not confirmed within {} seconds; request_id={request_id}, \
-             job_id={job_id}, location={location}. The remote job may still be running. Verify \
-             its outcome before manually retrying.",
+            "{context}, request_id={request_id}, job_id={job_id}, location={location}. Completion \
+             was not confirmed within {} seconds. The remote job may still be running. Verify its \
+             outcome before manually retrying.",
             QUERY_TIMEOUT.as_secs()
         )
     )
@@ -150,6 +147,7 @@ async fn complete_query<F, Fut>(
     mut response: QueryResponse,
     deadline: Instant,
     request_id: &str,
+    context: &str,
     mut poll: F,
 ) -> EtlResult<QueryResponse>
 where
@@ -170,7 +168,9 @@ where
             etl_error!(
                 ErrorKind::DestinationQueryFailed,
                 "BigQuery query response has no job identity",
-                "Cannot complete the query or retrieve the remaining result pages"
+                format!(
+                    "{context}. Cannot complete the query or retrieve the remaining result pages."
+                )
             )
         })?;
 
@@ -189,7 +189,8 @@ where
             if page.job_complete != Some(true) {
                 return Err(etl_error!(
                     ErrorKind::DestinationQueryFailed,
-                    "BigQuery returned an incomplete result page for a completed job"
+                    "BigQuery returned an incomplete result page for a completed job",
+                    context.to_owned()
                 ));
             }
 
@@ -200,7 +201,7 @@ where
         Ok(response)
     })
     .await
-    .map_err(|_| query_timeout_error(request_id, Some(&reference)))??;
+    .map_err(|_| query_timeout_error(context, request_id, Some(&reference)))??;
 
     response.job_reference = Some(reference);
     Ok(response)
@@ -212,12 +213,13 @@ async fn execute_query_attempt(
     project_id: &str,
     request: QueryRequest,
     deadline: Instant,
+    context: &str,
 ) -> EtlResult<QueryResponse> {
     let request_id = request.request_id.as_deref().unwrap_or("unknown");
     // Tokio can poll an immediately-ready future before observing expiry.
     // Never start another remote job after the shared budget has elapsed.
     if Instant::now() >= deadline {
-        return Err(query_timeout_error(request_id, None));
+        return Err(query_timeout_error(context, request_id, None));
     }
 
     let response = timeout_at(
@@ -231,8 +233,8 @@ async fn execute_query_attempt(
         ),
     )
     .await
-    .map_err(|_| query_timeout_error(request_id, None))?
-    .map_err(bq_error_to_etl_error)?;
+    .map_err(|_| query_timeout_error(context, request_id, None))?
+    .map_err(|error| provider_error(error, context))?;
 
     // Dry runs validate without creating an executable job to poll.
     if request.dry_run == Some(true) {
@@ -240,7 +242,7 @@ async fn execute_query_attempt(
     }
 
     let max_results = request.max_results;
-    complete_query(response, deadline, request_id, |reference, page_token| async move {
+    complete_query(response, deadline, request_id, context, |reference, page_token| async move {
         let job_id = reference.job_id.as_deref().ok_or_else(|| {
             etl_error!(
                 ErrorKind::DestinationQueryFailed,
@@ -269,7 +271,7 @@ async fn execute_query_attempt(
         )
         .await
         .map(QueryResponse::from)
-        .map_err(bq_error_to_etl_error)
+        .map_err(|error| provider_error(error, &format!("{context}, phase=get_results")))
     })
     .await
 }
@@ -289,12 +291,7 @@ where
 
     retry_with_backoff(
         QUERY_JOB_RETRY_POLICY,
-        |error: &EtlError| {
-            !error
-                .source()
-                .and_then(|source| source.downcast_ref::<BQError>())
-                .is_some_and(query_retry_requires_new_request_id)
-        },
+        |error: &EtlError| !requires_new_job(error),
         |delay| query_retry_delay(delay).min(deadline.saturating_duration_since(Instant::now())),
         |attempt| {
             warn!(
@@ -326,8 +323,18 @@ pub(super) async fn execute_query(
     project_id: &str,
     request: QueryRequest,
 ) -> EtlResult<QueryResponse> {
+    execute_query_with_context(client, project_id, request, "operation=query").await
+}
+
+/// Includes only local operation and identifier context, never the SQL text.
+pub(super) async fn execute_query_with_context(
+    client: &Client,
+    project_id: &str,
+    request: QueryRequest,
+    context: &str,
+) -> EtlResult<QueryResponse> {
     retry_query_jobs(request, |request, deadline| {
-        execute_query_attempt(client, project_id, request, deadline)
+        execute_query_attempt(client, project_id, request, deadline, context)
     })
     .await
 }
@@ -367,7 +374,7 @@ mod tests {
 
     use crate::{
         bigquery::{
-            client::bq_error_to_etl_error,
+            error::bq_error_to_etl_error,
             query::{
                 QUERY_MAX_RETRY_DELAY, QUERY_POLL_INTERVAL, QUERY_TIMEOUT, QUERY_WAIT_TIMEOUT_MS,
                 complete_query, execute_query, execute_query_attempt, query_retry_delay,
@@ -581,6 +588,7 @@ mod tests {
             "test-project",
             QueryRequest::new("select 1"),
             Instant::now(),
+            "operation=query",
         )
         .await
         .unwrap_err();
@@ -608,6 +616,7 @@ mod tests {
                 response,
                 started + QUERY_TIMEOUT,
                 "test-request",
+                "operation=query",
                 |reference, page_token| {
                     assert!(page_token.is_none());
                     assert_eq!(reference.job_id.as_deref(), Some("pending_job"));
@@ -648,6 +657,7 @@ mod tests {
             response,
             Instant::now() + QUERY_TIMEOUT,
             "test-request",
+            "operation=query",
             |reference, page_token| {
                 assert_eq!(reference.job_id.as_deref(), Some("completed_job"));
                 assert_eq!(reference.location.as_deref(), Some("europe-west1"));
@@ -696,6 +706,7 @@ mod tests {
                 response,
                 Instant::now() + QUERY_TIMEOUT,
                 "test-request",
+                "operation=query",
                 |_, _| async { panic!("invalid job identity must be rejected before polling") },
             )
             .await
@@ -719,6 +730,7 @@ mod tests {
             response,
             Instant::now() + QUERY_TIMEOUT,
             "test-request",
+            "operation=query",
             |_, _| async {
                 Err(etl_error!(ErrorKind::DestinationQueryFailed, "Injected query failure"))
             },
@@ -726,6 +738,13 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::DestinationQueryFailed);
+    }
+
+    #[test]
+    fn timeout_identifiers_exclude_malformed_values() {
+        for value in ["", "https://example.invalid", "job\nname", "雪", &"a".repeat(1025)] {
+            assert_eq!(super::diagnostic_id(Some(value)), "unknown");
+        }
     }
 
     /// Pending responses and stalled requests share one non-renewable budget.
@@ -743,18 +762,25 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            let error = complete_query(response, deadline, "test-request", |_, _| async move {
-                if stalled {
-                    std::future::pending::<()>().await;
-                }
-                Ok(QueryResponse { job_complete: Some(false), ..Default::default() })
-            })
+            let error = complete_query(
+                response,
+                deadline,
+                "test-request",
+                "operation=create_table, table=events",
+                |_, _| async move {
+                    if stalled {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(QueryResponse { job_complete: Some(false), ..Default::default() })
+                },
+            )
             .await
             .unwrap_err();
             assert_eq!(Instant::now() - start, Duration::from_secs(5));
             // DestinationTimeout would authorize unsafe automatic DDL replay.
             assert_eq!(error.kind(), ErrorKind::DestinationQueryFailed);
             let detail = error.detail().unwrap();
+            assert!(detail.contains("operation=create_table, table=events"));
             assert!(detail.contains("request_id=test-request"));
             assert!(detail.contains("job_id=pending_job"));
             assert!(detail.contains("location=europe-west1"));
@@ -807,7 +833,7 @@ mod tests {
         }
     }
 
-    /// Converting provider errors must preserve their types without making
+    /// Sanitizing provider errors must preserve classification without making
     /// permanent data, configuration, or authentication failures retryable.
     #[tokio::test(start_paused = true)]
     async fn typed_query_errors_preserve_classification_without_replay() {
@@ -833,7 +859,7 @@ mod tests {
             ),
         ] {
             assert_eq!(provider_error.retryability(), Retryability::Permanent);
-            let provider_type = std::mem::discriminant(&provider_error);
+            let safe_summary = provider_error.to_string();
             let error = bq_error_to_etl_error(provider_error);
             let mut attempts = 0;
 
@@ -846,12 +872,7 @@ mod tests {
 
             assert_eq!(attempts, 1);
             assert_eq!(returned.kind(), kind);
-            assert_eq!(
-                std::mem::discriminant(
-                    returned.source().unwrap().downcast_ref::<BQError>().unwrap()
-                ),
-                provider_type
-            );
+            assert_eq!(returned.source().unwrap().to_string(), safe_summary);
         }
     }
 

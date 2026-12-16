@@ -1756,13 +1756,12 @@ fn bigquery_upsert_row(
 ) -> EtlResult<BigQueryTableRow> {
     ensure_bigquery_full_row_matches_schema(replicated_table_schema, &table_row)?;
 
-    let source_column_count = table_row.values().len();
     let tagged_cells =
         table_row.into_values().into_iter().enumerate().map(|(index, cell)| (index + 1, cell));
 
     BigQueryTableRow::try_from_cdc_cells(
         tagged_cells,
-        source_column_count,
+        replicated_table_schema,
         BigQueryOperationType::Upsert.as_str(),
         sequence_number,
     )
@@ -2073,13 +2072,12 @@ fn bigquery_delete_row(
     old_table_row: OldTableRow,
     sequence_number: impl Display,
 ) -> EtlResult<BigQueryTableRow> {
-    let source_column_count = replicated_table_schema.column_schemas().len();
     let tagged_cells =
         bigquery_primary_key_tagged_cells_from_old_row(replicated_table_schema, old_table_row)?;
 
     BigQueryTableRow::try_from_cdc_cells(
         tagged_cells,
-        source_column_count,
+        replicated_table_schema,
         BigQueryOperationType::Delete.as_str(),
         sequence_number,
     )
@@ -3342,10 +3340,35 @@ mod tests {
     }
 
     #[test]
+    fn encoding_errors_use_replicated_positions_for_sparse_rows() {
+        use etl::data::Timestamp;
+
+        let schema = replicated_schema_with_nonadjacent_primary_key();
+        let error = BigQueryTableRow::try_from_cdc_cells(
+            [(3, Cell::TimestampTz(Timestamp::PosInfinity))],
+            &schema,
+            BigQueryOperationType::Delete.as_str(),
+            BIGQUERY_COPY_SEQUENCE_NUMBER,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConversionError);
+        assert_eq!(
+            error.detail(),
+            Some("source_table=public.users, source_table_id=1, column=\"id\", field_number=3")
+        );
+        assert!(error.to_string().contains("Cannot encode infinite timestamp"));
+    }
+
+    #[test]
     fn copy_sequence_is_encoded_separately_from_the_last_formatted_cell() {
+        let schema = ReplicatedTableSchema::all(Arc::new(TableSchema::new(
+            TableId::new(1),
+            TableName::new("public".to_owned(), "events".to_owned()),
+            vec![ColumnSchema::new("id".to_owned(), Type::UUID, -1, 1, false).with_primary_key(1)],
+        )));
         let row = BigQueryTableRow::try_from_cdc_cells(
             [(1, Cell::Uuid(Uuid::nil()))],
-            1,
+            &schema,
             BigQueryOperationType::Upsert.as_str(),
             BIGQUERY_COPY_SEQUENCE_NUMBER,
         )
