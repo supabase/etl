@@ -844,14 +844,18 @@ where
             })
             .collect::<EtlResult<Vec<BigQueryTableRow>>>()?;
 
+        let target_batches = calculate_target_batches_for_table_copy(&table_rows);
+        let mut table_rows_batches = split_table_rows(table_rows, target_batches);
+        // The first batch can still own the entire source vector's allocation
+        // after in-place collection and splitting. Trim it before network I/O.
+        if let Some(first) = table_rows_batches.first_mut() {
+            first.shrink_to_fit();
+        }
+
         // Validate and encode before preparation can create any remote state.
         // Copy partitions share preparation, then append independently.
         let (table_target, table_descriptor) =
             self.prepare_table_for_writes(replicated_table_schema, false).await?;
-
-        let target_batches = calculate_target_batches_for_table_copy(&table_rows);
-
-        let table_rows_batches = split_table_rows(table_rows, target_batches);
         let physical_table_id = &table_target.physical_id;
 
         let mut append_requests = Vec::with_capacity(table_rows_batches.len());
@@ -1266,6 +1270,12 @@ where
                         debug!(event_type = %event.event_type(), "skipping unsupported event type");
                     }
                 }
+            }
+
+            // The final group owns its rows. Release the input allocation
+            // before awaiting writes.
+            if events_iter.len() == 0 {
+                events_iter = Vec::new().into_iter().peekable();
             }
 
             if !table_id_to_data.is_empty() {
@@ -1778,7 +1788,7 @@ fn bigquery_update_rows(
     new_table_row: TableRow,
     old_table_row: Option<OldTableRow>,
     event_position: EventPosition,
-) -> EtlResult<Vec<BigQueryTableRow>> {
+) -> EtlResult<impl Iterator<Item = BigQueryTableRow> + fmt::Debug> {
     let primary_key_changed = match old_table_row.as_ref() {
         // PostgreSQL omits the old-side image only when the publisher determined it was
         // unnecessary. For primary-key identity, that means the destination key did not change.
@@ -1792,8 +1802,7 @@ fn bigquery_update_rows(
         }
     };
 
-    let mut rows = Vec::with_capacity(1 + usize::from(primary_key_changed));
-    if primary_key_changed {
+    let delete = if primary_key_changed {
         let Some(old_table_row) = old_table_row else {
             bail!(
                 ErrorKind::InvalidState,
@@ -1805,24 +1814,26 @@ fn bigquery_update_rows(
             );
         };
 
-        rows.push(bigquery_delete_row(
+        Some(bigquery_delete_row(
             replicated_table_schema,
             old_table_row,
             bigquery_sequence_number(event_position, BIGQUERY_SEQUENCE_ORDINAL_FIRST),
-        )?);
-    }
+        )?)
+    } else {
+        None
+    };
     let upsert_ordinal = if primary_key_changed {
         BIGQUERY_SEQUENCE_ORDINAL_SECOND
     } else {
         BIGQUERY_SEQUENCE_ORDINAL_FIRST
     };
-    rows.push(bigquery_upsert_row(
+    let upsert = bigquery_upsert_row(
         replicated_table_schema,
         new_table_row,
         bigquery_sequence_number(event_position, upsert_ordinal),
-    )?);
+    )?;
 
-    Ok(rows)
+    Ok(delete.into_iter().chain([upsert]))
 }
 
 /// Returns the full new row required for a BigQuery update upsert.
@@ -3387,7 +3398,8 @@ mod tests {
             Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(42), Cell::I32(1)]))),
             event_position,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
 
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -3422,7 +3434,8 @@ mod tests {
             Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(1)]))),
             event_position,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(
@@ -3450,7 +3463,8 @@ mod tests {
             ]))),
             event_position,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
 
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -3486,7 +3500,8 @@ mod tests {
             ]))),
             event_position,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
 
         assert_eq!(rows.len(), 2);
     }
