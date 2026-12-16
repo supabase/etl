@@ -4,6 +4,9 @@ description: Set up Postgres with the permissions and settings required by Supab
 icon: Database
 ---
 
+This guide covers the standalone replicator and the Rust library. For a
+pipeline managed by Supabase, see the [Supabase Pipelines setup guide](https://supabase.com/docs/guides/database/replication/pipelines).
+
 ## Prerequisites
 
 - PostgreSQL 14 through 19. See [version compatibility](#version-compatibility).
@@ -80,12 +83,18 @@ it disabled. DDL without a snapshot can require resynchronizing affected tables.
 A replication slot records a consumer's progress and retains the WAL it still
 needs. This lets ETL catch up after a temporary disconnect.
 
-**ETL creates its logical slots automatically.** Do not pre-create a slot for
-the pipeline. The apply worker uses `supabase_etl_apply_{pipeline_id}`; table
-sync workers create `supabase_etl_table_sync_{pipeline_id}_{table_id}` slots
-for initial sync and drop them after catch-up completes. By default, both use
-permanent PostgreSQL slots. Table-sync slots can remain after a failed or
-interrupted sync.
+ETL creates its logical slots automatically. Both kinds are permanent by
+default. The apply worker uses `supabase_etl_apply_{pipeline_id}`. Each table
+sync worker uses `supabase_etl_table_sync_{pipeline_id}_{table_id}`, where
+`table_id` is the source relation OID.
+
+After the destination confirms the catch-up writes are durable, the table
+sync worker persists [`SyncDone`](/explanation/architecture/#table-states)
+before attempting to drop its slot. The apply worker can advance the table
+to `Ready` independently of that cleanup. If cleanup fails or the worker
+exits first, an inactive slot can still retain WAL. Check
+[`restart_lsn` on every slot](#monitoring-wal-usage) before attributing
+disk growth to the apply worker.
 
 After a host or network failure, PostgreSQL keeps the previous session's slot
 active until it detects the lost connection. ETL retries while that slot is
@@ -406,40 +415,47 @@ includes future tables in those schemas. ETL discovers membership changes
 `WITH (publish = 'insert')` to the statement. This still copies existing rows
 during initial sync.
 
-In standalone or embedded ETL, `table_sync_copy` selects which tables
-get an initial copy. For example, `type: skip_all_tables`
-skips the initial copy for every table. All published tables still stream
-subsequent changes. To exclude a table entirely, leave it out of the
+`table_sync_copy` selects which tables get an initial copy. For example,
+`type: skip_all_tables` skips the initial copy for every table. All published tables
+still stream subsequent changes. To exclude a table entirely, leave it out of the
 publication.
 
-### Protected schemas
+### Exclude ETL state from the publication [#protected-schemas]
 
-When running ETL yourself, exclude `etl` from the publication. ETL writes
-replication progress there. Sending those writes back through the pipeline
-can cause unpredictable behavior. Database-wide publications, including
-PostgreSQL 19's `FOR ALL TABLES EXCEPT`, can pick up new state tables.
+Keep the `etl` schema out of the publication. When `PostgresStore` writes
+checkpoints to the source database, publishing those writes can feed the
+pipeline's own progress updates back into its replication stream.
+Skipping the initial copy still streams those updates.
 
-In [Supabase Pipelines](https://supabase.com/docs/guides/database/replication/pipelines),
-the managed version of ETL, **only `etl` blocks startup among protected
-schemas**. Pipelines rejects publications that include an `etl` table,
-`FOR TABLES IN SCHEMA etl`, or `FOR ALL TABLES`, even if the schema is empty.
+Check both current membership and rules that can add tables later.
+`pg_publication_tables` lists current tables only. A publication defined
+with `FOR TABLES IN SCHEMA etl` can include future tables even when the
+schema is empty. Database-wide publications, including PostgreSQL 19's
+`FOR ALL TABLES EXCEPT`, can also pick up new state tables.
 
-The managed table picker hides other protected schemas such as `storage`
-to prevent accidental replication of sensitive data. To include a hidden
-table, review which rows and columns will reach the destination, create a
-publication in the SQL Editor, and select it when setting up the pipeline.
-
-For example, to replicate only Storage object metadata, publish
-`storage.objects` if you have permission to do so. Check that the query
-returns just that table before starting the pipeline.
+On PostgreSQL 15 or later, run this query in the source database before
+starting ETL and after changing the publication:
 
 ```sql
-create publication object_metadata for table storage.objects;
-
-select schemaname, tablename
-from pg_publication_tables
-where pubname = 'object_metadata';
+select p.puballtables as all_tables,
+       exists (
+           select 1 from pg_publication_namespace pn
+           join pg_namespace n on n.oid = pn.pnnspid
+           where pn.pnpubid = p.oid and n.nspname = 'etl'
+       ) as publishes_etl_schema,
+       exists (
+           select 1 from pg_publication_tables t
+           where t.pubname = p.pubname and t.schemaname = 'etl'
+       ) as has_etl_tables
+from pg_publication p
+where p.pubname = 'my_publication';
 ```
+
+Expect one row with all three values `false`. An empty result means the
+publication does not exist in this database. On PostgreSQL 14, omit the
+`publishes_etl_schema` expression because schema publications aren't
+available. If any value is `true`, use an [explicit list of application
+tables](#creating-publications) and [verify membership](#complete-configuration-example).
 
 ### Partitioned Tables
 

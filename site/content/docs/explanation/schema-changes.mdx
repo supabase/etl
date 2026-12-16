@@ -34,6 +34,17 @@ handling](/reference/destinations/#row-value-handling).
 | Publish an existing column | Added using the historical-value policy described below |
 | Stop publishing a column | The destination column is dropped |
 
+A committed DDL transaction can advance ETL's stored schema before the
+destination sees an [`Event::Relation`](/explanation/events/#relation).
+On an idle table the destination can retain its previous schema until the
+next replicated row change or truncate. See [how ETL pairs schema snapshots
+with relation metadata](#how-schema-changes-reach-a-destination).
+
+ETL matches columns by PostgreSQL attribute number (`attnum`) across a
+rename. A source table rename preserves its relation OID, but ETL does not
+rename the corresponding destination object. Coordinate table renames as
+[maintenance](#operating-within-the-current-limits).
+
 <Callout className="etl-callout" type="warn" title="Type changes require a resync">
   DuckLake and Snowflake currently leave the destination type unchanged after
   a PostgreSQL type change. Later schema changes or row writes may fail
