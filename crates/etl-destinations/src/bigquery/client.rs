@@ -1440,26 +1440,24 @@ impl fmt::Debug for BigQueryClient {
 mod tests {
     use std::{error::Error as _, sync::Arc};
 
-    use etl::error::Retryability;
+    use etl::{error::Retryability, schema::TableSchema};
     use gcp_bigquery_client::{
-        error::ResponseError,
+        error::{NestedResponseError, ResponseError},
         google::{
-            cloud::bigquery::storage::v1::{StorageError, storage_error::StorageErrorCode},
+            cloud::bigquery::storage::v1::{
+                AppendRowsResponse, StorageError, append_rows_response,
+                storage_error::StorageErrorCode,
+            },
             rpc::Status as GoogleRpcStatus,
         },
     };
     use prost::Message;
 
-    use crate::retry::ClassifiedError;
-    const BIGQUERY_STORAGE_ERROR_TYPE_NAME: &str = "google.cloud.bigquery.storage.v1.StorageError";
-
-    use etl::schema::TableSchema;
-    use gcp_bigquery_client::{
-        error::NestedResponseError,
-        google::cloud::bigquery::storage::v1::{AppendRowsResponse, append_rows_response},
-    };
-
     use super::*;
+    use crate::retry::ClassifiedError;
+
+    /// Protobuf type URL suffix for the structured status fixture.
+    const BIGQUERY_STORAGE_ERROR_TYPE_NAME: &str = "google.cloud.bigquery.storage.v1.StorageError";
 
     /// A complete credential-shaped fixture containing only placeholders.
     const SERVICE_ACCOUNT_DOCUMENT: &str = r#"{

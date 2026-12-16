@@ -374,6 +374,7 @@ mod tests {
 
     use crate::{
         bigquery::{
+            BigQueryClient,
             error::bq_error_to_etl_error,
             query::{
                 QUERY_MAX_RETRY_DELAY, QUERY_POLL_INTERVAL, QUERY_TIMEOUT, QUERY_WAIT_TIMEOUT_MS,
@@ -456,6 +457,56 @@ mod tests {
             .unwrap();
 
         (client, server)
+    }
+
+    /// Gateway errors with no BigQuery details used to fail during JSON
+    /// decoding. Recover with the original request identity, even for 4xx.
+    #[tokio::test]
+    async fn unstructured_http_errors_retry_the_original_request() {
+        let (client, server) = query_http_fixture(vec![
+            (408, json!("gateway timeout")),
+            (200, json!({"jobComplete": true})),
+        ])
+        .await;
+        let result = timeout(
+            Duration::from_secs(10),
+            execute_query(&client, "test-project", QueryRequest::new("select 1")),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_ok());
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].1["requestId"].is_string());
+        assert_eq!(requests[0], requests[1]);
+    }
+
+    /// A proxy's 404 must not end the stale-stream recovery check.
+    #[tokio::test]
+    async fn unstructured_http_errors_do_not_signal_missing_resources() {
+        let (client, server) = query_http_fixture(vec![
+            (404, json!("untrusted")),
+            (404, json!({"error":{"code":404, "message":"untrusted", "status":"NOT_FOUND"}})),
+            (404, json!({"error":{"code":404, "message":"untrusted", "errors":[]}})),
+            (404, json!({"error":{"code":404, "message":"", "errors":[{"reason":"notFound"}]}})),
+        ])
+        .await;
+        let client = BigQueryClient::from_test_client(client);
+        let dataset = "sample".to_owned();
+        let table = "events".to_owned();
+        for error in [
+            client.table_exists(&dataset, &table).await.unwrap_err(),
+            client.dataset_exists(&dataset).await.unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), ErrorKind::DestinationIoError);
+            assert_eq!(error.retryability(), Retryability::Retryable);
+            assert!(error.detail().unwrap().contains("http_status=404"));
+            assert!(!format!("{error} {error:?}").contains("untrusted"));
+        }
+
+        assert!(!client.table_exists(&dataset, &table).await.unwrap());
+        assert!(!client.dataset_exists(&dataset).await.unwrap());
+        assert_eq!(server.await.unwrap().len(), 4);
     }
 
     /// Verifies the composed executor preserves request identity across

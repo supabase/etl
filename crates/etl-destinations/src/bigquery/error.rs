@@ -83,7 +83,10 @@ impl ClassifiedError for BQError {
             BQError::RequestError(error) if !error.is_builder() && !error.is_redirect() => {
                 Retryability::Retryable
             }
-            BQError::TonicTransportError(_) => Retryability::Retryable,
+            // Incomplete HTTP errors previously surfaced as retryable decode failures.
+            BQError::TonicTransportError(_) | BQError::InvalidResponse { .. } => {
+                Retryability::Retryable
+            }
             BQError::ResponseError { error }
                 if error.error.code >= 500
                     || error.error.code == 429
@@ -230,7 +233,7 @@ fn invalid_query_hint(message: &str) -> &'static str {
 }
 
 /// Map only documented reasons. A reason, location or message can otherwise
-/// contain arbitrary provider text. See <https://cloud.google.com/bigquery/docs/error-messages>.
+/// contain arbitrary provider text. See <https://cloud.google.com/bigquery/docs/errors>.
 fn rest_detail(error: &ResponseError) -> String {
     let code = error.error.code;
     let mut reasons = Vec::new();
@@ -241,13 +244,29 @@ fn rest_detail(error: &ResponseError) -> String {
             "accessDenied" => {
                 "Check permissions on the target resource and permission to create query jobs."
             }
-            "authError" | "invalidCredentials" => "Verify the service account and its credentials.",
+            "authError" | "invalidCredentials" | "unauthenticated" => {
+                "Verify the service account and its credentials."
+            }
+            "invalidUser" => "Check the credentials configured for the scheduled query.",
+            "policyViolation" => "Check organization policies and service perimeter restrictions.",
+            "termsOfServiceNotAccepted" => {
+                "Check whether the project has accepted the BigQuery terms of service."
+            }
             "notFound" => {
                 "Check that the resource exists and its location matches the query location."
             }
+            "abortd" => "Check for conflicting operations on the same resource.",
+            "resourceInUse" => {
+                "Check for active jobs or dependent resources before deleting the resource."
+            }
+            "preconditionFailed" => "Check the current resource state and request preconditions.",
             "duplicate" => "Check for an existing resource or job with the same identifier.",
             "billingNotEnabled" => "Check billing for the BigQuery project.",
             "billingTierLimitExceeded" => "Reduce query complexity or review the billing tier.",
+            "bytesBilledLimitExceeded" => {
+                "Compare the estimated bytes processed with the query's maximum bytes billed."
+            }
+            "apiLimitExceeded" => "Check API request limits and the rate of metadata updates.",
             "quotaExceeded" => "Review BigQuery quota usage and limits before retrying.",
             "rateLimitExceeded" | "jobRateLimitExceeded" => {
                 "Reduce request frequency or concurrent jobs."
@@ -257,6 +276,10 @@ fn rest_detail(error: &ResponseError) -> String {
             "invalidQuery" => {
                 invalid_query_hint(entry.get("message").unwrap_or(&error.error.message))
             }
+            "badRequest" => {
+                "Check request parameters and whether recently streamed rows can be modified."
+            }
+            "required" => "Check for missing required request parameters.",
             "invalid" => "Check the request parameters and destination schema.",
             "backendError" | "badGateway" | "internalError" | "jobBackendError"
             | "jobInternalError" => {
@@ -266,7 +289,12 @@ fn rest_detail(error: &ResponseError) -> String {
             "stopped" => "The job was stopped. Check its cancellation history.",
             "blocked" => "Check project restrictions with Google Cloud support.",
             "notImplemented" => "Check whether BigQuery supports this operation.",
-            "tableUnavailable" => "Check whether the table is available.",
+            "storageUnusable" => "BigQuery could not access table storage. Check service health.",
+            "streamingDataUnavailable" | "vortexDataUnavailable" => {
+                "Recently streamed data is temporarily unavailable to the query."
+            }
+            "userOwnedResourceError" => "Check the external resource and its access permissions.",
+            "tableUnavailable" => "Check whether the table and its underlying data are accessible.",
             _ => continue,
         };
         hint.get_or_insert(advice);
@@ -399,6 +427,9 @@ fn classify(err: &BQError) -> (ErrorKind, &'static str) {
         }
 
         // Network and transport errors
+        BQError::InvalidResponse { .. } => {
+            (ErrorKind::DestinationIoError, "BigQuery returned an incomplete HTTP error response")
+        }
         BQError::RequestError(_) => (ErrorKind::DestinationIoError, "BigQuery request failed"),
         BQError::TonicTransportError(_) => {
             (ErrorKind::DestinationIoError, "BigQuery transport error")
@@ -538,6 +569,10 @@ pub(super) fn provider_error(err: BQError, context: &str) -> EtlError {
     };
     let detail = match &err {
         BQError::ResponseError { error } => rest_detail(error),
+        BQError::InvalidResponse { status } => format!(
+            "http_status={}. Check connectivity and intermediary services.",
+            status.as_u16()
+        ),
         BQError::TonicStatusError(_) => storage_detail(&err),
         BQError::RequestError(error) if error.is_timeout() => {
             "HTTP request timed out. Check connectivity and service health.".into()
@@ -682,14 +717,44 @@ mod tests {
     #[test]
     fn rest_guidance_distinguishes_limits_access_and_service_failures() {
         for (code, reason, hint) in [
+            (400, "badRequest", "recently streamed"),
+            (400, "invalid", "destination schema"),
+            (400, "invalidQuery", "destination schema"),
+            (400, "jobBackendError", "server error"),
+            (400, "jobInternalError", "server error"),
+            (400, "jobRateLimitExceeded", "request frequency"),
+            (400, "preconditionFailed", "resource state"),
+            (400, "resourceInUse", "dependent resources"),
+            (400, "resourcesExceeded", "resource usage"),
+            (400, "storageUnusable", "table storage"),
+            (400, "tableUnavailable", "underlying data"),
+            (400, "timeout", "job outcome"),
+            (400, "streamingDataUnavailable", "streamed data"),
+            (400, "vortexDataUnavailable", "streamed data"),
+            (400, "userOwnedResourceError", "external resource"),
+            (400, "billingTierLimitExceeded", "billing tier"),
+            (400, "bytesBilledLimitExceeded", "maximum bytes billed"),
+            (400, "invalidUser", "scheduled query"),
+            (400, "required", "required request"),
+            (401, "unauthenticated", "credentials"),
             (401, "authError", "credentials"),
+            (403, "apiLimitExceeded", "metadata updates"),
+            (403, "policyViolation", "organization policies"),
+            (403, "termsOfServiceNotAccepted", "terms of service"),
+            (403, "blocked", "project restrictions"),
+            (403, "responseTooLarge", "result size"),
             (403, "accessDenied", "permissions"),
             (403, "quotaExceeded", "quota usage"),
             (403, "rateLimitExceeded", "request frequency"),
             (403, "billingNotEnabled", "billing"),
             (404, "notFound", "location"),
+            (409, "abortd", "conflicting operations"),
+            (409, "duplicate", "existing resource"),
             (413, "untrusted", "request size"),
             (429, "untrusted", "request rates"),
+            (499, "stopped", "cancellation history"),
+            (500, "internalError", "server error"),
+            (501, "notImplemented", "supports this operation"),
             (503, "backendError", "service health"),
         ] {
             let error = bq_error_to_etl_error(rest(code, &[reason], "untrusted"));
@@ -734,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn untrusted_sources_are_excluded_even_when_debugging() {
+    fn provider_sources_are_excluded_even_when_debugging() {
         for error in [
             BQError::from(Status::with_details(Code::Internal, "untrusted", vec![0xff].into())),
             BQError::from(serde_json::from_str::<bool>(r#""untrusted""#).unwrap_err()),
