@@ -966,10 +966,8 @@ fn convert_update_tuple_to_updated_table_row(
 
     let mut old_row_resolver = OldRowResolver::new(old_table_row, column_count)?;
 
-    let mut full_values = Vec::with_capacity(column_count);
-    let mut present_values = Vec::new();
+    let mut values = Vec::with_capacity(column_count);
     let mut missing_column_indexes = Vec::new();
-    let mut partial_row = false;
 
     let mut identity_columns = replicated_table_schema.identity_column_schemas().peekable();
     for (index, (column_schema, tuple_data)) in
@@ -986,39 +984,23 @@ fn convert_update_tuple_to_updated_table_row(
             let _ = identity_columns.next();
         }
         match convert_tuple_data_to_cell(index, column_schema, tuple_data, old_value)? {
-            ConvertedTupleCell::Present(value) if partial_row => {
-                present_values.push(value);
-            }
-            ConvertedTupleCell::Present(value) => full_values.push(value),
-            ConvertedTupleCell::Missing => {
-                if !partial_row {
-                    // This is the first column we cannot reconstruct. Up to
-                    // this point `full_values` held a dense prefix of known
-                    // values, so we move that prefix into `present_values` and
-                    // continue collecting only the values we do know plus the
-                    // indexes we do not.
-                    present_values.reserve(column_count.saturating_sub(index));
-                    present_values.append(&mut full_values);
-                    partial_row = true;
-                }
-                // Missing indexes stay in replicated-column order so consumers
-                // can align the sparse row against the attached replicated
-                // schema without guessing positions.
-                missing_column_indexes.push(index);
-            }
+            ConvertedTupleCell::Present(value) => values.push(value),
+            ConvertedTupleCell::Missing => missing_column_indexes.push(index),
         }
     }
 
     old_row_resolver.finish()?;
 
-    if partial_row {
+    // Present values stay in schema order even when some columns are absent.
+    let row = TableRow::new(values);
+    if missing_column_indexes.is_empty() {
+        Ok(UpdatedTableRow::Full(row))
+    } else {
         Ok(UpdatedTableRow::Partial(PartialTableRow::new(
             column_count,
-            TableRow::new(present_values),
+            row,
             missing_column_indexes,
         )))
-    } else {
-        Ok(UpdatedTableRow::Full(TableRow::new(full_values)))
     }
 }
 
@@ -2003,6 +1985,33 @@ mod tests {
                 2,
                 TableRow::new(vec![Cell::I64(1)]),
                 vec![1],
+            ))
+        );
+    }
+
+    /// Missing values on either side of a present column keep their original
+    /// positions.
+    #[test]
+    fn partial_update_preserves_present_values_between_missing_columns() {
+        let schema = event_schema(vec![
+            ColumnSchema::new("a".to_owned(), Type::TEXT, -1, 1, false),
+            ColumnSchema::new("id".to_owned(), Type::INT8, -1, 2, false).with_primary_key(1),
+            ColumnSchema::new("b".to_owned(), Type::TEXT, -1, 3, false),
+        ]);
+        let tuple = [
+            TupleData::UnchangedToast,
+            TupleData::Text(b"7".to_vec().into()),
+            TupleData::UnchangedToast,
+        ];
+
+        let row = convert_update_tuple_to_updated_table_row(&schema, &tuple, None).unwrap();
+
+        assert_eq!(
+            row,
+            UpdatedTableRow::Partial(PartialTableRow::new(
+                3,
+                TableRow::new(vec![Cell::I64(7)]),
+                vec![0, 2],
             ))
         );
     }
