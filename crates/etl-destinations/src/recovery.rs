@@ -12,6 +12,20 @@ use etl::{
     },
 };
 
+/// Checks that a native decimal widening preserves both the fractional
+/// digits and the available places to the left of the decimal point.
+/// Text storage needs the stricter same-scale check below because changing
+/// the scale changes the representation of existing values (1.20 vs 1.200).
+#[cfg(any(feature = "bigquery", feature = "ducklake"))]
+pub(crate) fn widens_decimal(before: i32, after: i32) -> bool {
+    let (Some(old), Some(new)) = (numeric_modifiers(before), numeric_modifiers(after)) else {
+        return false;
+    };
+
+    let integral = |n: etl::schema::NumericModifiers| i32::from(n.p) - i32::from(n.s);
+    new.s >= old.s && integral(new) >= integral(old)
+}
+
 /// Checks source changes for which an existing destination representation can
 /// be reused. Callers must also check their physical types and encodings.
 ///
@@ -60,26 +74,22 @@ pub(crate) fn is_compatible_type_change(before: &ColumnSchema, after: &ColumnSch
         | (&Type::INT4_ARRAY | &Type::OID_ARRAY, &Type::INT8_ARRAY)
         | (&Type::FLOAT4, &Type::FLOAT8)
         | (&Type::FLOAT4_ARRAY, &Type::FLOAT8_ARRAY)
-        | (&Type::JSON, &Type::JSONB)
+        // The reverse direction normalizes exponent notation. For example,
+        // 9007199254740993e0 can be parsed as a rounded double while its
+        // jsonb spelling 9007199254740993 is an exact integer.
         | (&Type::JSONB, &Type::JSON)
-        | (&Type::JSON_ARRAY, &Type::JSONB_ARRAY)
         | (&Type::JSONB_ARRAY, &Type::JSON_ARRAY)
-        | (&Type::VARCHAR | &Type::UUID, &Type::TEXT)
-        | (&Type::VARCHAR_ARRAY | &Type::UUID_ARRAY, &Type::TEXT_ARRAY) => true,
-        (&Type::TEXT, &Type::VARCHAR) | (&Type::TEXT_ARRAY, &Type::VARCHAR_ARRAY) => new == -1,
+        | (&Type::VARCHAR | &Type::NAME | &Type::UUID, &Type::TEXT)
+        | (&Type::VARCHAR_ARRAY | &Type::NAME_ARRAY | &Type::UUID_ARRAY, &Type::TEXT_ARRAY) => true,
+        (&Type::TEXT | &Type::NAME, &Type::VARCHAR)
+        | (&Type::TEXT_ARRAY | &Type::NAME_ARRAY, &Type::VARCHAR_ARRAY) => new == -1,
+        // Postgres always prints a UUID as 36 characters. Bounded varchar
+        // modifiers include the four-byte varlena header.
+        (&Type::UUID, &Type::VARCHAR) | (&Type::UUID_ARRAY, &Type::VARCHAR_ARRAY) => {
+            new == -1 || new >= 36 + 4
+        }
         _ => false,
     }
-}
-
-/// Postgres normalizes numbers when converting json to jsonb. A stored
-/// `1e2` and an incoming `100` compare unequal in ClickHouse strings and
-/// DuckLake JSON, which can even prevent a full-row delete from matching.
-#[cfg(any(feature = "clickhouse", feature = "ducklake"))]
-pub(crate) fn preserves_json_text(before: &ColumnSchema, after: &ColumnSchema) -> bool {
-    !matches!(
-        (&before.typ, &after.typ),
-        (&Type::JSON, &Type::JSONB) | (&Type::JSON_ARRAY, &Type::JSONB_ARRAY)
-    )
 }
 
 /// Validates all type operations before recording a pending transition or

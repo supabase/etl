@@ -3394,26 +3394,41 @@ async fn write_events_promotes_numeric_columns_without_backfill() {
     };
 
     let lake = create_test_lake("promote_numeric_columns").await;
-    let schema = |snapshot, id, name: &str, list, precision| {
+    let schema = |snapshot, columns| {
         TableSchema::with_snapshot_id(
             TableId::new(1),
             TableName::new("public".to_owned(), "payments".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), id, -1, 1, false).with_primary_key(1),
-                ColumnSchema::new(name.to_owned(), list, -1, 2, true),
-                ColumnSchema::new(
-                    "amount".to_owned(),
-                    PgType::NUMERIC,
-                    numeric_typmod(precision, 2),
-                    3,
-                    true,
-                ),
-            ],
+            columns,
             test_snapshot_id(snapshot, snapshot),
         )
     };
-    let before = schema(1, PgType::INT4, "scores", PgType::FLOAT4_ARRAY, 6);
-    let after = schema(2, PgType::INT8, "ratings", PgType::FLOAT8_ARRAY, 20);
+    let decimal = |name: &str, position, precision, scale| {
+        ColumnSchema::new(
+            name.to_owned(),
+            PgType::NUMERIC,
+            numeric_typmod(precision, scale),
+            position,
+            true,
+        )
+    };
+    let before = schema(
+        1,
+        vec![
+            ColumnSchema::new("id".into(), PgType::INT4, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("scores".into(), PgType::FLOAT4_ARRAY, -1, 2, true),
+            decimal("amount", 3, 6, 2),
+            ColumnSchema::new("balance".into(), PgType::INT8, -1, 4, true),
+        ],
+    );
+    let after = schema(
+        2,
+        vec![
+            ColumnSchema::new("id".into(), PgType::INT8, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("ratings".into(), PgType::FLOAT8_ARRAY, -1, 2, true),
+            decimal("amount", 3, 20, 3),
+            decimal("balance", 4, 38, 19),
+        ],
+    );
     let table = table_name_to_ducklake_table_name(&before.name).unwrap();
     let store = TestStore::new();
     store.store_table_schema(before.clone()).await.unwrap();
@@ -3426,8 +3441,9 @@ async fn write_events_promotes_numeric_columns_without_backfill() {
             &make_replicated_table_schema(&before),
             vec![TableRow::new(vec![
                 Cell::I32(1),
-                Cell::Array(ArrayCell::F32(vec![Some(1.25), None])),
+                Cell::Array(ArrayCell::F32(vec![Some(0.1), None])),
                 Cell::Numeric("99.50".parse().unwrap()),
+                Cell::I64(i64::MIN),
             ])],
         )
         .await
@@ -3444,7 +3460,8 @@ async fn write_events_promotes_numeric_columns_without_backfill() {
                 table_row: TableRow::new(vec![
                     Cell::I64(5_000_000_000),
                     Cell::Array(ArrayCell::F64(vec![Some(0.125), None])),
-                    Cell::Numeric("123456789012.34".parse().unwrap()),
+                    Cell::Numeric("123456789012.345".parse().unwrap()),
+                    Cell::Numeric("0.0000000000000000001".parse().unwrap()),
                 ]),
             }),
         ])
@@ -3458,9 +3475,9 @@ async fn write_events_promotes_numeric_columns_without_backfill() {
     let conn =
         open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table]).await;
     let sql = format!(
-        "select id, ratings[1], ratings[2] is null, amount::varchar from {} where typeof(id) = \
-         'BIGINT' and typeof(ratings) = 'DOUBLE[]' and typeof(amount) = 'DECIMAL(20,2)' order by \
-         id",
+        "select id, ratings[1], ratings[2] is null, amount::varchar, balance::varchar from {} \
+         where typeof(id) = 'BIGINT' and typeof(ratings) = 'DOUBLE[]' and typeof(amount) = \
+         'DECIMAL(20,3)' and typeof(balance) = 'DECIMAL(38,19)' order by id",
         qualified_lake_table_name(&table),
     );
     let rows = conn
@@ -3473,6 +3490,7 @@ async fn write_events_promotes_numeric_columns_without_backfill() {
                 row.get::<_, f64>(1)?,
                 row.get::<_, bool>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })
         .map_err(RedactedDuckDbError::from)
@@ -3483,8 +3501,20 @@ async fn write_events_promotes_numeric_columns_without_backfill() {
     assert_eq!(
         rows,
         vec![
-            (1, 1.25, true, "99.50".to_owned()),
-            (5_000_000_000, 0.125, true, "123456789012.34".to_owned()),
+            (
+                1,
+                f64::from(0.1_f32),
+                true,
+                "99.500".to_owned(),
+                "-9223372036854775808.0000000000000000000".to_owned()
+            ),
+            (
+                5_000_000_000,
+                0.125,
+                true,
+                "123456789012.345".to_owned(),
+                "0.0000000000000000001".to_owned()
+            ),
         ]
     );
 }

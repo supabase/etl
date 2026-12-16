@@ -21,7 +21,10 @@ destination in your configuration. In Rust, enable the matching feature on
 
 ETL checks keys, replica identity, column mappings, and schema transitions.
 See [Column type changes](/explanation/schema-changes/#column-type-changes)
-for the supported conversions and when to resynchronize.
+for the supported conversions. For **all four destinations**, resynchronize
+after a PostgreSQL `USING` expression transforms historical values beyond
+the ordinary cast. ETL can accept the new type without seeing those changes.
+
 For copies, inserts, and updates, it sends values it can encode and reports
 an error when representation is impossible. The destination applies its
 native rounding, conversion, and rejection rules.
@@ -268,8 +271,6 @@ or table resynchronization; deploying a new replicator alone does not rewrite it
   the table. Compatible changes such as `integer` to `bigint` or
   `varchar(50)` to `text` continue without DDL. ETL rejects `integer` to
   `oid` even though both use `INT64`, because negative values change sign.
-  PostgreSQL data rewrites from casts or `USING` expressions are not replicated, so
-  resynchronize after any change that transforms existing values.
 - BigQuery column renames are subject to BigQuery's row-access-policy and
   metadata limitations. Review [BigQuery schema change
   behavior](https://cloud.google.com/bigquery/docs/managing-table-schemas)

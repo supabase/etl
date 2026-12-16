@@ -46,7 +46,7 @@ use crate::{
     },
     recovery::{
         ensure_destination_schema_matches_metadata, ensure_relation_schema_transition,
-        ensure_supported_type_changes, is_compatible_type_change, preserves_json_text,
+        ensure_supported_type_changes, is_compatible_type_change,
     },
     retry::{RetryPolicy, retry_with_backoff},
     table_name::try_stringify_table_name,
@@ -280,7 +280,6 @@ fn ensure_clickhouse_type_changes_are_supported(
         |before, after| {
             // Nullability is a separate alteration.
             is_compatible_type_change(before, after)
-                && preserves_json_text(before, after)
                 && clickhouse_type(&before.typ, false, false)
                     == clickhouse_type(&after.typ, false, false)
         },
@@ -2887,6 +2886,17 @@ mod tests {
 
     fn clickhouse_column(name: &str, type_name: &str) -> ClickHouseTableColumn {
         ClickHouseTableColumn { name: name.to_owned(), type_name: type_name.to_owned() }
+    }
+
+    #[test]
+    fn type_change_matrix() {
+        use crate::type_change_tests::{Destination, assert_type_change_matrix};
+
+        assert_type_change_matrix(
+            Destination::ClickHouse,
+            CLICKHOUSE_COLUMN_NAME_MAPPING,
+            |_, plan| ensure_clickhouse_type_changes_are_supported("events", plan),
+        );
     }
 
     /// Builds a minimal replicated schema for `table_id`; only the id matters.

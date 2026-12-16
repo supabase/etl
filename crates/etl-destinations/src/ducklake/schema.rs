@@ -23,7 +23,7 @@ use crate::{
             quote_identifier,
         },
     },
-    recovery::{is_compatible_type_change, preserves_json_text},
+    recovery::{is_compatible_type_change, widens_decimal},
 };
 
 /// Returns the DuckLake SQL type string for a given Postgres scalar type.
@@ -105,20 +105,33 @@ fn is_exact_promotion(before: &ColumnSchema, after: &ColumnSchema) -> bool {
     match (&before.typ, &after.typ) {
         (&Type::INT2, &Type::INT4 | &Type::INT8 | &Type::FLOAT4 | &Type::FLOAT8)
         | (&Type::INT4, &Type::INT8 | &Type::FLOAT8)
-        | (&Type::FLOAT4, &Type::FLOAT8)
         | (
             &Type::INT2_ARRAY,
             &Type::INT4_ARRAY | &Type::INT8_ARRAY | &Type::FLOAT4_ARRAY | &Type::FLOAT8_ARRAY,
         )
         | (&Type::INT4_ARRAY, &Type::INT8_ARRAY | &Type::FLOAT8_ARRAY)
+        // A scalar FLOAT initial default such as 0.1 is reparsed as DOUBLE
+        // for older files, unlike the widened binary value in newer files.
+        // Dropping the current default does not remove that historical
+        // default. ETL never sets LIST defaults.
         | (&Type::FLOAT4_ARRAY, &Type::FLOAT8_ARRAY) => true,
-        (&Type::NUMERIC, &Type::NUMERIC) => matches!(
-            (
-                numeric_modifiers(before.modifier).filter(is_ducklake_compatible),
-                numeric_modifiers(after.modifier).filter(is_ducklake_compatible),
-            ),
-            (Some(old), Some(new)) if old.s == new.s && old.p < new.p
-        ),
+        (_, &Type::NUMERIC) => {
+            let Some(target) = numeric_modifiers(after.modifier).filter(is_ducklake_compatible) else {
+                return false;
+            };
+
+            // Every possible signed source value must fit, including MIN.
+            let integral = target.p - target.s;
+            match before.typ {
+                Type::INT2 => integral >= 5,
+                Type::INT4 => integral >= 10,
+                Type::INT8 => integral >= 19,
+                Type::NUMERIC => numeric_modifiers(before.modifier).is_some_and(|old| {
+                    is_ducklake_compatible(&old) && widens_decimal(before.modifier, after.modifier)
+                }),
+                _ => false,
+            }
+        }
         _ => false,
     }
 }
@@ -129,7 +142,7 @@ pub(super) fn supports_ducklake_type_change(before: &ColumnSchema, after: &Colum
     let old = postgres_column_type_to_ducklake_sql(&before.typ, before.modifier);
     let new = postgres_column_type_to_ducklake_sql(&after.typ, after.modifier);
     if old == new {
-        is_compatible_type_change(before, after) && preserves_json_text(before, after)
+        is_compatible_type_change(before, after)
     } else {
         is_exact_promotion(before, after)
     }

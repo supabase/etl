@@ -20,7 +20,7 @@ use etl::{
     pipeline::PipelineId,
     schema::{
         ColumnAlterationKind, ColumnPresenceChangeReason, IdentityType, ReplicatedTableSchema,
-        ReplicationMask, SchemaOperation, SchemaPlan, SnapshotId, TableId, TableName,
+        ReplicationMask, SchemaOperation, SchemaPlan, SnapshotId, TableId, TableName, Type,
         is_array_type, partial_update_remediation,
     },
     store::DestinationStore,
@@ -46,7 +46,7 @@ use crate::{
     },
     recovery::{
         ensure_destination_schema_matches_metadata, ensure_relation_schema_transition,
-        ensure_supported_type_changes, is_compatible_type_change,
+        ensure_supported_type_changes, is_compatible_type_change, widens_decimal,
     },
     table_name::try_stringify_table_name,
 };
@@ -1610,6 +1610,12 @@ fn validate_bigquery_schema_plan(
         plan,
         "BigQuery cannot apply a source column type change",
         |before, after| {
+            // BIGNUMERIC stores a number even when the writer sends text.
+            if before.typ == after.typ && matches!(before.typ, Type::NUMERIC | Type::NUMERIC_ARRAY)
+            {
+                return after.modifier == -1 || widens_decimal(before.modifier, after.modifier);
+            }
+
             is_compatible_type_change(before, after)
                 && postgres_to_bigquery_type(&before.typ) == postgres_to_bigquery_type(&after.typ)
         },
@@ -4011,7 +4017,17 @@ mod tests {
     }
 
     /// Type changes that BigQuery keeps must not change what new values mean.
-    ///
+    #[test]
+    fn type_change_matrix() {
+        use crate::type_change_tests::{Destination, assert_type_change_matrix};
+
+        assert_type_change_matrix(
+            Destination::BigQuery,
+            BIGQUERY_COLUMN_NAME_MAPPING,
+            validate_bigquery_schema_plan,
+        );
+    }
+
     /// ETL does not alter BigQuery column types. An accepted type change keeps
     /// the column created for the old source type while later rows are written
     /// with the new type's writer descriptor. The compatibility oracle follows
@@ -4021,50 +4037,7 @@ mod tests {
         use gcp_bigquery_client::storage::{ColumnMode, ColumnType};
 
         use super::*;
-        use crate::bigquery::schema::postgres_to_bigquery_type;
-
-        /// Source types with a dedicated BigQuery mapping, plus representative
-        /// string-fallback types.
-        const SUPPORTED_TYPES: &[Type] = &[
-            Type::BOOL,
-            Type::INT2,
-            Type::INT4,
-            Type::INT8,
-            Type::FLOAT4,
-            Type::FLOAT8,
-            Type::NUMERIC,
-            Type::BYTEA,
-            Type::DATE,
-            Type::TIME,
-            Type::TIMETZ,
-            Type::TIMESTAMP,
-            Type::TIMESTAMPTZ,
-            Type::UUID,
-            Type::JSON,
-            Type::JSONB,
-            Type::OID,
-            Type::TEXT,
-            Type::VARCHAR,
-            Type::BOOL_ARRAY,
-            Type::INT2_ARRAY,
-            Type::INT4_ARRAY,
-            Type::INT8_ARRAY,
-            Type::FLOAT4_ARRAY,
-            Type::FLOAT8_ARRAY,
-            Type::NUMERIC_ARRAY,
-            Type::BYTEA_ARRAY,
-            Type::DATE_ARRAY,
-            Type::TIME_ARRAY,
-            Type::TIMETZ_ARRAY,
-            Type::TIMESTAMP_ARRAY,
-            Type::TIMESTAMPTZ_ARRAY,
-            Type::UUID_ARRAY,
-            Type::JSON_ARRAY,
-            Type::JSONB_ARRAY,
-            Type::OID_ARRAY,
-            Type::TEXT_ARRAY,
-            Type::VARCHAR_ARRAY,
-        ];
+        use crate::{bigquery::schema::postgres_to_bigquery_type, type_change_tests::builtins};
 
         /// How BigQuery reads a writer field into an existing column.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4240,9 +4213,10 @@ mod tests {
 
         /// Returns every accepted type change BigQuery reads as `reading`.
         fn accepted_changes_read_as(reading: Reading) -> Vec<String> {
-            SUPPORTED_TYPES
+            let types = builtins();
+            types
                 .iter()
-                .flat_map(|before| SUPPORTED_TYPES.iter().map(move |after| (before, after)))
+                .flat_map(|before| types.iter().map(move |after| (before, after)))
                 .filter(|(before, after)| before != after)
                 .filter(|(before, after)| {
                     change_is_accepted(before, after)
@@ -4259,8 +4233,8 @@ mod tests {
         /// and DDL mappings cannot drift apart.
         #[test]
         fn every_type_is_written_with_a_wire_type_its_column_reads_unchanged() {
-            for typ in SUPPORTED_TYPES {
-                assert_eq!(reading_after_change(typ, typ), Reading::Same, "{typ}");
+            for typ in builtins() {
+                assert_eq!(reading_after_change(&typ, &typ), Reading::Same, "{typ}");
             }
         }
 
@@ -4275,7 +4249,7 @@ mod tests {
                 (Type::FLOAT4, Type::FLOAT8),
                 (Type::VARCHAR, Type::TEXT),
                 (Type::UUID, Type::TEXT),
-                (Type::JSON, Type::JSONB),
+                (Type::JSONB, Type::JSON),
                 (Type::INT4_ARRAY, Type::INT8_ARRAY),
                 (Type::VARCHAR_ARRAY, Type::TEXT_ARRAY),
             ] {

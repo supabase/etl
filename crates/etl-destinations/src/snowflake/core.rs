@@ -1186,6 +1186,17 @@ mod tests {
         assert!(matches!(iter.next(), Some(Event::Relation(_))));
     }
 
+    #[test]
+    fn type_change_matrix() {
+        use crate::type_change_tests::{Destination, assert_type_change_matrix};
+
+        assert_type_change_matrix(
+            Destination::Snowflake,
+            SNOWFLAKE_COLUMN_NAME_MAPPING,
+            |_, plan| schema::validate_type_changes("events", plan),
+        );
+    }
+
     /// Integer aliases and compatible ARRAY elements need no DDL or remote
     /// lookup.
     #[tokio::test]
@@ -1200,7 +1211,7 @@ mod tests {
             (Type::VARCHAR, Type::TEXT),
             (Type::VARCHAR_ARRAY, Type::TEXT_ARRAY),
             (Type::UUID, Type::TEXT),
-            (Type::JSON_ARRAY, Type::JSONB_ARRAY),
+            (Type::JSONB_ARRAY, Type::JSON_ARRAY),
         ] {
             let mut before = replicated_schema().inner().clone();
             before.column_schemas[1].typ = from;
@@ -1224,6 +1235,8 @@ mod tests {
         for (from, to) in [
             (Type::INT4, Type::TEXT),
             (Type::TEXT, Type::JSONB),
+            (Type::JSON, Type::JSONB),
+            (Type::JSON_ARRAY, Type::JSONB_ARRAY),
             (Type::JSON, Type::TEXT),
             (Type::BYTEA, Type::TEXT),
             (Type::INT4_ARRAY, Type::TEXT_ARRAY),
@@ -1268,44 +1281,39 @@ mod tests {
     #[tokio::test]
     async fn json_type_change_rejects_before_schema_effects_and_on_restart() {
         for rename in [false, true] {
-            for (from, to) in [(Type::JSON, Type::JSONB), (Type::JSONB, Type::JSON)] {
-                let (before, after) = transition_schemas(from, to, rename);
-                let response = json_transition_columns("TEXT");
-                let (url, server) = serve_sql_responses(vec![response.clone(), response]).await;
-                let store = TestStore::new();
-                store.store_table_schema(before.inner().clone()).await.unwrap();
-                store.store_table_schema(after.inner().clone()).await.unwrap();
-                let metadata = DestinationTableMetadata::new_applied(
-                    "PUBLIC_EVENTS".into(),
-                    before.inner().snapshot_id,
-                    before.replication_mask().clone(),
-                );
-                store
-                    .store_destination_table_metadata(before.id(), metadata.clone())
-                    .await
-                    .unwrap();
+            let (before, after) = transition_schemas(Type::JSONB, Type::JSON, rename);
+            let response = json_transition_columns("TEXT");
+            let (url, server) = serve_sql_responses(vec![response.clone(), response]).await;
+            let store = TestStore::new();
+            store.store_table_schema(before.inner().clone()).await.unwrap();
+            store.store_table_schema(after.inner().clone()).await.unwrap();
+            let metadata = DestinationTableMetadata::new_applied(
+                "PUBLIC_EVENTS".into(),
+                before.inner().snapshot_id,
+                before.replication_mask().clone(),
+            );
+            store.store_destination_table_metadata(before.id(), metadata.clone()).await.unwrap();
 
-                // Rebuild process-local state to exercise restart against the
-                // same durable endpoint.
-                for _ in 0..2 {
-                    let destination = local_destination(&url, store.clone());
-                    let error = destination.writer.handle_relation_event(&after).await.unwrap_err();
-                    assert_eq!(error.kind(), ErrorKind::ConfigError);
-                    assert!(error.to_string().contains("must have physical type VARIANT"));
-                    assert!(error.to_string().contains("Resynchronize"));
-                    assert_eq!(
-                        store.get_destination_table_metadata(before.id()).await.unwrap(),
-                        Some(metadata.clone())
-                    );
-                    assert!(!destination.writer.client.has_channel(before.id()).await);
-                }
-
-                let requests = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+            // Rebuild process-local state to exercise restart against the
+            // same durable endpoint.
+            for _ in 0..2 {
+                let destination = local_destination(&url, store.clone());
+                let error = destination.writer.handle_relation_event(&after).await.unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::ConfigError);
+                assert!(error.to_string().contains("must have physical type VARIANT"));
+                assert!(error.to_string().contains("Resynchronize"));
                 assert_eq!(
-                    requests,
-                    vec!["show columns in table \"test-db\".\"test-schema\".\"PUBLIC_EVENTS\""; 2]
+                    store.get_destination_table_metadata(before.id()).await.unwrap(),
+                    Some(metadata.clone())
                 );
+                assert!(!destination.writer.client.has_channel(before.id()).await);
             }
+
+            let requests = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+            assert_eq!(
+                requests,
+                vec!["show columns in table \"test-db\".\"test-schema\".\"PUBLIC_EVENTS\""; 2]
+            );
         }
     }
 
@@ -1313,26 +1321,19 @@ mod tests {
     /// check.
     #[tokio::test]
     async fn json_type_preflight_accepts_variant_without_changing_defaults() {
-        for (before_type, after_type) in [(Type::JSON, Type::JSONB), (Type::JSONB, Type::JSON)] {
-            let (before, after) = transition_schemas(before_type, after_type, true);
-            let (url, server) = serve_sql_responses(vec![json_transition_columns("VARIANT")]).await;
-            let destination = local_destination(&url, TestStore::new());
-            let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
+        let (before, after) = transition_schemas(Type::JSONB, Type::JSON, true);
+        let (url, server) = serve_sql_responses(vec![json_transition_columns("VARIANT")]).await;
+        let destination = local_destination(&url, TestStore::new());
+        let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
 
-            schema::validate_type_changes("PUBLIC_EVENTS", &plan).unwrap();
-            destination
-                .writer
-                .client
-                .validate_json_type_changes("PUBLIC_EVENTS", &plan)
-                .await
-                .unwrap();
+        schema::validate_type_changes("PUBLIC_EVENTS", &plan).unwrap();
+        destination.writer.client.validate_json_type_changes("PUBLIC_EVENTS", &plan).await.unwrap();
 
-            let requests = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
-            assert_eq!(
-                requests,
-                vec!["show columns in table \"test-db\".\"test-schema\".\"PUBLIC_EVENTS\""]
-            );
-        }
+        let requests = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+        assert_eq!(
+            requests,
+            vec!["show columns in table \"test-db\".\"test-schema\".\"PUBLIC_EVENTS\""]
+        );
     }
 
     /// New JSON columns and unrelated type changes do not trigger a metadata

@@ -5565,6 +5565,18 @@ mod tests {
         ColumnMetadataChange::between(&before_column_schema, &after_column_schema).unwrap()
     }
 
+    #[test]
+    fn type_change_matrix() {
+        use crate::type_change_tests::{Destination, assert_type_change_matrix};
+
+        let table = ducklake_table_name();
+        assert_type_change_matrix(
+            Destination::DuckLake,
+            DUCKLAKE_COLUMN_NAME_MAPPING,
+            |_, plan| ensure_ducklake_type_changes_are_supported(&table, plan),
+        );
+    }
+
     fn shared_schema_plan<I, S, J, T>(
         diff: SchemaDiff,
         current_column_names: I,

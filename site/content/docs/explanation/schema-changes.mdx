@@ -12,9 +12,9 @@ icon: RefreshCw
 </Callout>
 
 ETL automatically applies the simple column changes listed below when the
-destination can represent them safely. For unsupported destination changes,
-ETL either skips the destination DDL with a warning or rejects the change
-before applying it. These compatibility checks are separate from the source
+destination can represent them safely. Unsupported column type changes stop
+replication. ETL can skip other changes, such as unsupported defaults,
+with a warning. These compatibility checks are separate from the source
 schema-capture behavior described below.
 
 This page describes structural DDL compatibility. Row values are not validated
@@ -47,33 +47,79 @@ rename the corresponding destination object. Coordinate table renames as
 
 ## Column type changes
 
-ETL checks every type change before applying any part of the schema plan.
-An unsupported change, such as `integer` to `text`, stops replication with
-`SourceSchemaError`. Resynchronize the table to copy it with the new types.
-Restarting alone will encounter the same change.
+ETL checks every type change in the [ordered schema plan](#ordered-schema-plans)
+before it changes destination metadata or issues DDL. If one change requires a
+resync, the whole plan stops with `SourceSchemaError`, including any unrelated
+drops, renames, and additions. Resynchronize the table with initial copy enabled.
+Restarting a persistent pipeline alone encounters the same change.
 
-**Reuse** means that the new writes fit the existing column and preserve
-the meaning of stored values. **Promote** means that DuckLake changes the
-column type in the schema transaction and reads older files using the wider
-type. Neither operation backfills rows. **Resync** means that ETL stops
-before applying the plan.
+<Callout className="etl-callout" type="warn" title="Check USING before relying on the table below">
+  The compatibility table assumes an ordinary PostgreSQL cast. A custom
+  [`USING` expression](https://www.postgresql.org/docs/18/sql-altertable.html)
+  can change existing values **without ETL detecting it**. For example, start
+  with an `integer` column containing `12` and a destination that supports
+  widening it to `bigint`.
+
+  | Alternative migrations | PostgreSQL | Existing destination row |
+  | --- | --- | --- |
+  | `alter column amount type bigint` | `12` | `12` |
+  | `alter column amount type bigint using amount::bigint` | `12` | `12` |
+  | `alter column amount type bigint using amount * 100` | `1200` | `12` |
+
+  The event trigger captures the same resulting type in all three cases.
+  PostgreSQL's [rewrite event](https://www.postgresql.org/docs/19/functions-event-triggers.html)
+  reports the reason for the rewrite. It does not supply the transformed rows.
+  If the expression changes historical values beyond the ordinary cast, stop
+  the affected pipelines before the migration and resynchronize the table
+  afterwards. This also applies when the column type stays the same.
+</Callout>
+
+### Compatibility by destination
+
+**Reuse** keeps the existing destination column. **Promote** changes its
+type in a DuckLake schema transaction so old files read through the wider
+type. Neither operation backfills rows. **Resync** requires a new copy.
 
 | PostgreSQL change | BigQuery | ClickHouse | DuckLake | Snowflake |
 | --- | --- | --- | --- | --- |
-| Increase or remove a `varchar` limit, `varchar` to `text`, or `text` to unbounded `varchar` | Reuse | Reuse | Reuse | Reuse |
+| Increase or remove a `varchar` limit, or change `varchar` to `text` | Reuse | Reuse | Reuse | Reuse |
+| `text` to unbounded `varchar`, or `name` to either unbounded string type | Reuse | Reuse | Reuse | Reuse |
 | Increase fractional precision within a time or timestamp type | Reuse | Reuse | Reuse | Reuse |
 | `smallint` to `integer` or `bigint`, or `integer` to `bigint` | Reuse | Resync | Promote | Reuse |
-| `real` to `double precision` | Reuse | Resync | Promote | Resync |
+| `real` to `double precision` | Reuse | Resync | Resync | Resync |
+| `real[]` to `double precision[]` | Reuse | Resync | Promote | Resync |
 | `smallint` to `real` or `double precision`, or `integer` to `double precision` | Resync | Resync | Promote | Resync |
-| `oid` to `bigint` or `uuid` to `text` | Reuse | Resync | Resync | Reuse |
+| `oid` to `bigint` | Reuse | Resync | Resync | Reuse |
+| `uuid` to `text` or `varchar` with room for at least 36 characters | Reuse | Resync | Resync | Reuse |
 | `jsonb` to `json` | Reuse | Reuse | Reuse | Reuse |
-| `json` to `jsonb` | Reuse | Resync | Resync | Reuse |
+| `json` to `jsonb` | Resync | Resync | Resync | Resync |
 | Increase `numeric` precision at the same scale | Reuse | Reuse | Promote or reuse within the same storage family | Reuse |
-| Remove `numeric` precision and scale limits | Reuse | Reuse | Reuse only for `VARCHAR` storage | Reuse |
-| Other changes, including narrowing, changing scale, and switching time zone semantics | Resync | Resync | Resync | Resync |
+| Increase `numeric` scale while preserving all integral digits | Reuse | Resync | Promote scalar `DECIMAL` only | Resync |
+| Signed integer to `numeric(p,s)` covering the full integer range | Resync | Resync | Promote scalar to `DECIMAL` only | Resync |
+| Remove `numeric` precision and scale limits | Reuse | Reuse | Reuse only with string storage | Reuse |
+| All other detected changes, including narrowing, `integer` to `text`, and time zone changes | Resync | Resync | Resync | Resync |
 
-The same rules apply to array elements. Key and replica identity requirements
-still apply. A matching destination type alone does not establish compatibility.
+Unless listed separately, array elements follow the scalar rules. Changing
+between a scalar and an array always requires a resync. Key and replica
+identity requirements still apply. Time and timestamp types without a
+precision use six fractional digits, equivalent to explicit precision six.
+
+### Numeric limits
+
+For `numeric(p,s)`, increasing the scale requires preserving the number
+of places before the decimal point (`p - s`). For example, `numeric(8,2)`
+to `numeric(9,3)` keeps six integral digits. Changing to `numeric(9,4)`
+leaves only five and requires a resync everywhere. When ETL stores a
+number as text, even an exact scale increase can change `1.20` to `1.200`.
+
+[DuckLake](https://ducklake.select/docs/stable/duckdb/usage/schema_evolution#type-promotion)
+uses `DECIMAL` for scalar precision 1 through 38 and scale between zero
+and precision. Other numeric columns use `VARCHAR`, and numeric arrays
+always use `VARCHAR[]`. Switching between decimal and string storage
+requires a resync. To promote `smallint`, `integer`, or `bigint` to
+`DECIMAL`, reserve at least 5, 10, or 19 integral digits respectively.
+
+### Why some changes require a resync
 
 - [BigQuery](https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/data-definition-language#alter_column_set_data_type_statement)
   requires streaming to stop before altering a column type. Even when the
@@ -83,35 +129,24 @@ still apply. A matching destination type alone does not establish compatibility.
   rewrites stored data to widen an integer. It also stores both `bytea` and
   `text` as `String`, but ETL encodes binary values as hex without the
   PostgreSQL prefix.
-- [DuckLake](https://ducklake.select/docs/stable/duckdb/usage/schema_evolution#type-promotion)
-  can widen a scalar `DECIMAL` to 38 digits at the same scale. Switching to
-  or from the `VARCHAR` fallback requires a resync. Numeric arrays always
-  use `VARCHAR[]`. DuckLake JSON and ClickHouse strings compare the text of
-  JSON numbers, which PostgreSQL can change from `1e2` to `100` on conversion
-  to `jsonb`.
+- DuckLake can read a historical scalar default of `0.1` as a new double
+  while widening a stored single-precision value to `0.10000000149011612`.
+  Dropping the current default does not remove that history. ETL never
+  sets array defaults in DuckLake.
 - [Snowflake integer aliases](https://docs.snowflake.com/en/sql-reference/data-types-numeric)
   already use `NUMBER(38,0)`. Widening `real` to `double precision` can change
   the number ETL sends to Snowpipe. ETL also checks that existing scalar JSON
-  columns use `VARIANT` before applying a JSON type change.
+  columns use `VARIANT` before applying a compatible JSON type change.
+- [PostgreSQL normalizes JSON numbers](https://www.postgresql.org/docs/18/datatype-json.html)
+  when converting to `jsonb`. For example, `9007199254740993e0` becomes
+  `9007199254740993`. This changes text comparisons and can change whether
+  a destination reads a [floating-point or exact number](https://docs.snowflake.com/en/sql-reference/functions/parse_json).
 
-<Callout className="etl-callout" type="warn" title="Resynchronize after transforming existing values">
-  The event trigger captures the resulting schema. For a column that
-  contains `12`, both migrations below produce a `bigint` column.
-
-  | Alternative migrations | Value in PostgreSQL | Value after a destination widening |
-  | --- | --- | --- |
-  | `alter column amount type bigint` | `12` | `12` |
-  | `alter column amount type bigint using amount * 100` | `1200` | `12` |
-
-  PostgreSQL sends no row updates for the rewrite. Its
-  [rewrite event](https://www.postgresql.org/docs/19/functions-event-triggers.html)
-  reports a type change in both cases. Resynchronize if a
-  [`USING` expression](https://www.postgresql.org/docs/18/sql-altertable.html)
-  changes existing values beyond the ordinary cast.
-
-  Also resynchronize tables where an older ETL version skipped a type change
-  and left the destination out of sync.
-</Callout>
+The table covers changes ETL can distinguish between schema snapshots.
+Unknown PostgreSQL type identifiers fall back to `text`. Schedule changes
+to [custom types as maintenance](#operating-within-the-current-limits).
+Resynchronize any table where an older ETL version skipped a type change
+and left the destination out of sync.
 
 ## Initial-copy schema protection
 
@@ -325,8 +360,12 @@ produces one destination-aware plan. Operations are ordered as follows:
 3. Add new columns.
 4. Apply type, nullability, and default alterations in order.
 
-Every alteration includes adjacent before and after column schemas. A default
-addition, removal, or replacement is represented by one `Default` alteration.
+Every alteration includes adjacent before and after column schemas. If a
+column is renamed and widened while another column takes its old name, ETL
+widens the renamed column. Validation checks all type operations before
+step 1, even though execution applies them in step 4.
+
+A single `Default` alteration adds, removes, or replaces a default.
 For a replacement, destinations that support existing-column defaults first
 remove the old default idempotently, then set the new default only if it is
 supported by the current destination renderer.
@@ -591,7 +630,8 @@ objects they depend on:
 | Table DDL, truncation, or publication changes during initial copy | Wait for the affected table to finish initial sync, or stop the affected pipelines for maintenance |
 | Supported column DDL or publication column-list changes during CDC | Run one migration at a time in a short, fresh source-side `READ COMMITTED` transaction |
 | Publication membership, row filters, published operations, or partition topology | Stop affected pipelines and follow the lifecycle and resynchronization requirements for the change |
-| Types, enum values, functions, or namespaces used by replicated tables | Plan maintenance with affected pipelines stopped and resynchronize affected tables as needed |
+| [Column conversions that transform existing values](#column-type-changes), including custom `USING` expressions | Stop affected pipelines for the migration and resynchronize the affected tables before resuming |
+| Custom types, enum values, functions, or namespaces used by replicated tables | Plan maintenance with affected pipelines stopped and resynchronize affected tables as needed |
 | Primary keys or replica identity | Stop affected pipelines for maintenance, check destination compatibility, and plan any required resynchronization before changing row identity |
 
 The initial-copy implementation can preserve snapshot-visible publication
