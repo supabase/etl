@@ -566,28 +566,6 @@ fn retryable_storage_write_schema_update_detail(error: &BQError) -> Option<Strin
     None
 }
 
-/// Returns retry detail for Storage Write `NOT_FOUND` errors when the table
-/// exists according to the BigQuery table API.
-async fn retryable_storage_write_not_found_detail(
-    client: &BigQueryClient,
-    request: &BigQueryAppendRequest,
-    error: &BQError,
-) -> EtlResult<Option<String>> {
-    if !is_storage_write_not_found(error) {
-        return Ok(None);
-    }
-
-    if client.table_exists(&request.dataset_id, &request.table_id).await? {
-        return Ok(Some(
-            "The table exists but its write stream was not found. Check for a recent table \
-             replacement."
-                .to_owned(),
-        ));
-    }
-
-    Ok(None)
-}
-
 /// Returns retry detail when a Storage Write append failed with a locally
 /// retryable error.
 async fn retryable_storage_write_error_detail(
@@ -595,27 +573,22 @@ async fn retryable_storage_write_error_detail(
     request: &BigQueryAppendRequest,
     error: &BQError,
 ) -> EtlResult<Option<String>> {
-    // BigQuery table metadata can reflect a schema update before Storage Write
-    // append streams accept rows encoded with that updated schema.
-    if let Some(detail) = retryable_storage_write_schema_update_detail(error) {
-        return Ok(Some(format!(
-            "{}, {detail}",
-            append_context(&request.source_table, request.request.table_descriptor(), error)
-        )));
-    }
+    // Metadata can reflect a schema change before Storage Write accepts it.
+    // After a table replacement, even a generic NOT_FOUND may refer to a
+    // stale stream. Confirm the table exists before retrying that case.
+    let detail = if let Some(detail) = retryable_storage_write_schema_update_detail(error) {
+        detail
+    } else if is_storage_write_not_found(error)
+        && client.table_exists(&request.dataset_id, &request.table_id).await?
+    {
+        "The table exists but its write stream was not found. Check for a recent table replacement."
+            .to_owned()
+    } else {
+        return Ok(None);
+    };
 
-    // Storage Write `NOT_FOUND` can be stale default-stream routing when the
-    // table still exists after a delete/recreate. This intentionally covers
-    // both BigQuery's explicit "is re-created" message and generic "Requested
-    // entity was not found" responses.
-    if let Some(detail) = retryable_storage_write_not_found_detail(client, request, error).await? {
-        return Ok(Some(format!(
-            "{}, {detail}",
-            append_context(&request.source_table, request.request.table_descriptor(), error)
-        )));
-    }
-
-    Ok(None)
+    let context = append_context(&request.source_table, request.request.table_descriptor(), error);
+    Ok(Some(format!("{context}, {detail}")))
 }
 
 /// Client for interacting with Google BigQuery.
@@ -746,14 +719,7 @@ impl BigQueryClient {
              {max_staleness_option}"
         );
 
-        let _ = self
-            .query_with_context(
-                QueryRequest::new(query),
-                &format!("operation=create_table, table={table_id}"),
-            )
-            .await?;
-
-        Ok(())
+        self.execute_ddl(query, &format!("operation=create_table, table={table_id}")).await
     }
 
     /// Truncates all data from a BigQuery table.
@@ -769,16 +735,9 @@ impl BigQueryClient {
 
         info!(%full_table_name, "truncating table in bigquery");
 
-        let delete_query = format!("truncate table {full_table_name}",);
+        let query = format!("truncate table {full_table_name}");
 
-        let _ = self
-            .query_with_context(
-                QueryRequest::new(delete_query),
-                &format!("operation=truncate_table, table={table_id}"),
-            )
-            .await?;
-
-        Ok(())
+        self.execute_ddl(query, &format!("operation=truncate_table, table={table_id}")).await
     }
 
     /// Creates or replaces a view that points to the specified versioned table.
@@ -800,16 +759,11 @@ impl BigQueryClient {
             "create or replace view {full_view_name} as select * from {full_target_table_name}"
         );
 
-        let _ = self
-            .query_with_context(
-                QueryRequest::new(query),
-                &format!(
-                    "operation=create_or_replace_view, view={view_name}, table={target_table_id}"
-                ),
-            )
-            .await?;
-
-        Ok(())
+        self.execute_ddl(
+            query,
+            &format!("operation=create_or_replace_view, view={view_name}, table={target_table_id}"),
+        )
+        .await
     }
 
     /// Drops a view from BigQuery.
@@ -826,14 +780,7 @@ impl BigQueryClient {
 
         let query = format!("drop view if exists {full_view_name}");
 
-        let _ = self
-            .query_with_context(
-                QueryRequest::new(query),
-                &format!("operation=drop_view, view={view_name}"),
-            )
-            .await?;
-
-        Ok(())
+        self.execute_ddl(query, &format!("operation=drop_view, view={view_name}")).await
     }
 
     /// Drops a table from BigQuery.
@@ -850,14 +797,7 @@ impl BigQueryClient {
 
         let query = format!("drop table if exists {full_table_name}");
 
-        let _ = self
-            .query_with_context(
-                QueryRequest::new(query),
-                &format!("operation=drop_table, table={table_id}"),
-            )
-            .await?;
-
-        Ok(())
+        self.execute_ddl(query, &format!("operation=drop_table, table={table_id}")).await
     }
 
     /// Lists physical table ID strings matching a base table prefix.
@@ -892,9 +832,14 @@ impl BigQueryClient {
             }),
         }]);
 
-        let mut result_set = self
-            .query_with_context(request, &format!("operation=list_tables, table={base_table_id}"))
-            .await?;
+        let response = execute_query_with_context(
+            &self.client,
+            &self.project_id,
+            request,
+            &format!("operation=list_tables, table={base_table_id}"),
+        )
+        .await?;
+        let mut result_set = ResultSet::new_from_query_response(response);
         let mut physical_table_ids = Vec::new();
 
         while result_set.next_row() {
@@ -945,14 +890,11 @@ impl BigQueryClient {
         // supported default through a separate ALTER COLUMN statement.
         let query = format!("alter table {full_table_name} add column {column_name} {column_type}");
 
-        let _ = self
-            .query_with_context(
-                QueryRequest::new(query),
-                &format!("operation=add_column, table={table_id}, column={column_name}"),
-            )
-            .await?;
-
-        Ok(())
+        self.execute_ddl(
+            query,
+            &format!("operation=add_column, table={table_id}, column={column_name}"),
+        )
+        .await
     }
 
     /// Drops a column from an existing BigQuery table.
@@ -972,14 +914,11 @@ impl BigQueryClient {
 
         let query = format!("alter table {full_table_name} drop column {column_name}");
 
-        let _ = self
-            .query_with_context(
-                QueryRequest::new(query),
-                &format!("operation=drop_column, table={table_id}, column={column_name}"),
-            )
-            .await?;
-
-        Ok(())
+        self.execute_ddl(
+            query,
+            &format!("operation=drop_column, table={table_id}, column={column_name}"),
+        )
+        .await
     }
 
     /// Renames a column in an existing BigQuery table.
@@ -1001,17 +940,14 @@ impl BigQueryClient {
 
         let query = format!("alter table {full_table_name} rename column {old_name} to {new_name}");
 
-        let _ = self
-            .query_with_context(
-                QueryRequest::new(query),
-                &format!(
-                    "operation=rename_column, table={table_id}, column={old_name}, \
-                     new_column={new_name}"
-                ),
-            )
-            .await?;
-
-        Ok(())
+        self.execute_ddl(
+            query,
+            &format!(
+                "operation=rename_column, table={table_id}, column={old_name}, \
+                 new_column={new_name}"
+            ),
+        )
+        .await
     }
 
     /// Sets a rendered default expression on a BigQuery column.
@@ -1032,14 +968,11 @@ impl BigQueryClient {
              {default_expression}"
         );
 
-        let _ = self
-            .query_with_context(
-                QueryRequest::new(query),
-                &format!("operation=set_default, table={table_id}, column={column_name}"),
-            )
-            .await?;
-
-        Ok(())
+        self.execute_ddl(
+            query,
+            &format!("operation=set_default, table={table_id}, column={column_name}"),
+        )
+        .await
     }
 
     /// Clears a default expression from a BigQuery column when present.
@@ -1058,13 +991,13 @@ impl BigQueryClient {
             format!("alter table {full_table_name} alter column {column_name} drop default");
 
         match self
-            .query_with_context(
-                QueryRequest::new(query),
+            .execute_ddl(
+                query,
                 &format!("operation=drop_default, table={table_id}, column={column_name}"),
             )
             .await
         {
-            Ok(_) => {}
+            Ok(()) => {}
             Err(error) if is_missing_column_default_error(&error) => {
                 debug!(
                     table_id = %table_id,
@@ -1127,14 +1060,11 @@ impl BigQueryClient {
         let query =
             format!("alter table {full_table_name} alter column {column_name} drop not null");
 
-        let _ = self
-            .query_with_context(
-                QueryRequest::new(query),
-                &format!("operation=drop_not_null, table={table_id}, column={column_name}"),
-            )
-            .await?;
-
-        Ok(())
+        self.execute_ddl(
+            query,
+            &format!("operation=drop_not_null, table={table_id}, column={column_name}"),
+        )
+        .await
     }
 
     /// Checks whether a table exists in the BigQuery dataset.
@@ -1402,17 +1332,6 @@ impl BigQueryClient {
         }
     }
 
-    /// Runs a generated query with diagnostics independent of the SQL text.
-    async fn query_with_context(
-        &self,
-        request: QueryRequest,
-        context: &str,
-    ) -> EtlResult<ResultSet> {
-        execute_query_with_context(&self.client, &self.project_id, request, context)
-            .await
-            .map(ResultSet::new_from_query_response)
-    }
-
     /// Executes a query and waits up to ten minutes for all result pages.
     ///
     /// The budget covers submission, retries, and polling. Expiry leaves the
@@ -1421,6 +1340,15 @@ impl BigQueryClient {
         execute_query(&self.client, &self.project_id, request)
             .await
             .map(ResultSet::new_from_query_response)
+    }
+
+    /// Waits for generated DDL to complete without including SQL in
+    /// diagnostics.
+    async fn execute_ddl(&self, query: String, context: &str) -> EtlResult<()> {
+        let request = QueryRequest::new(query);
+        execute_query_with_context(&self.client, &self.project_id, request, context).await?;
+
+        Ok(())
     }
 
     /// Creates max staleness option clause for CDC table creation.
@@ -1450,6 +1378,7 @@ mod tests {
             },
             rpc::Status as GoogleRpcStatus,
         },
+        storage::{ColumnMode, ColumnType, FieldDescriptor},
     };
     use prost::Message;
 
@@ -1864,7 +1793,6 @@ mod tests {
 
     #[test]
     fn schema_diagnostics_only_name_matching_writer_fields() {
-        use gcp_bigquery_client::storage::{ColumnMode, ColumnType, FieldDescriptor};
         let table = TableDescriptor {
             field_descriptors: vec![FieldDescriptor {
                 name: "event_id".into(),
@@ -1874,6 +1802,7 @@ mod tests {
             }],
         };
         let source = SourceTable::from(&replicated_schema_with_identity(42, "events"));
+
         for (message, named) in [
             ("Found incompatible fields: extra proto fields: 'event_id' untrusted", true),
             (
@@ -1888,6 +1817,7 @@ mod tests {
         ] {
             let error = BQError::from(tonic::Status::invalid_argument(message));
             let context = append_context(&source, &table, &error);
+
             assert!(context.contains("source_table=public.events"));
             assert_eq!(context.contains("field_number=1, column=\"event_id\""), named);
             assert!(!context.contains("untrusted"));

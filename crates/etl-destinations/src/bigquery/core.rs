@@ -2172,7 +2172,7 @@ mod tests {
     use std::{future::pending, sync::Arc};
 
     use etl::{
-        data::Cell,
+        data::{Cell, Timestamp},
         event::{InsertEvent, RelationEvent},
         schema::{ColumnSchema, IdentityMask, PgLsn, SnapshotId, TableId, TableSchema, Type},
         store::{MemoryStore, SchemaStore, StateStore},
@@ -3352,9 +3352,8 @@ mod tests {
 
     #[test]
     fn encoding_errors_use_replicated_positions_for_sparse_rows() {
-        use etl::data::Timestamp;
-
         let schema = replicated_schema_with_nonadjacent_primary_key();
+
         let error = BigQueryTableRow::try_from_cdc_cells(
             [(3, Cell::TimestampTz(Timestamp::PosInfinity))],
             &schema,
@@ -3362,6 +3361,7 @@ mod tests {
             BIGQUERY_COPY_SEQUENCE_NUMBER,
         )
         .unwrap_err();
+
         assert_eq!(error.kind(), ErrorKind::ConversionError);
         assert_eq!(
             error.detail(),

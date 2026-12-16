@@ -639,7 +639,7 @@ mod tests {
 
     use super::*;
 
-    /// Exercise both Sentry's exception chain and diagnostic formatting.
+    /// Checks the exception chain and diagnostic formatting used by Sentry.
     fn assert_redacted(error: &EtlError) {
         let mut current: Option<&(dyn Error + 'static)> = Some(error);
         while let Some(cause) = current {
@@ -649,6 +649,8 @@ mod tests {
         assert!(!error.detail().unwrap_or_default().contains("untrusted"));
     }
 
+    /// Builds a response with arbitrary text in every provider-controlled
+    /// field.
     fn rest(code: i64, reasons: &[&str], message: &str) -> BQError {
         BQError::ResponseError {
             error: ResponseError {

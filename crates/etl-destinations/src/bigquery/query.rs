@@ -29,7 +29,7 @@ use crate::{
         client::REST_REQUEST_TIMEOUT,
         error::{provider_error, query_retry_requires_new_request_id, requires_new_job},
     },
-    retry::{RetryPolicy, retry_with_backoff},
+    retry::{RetryAttempt, RetryPolicy, retry_with_backoff},
 };
 
 /// Total budget for query submission, transient retries, and completion.
@@ -95,7 +95,7 @@ fn generate_bigquery_request_id() -> String {
 }
 
 /// Logs a transient BigQuery query retry.
-fn log_query_retry(attempt: crate::retry::RetryAttempt<'_, BQError>) {
+fn log_query_retry(attempt: RetryAttempt<'_, BQError>) {
     warn!(
         retry_index = attempt.retry_index,
         max_retries = attempt.max_retries,
@@ -459,23 +459,51 @@ mod tests {
         (client, server)
     }
 
+    /// Returns a structured BigQuery failure for the HTTP fixture.
+    fn query_http_error(code: u16, reason: &str) -> (u16, Value) {
+        let body = json!({
+            "error": {"code": code, "message": "untrusted", "errors": [{"reason": reason}]}
+        });
+        (code, body)
+    }
+
+    /// Verifies redaction after the SDK receives the complete DDL statement.
+    #[tokio::test]
+    async fn default_expression_is_excluded_from_ddl_diagnostics() {
+        let (client, server) =
+            query_http_fixture(vec![query_http_error(400, "invalidQuery")]).await;
+        let client = BigQueryClient::from_test_client(client);
+        let expression = "'private-literal'";
+
+        let error = client
+            .set_column_default(&"sample".into(), &"events".into(), "status", expression)
+            .await
+            .unwrap_err();
+        let requests = server.await.unwrap();
+        let detail = error.detail().unwrap();
+        let diagnostics = format!("{error} {error:?} {detail}");
+
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].1["query"].as_str().unwrap().contains(expression));
+        assert_eq!(error.retryability(), Retryability::Permanent);
+        assert!(detail.contains("operation=set_default, table=events, column=`status`"));
+        assert!(detail.contains("reason=invalidQuery"));
+        for sensitive in ["private-literal", "untrusted", "alter table"] {
+            assert!(!diagnostics.contains(sensitive));
+        }
+    }
+
     /// Confirmed failures reading streamed data replace the job. Quota,
     /// storage and concurrency backoff must keep the original request or poll.
     #[tokio::test]
     async fn streamed_data_failures_replace_jobs_and_transient_requests_keep_their_identity() {
-        let failure = |code, reason| {
-            (
-                code,
-                json!({"error":{"code":code, "message":"fixture", "errors":[{"reason":reason}]}}),
-            )
-        };
         let (client, server) = query_http_fixture(vec![
-            failure(403, "apiLimitExceeded"),
-            failure(400, "streamingDataUnavailable"),
-            failure(409, "abortd"),
+            query_http_error(403, "apiLimitExceeded"),
+            query_http_error(400, "streamingDataUnavailable"),
+            query_http_error(409, "abortd"),
             (200, json!({"jobComplete":false, "jobReference":{"jobId":"reading"}})),
-            failure(400, "storageUnusable"),
-            failure(400, "vortexDataUnavailable"),
+            query_http_error(400, "storageUnusable"),
+            query_http_error(400, "vortexDataUnavailable"),
             (200, json!({"jobComplete":true})),
         ])
         .await;
@@ -511,14 +539,16 @@ mod tests {
             (200, json!({"jobComplete": true})),
         ])
         .await;
-        let result = timeout(
+
+        timeout(
             Duration::from_secs(10),
             execute_query(&client, "test-project", QueryRequest::new("select 1")),
         )
         .await
+        .unwrap()
         .unwrap();
-        assert!(result.is_ok());
         let requests = server.await.unwrap();
+
         assert_eq!(requests.len(), 2);
         assert!(requests[0].1["requestId"].is_string());
         assert_eq!(requests[0], requests[1]);
@@ -537,6 +567,7 @@ mod tests {
         let client = BigQueryClient::from_test_client(client);
         let dataset = "sample".to_owned();
         let table = "events".to_owned();
+
         for error in [
             client.table_exists(&dataset, &table).await.unwrap_err(),
             client.dataset_exists(&dataset).await.unwrap_err(),
@@ -557,11 +588,6 @@ mod tests {
     /// page.
     #[tokio::test]
     async fn query_http_retries_preserve_job_and_page_boundaries() {
-        let error = |code, reason| {
-            json!({
-                "error": {"code": code, "message": "Temporary query failure", "errors": [{"reason": reason}]}
-            })
-        };
         let pending = |job_id| {
             json!({
                 "jobComplete": false,
@@ -569,11 +595,11 @@ mod tests {
             })
         };
         let (client, server) = query_http_fixture(vec![
-            (503, error(503, "backendError")),
+            query_http_error(503, "backendError"),
             (200, pending("first_job")),
-            (400, error(400, "jobRateLimitExceeded")),
+            query_http_error(400, "jobRateLimitExceeded"),
             (200, pending("replacement_job")),
-            (503, error(503, "backendError")),
+            query_http_error(503, "backendError"),
             (
                 200,
                 json!({
@@ -582,7 +608,7 @@ mod tests {
                     "rows": [{"f": [{"v": "1"}]}], "pageToken": "next-page"
                 }),
             ),
-            (429, error(429, "rateLimitExceeded")),
+            query_http_error(429, "rateLimitExceeded"),
             (200, json!({"jobComplete": true, "rows": [{"f": [{"v": "2"}]}], "pageToken": ""})),
         ])
         .await;
