@@ -13,6 +13,7 @@ use etl::{
         TABLE_SYNC_AFTER_FINISHED_COPY_FP, TABLE_SYNC_AFTER_SYNC_DONE_WRITE_FP,
         TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP, TABLE_SYNC_BEFORE_SLOT_CREATION_FP,
     },
+    postgres::client::PgReplicationClient,
     schema::TableId,
     store::{PostgresStore, StateStore, TableRetryPolicy, TableState, TableStateType, WorkerType},
     test_utils::{
@@ -36,9 +37,9 @@ use etl_postgres::{
     slots::EtlReplicationSlot,
     tokio::test_utils::ReplicationSlotState,
 };
-use etl_telemetry::tracing::init_test_tracing;
+use etl_telemetry::{metrics::init_metrics_handle, tracing::init_test_tracing};
 use fail::FailScenario;
-use tokio_postgres::types::Type;
+use tokio_postgres::types::{PgLsn, Type};
 
 use crate::failpoints::support::{
     assert_table_schema_snapshots, pause_failpoint, wait_for_apply_worker_to_reach,
@@ -847,8 +848,7 @@ async fn table_sync_shutdown_cancels_pending_retry() {
 /// A crash after persisting `SyncDone` leaves a slot that restart can reclaim
 /// without repeating the copy. Reopen the Postgres store to recover only
 /// what was durable when the worker exited.
-#[tokio::test(flavor = "multi_thread")]
-async fn restart_reclaims_table_sync_slot_after_sync_done_write() {
+async fn assert_restart_reclaims_table_sync_slot(hold_apply_slot: bool) {
     let _scenario = FailScenario::setup();
     fail::cfg(TABLE_SYNC_AFTER_SYNC_DONE_WRITE_FP, "1*return(timed_retry)").unwrap();
     init_test_tracing();
@@ -919,9 +919,48 @@ async fn restart_reclaims_table_sync_slot_after_sync_done_write() {
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
 
+    // PostgreSQL may still have the previous apply connection open when
+    // the pipeline restarts. Hold it until the first startup attempt fails.
+    let previous = if hold_apply_slot {
+        let client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
+        let (stream, _) = client
+            .start_logical_replication(
+                &schema.publication_name(),
+                &apply_slot,
+                PgLsn::from(0),
+                None,
+            )
+            .await
+            .unwrap();
+        Some((client, stream, init_metrics_handle().unwrap()))
+    } else {
+        None
+    };
+
     // A newly created apply slot would miss this change.
     insert_users_data(&mut database, &users.name, 2..=2).await;
     restarted.start().await.unwrap();
+
+    if let Some((client, stream, metrics)) = previous {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !metrics.render().lines().any(|line| {
+                line.starts_with("etl_worker_errors_total{")
+                    && line.contains("worker_type=\"apply\"")
+                    && line.contains("error_type=\"timed\"")
+            }) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("apply did not retry while the previous connection held its slot");
+
+        assert_eq!(
+            database.get_replication_slot_state(&slot_name).await.unwrap(),
+            Some(ReplicationSlotState::Inactive)
+        );
+        drop((stream, client));
+    }
+
     streamed.notified().await;
     wait_for_table_state_type(&store, table_id, TableStateType::Ready, Duration::from_secs(30))
         .await
@@ -940,6 +979,16 @@ async fn restart_reclaims_table_sync_slot_after_sync_done_write() {
     assert_events_equal(inserts, &build_expected_users_inserts(2, &users, vec![("user_2", 2)]));
     assert_eq!(destination.get_table_rows().await[&table_id].len(), 1);
     assert!(!destination.was_table_dropped_for_copy(table_id).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_reclaims_table_sync_slot_after_sync_done_write() {
+    assert_restart_reclaims_table_sync_slot(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_reclaims_table_sync_slot_after_apply_slot_retry() {
+    assert_restart_reclaims_table_sync_slot(true).await;
 }
 
 /// A rejected checkpoint deletion still leaves the completed slot gone.

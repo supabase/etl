@@ -496,7 +496,7 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
         }
     }
 
-    if let GetOrCreateSlotResult::GetSlot(_) = &slot {
+    if let GetOrCreateSlotResult::GetSlot(existing) = &slot {
         let slot_state = replication_client.get_slot_state(&slot_name).await?;
 
         // If the slot was invalidated, we need to handle its invalidation based
@@ -511,6 +511,16 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
                 replication_slot,
             )
             .await;
+        }
+
+        // A previous walsender can outlive the pipeline. Retry before entering
+        // the apply loop so startup cleanup still runs once the slot is idle.
+        if !entered_apply_loop && existing.active {
+            bail!(
+                ErrorKind::ReplicationSlotInUse,
+                "Replication slot is active for another session",
+                format!("Waiting for replication slot '{slot_name}' to be released")
+            );
         }
 
         // An apply slot may predate this setting. Reconcile a valid slot before

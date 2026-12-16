@@ -167,7 +167,8 @@ impl OutOfBandSourcePool {
             )
             .await;
 
-        result.map(|_| ())
+        result?;
+        Ok(())
     }
 
     /// Runs one query on the pool's only connection.
