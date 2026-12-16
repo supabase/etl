@@ -845,10 +845,29 @@ async fn table_sync_shutdown_cancels_pending_retry() {
     ));
 }
 
+/// The slot PostgreSQL still considers active when the pipeline restarts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldSlot {
+    Neither,
+    Apply,
+    TableSync,
+}
+
+/// Reads the timed apply retry counter, which appears on the first retry.
+fn apply_retries(rendered: &str) -> u64 {
+    rendered
+        .lines()
+        .find(|line| {
+            line.starts_with("etl_worker_errors_total{")
+                && line.contains("worker_type=\"apply\"")
+                && line.contains("error_type=\"timed\"")
+        })
+        .map_or(0, |line| line.split_whitespace().last().unwrap().parse().unwrap())
+}
+
 /// A crash after persisting `SyncDone` leaves a slot that restart can reclaim
-/// without repeating the copy. Reopen the Postgres store to recover only
-/// what was durable when the worker exited.
-async fn assert_restart_reclaims_table_sync_slot(hold_apply_slot: bool) {
+/// without repeating the copy.
+async fn assert_restart_reclaims_table_sync_slot(held: HeldSlot) {
     let _scenario = FailScenario::setup();
     fail::cfg(TABLE_SYNC_AFTER_SYNC_DONE_WRITE_FP, "1*return(timed_retry)").unwrap();
     init_test_tracing();
@@ -864,16 +883,22 @@ async fn assert_restart_reclaims_table_sync_slot(hold_apply_slot: bool) {
 
     insert_users_data(&mut database, &users.name, 1..=1).await;
 
-    let store = PostgresStore::new(pipeline_id.as_str(), database.config.clone()).await.unwrap();
     let destination = TestDestinationWrapper::wrap(MemoryDestination::new(TestStore::new()));
-    let mut pipeline = create_pipeline(
-        &database.config,
-        pipeline_id.as_str(),
-        schema.publication_name(),
-        store,
-        destination.clone(),
-    );
+    let config = database.config.clone();
+    // Reopen the store on every start to recover only durable state.
+    let new_pipeline = async || {
+        let store = PostgresStore::new(pipeline_id.as_str(), config.clone()).await.unwrap();
+        let pipeline = create_pipeline(
+            &config,
+            pipeline_id.as_str(),
+            schema.publication_name(),
+            store.clone(),
+            destination.clone(),
+        );
+        (pipeline, store)
+    };
 
+    let (mut pipeline, _) = new_pipeline().await;
     pipeline.start().await.unwrap();
     let error = wait_for_pipeline_error(&pipeline).await;
 
@@ -888,7 +913,7 @@ async fn assert_restart_reclaims_table_sync_slot(hold_apply_slot: bool) {
         Some(ReplicationSlotState::Inactive)
     );
 
-    let store = PostgresStore::new(pipeline_id.as_str(), database.config.clone()).await.unwrap();
+    let (mut restarted, store) = new_pipeline().await;
 
     assert!(matches!(
         store.get_table_state(table_id).await.unwrap(),
@@ -908,46 +933,38 @@ async fn assert_restart_reclaims_table_sync_slot(hold_apply_slot: bool) {
         .await
         .unwrap();
 
-    let mut restarted = create_pipeline(
-        &database.config,
-        pipeline_id,
-        schema.publication_name(),
-        store.clone(),
-        destination.clone(),
-    );
-    let streamed = destination
-        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
-        .await;
-
-    // PostgreSQL may still have the previous apply connection open when
-    // the pipeline restarts. Hold it until the first startup attempt fails.
-    let previous = if hold_apply_slot {
+    let held_name = match held {
+        HeldSlot::Neither => None,
+        HeldSlot::Apply => Some(&apply_slot),
+        HeldSlot::TableSync => Some(&slot_name),
+    };
+    let mut previous = if let Some(name) = held_name {
         let client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
         let (stream, _) = client
-            .start_logical_replication(
-                &schema.publication_name(),
-                &apply_slot,
-                PgLsn::from(0),
-                None,
-            )
+            .start_logical_replication(&schema.publication_name(), name, PgLsn::from(0), None)
             .await
             .unwrap();
-        Some((client, stream, init_metrics_handle().unwrap()))
+        Some((stream, client))
     } else {
         None
     };
+
+    let streamed = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
+        .await;
+    let retry = (held == HeldSlot::Apply).then(|| {
+        let metrics = init_metrics_handle().unwrap();
+        let before = apply_retries(&metrics.render());
+        (metrics, before)
+    });
 
     // A newly created apply slot would miss this change.
     insert_users_data(&mut database, &users.name, 2..=2).await;
     restarted.start().await.unwrap();
 
-    if let Some((client, stream, metrics)) = previous {
+    if let Some((metrics, before)) = retry {
         tokio::time::timeout(Duration::from_secs(10), async {
-            while !metrics.render().lines().any(|line| {
-                line.starts_with("etl_worker_errors_total{")
-                    && line.contains("worker_type=\"apply\"")
-                    && line.contains("error_type=\"timed\"")
-            }) {
+            while apply_retries(&metrics.render()) == before {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -958,14 +975,39 @@ async fn assert_restart_reclaims_table_sync_slot(hold_apply_slot: bool) {
             database.get_replication_slot_state(&slot_name).await.unwrap(),
             Some(ReplicationSlotState::Inactive)
         );
-        drop((stream, client));
+        drop(previous.take());
     }
 
-    streamed.notified().await;
+    streamed.wait_for(Duration::from_secs(30)).notified().await;
     wait_for_table_state_type(&store, table_id, TableStateType::Ready, Duration::from_secs(30))
         .await
         .unwrap();
     restarted.shutdown_and_wait().await.unwrap();
+
+    if held == HeldSlot::TableSync {
+        // A live sync slot must survive the first restart. Once idle it
+        // remains eligible even though Apply has already persisted Ready.
+        assert_eq!(
+            database.get_replication_slot_state(&slot_name).await.unwrap(),
+            Some(ReplicationSlotState::Active)
+        );
+        drop(previous);
+        database.wait_for_slot_inactive(&slot_name).await;
+        database.wait_for_slot_inactive(&apply_slot).await;
+
+        let (mut next, reopened) = new_pipeline().await;
+
+        assert_eq!(reopened.get_table_state(table_id).await.unwrap(), Some(TableState::Ready));
+
+        let streamed = destination
+            .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 2)])
+            .await;
+
+        insert_users_data(&mut database, &users.name, 3..=3).await;
+        next.start().await.unwrap();
+        streamed.wait_for(Duration::from_secs(30)).notified().await;
+        next.shutdown_and_wait().await.unwrap();
+    }
 
     assert_eq!(database.get_replication_slot_state(&slot_name).await.unwrap(), None);
     assert_eq!(
@@ -976,19 +1018,29 @@ async fn assert_restart_reclaims_table_sync_slot(hold_apply_slot: bool) {
     let events = destination.get_events().await;
     let grouped = group_events_by_type_and_table_id(&events);
     let inserts = grouped.get(&(EventType::Insert, table_id)).unwrap();
-    assert_events_equal(inserts, &build_expected_users_inserts(2, &users, vec![("user_2", 2)]));
+    let expected = match held {
+        HeldSlot::TableSync => vec![("user_2", 2), ("user_3", 3)],
+        _ => vec![("user_2", 2)],
+    };
+
+    assert_events_equal(inserts, &build_expected_users_inserts(2, &users, expected));
     assert_eq!(destination.get_table_rows().await[&table_id].len(), 1);
     assert!(!destination.was_table_dropped_for_copy(table_id).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_reclaims_table_sync_slot_after_sync_done_write() {
-    assert_restart_reclaims_table_sync_slot(false).await;
+    assert_restart_reclaims_table_sync_slot(HeldSlot::Neither).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restart_reclaims_table_sync_slot_after_apply_slot_retry() {
-    assert_restart_reclaims_table_sync_slot(true).await;
+    assert_restart_reclaims_table_sync_slot(HeldSlot::Apply).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_reclaims_table_sync_slot_only_after_it_becomes_idle() {
+    assert_restart_reclaims_table_sync_slot(HeldSlot::TableSync).await;
 }
 
 /// A rejected checkpoint deletion still leaves the completed slot gone.
