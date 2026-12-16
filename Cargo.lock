@@ -1816,7 +1816,7 @@ dependencies = [
 [[package]]
 name = "gcp-bigquery-client"
 version = "0.28.0"
-source = "git+https://github.com/supabase/gcp-bigquery-client?rev=8035bcd1a7c3f08f8679326c40200b11901e38ed#8035bcd1a7c3f08f8679326c40200b11901e38ed"
+source = "git+https://github.com/supabase/gcp-bigquery-client?rev=c4a1a6d92fadf1d43e719943c176baf2bfc2f7be#c4a1a6d92fadf1d43e719943c176baf2bfc2f7be"
 dependencies = [
  "async-stream",
  "async-trait",
