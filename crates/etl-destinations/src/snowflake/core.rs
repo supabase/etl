@@ -127,6 +127,12 @@ fn take_data_events(iter: &mut EventIter) -> Vec<(TableId, Vec<Event>)> {
         tables[index].1.push(event);
     }
 
+    // The final group owns its rows. Release the input allocation before
+    // awaiting writes.
+    if iter.len() == 0 {
+        *iter = Vec::new().into_iter().peekable();
+    }
+
     tables
 }
 

@@ -4,12 +4,12 @@ use chrono::{NaiveTime, Timelike};
 use duckdb::{
     arrow::{
         array::{
-            ArrayRef, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array,
-            Int16Array, Int32Array, Int64Array, StringArray, Time64MicrosecondArray,
-            TimestampMicrosecondArray, UInt64Array,
+            ArrayRef, BooleanArray, Date32Array, Float32Array, Float64Array, Int16Array,
+            Int32Array, Int64Array, Time64MicrosecondArray, TimestampMicrosecondArray, UInt64Array,
             builder::{
-                BooleanBuilder, Float32Builder, Float64Builder, Int16Builder, Int32Builder,
-                Int64Builder, ListBuilder, PrimitiveBuilder, UInt64Builder,
+                BinaryBuilder, BooleanBuilder, Float32Builder, Float64Builder, Int16Builder,
+                Int32Builder, Int64Builder, ListBuilder, PrimitiveBuilder, StringBuilder,
+                UInt64Builder,
             },
         },
         datatypes::{ArrowPrimitiveType, DataType, Field, Schema, TimeUnit as ArrowTimeUnit},
@@ -29,7 +29,7 @@ use etl::{
 use pg_escape::quote_literal;
 
 use crate::{
-    ducklake::DUCKLAKE_COLUMN_NAME_MAPPING,
+    ducklake::{DUCKLAKE_COLUMN_NAME_MAPPING, sql::format_literals},
     retry::{ClassifiedError, classified_error},
 };
 
@@ -123,27 +123,28 @@ pub(super) fn prepare_copy_rows(
     replicated_table_schema: &ReplicatedTableSchema,
     table_rows: Vec<TableRow>,
 ) -> EtlResult<(PreparedRows, BatchColumns)> {
-    let list_limit = usize::try_from(i32::MAX).expect("Arrow's list offset limit fits in usize");
-    prepare_copy_rows_with_list_limit(replicated_table_schema, table_rows, list_limit)
+    let offset_limit = usize::try_from(i32::MAX).expect("Arrow's offset limit fits in usize");
+    prepare_copy_rows_with_offset_limit(replicated_table_schema, table_rows, offset_limit)
 }
 
-/// Prepares COPY rows with a maximum child offset for each Arrow list column.
-fn prepare_copy_rows_with_list_limit(
+/// Prepares COPY rows with a maximum offset for variable-width Arrow columns.
+fn prepare_copy_rows_with_offset_limit(
     replicated_table_schema: &ReplicatedTableSchema,
     table_rows: Vec<TableRow>,
-    list_limit: usize,
+    offset_limit: usize,
 ) -> EtlResult<(PreparedRows, BatchColumns)> {
     let mut columns = BatchColumns::new(replicated_table_schema);
     let Some(column_kinds) = arrow_column_kinds(replicated_table_schema) else {
         return Ok((prepare_rows(table_rows, &mut columns), columns));
     };
 
-    let mut child_capacities = if column_kinds.iter().any(|kind| kind.is_list()) {
+    let mut child_capacities = if column_kinds.iter().any(|kind| kind.needs_child_capacity()) {
         vec![0; column_kinds.len()]
     } else {
         Vec::new()
     };
-    if !copy_rows_match_arrow_kinds(&column_kinds, &table_rows, &mut child_capacities, list_limit) {
+    if !copy_rows_match_arrow_kinds(&column_kinds, &table_rows, &mut child_capacities, offset_limit)
+    {
         return Ok((prepare_rows(table_rows, &mut columns), columns));
     }
 
@@ -207,10 +208,12 @@ fn list_data_type(child_type: DataType) -> DataType {
 
 impl ArrowColumnKind {
     /// Returns whether this kind needs a child capacity.
-    fn is_list(self) -> bool {
+    fn needs_child_capacity(self) -> bool {
         matches!(
             self,
-            Self::BoolArray
+            Self::Utf8
+                | Self::Binary
+                | Self::BoolArray
                 | Self::I16Array
                 | Self::I32Array
                 | Self::I64Array
@@ -266,12 +269,12 @@ enum ArrowColumnValues {
     U64(Vec<Option<u64>>),
     F32(Vec<Option<f32>>),
     F64(Vec<Option<f64>>),
-    Utf8(Vec<Option<String>>),
+    Utf8(StringBuilder),
     Date32(Vec<Option<i32>>),
     Time64Microsecond(Vec<Option<i64>>),
     TimestampMicrosecond(Vec<Option<i64>>),
     TimestampTzMicrosecond(Vec<Option<i64>>),
-    Binary(Vec<Option<Vec<u8>>>),
+    Binary(BinaryBuilder),
     BoolArray(ListBuilder<BooleanBuilder>),
     I16Array(ListBuilder<Int16Builder>),
     I32Array(ListBuilder<Int32Builder>),
@@ -292,7 +295,9 @@ impl ArrowColumnValues {
             ArrowColumnKind::U64 => Self::U64(Vec::with_capacity(capacity)),
             ArrowColumnKind::F32 => Self::F32(Vec::with_capacity(capacity)),
             ArrowColumnKind::F64 => Self::F64(Vec::with_capacity(capacity)),
-            ArrowColumnKind::Utf8 => Self::Utf8(Vec::with_capacity(capacity)),
+            ArrowColumnKind::Utf8 => {
+                Self::Utf8(StringBuilder::with_capacity(capacity, child_capacity))
+            }
             ArrowColumnKind::Date32 => Self::Date32(Vec::with_capacity(capacity)),
             ArrowColumnKind::Time64Microsecond => {
                 Self::Time64Microsecond(Vec::with_capacity(capacity))
@@ -303,7 +308,9 @@ impl ArrowColumnValues {
             ArrowColumnKind::TimestampTzMicrosecond => {
                 Self::TimestampTzMicrosecond(Vec::with_capacity(capacity))
             }
-            ArrowColumnKind::Binary => Self::Binary(Vec::with_capacity(capacity)),
+            ArrowColumnKind::Binary => {
+                Self::Binary(BinaryBuilder::with_capacity(capacity, child_capacity))
+            }
             ArrowColumnKind::BoolArray => Self::BoolArray(ListBuilder::with_capacity(
                 BooleanBuilder::with_capacity(child_capacity),
                 capacity,
@@ -334,12 +341,12 @@ impl ArrowColumnValues {
             (Self::F32(values), Cell::F32(value)) => values.push(Some(value)),
             (Self::F64(values), Cell::Null) => values.push(None),
             (Self::F64(values), Cell::F64(value)) => values.push(Some(value)),
-            (Self::Utf8(values), Cell::Null) => values.push(None),
-            (Self::Utf8(values), Cell::String(value)) => values.push(Some(value)),
-            (Self::Utf8(values), Cell::Numeric(value)) => values.push(Some(value.to_string())),
-            (Self::Utf8(values), Cell::TimeTz(value)) => values.push(Some(value.to_string())),
-            (Self::Utf8(values), Cell::Uuid(value)) => values.push(Some(value.to_string())),
-            (Self::Utf8(values), Cell::Json(value)) => values.push(Some(value.to_string())),
+            (Self::Utf8(values), Cell::Null) => values.append_null(),
+            (Self::Utf8(values), Cell::String(value)) => values.append_value(value),
+            (Self::Utf8(values), Cell::Numeric(value)) => values.append_value(value.to_string()),
+            (Self::Utf8(values), Cell::TimeTz(value)) => values.append_value(value.to_string()),
+            (Self::Utf8(values), Cell::Uuid(value)) => values.append_value(value.to_string()),
+            (Self::Utf8(values), Cell::Json(value)) => values.append_value(value.to_string()),
             (Self::Date32(values), Cell::Null) => values.push(None),
             (Self::Date32(values), Cell::Date(Date::Value(value))) => {
                 values.push(Some(value.to_epoch_days()));
@@ -356,8 +363,8 @@ impl ArrowColumnValues {
             (Self::TimestampTzMicrosecond(values), Cell::TimestampTz(Timestamp::Value(value))) => {
                 values.push(Some(value.timestamp_micros()));
             }
-            (Self::Binary(values), Cell::Null) => values.push(None),
-            (Self::Binary(values), Cell::Bytes(value)) => values.push(Some(value)),
+            (Self::Binary(values), Cell::Null) => values.append_null(),
+            (Self::Binary(values), Cell::Bytes(value)) => values.append_value(value),
             (Self::BoolArray(builder), Cell::Null) => builder.append_null(),
             (Self::BoolArray(builder), Cell::Array(ArrayCell::Bool(array))) => {
                 // BooleanBuilder::extend builds a temporary array for every
@@ -421,17 +428,14 @@ impl ArrowColumnValues {
             Self::U64(values) => Arc::new(UInt64Array::from(values)),
             Self::F32(values) => Arc::new(Float32Array::from(values)),
             Self::F64(values) => Arc::new(Float64Array::from(values)),
-            Self::Utf8(values) => Arc::new(StringArray::from(values)),
+            Self::Utf8(mut builder) => Arc::new(builder.finish()),
             Self::Date32(values) => Arc::new(Date32Array::from(values)),
             Self::Time64Microsecond(values) => Arc::new(Time64MicrosecondArray::from(values)),
             Self::TimestampMicrosecond(values) => Arc::new(TimestampMicrosecondArray::from(values)),
             Self::TimestampTzMicrosecond(values) => {
                 Arc::new(TimestampMicrosecondArray::from(values).with_timezone_utc())
             }
-            Self::Binary(values) => {
-                let values: Vec<Option<&[u8]>> = values.iter().map(Option::as_deref).collect();
-                Arc::new(BinaryArray::from_opt_vec(values))
-            }
+            Self::Binary(mut builder) => Arc::new(builder.finish()),
             Self::BoolArray(mut builder) => Arc::new(builder.finish()),
             Self::I16Array(mut builder) => Arc::new(builder.finish()),
             Self::I32Array(mut builder) => Arc::new(builder.finish()),
@@ -483,9 +487,12 @@ fn arrow_column_kind(column_schema: &ColumnSchema) -> Option<ArrowColumnKind> {
     }
 }
 
-/// Returns the child count for a compatible, non-NULL list cell.
-fn list_child_count(cell: &Cell, kind: ArrowColumnKind) -> Option<usize> {
+/// Counts list elements or payload bytes already available without formatting.
+/// Formatted text grows on demand so the preflight never renders a value twice.
+fn arrow_child_count(cell: &Cell, kind: ArrowColumnKind) -> Option<usize> {
     match (kind, cell) {
+        (ArrowColumnKind::Utf8, Cell::String(value)) => Some(value.len()),
+        (ArrowColumnKind::Binary, Cell::Bytes(value)) => Some(value.len()),
         (ArrowColumnKind::BoolArray, Cell::Array(ArrayCell::Bool(values))) => Some(values.len()),
         (ArrowColumnKind::I16Array, Cell::Array(ArrayCell::I16(values))) => Some(values.len()),
         (ArrowColumnKind::I32Array, Cell::Array(ArrayCell::I32(values))) => Some(values.len()),
@@ -502,16 +509,20 @@ fn list_child_count(cell: &Cell, kind: ArrowColumnKind) -> Option<usize> {
 /// # Panics
 ///
 /// In debug builds, panics unless `child_capacities` has one entry per column
-/// for a schema with lists and is empty otherwise.
+/// for a schema with variable-width columns and is empty otherwise.
 fn copy_rows_match_arrow_kinds(
     column_kinds: &[ArrowColumnKind],
     table_rows: &[TableRow],
     child_capacities: &mut [usize],
-    list_limit: usize,
+    offset_limit: usize,
 ) -> bool {
     debug_assert_eq!(
         child_capacities.len(),
-        if column_kinds.iter().any(|kind| kind.is_list()) { column_kinds.len() } else { 0 },
+        if column_kinds.iter().any(|kind| kind.needs_child_capacity()) {
+            column_kinds.len()
+        } else {
+            0
+        },
         "Arrow copy child capacities must match the column kinds"
     );
 
@@ -526,17 +537,17 @@ fn copy_rows_match_arrow_kinds(
         }
 
         cells.zip(child_capacities.iter_mut()).all(|((cell, kind), capacity)| {
-            let Some(child_count) = list_child_count(cell, *kind) else {
+            let Some(child_count) = arrow_child_count(cell, *kind) else {
                 return cell_matches_arrow_kind(cell, *kind);
             };
 
-            // Child lengths never decrease, so every prefix of a validated list
-            // fits the signed 32-bit offset range used by ListBuilder.
+            // Arrow uses signed 32-bit offsets for lists, strings and binary
+            // data.
             let Some(total) = capacity.checked_add(child_count) else {
                 return false;
             };
             *capacity = total;
-            total <= list_limit
+            total <= offset_limit
         })
     })
 }
@@ -617,8 +628,9 @@ fn time_micros_since_midnight(value: NaiveTime) -> i64 {
     i64::from(value.num_seconds_from_midnight()) * 1_000_000 + i64::from(value.nanosecond() / 1_000)
 }
 
+/// Wraps encoded cells in a SQL row literal.
 fn sql_row_literal(values: impl Iterator<Item = String>) -> String {
-    format!("({})", values.collect::<Vec<_>>().join(", "))
+    format_literals("(", &values.collect::<Vec<_>>(), ")")
 }
 
 /// Serializes a borrowed row into a SQL `VALUES (...)` tuple.
@@ -786,7 +798,7 @@ fn array_cell_to_sql_literal(arr: &ArrayCell) -> String {
             .collect(),
     };
 
-    format!("[{}]", values.join(", "))
+    format_literals("[", &values, "]")
 }
 
 /// Returns a DuckDB SQL literal for a floating-point value.
@@ -909,7 +921,7 @@ fn array_cell_to_value(arr: ArrayCell) -> Value {
 #[cfg(test)]
 pub(super) mod tests {
     use chrono::NaiveDate;
-    use duckdb::arrow::array::{Array, ListArray};
+    use duckdb::arrow::array::{Array, BinaryArray, ListArray, StringArray};
     use etl::{
         data::{PgTime, Timestamp},
         schema::{
@@ -1081,6 +1093,27 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn copy_sizes_text_and_binary_by_bytes_and_preserves_nulls() {
+        let schema = copy_schema(&[("text", PgType::TEXT, true), ("data", PgType::BYTEA, true)]);
+        let rows = vec![
+            TableRow::new(vec![Cell::String("é".into()), Cell::Bytes(vec![0, 255, 1])]),
+            TableRow::new(vec![Cell::Null, Cell::Null]),
+            TableRow::new(vec![Cell::String(String::new()), Cell::Bytes(Vec::new())]),
+        ];
+        let mut capacities = [0; 2];
+        let kinds = arrow_column_kinds(&schema).unwrap();
+        assert!(copy_rows_match_arrow_kinds(&kinds, &rows, &mut capacities, 3));
+        assert_eq!(capacities, [2, 3]);
+        assert!(!copy_rows_match_arrow_kinds(&kinds, &rows, &mut [0; 2], 2));
+
+        let batch = arrow_batch(prepare_copy_rows(&schema, rows).unwrap().0);
+        let text = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        let data = batch.column(1).as_any().downcast_ref::<BinaryArray>().unwrap();
+        assert_eq!(text, &StringArray::from(vec![Some("é"), None, Some("")]));
+        assert_eq!(data, &BinaryArray::from_opt_vec(vec![Some(&[0, 255, 1]), None, Some(&[])]));
+    }
+
+    #[test]
     fn prepare_copy_rows_uses_arrow_for_supported_columns() {
         let schema = replicated_schema(vec![
             ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false),
@@ -1222,7 +1255,7 @@ pub(super) mod tests {
 
         // Three child values is exactly the limit for the right column. Each
         // column has its own limit, so the combined four child values fit.
-        let batch = arrow_batch(prepare_copy_rows_with_list_limit(&schema, rows, 3).unwrap().0);
+        let batch = arrow_batch(prepare_copy_rows_with_offset_limit(&schema, rows, 3).unwrap().0);
         let left = list_column(&batch, 1);
         let right = list_column(&batch, 2);
 
@@ -1289,7 +1322,7 @@ pub(super) mod tests {
         ];
         let expected = sql_literals(prepare_rows(rows.clone(), &mut BatchColumns::new(&schema)));
 
-        let actual = sql_literals(prepare_copy_rows_with_list_limit(&schema, rows, 2).unwrap().0);
+        let actual = sql_literals(prepare_copy_rows_with_offset_limit(&schema, rows, 2).unwrap().0);
 
         assert_eq!(actual, expected);
     }

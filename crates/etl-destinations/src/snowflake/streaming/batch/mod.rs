@@ -244,7 +244,7 @@ impl RowBatchBuilder {
         } else {
             None
         };
-        self.open.append_frame(frame.as_slice(), offset)?;
+        self.open.append_frame(frame, offset)?;
         Ok(Completed(completed))
     }
 
