@@ -41,36 +41,65 @@ An unsupported change, such as `integer` to `text`, stops replication with
 `SourceSchemaError`. Resynchronize the table to copy it with the new types.
 Restarting alone will encounter the same change.
 
-All four destinations support increasing or removing a `varchar` length limit,
-changing `varchar` to `text`, changing `text` to unbounded `varchar`, and
-increasing fractional precision within a time or timestamp type. The same
-rules apply to array elements. Narrowing a type, changing a numeric scale,
-or switching between timestamps with and without a time zone requires a resync.
+**Reuse** means that the new writes fit the existing column and preserve
+the meaning of stored values. **Promote** means that DuckLake changes the
+column type in the schema transaction and reads older files using the wider
+type. Neither operation backfills rows. **Resync** means that ETL stops
+before applying the plan.
 
-All four destinations accept `jsonb` to `json`. Only BigQuery and Snowflake
-accept the reverse. PostgreSQL can normalize a JSON number from `1e2` to
-`100` when converting to `jsonb`. Those values compare differently in
-ClickHouse strings and DuckLake JSON.
+| PostgreSQL change | BigQuery | ClickHouse | DuckLake | Snowflake |
+| --- | --- | --- | --- | --- |
+| Increase or remove a `varchar` limit, `varchar` to `text`, or `text` to unbounded `varchar` | Reuse | Reuse | Reuse | Reuse |
+| Increase fractional precision within a time or timestamp type | Reuse | Reuse | Reuse | Reuse |
+| `smallint` to `integer` or `bigint`, or `integer` to `bigint` | Reuse | Resync | Promote | Reuse |
+| `real` to `double precision` | Reuse | Resync | Promote | Resync |
+| `smallint` to `real` or `double precision`, or `integer` to `double precision` | Resync | Resync | Promote | Resync |
+| `oid` to `bigint` or `uuid` to `text` | Reuse | Resync | Resync | Reuse |
+| `jsonb` to `json` | Reuse | Reuse | Reuse | Reuse |
+| `json` to `jsonb` | Reuse | Resync | Resync | Reuse |
+| Increase `numeric` precision at the same scale | Reuse | Reuse | Promote or reuse within the same storage family | Reuse |
+| Remove `numeric` precision and scale limits | Reuse | Reuse | Reuse only for `VARCHAR` storage | Reuse |
+| Other changes, including narrowing, changing scale, and switching time zone semantics | Resync | Resync | Resync | Resync |
 
-| Destination | Additional supported changes | How existing rows are handled |
-| --- | --- | --- |
-| BigQuery | Widen signed integers, change `real` to `double precision`, `oid` to `bigint`, or `uuid` to `text` | ETL reuses the existing column. [Changing its physical type](https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/data-definition-language#alter_column_set_data_type_statement) requires streaming to stop. |
-| ClickHouse | Only compatible changes that keep the same ClickHouse type | Even `integer` to `bigint` would [rewrite stored data](https://clickhouse.com/docs/reference/statements/alter/column#modify-column). A shared `String` type is insufficient when encodings differ, as with `bytea` and `text`. |
-| DuckLake | Widen signed integers, change `real` to `double precision`, `smallint` to `real` or `double precision`, or `integer` to `double precision` | DuckLake [promotes the column](https://ducklake.select/docs/stable/duckdb/usage/schema_evolution#type-promotion) in the schema transaction and reads older files using the wider type. |
-| Snowflake | Widen signed integers, change `oid` to `bigint`, or change `uuid` to `text` | [Integer aliases](https://docs.snowflake.com/en/sql-reference/data-types-numeric) already use `NUMBER(38,0)`. ETL checks that existing scalar JSON columns use `VARIANT`. Widening `real` to `double precision` can change the number sent to Snowpipe, so ETL rejects it. |
+The same rules apply to array elements. Key and replica identity requirements
+still apply. A matching destination type alone does not establish compatibility.
 
-For `numeric(p,s)`, ETL accepts increasing precision at the same scale or
-removing the constraint when the storage type stays the same. DuckLake also
-promotes `DECIMAL` to a wider `DECIMAL` at the same scale, up to 38 digits.
-Switching between DuckLake `DECIMAL` and its `VARCHAR` fallback requires a resync.
+- [BigQuery](https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/data-definition-language#alter_column_set_data_type_statement)
+  requires streaming to stop before altering a column type. Even when the
+  storage type stays `INT64`, changing `integer` to `oid` would turn `-1` into
+  `4294967295` in PostgreSQL.
+- [ClickHouse](https://clickhouse.com/docs/reference/statements/alter/column#modify-column)
+  rewrites stored data to widen an integer. It also stores both `bytea` and
+  `text` as `String`, but ETL encodes binary values as hex without the
+  PostgreSQL prefix.
+- [DuckLake](https://ducklake.select/docs/stable/duckdb/usage/schema_evolution#type-promotion)
+  can widen a scalar `DECIMAL` to 38 digits at the same scale. Switching to
+  or from the `VARCHAR` fallback requires a resync. Numeric arrays always
+  use `VARCHAR[]`. DuckLake JSON and ClickHouse strings compare the text of
+  JSON numbers, which PostgreSQL can change from `1e2` to `100` on conversion
+  to `jsonb`.
+- [Snowflake integer aliases](https://docs.snowflake.com/en/sql-reference/data-types-numeric)
+  already use `NUMBER(38,0)`. Widening `real` to `double precision` can change
+  the number ETL sends to Snowpipe. ETL also checks that existing scalar JSON
+  columns use `VARIANT` before applying a JSON type change.
 
 <Callout className="etl-callout" type="warn" title="Resynchronize after transforming existing values">
-  ETL sees schema snapshots. PostgreSQL does not send row events for values
-  rewritten by [`ALTER COLUMN ... TYPE ... USING`](https://www.postgresql.org/docs/18/sql-altertable.html).
-  For example, `integer` to `bigint` with `USING amount * 100` requires a
-  resync even on a destination that supports the widening. Also resynchronize
-  tables where an older ETL version skipped a type change and left the
-  destination out of sync.
+  The event trigger captures the resulting schema. For a column that
+  contains `12`, both migrations below produce a `bigint` column.
+
+  | Alternative migrations | Value in PostgreSQL | Value after a destination widening |
+  | --- | --- | --- |
+  | `alter column amount type bigint` | `12` | `12` |
+  | `alter column amount type bigint using amount * 100` | `1200` | `12` |
+
+  PostgreSQL sends no row updates for the rewrite. Its
+  [rewrite event](https://www.postgresql.org/docs/19/functions-event-triggers.html)
+  reports a type change in both cases. Resynchronize if a
+  [`USING` expression](https://www.postgresql.org/docs/18/sql-altertable.html)
+  changes existing values beyond the ordinary cast.
+
+  Also resynchronize tables where an older ETL version skipped a type change
+  and left the destination out of sync.
 </Callout>
 
 ## Initial-copy schema protection

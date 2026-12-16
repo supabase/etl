@@ -1583,9 +1583,12 @@ fn validate_bigquery_schema_plan(
     new_schema: &ReplicatedTableSchema,
     plan: &SchemaPlan,
 ) -> EtlResult<()> {
-    for addition in &plan.diff().added_columns {
-        if addition.reason == ColumnPresenceChangeReason::ReplicationMask
-            && is_array_type(&addition.after_column_schema.typ)
+    for operation in plan.ordered_operations() {
+        let SchemaOperation::AddColumn { after_column_schema, reason } = operation else {
+            continue;
+        };
+        if *reason == ColumnPresenceChangeReason::ReplicationMask
+            && is_array_type(&after_column_schema.typ)
         {
             bail!(
                 ErrorKind::SourceSchemaError,
@@ -1596,7 +1599,7 @@ fn validate_bigquery_schema_plan(
                      empty array, so ETL cannot preserve unknown historical values. Resynchronize \
                      the table to replicate this column.",
                     new_schema.name(),
-                    addition.after_column_schema.name
+                    after_column_schema.name
                 )
             );
         }

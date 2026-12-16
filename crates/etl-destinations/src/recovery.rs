@@ -7,8 +7,8 @@ use etl::{
     error::{ErrorKind, EtlResult},
     etl_error,
     schema::{
-        ColumnSchema, ReplicatedTableSchema, ReplicationMask, SchemaPlan, SnapshotId, TableId,
-        Type, numeric_modifiers,
+        ColumnAlterationKind, ColumnSchema, ReplicatedTableSchema, ReplicationMask,
+        SchemaOperation, SchemaPlan, SnapshotId, TableId, Type, numeric_modifiers,
     },
 };
 
@@ -82,19 +82,26 @@ pub(crate) fn preserves_json_text(before: &ColumnSchema, after: &ColumnSchema) -
     )
 }
 
-/// Validates the complete diff before recording a pending transition or
-/// executing any DDL. Use endpoint names even when a plan contains temporary
-/// renames.
+/// Validates all type operations before recording a pending transition or
+/// executing any DDL. The planner has already mapped names, resolved renames
+/// and separated nullability and default changes from each type change.
 pub(crate) fn ensure_supported_type_changes(
     table_name: impl Display,
     plan: &SchemaPlan,
     description: &'static str,
     supports: impl Fn(&ColumnSchema, &ColumnSchema) -> bool,
 ) -> EtlResult<()> {
-    for change in &plan.diff().altered_columns {
-        let before = change.before_column_schema();
-        let after = change.after_column_schema();
-        if change.data_type_changed() && !supports(before, after) {
+    for operation in plan.ordered_operations() {
+        let SchemaOperation::AlterColumn { alteration } = operation else {
+            continue;
+        };
+        if alteration.kind() != ColumnAlterationKind::Type {
+            continue;
+        }
+
+        let before = alteration.before_column_schema();
+        let after = alteration.after_column_schema();
+        if !supports(before, after) {
             return Err(etl_error!(
                 ErrorKind::SourceSchemaError,
                 description,

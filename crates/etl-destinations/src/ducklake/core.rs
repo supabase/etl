@@ -5748,6 +5748,61 @@ mod tests {
         }
     }
 
+    /// One source column is renamed, widened, made nullable and given a new
+    /// default. A different column takes its old name before the promotion.
+    #[test]
+    fn type_promotion_uses_the_mapped_rename_target_in_operation_order() {
+        let before = ColumnSchema::new("Amount".to_owned(), PgType::INT4, -1, 1, false)
+            .with_default_expression("1".to_owned());
+        let after = ColumnSchema::new("Total".to_owned(), PgType::INT8, -1, 1, true)
+            .with_default_expression("2".to_owned());
+        let plan = shared_schema_plan(
+            SchemaDiff::new(
+                vec![ColumnSchema::new("Amount".to_owned(), PgType::TEXT, -1, 3, true)],
+                vec![ColumnSchema::new("Removed".to_owned(), PgType::TEXT, -1, 2, true)],
+                vec![ColumnMetadataChange::between(&before, &after).unwrap()],
+            ),
+            ["Amount", "Removed"],
+            ["Total", "Amount"],
+        );
+        let column = |name: &str, typ: &str, nullable| DuckLakeColumn {
+            name: name.to_owned(),
+            data_type: typ.to_owned(),
+            nullable,
+        };
+        let table = ducklake_table_name();
+
+        ensure_ducklake_type_changes_are_supported(&table, &plan).unwrap();
+        let ddl = plan_ducklake_schema_ddl_for_columns(
+            &table,
+            vec![column("amount", "INTEGER", false), column("removed", "VARCHAR", true)],
+            &plan,
+        )
+        .unwrap();
+
+        assert_eq!(
+            ddl.statements.iter().map(|statement| statement.sql.as_str()).collect::<Vec<_>>(),
+            [
+                r#"alter table "lake"."public"."users" drop column "removed""#,
+                r#"alter table "lake"."public"."users" rename column "amount" to "total""#,
+                r#"alter table "lake"."public"."users" add column "amount" varchar"#,
+                r#"alter table "lake"."public"."users" alter column "total" set type bigint"#,
+                r#"alter table "lake"."public"."users" alter column "total" drop not null"#,
+                r#"alter table "lake"."public"."users" alter column "total" drop default"#,
+                r#"alter table "lake"."public"."users" alter column "total" set default 2"#,
+            ]
+        );
+
+        // On replay only the idempotent default replacement is needed.
+        let replay = plan_ducklake_schema_ddl_for_columns(
+            &table,
+            vec![column("total", "BIGINT", true), column("amount", "VARCHAR", true)],
+            &plan,
+        )
+        .unwrap();
+        assert_eq!(replay.statements, ddl.statements[5..]);
+    }
+
     #[test]
     fn ducklake_type_promotion_skips_an_already_committed_change() {
         let before_column_schema = ColumnSchema::new("value".to_owned(), PgType::INT4, -1, 1, true);
