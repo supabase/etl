@@ -518,10 +518,6 @@ where
         columns: &mut Option<CachedColumns>,
         channel: &mut Option<TableChannel<C>>,
     ) -> EtlResult<Completed> {
-        let (full_row, missing) =
-            normalize_update_row(&e.replicated_table_schema, e.updated_table_row, e.old_table_row)
-                .map_err(EtlError::from)?;
-
         let table_id = e.replicated_table_schema.id();
         let cached = self.prepare_columns(columns, &e.replicated_table_schema).await?;
         let offset = OffsetToken::new(e.commit_lsn, e.tx_ordinal);
@@ -529,6 +525,9 @@ where
             return Ok(Completed::default());
         }
 
+        let (full_row, missing) =
+            normalize_update_row(&e.replicated_table_schema, e.updated_table_row, e.old_table_row)
+                .map_err(EtlError::from)?;
         builder
             .push_row(
                 &cached.columns,

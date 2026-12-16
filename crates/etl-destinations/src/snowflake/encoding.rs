@@ -14,7 +14,10 @@ use serde::{
 
 use crate::snowflake::{
     Error, Result,
-    schema::{CDC_MISSING_COLUMNS_COLUMN, CDC_OPERATION_COLUMN, CDC_SEQUENCE_COLUMN, is_json_type},
+    schema::{
+        CDC_MISSING_COLUMNS_COLUMN, CDC_OPERATION_COLUMN, CDC_SEQUENCE_COLUMN, is_json_type,
+        validate_materialization_eligibility, validate_primary_key_identity,
+    },
 };
 
 /// Lowercase digits for `bytea` hex text.
@@ -470,9 +473,10 @@ fn ensure_primary_key_unchanged(
 /// Normalizes updates while preserving complete-row schema admission.
 ///
 /// Partial rows require a supported, nondeferrable primary key with every key
-/// column replicated. Any update for a table with a supported primary-key
-/// identity rejects a delivered key change because no extra tombstone or event
-/// offset is introduced for a changed key.
+/// column replicated. Complete-row updates also reject delivered key changes
+/// on tables eligible for companion-view materialization because no extra
+/// tombstone or event offset is introduced for a changed key, while raw-only
+/// tables remain permissive.
 pub(super) fn normalize_update_row(
     schema: &ReplicatedTableSchema,
     row: UpdatedTableRow,
@@ -481,7 +485,7 @@ pub(super) fn normalize_update_row(
     match row {
         UpdatedTableRow::Full(row) => {
             if let Some(old) = old
-                && crate::snowflake::schema::validate_primary_key_identity(schema).is_ok()
+                && validate_materialization_eligibility(schema).is_ok()
             {
                 if row.values().len() != schema.column_schemas().len() {
                     return Err(Error::UnsupportedLayout(
@@ -493,7 +497,7 @@ pub(super) fn normalize_update_row(
             Ok((row, Vec::new()))
         }
         UpdatedTableRow::Partial(row) => {
-            crate::snowflake::schema::validate_primary_key_identity(schema)?;
+            validate_primary_key_identity(schema)?;
             if row.total_columns() != schema.column_schemas().len() {
                 return Err(Error::UnsupportedLayout(
                     "Partial row width does not match the replicated layout".to_owned(),
@@ -1078,8 +1082,21 @@ mod tests {
         );
         let (row, missing) = normalize_update_row(
             &alternative,
-            update,
+            update.clone(),
             Some(OldTableRow::Key(TableRow::new(vec![Cell::String("before".into())]))),
+        )
+        .unwrap();
+        assert!(missing.is_empty());
+        assert_eq!(row.values()[1], Cell::I32(7));
+
+        let mut cdc_prefixed_table = schema.inner().clone();
+        cdc_prefixed_table.column_schemas[2].name = "_cdc_custom".into();
+        let raw_only_cdc_prefix = ReplicatedTableSchema::all(Arc::new(cdc_prefixed_table));
+        assert!(materialization_query("db", "schema", "table", &raw_only_cdc_prefix).is_err());
+        let (row, missing) = normalize_update_row(
+            &raw_only_cdc_prefix,
+            update,
+            Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(8)]))),
         )
         .unwrap();
         assert!(missing.is_empty());

@@ -102,6 +102,21 @@ pub(super) fn validate_primary_key_identity(schema: &ReplicatedTableSchema) -> R
     Ok(())
 }
 
+/// Checks whether `schema` supports companion-view materialization.
+///
+/// Materialization requires a complete nondeferrable primary-key identity and
+/// source column names outside the reserved `_cdc_` prefix.
+pub(super) fn validate_materialization_eligibility(schema: &ReplicatedTableSchema) -> Result<()> {
+    validate_primary_key_identity(schema)?;
+    if schema.column_schemas().any(|column| column.name.starts_with("_cdc_")) {
+        return Err(Error::Config(
+            "Source column names beginning with _cdc_ are reserved by the materialization query"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Builds the column definitions string.
 ///
 /// Source columns are followed by the CDC operation, sequence number, and
