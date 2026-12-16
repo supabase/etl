@@ -44,7 +44,10 @@ use crate::{
             drop_current_view_sql, supports_column_default, trailing_cdc_columns,
         },
     },
-    recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
+    recovery::{
+        ensure_destination_schema_matches_metadata, ensure_relation_schema_transition,
+        ensure_supported_type_changes, is_compatible_type_change, preserves_json_text,
+    },
     retry::{RetryPolicy, retry_with_backoff},
     table_name::try_stringify_table_name,
 };
@@ -263,73 +266,25 @@ fn clickhouse_add_column_definition(
     (destination_column_schema, !preserve_not_null)
 }
 
-/// Returns whether `typ` holds wall-clock timestamps without a time zone.
-fn is_wall_clock_timestamp(typ: &Type) -> bool {
-    matches!(*typ, Type::TIMESTAMP | Type::TIMESTAMP_ARRAY)
-}
-
-/// Rejects source type changes that change the mapped ClickHouse type before
-/// any metadata or DDL mutation.
-///
-/// ETL does not alter ClickHouse column types. Postgres rewrites existing rows
-/// with its own cast or `USING` expression and emits no row events for that
-/// rewrite, so a ClickHouse `CAST` of the stored rows could disagree with the
-/// source. Writing new rows into the old column would instead reinterpret
-/// RowBinary bytes or fail every insert. Changes that keep the mapped type,
-/// such as `varchar(50)` to `varchar(100)`, need no DDL and are accepted.
-///
-/// `timestamp` and `timestamptz` share a ClickHouse type, but a change between
-/// them is still rejected: Postgres converts existing values through the
-/// session time zone, so stored ClickHouse rows would no longer match.
+/// ClickHouse MODIFY COLUMN can rewrite parts, and RowBinary requires the
+/// exact physical type. Even equal types can differ in meaning, as with
+/// wall-clock timestamps and instants stored as DateTime64 in UTC.
 fn ensure_clickhouse_type_changes_are_supported(
     table_name: &str,
     plan: &SchemaPlan,
 ) -> EtlResult<()> {
-    for operation in plan.ordered_operations() {
-        let SchemaOperation::AlterColumn { alteration } = operation else {
-            continue;
-        };
-        if alteration.kind() != ColumnAlterationKind::Type {
-            continue;
-        }
-
-        let before = alteration.before_column_schema();
-        let after = alteration.after_column_schema();
-        // Nullability is a separate alteration kind, so compare the types
-        // alone.
-        let before_type = clickhouse_type(&before.typ, false, false);
-        let after_type = clickhouse_type(&after.typ, false, false);
-        if before_type != after_type {
-            return Err(etl_error!(
-                ErrorKind::SourceSchemaError,
-                "ClickHouse cannot apply a source column type change",
-                format!(
-                    "Table '{table_name}' changes column '{}' from {} to {}, which changes its \
-                     ClickHouse type from '{before_type}' to '{after_type}'. ETL does not convert \
-                     existing ClickHouse rows. Resynchronize the table.",
-                    after.name,
-                    before.typ.name(),
-                    after.typ.name(),
-                )
-            ));
-        }
-        if is_wall_clock_timestamp(&before.typ) != is_wall_clock_timestamp(&after.typ) {
-            return Err(etl_error!(
-                ErrorKind::SourceSchemaError,
-                "ClickHouse cannot apply a source column type change",
-                format!(
-                    "Table '{table_name}' changes column '{}' from {} to {}. Postgres converts \
-                     existing values through the session time zone, and ETL does not convert \
-                     existing ClickHouse rows. Resynchronize the table.",
-                    after.name,
-                    before.typ.name(),
-                    after.typ.name(),
-                )
-            ));
-        }
-    }
-
-    Ok(())
+    ensure_supported_type_changes(
+        table_name,
+        plan,
+        "ClickHouse cannot apply a source column type change",
+        |before, after| {
+            // Nullability is a separate alteration.
+            is_compatible_type_change(before, after)
+                && preserves_json_text(before, after)
+                && clickhouse_type(&before.typ, false, false)
+                    == clickhouse_type(&after.typ, false, false)
+        },
+    )
 }
 
 /// Returns physical user columns after validating the trailing ETL columns.

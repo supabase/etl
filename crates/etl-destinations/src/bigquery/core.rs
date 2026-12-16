@@ -44,7 +44,10 @@ use crate::{
             column_default_sql, column_schemas_to_table_descriptor, postgres_to_bigquery_type,
         },
     },
-    recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
+    recovery::{
+        ensure_destination_schema_matches_metadata, ensure_relation_schema_transition,
+        ensure_supported_type_changes, is_compatible_type_change,
+    },
     table_name::try_stringify_table_name,
 };
 
@@ -1574,65 +1577,40 @@ fn validate_bigquery_table_shape(replicated_table_schema: &ReplicatedTableSchema
 /// field is added. That would turn an unknown value from publication filtering
 /// into invented data, so this transition requires a table resynchronization.
 ///
-/// ETL does not alter BigQuery column types. Postgres rewrites existing rows
-/// with its own cast or `USING` expression and emits no row events for that
-/// rewrite, and BigQuery allows only a few in-place widenings. Writing new
-/// rows into the old column would instead make BigQuery reject every append
-/// or store different values, such as epoch microseconds read as a packed
-/// civil time after `timestamp` becomes `timestamptz`. Changes that keep the
-/// mapped type, such as `int4` to `int8` or `varchar(50)` to `text`, need no
-/// DDL and are accepted.
+/// BigQuery requires streaming to stop before ALTER COLUMN SET DATA TYPE.
+/// Only reuse a column if the incoming writer and historical values agree.
 fn validate_bigquery_schema_plan(
     new_schema: &ReplicatedTableSchema,
     plan: &SchemaPlan,
 ) -> EtlResult<()> {
-    for operation in plan.ordered_operations() {
-        match operation {
-            SchemaOperation::AddColumn { after_column_schema, reason }
-                if *reason == ColumnPresenceChangeReason::ReplicationMask
-                    && is_array_type(&after_column_schema.typ) =>
-            {
-                bail!(
-                    ErrorKind::SourceSchemaError,
-                    "BigQuery cannot add a source array through publication filtering",
-                    format!(
-                        "Table '{}' column '{}' is an array newly included by the publication. \
-                         BigQuery repeated fields cannot be NULL and initialize existing rows to \
-                         an empty array, so ETL cannot preserve unknown historical values. \
-                         Resynchronize the table to replicate this column.",
-                        new_schema.name(),
-                        after_column_schema.name
-                    )
-                );
-            }
-            SchemaOperation::AlterColumn { alteration }
-                if alteration.kind() == ColumnAlterationKind::Type =>
-            {
-                let before = alteration.before_column_schema();
-                let after = alteration.after_column_schema();
-                let before_type = postgres_to_bigquery_type(&before.typ);
-                let after_type = postgres_to_bigquery_type(&after.typ);
-                if before_type != after_type {
-                    bail!(
-                        ErrorKind::SourceSchemaError,
-                        "BigQuery cannot apply a source column type change",
-                        format!(
-                            "Table '{}' changes column '{}' from {} to {}, which changes its \
-                             BigQuery type from '{before_type}' to '{after_type}'. ETL does not \
-                             convert existing BigQuery rows. Resynchronize the table.",
-                            new_schema.name(),
-                            after.name,
-                            before.typ.name(),
-                            after.typ.name(),
-                        )
-                    );
-                }
-            }
-            _ => {}
+    for addition in &plan.diff().added_columns {
+        if addition.reason == ColumnPresenceChangeReason::ReplicationMask
+            && is_array_type(&addition.after_column_schema.typ)
+        {
+            bail!(
+                ErrorKind::SourceSchemaError,
+                "BigQuery cannot add a source array through publication filtering",
+                format!(
+                    "Table '{}' column '{}' is an array newly included by the publication. \
+                     BigQuery repeated fields cannot be NULL and initialize existing rows to an \
+                     empty array, so ETL cannot preserve unknown historical values. Resynchronize \
+                     the table to replicate this column.",
+                    new_schema.name(),
+                    addition.after_column_schema.name
+                )
+            );
         }
     }
 
-    Ok(())
+    ensure_supported_type_changes(
+        new_schema.name(),
+        plan,
+        "BigQuery cannot apply a source column type change",
+        |before, after| {
+            is_compatible_type_change(before, after)
+                && postgres_to_bigquery_type(&before.typ) == postgres_to_bigquery_type(&after.typ)
+        },
+    )
 }
 
 /// Rejects source primary-key changes that BigQuery cannot apply in place.
@@ -4290,10 +4268,10 @@ mod tests {
                 (Type::INT2, Type::INT4),
                 (Type::INT2, Type::INT8),
                 (Type::INT4, Type::INT8),
+                (Type::OID, Type::INT8),
                 (Type::FLOAT4, Type::FLOAT8),
                 (Type::VARCHAR, Type::TEXT),
                 (Type::UUID, Type::TEXT),
-                (Type::TIMETZ, Type::TEXT),
                 (Type::JSON, Type::JSONB),
                 (Type::INT4_ARRAY, Type::INT8_ARRAY),
                 (Type::VARCHAR_ARRAY, Type::TEXT_ARRAY),
@@ -4304,6 +4282,21 @@ mod tests {
                     Reading::Same,
                     "{before} -> {after}"
                 );
+            }
+        }
+
+        /// Matching wire types cannot protect historical rows from sign
+        /// changes or a different fractional-second text representation.
+        #[test]
+        fn rejects_changes_that_reinterpret_existing_values_in_the_same_column_type() {
+            for (before, after) in [
+                (Type::INT4, Type::OID),
+                (Type::OID_ARRAY, Type::INT4_ARRAY),
+                (Type::TIMETZ, Type::TEXT),
+                (Type::FLOAT8, Type::FLOAT4),
+            ] {
+                assert_eq!(postgres_to_bigquery_type(&before), postgres_to_bigquery_type(&after));
+                assert!(!change_is_accepted(&before, &after), "{before} -> {after}");
             }
         }
 

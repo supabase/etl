@@ -1994,17 +1994,15 @@ fn amount_insert(schema: &ReplicatedTableSchema, id: i64, amount: Cell) -> Event
     })
 }
 
-/// A source type change that changes the ClickHouse column type fails before
-/// ETL records or applies it, so no row is written in the new encoding.
-async fn type_changes_that_change_the_clickhouse_type_fail_before_applying_inner(
-    engine: ClickHouseEngine,
-) {
+/// ETL rejects incompatible changes before recording a new schema or
+/// writing a row in the new encoding.
+async fn incompatible_type_changes_fail_before_applying_inner(engine: ClickHouseEngine) {
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
     let timestamp = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap().and_hms_opt(12, 0, 0).unwrap();
-    // Same byte width, a wider type, and a time zone change that keeps the
-    // ClickHouse type but not the meaning of existing rows.
+    // The last four pairs share a ClickHouse type, but the representations
+    // of existing rows would disagree with new writes.
     let cases = [
         (4301, "amountfloat", Type::INT8, Cell::I64(12), Type::FLOAT8, Cell::F64(12.5)),
         (4302, "amountwide", Type::INT4, Cell::I32(12), Type::INT8, Cell::I64(12)),
@@ -2015,6 +2013,30 @@ async fn type_changes_that_change_the_clickhouse_type_fail_before_applying_inner
             Cell::Timestamp(Timestamp::Value(timestamp)),
             Type::TIMESTAMPTZ,
             Cell::TimestampTz(Timestamp::Value(timestamp.and_utc())),
+        ),
+        (
+            4305,
+            "amountbytes",
+            Type::BYTEA,
+            Cell::Bytes(vec![0xab]),
+            Type::TEXT,
+            Cell::String(r"\xab".into()),
+        ),
+        (
+            4306,
+            "amounttime",
+            Type::TIME,
+            Cell::Time(timestamp.time().into()),
+            Type::TIMETZ,
+            Cell::TimeTz("12:00:00+00".parse().unwrap()),
+        ),
+        (
+            4307,
+            "amountjson",
+            Type::JSON,
+            Cell::Json(serde_json::from_str("1e2").unwrap()),
+            Type::JSONB,
+            Cell::Json(serde_json::json!(100)),
         ),
     ];
 
@@ -2067,23 +2089,17 @@ async fn type_changes_that_change_the_clickhouse_type_fail_before_applying_inner
     }
 }
 
-/// MergeTree tables reject type changes that change the ClickHouse type.
+/// MergeTree tables reject incompatible type changes.
 #[tokio::test(flavor = "multi_thread")]
-async fn type_changes_that_change_the_clickhouse_type_fail_before_applying_merge_tree() {
-    type_changes_that_change_the_clickhouse_type_fail_before_applying_inner(
-        ClickHouseEngine::MergeTree,
-    )
-    .await;
+async fn incompatible_type_changes_fail_before_applying_merge_tree() {
+    incompatible_type_changes_fail_before_applying_inner(ClickHouseEngine::MergeTree).await;
 }
 
-/// ReplacingMergeTree tables reject type changes that change the ClickHouse
-/// type.
+/// ReplacingMergeTree tables reject incompatible type changes.
 #[tokio::test(flavor = "multi_thread")]
-async fn type_changes_that_change_the_clickhouse_type_fail_before_applying_replacing_merge_tree() {
-    type_changes_that_change_the_clickhouse_type_fail_before_applying_inner(
-        ClickHouseEngine::ReplacingMergeTree,
-    )
-    .await;
+async fn incompatible_type_changes_fail_before_applying_replacing_merge_tree() {
+    incompatible_type_changes_fail_before_applying_inner(ClickHouseEngine::ReplacingMergeTree)
+        .await;
 }
 
 /// Stores one version of `public.arraynull` whose `tags` array column has the

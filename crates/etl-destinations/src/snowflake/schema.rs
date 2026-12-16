@@ -1,12 +1,18 @@
-use etl::schema::{
-    ColumnSchema, DefaultExpression, IdentityType, ReplicatedTableSchema, Type, is_array_type,
-    parse_default_expression, unquote_postgres_string_literal,
+use etl::{
+    error::EtlResult,
+    schema::{
+        ColumnSchema, DefaultExpression, IdentityType, ReplicatedTableSchema, SchemaPlan, Type,
+        is_array_type, parse_default_expression, unquote_postgres_string_literal,
+    },
 };
 use tracing::warn;
 
-use crate::snowflake::{
-    Error, Result,
-    sql::{quote_identifier, quote_string_literal},
+use crate::{
+    recovery::{ensure_supported_type_changes, is_compatible_type_change},
+    snowflake::{
+        Error, Result,
+        sql::{quote_identifier, quote_string_literal},
+    },
 };
 
 /// Name of the column storing the CDC operation.
@@ -41,6 +47,35 @@ pub(crate) fn type_name(typ: &Type) -> &'static str {
         &Type::OID => "BIGINT",
         _ => "VARCHAR",
     }
+}
+
+/// Checks that both historical and incoming rows keep the same representation.
+///
+/// Snowflake integer aliases all denote `NUMBER(38,0)`. Its semi-structured
+/// `ARRAY` and fallback `VARCHAR` mappings alone cannot prove compatibility,
+/// so check the source types and modifiers too. Although FLOAT and DOUBLE are
+/// aliases, Snowpipe receives the shortest JSON number for each float width.
+/// For example, widening 0.1f32 would send 0.10000000149011612 instead of 0.1.
+fn preserves_storage(before: &ColumnSchema, after: &ColumnSchema) -> bool {
+    if !is_compatible_type_change(before, after) {
+        return false;
+    }
+
+    match (&before.typ, &after.typ) {
+        (&Type::INT2, &Type::INT4 | &Type::INT8) | (&Type::INT4, &Type::INT8) => true,
+        (&Type::FLOAT4, &Type::FLOAT8) | (&Type::FLOAT4_ARRAY, &Type::FLOAT8_ARRAY) => false,
+        (before, after) => type_name(before) == type_name(after),
+    }
+}
+
+/// Rejects the entire plan before any changes to the raw table or its view.
+pub(super) fn validate_type_changes(table_name: &str, plan: &SchemaPlan) -> EtlResult<()> {
+    ensure_supported_type_changes(
+        table_name,
+        plan,
+        "Snowflake cannot apply a source column type change",
+        preserves_storage,
+    )
 }
 
 /// Checks that no source column collides with the reserved CDC column names.

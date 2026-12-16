@@ -451,11 +451,11 @@ where
 
 /// Creates a test destination whose COPY calls are durable without a terminal
 /// barrier.
-async fn new_unbuffered_test_destination(
+async fn new_unbuffered_test_destination<S: DestinationStore>(
     catalog_url: &Url,
     data_url: &Url,
-    store: MemoryStore,
-) -> DuckLakeDestination<MemoryStore> {
+    store: S,
+) -> DuckLakeDestination<S> {
     new_unbuffered_destination(
         catalog_url.clone(),
         data_url.clone(),
@@ -3379,6 +3379,112 @@ async fn write_events_skips_applied_stale_prefix_and_rejects_pending_stale_row()
         vec![
             (1, "Alice".to_owned(), None),
             (2, "Bob".to_owned(), Some("bob@example.com".to_owned())),
+        ]
+    );
+}
+
+/// Existing rows are read through the wider types and later writes can use
+/// their full range, including after a rename in the same schema change.
+#[tokio::test(flavor = "multi_thread")]
+async fn write_events_promotes_numeric_columns_without_backfill() {
+    use etl::{
+        data::ArrayCell,
+        event::{InsertEvent, RelationEvent},
+        test_utils::store::TestStore,
+    };
+
+    let lake = create_test_lake("promote_numeric_columns").await;
+    let schema = |snapshot, id, name: &str, list, precision| {
+        TableSchema::with_snapshot_id(
+            TableId::new(1),
+            TableName::new("public".to_owned(), "payments".to_owned()),
+            vec![
+                ColumnSchema::new("id".to_owned(), id, -1, 1, false).with_primary_key(1),
+                ColumnSchema::new(name.to_owned(), list, -1, 2, true),
+                ColumnSchema::new(
+                    "amount".to_owned(),
+                    PgType::NUMERIC,
+                    numeric_typmod(precision, 2),
+                    3,
+                    true,
+                ),
+            ],
+            test_snapshot_id(snapshot, snapshot),
+        )
+    };
+    let before = schema(1, PgType::INT4, "scores", PgType::FLOAT4_ARRAY, 6);
+    let after = schema(2, PgType::INT8, "ratings", PgType::FLOAT8_ARRAY, 20);
+    let table = table_name_to_ducklake_table_name(&before.name).unwrap();
+    let store = TestStore::new();
+    store.store_table_schema(before.clone()).await.unwrap();
+    store.store_table_schema(after.clone()).await.unwrap();
+
+    let destination =
+        new_unbuffered_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+    destination
+        .write_table_rows_for_tests(
+            &make_replicated_table_schema(&before),
+            vec![TableRow::new(vec![
+                Cell::I32(1),
+                Cell::Array(ArrayCell::F32(vec![Some(1.25), None])),
+                Cell::Numeric("99.50".parse().unwrap()),
+            ])],
+        )
+        .await
+        .unwrap();
+
+    let replicated = make_replicated_table_schema(&after);
+    destination
+        .write_events(vec![
+            Event::Relation(RelationEvent { replicated_table_schema: replicated.clone() }),
+            Event::Insert(InsertEvent {
+                commit_lsn: PgLsn::from(3_u64),
+                tx_ordinal: 0,
+                replicated_table_schema: replicated,
+                table_row: TableRow::new(vec![
+                    Cell::I64(5_000_000_000),
+                    Cell::Array(ArrayCell::F64(vec![Some(0.125), None])),
+                    Cell::Numeric("123456789012.34".parse().unwrap()),
+                ]),
+            }),
+        ])
+        .await
+        .unwrap();
+    destination.shutdown().await.unwrap();
+
+    let metadata = store.get_destination_table_metadata(before.id).await.unwrap().unwrap();
+    assert!(metadata.is_applied());
+    assert_eq!(metadata.snapshot_id(), after.snapshot_id);
+    let conn =
+        open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table]).await;
+    let sql = format!(
+        "select id, ratings[1], ratings[2] is null, amount::varchar from {} where typeof(id) = \
+         'BIGINT' and typeof(ratings) = 'DOUBLE[]' and typeof(amount) = 'DECIMAL(20,2)' order by \
+         id",
+        qualified_lake_table_name(&table),
+    );
+    let rows = conn
+        .prepare(&sql)
+        .map_err(RedactedDuckDbError::from)
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(RedactedDuckDbError::from)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(RedactedDuckDbError::from)
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (1, 1.25, true, "99.50".to_owned()),
+            (5_000_000_000, 0.125, true, "123456789012.34".to_owned()),
         ]
     );
 }
@@ -6419,12 +6525,20 @@ async fn numeric_nan_in_decimal_reports_column_on_copy_and_streaming() {
     assert_eq!(read_streaming_progress(&conn, &table), None);
 }
 
+/// Earlier replicators advanced metadata without altering the physical column.
+/// Retain coverage of numeric writes on tables already in this state.
+async fn record_legacy_skipped_type_change(store: &MemoryStore, schema: &ReplicatedTableSchema) {
+    let metadata = store.get_destination_table_metadata(schema.id()).await.unwrap().unwrap();
+    let applied = metadata
+        .with_schema_change(schema.inner().snapshot_id, schema.replication_mask().clone())
+        .unwrap()
+        .to_applied();
+    store.store_destination_table_metadata(schema.id(), applied).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn numeric_infinities_fail_in_decimal_after_relaxing_source_precision() {
-    use etl::{
-        data::PgNumeric,
-        event::{InsertEvent, RelationEvent},
-    };
+async fn numeric_infinities_fail_in_legacy_decimal_after_relaxing_source_precision() {
+    use etl::{data::PgNumeric, event::InsertEvent};
 
     let lake = create_test_lake("numeric_infinities").await;
     let original = numeric_schema(numeric_typmod(10, 2), 1);
@@ -6433,7 +6547,7 @@ async fn numeric_infinities_fail_in_decimal_after_relaxing_source_precision() {
     store.store_table_schema(original.clone()).await.unwrap();
     store.store_table_schema(relaxed.clone()).await.unwrap();
     let destination =
-        new_unbuffered_test_destination(&lake.catalog_url, &lake.data_url, store).await;
+        new_unbuffered_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
     let row = |id, value| TableRow::new(vec![Cell::I32(id), Cell::Null, Cell::Numeric(value)]);
 
     destination
@@ -6446,12 +6560,7 @@ async fn numeric_infinities_fail_in_decimal_after_relaxing_source_precision() {
 
     // Postgres now accepts infinities, but DuckLake still has DECIMAL(10,2).
     let replicated = make_replicated_table_schema(&relaxed);
-    destination
-        .write_events(vec![Event::Relation(RelationEvent {
-            replicated_table_schema: replicated.clone(),
-        })])
-        .await
-        .unwrap();
+    record_legacy_skipped_type_change(&store, &replicated).await;
 
     for value in [PgNumeric::PositiveInfinity, PgNumeric::NegativeInfinity] {
         let expected = format!("received {value}");
@@ -6476,11 +6585,8 @@ async fn numeric_infinities_fail_in_decimal_after_relaxing_source_precision() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn numeric_nan_survives_tightening_source_precision_on_varchar() {
-    use etl::{
-        data::PgNumeric,
-        event::{InsertEvent, RelationEvent},
-    };
+async fn numeric_nan_survives_tightening_source_precision_on_legacy_varchar() {
+    use etl::{data::PgNumeric, event::InsertEvent};
 
     let lake = create_test_lake("numeric_nan_varchar").await;
     let original = numeric_schema(-1, 1);
@@ -6490,25 +6596,23 @@ async fn numeric_nan_survives_tightening_source_precision_on_varchar() {
     store.store_table_schema(original.clone()).await.unwrap();
     store.store_table_schema(constrained.clone()).await.unwrap();
     let destination =
-        new_unbuffered_test_destination(&lake.catalog_url, &lake.data_url, store).await;
+        new_unbuffered_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
     let row = |id| TableRow::new(vec![Cell::I32(id), Cell::Null, Cell::Numeric(PgNumeric::NaN)]);
     destination
         .write_table_rows_for_tests(&make_replicated_table_schema(&original), vec![row(1)])
         .await
         .unwrap();
 
-    // DuckLake leaves the physical column unchanged on source type changes.
     let replicated = make_replicated_table_schema(&constrained);
+    record_legacy_skipped_type_change(&store, &replicated).await;
+
     destination
-        .write_events(vec![
-            Event::Relation(RelationEvent { replicated_table_schema: replicated.clone() }),
-            Event::Insert(InsertEvent {
-                commit_lsn: PgLsn::from(3_u64),
-                tx_ordinal: 0,
-                replicated_table_schema: replicated,
-                table_row: row(2),
-            }),
-        ])
+        .write_events(vec![Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(3_u64),
+            tx_ordinal: 0,
+            replicated_table_schema: replicated,
+            table_row: row(2),
+        })])
         .await
         .unwrap();
     destination.shutdown().await.unwrap();
@@ -7058,8 +7162,8 @@ async fn partition_layout_timestamptz_preserves_copied_rows_during_cdc() {
     );
 }
 
-/// Stale rules preserve active partitions after renames and type changes,
-/// while native errors such as dropping a partition key still propagate.
+/// Stale rules preserve active partitions after renames. Unsupported type
+/// changes and native errors such as dropping a partition key still propagate.
 #[tokio::test(flavor = "multi_thread")]
 async fn partition_layout_handles_source_schema_changes() {
     use etl::event::{InsertEvent, RelationEvent};
@@ -7092,6 +7196,11 @@ async fn partition_layout_handles_source_schema_changes() {
                 2,
                 true,
             ));
+        }
+        if change == "retype" {
+            // Even additions ordered before an unsupported type change must not
+            // run.
+            columns.push(ColumnSchema::new("note".to_owned(), PgType::TEXT, -1, 3, true));
         }
         let new_schema = TableSchema::with_snapshot_id(
             old_schema.id,
@@ -7164,6 +7273,26 @@ async fn partition_layout_handles_source_schema_changes() {
                 })])
                 .await
         };
+        if change == "retype" {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::SourceSchemaError);
+            assert_eq!(error.retryability(), Retryability::Permanent);
+
+            let metadata =
+                store.get_destination_table_metadata(old_schema.id).await.unwrap().unwrap();
+            assert_eq!(metadata.is_applying(), recover_pending);
+            if !recover_pending {
+                assert!(metadata.is_applied());
+                assert_eq!(metadata.snapshot_id(), old_schema.snapshot_id);
+            }
+            destination.shutdown().await.unwrap();
+            drop(destination);
+
+            let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+            assert_eq!(table_column_names(&conn, &table_name), ["id", "name"]);
+            assert_eq!(count_rows(&conn, &table_name), 1);
+            continue;
+        }
         if change == "drop" {
             // DuckLake itself rejects dropping an active partition key. The
             // stale-rule fallback must not swallow this physical DDL error.
@@ -7183,12 +7312,7 @@ async fn partition_layout_handles_source_schema_changes() {
 
         let restarted = build().await.unwrap();
         restarted.startup().await.unwrap();
-        let mut row = vec![Cell::I32(2)];
-        match change {
-            "rename" => row.push(Cell::Timestamp(etl::data::Timestamp::Value(timestamp))),
-            "retype" => row.push(Cell::String("2026-11-04 15:30:00".to_owned())),
-            _ => {}
-        }
+        let row = vec![Cell::I32(2), Cell::Timestamp(etl::data::Timestamp::Value(timestamp))];
         restarted
             .write_events(vec![Event::Insert(InsertEvent {
                 commit_lsn: PgLsn::from(101_u64),
@@ -7202,13 +7326,7 @@ async fn partition_layout_handles_source_schema_changes() {
         drop(restarted);
         let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
         assert_eq!(count_rows(&conn, &table_name), 2);
-        assert_eq!(
-            table_column_names(&conn, &table_name),
-            match change {
-                "rename" => vec!["id", "label"],
-                _ => vec!["id", "name"],
-            }
-        );
+        assert_eq!(table_column_names(&conn, &table_name), ["id", "label"]);
         let partition_columns: Vec<String> = conn
             .prepare(
                 "select c.column_name from __ducklake_metadata_lake.ducklake_partition_column p \
@@ -7221,13 +7339,7 @@ async fn partition_layout_handles_source_schema_changes() {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(
-            partition_columns,
-            match change {
-                "rename" => vec!["label"],
-                _ => vec!["name"],
-            }
-        );
+        assert_eq!(partition_columns, ["label"]);
     }
 }
 

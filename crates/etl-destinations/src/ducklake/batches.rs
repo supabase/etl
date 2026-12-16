@@ -519,7 +519,8 @@ impl PreparedDuckLakeTableBatch {
         &self.table_name
     }
 
-    /// Source type changes can leave a different physical type in DuckLake.
+    /// Older replicators skipped type changes, so a table's physical numeric
+    /// type can still differ from the current source mapping.
     /// Bind one projection for the affected columns without executing a query.
     fn validate_non_finite_numerics(&self, conn: &duckdb::Connection) -> EtlResult<()> {
         let columns = self.columns.non_finite_numerics();

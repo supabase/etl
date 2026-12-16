@@ -694,8 +694,9 @@ where
             current_schema.destination_column_schemas(SNOWFLAKE_COLUMN_NAME_MAPPING).collect();
         let table_name = metadata.table_id().to_owned();
         let plan = current_schema.plan_schema_change(new_schema, SNOWFLAKE_COLUMN_NAME_MAPPING)?;
-        // Refresh already requires scalar JSON columns to use VARIANT. Check
-        // before setup, view parking, or DDL can partially apply a doomed plan.
+        // Validate the entire plan before setup, view parking, or DDL. Scalar
+        // JSON changes also require a physical VARIANT column on older tables.
+        schema::validate_type_changes(&table_name, &plan)?;
         self.client.validate_json_type_changes(&table_name, &plan).await.map_err(EtlError::from)?;
         self.client
             .prepare_existing_table(table_id, &table_name, &current_columns)
@@ -724,8 +725,11 @@ where
         .with_schema_change(new_snapshot_id, new_replication_mask)?;
         self.store.store_destination_table_metadata(table_id, updated_metadata.clone()).await?;
 
-        if let Err(err) =
-            self.client.apply_schema_plan(&table_name, &plan).await.map_err(EtlError::from)
+        if let Err(err) = self
+            .client
+            .apply_validated_schema_plan(&table_name, &plan)
+            .await
+            .map_err(EtlError::from)
         {
             warn!(
                 table_id = ?table_id,
@@ -994,6 +998,7 @@ mod tests {
 
     use etl::{
         destination::Destination as _,
+        error::Retryability,
         event::{RelationEvent, TruncateEvent},
         schema::{IdentityMask, PgLsn, ReplicationMask, SnapshotId, TableName, TableSchema, Type},
         store::{SchemaStore, StateStore, TableRetryPolicy, TableState},
@@ -1073,7 +1078,7 @@ mod tests {
 
     /// Builds a type change together with a drop, an addition, and optional
     /// rename.
-    fn json_transition_schemas(
+    fn transition_schemas(
         before_type: Type,
         after_type: Type,
         rename: bool,
@@ -1181,14 +1186,90 @@ mod tests {
         assert!(matches!(iter.next(), Some(Event::Relation(_))));
     }
 
+    /// Integer aliases and compatible ARRAY elements need no DDL or remote
+    /// lookup.
+    #[tokio::test]
+    async fn compatible_type_changes_keep_existing_columns() {
+        let (destination, _) = test_destination();
+        for (from, to) in [
+            (Type::INT2, Type::INT4),
+            (Type::INT2, Type::INT8),
+            (Type::INT4, Type::INT8),
+            (Type::OID, Type::INT8),
+            (Type::INT4_ARRAY, Type::INT8_ARRAY),
+            (Type::VARCHAR, Type::TEXT),
+            (Type::VARCHAR_ARRAY, Type::TEXT_ARRAY),
+            (Type::UUID, Type::TEXT),
+            (Type::JSON_ARRAY, Type::JSONB_ARRAY),
+        ] {
+            let mut before = replicated_schema().inner().clone();
+            before.column_schemas[1].typ = from;
+            let mut after = before.clone();
+            after.snapshot_id = test_snapshot_id(20, 20);
+            after.column_schemas[1].typ = to;
+
+            let before = ReplicatedTableSchema::all(Arc::new(before));
+            let after = ReplicatedTableSchema::all(Arc::new(after));
+            let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
+            assert_eq!(plan.ordered_operations().len(), 1);
+
+            destination.writer.client.apply_schema_plan("PUBLIC_EVENTS", &plan).await.unwrap();
+        }
+    }
+
+    /// Reject even matching ARRAY and VARCHAR storage when existing values
+    /// would need conversion. No other operation in the plan can run first.
+    #[tokio::test]
+    async fn incompatible_type_changes_reject_mixed_plans_before_setup() {
+        for (from, to) in [
+            (Type::INT4, Type::TEXT),
+            (Type::TEXT, Type::JSONB),
+            (Type::JSON, Type::TEXT),
+            (Type::BYTEA, Type::TEXT),
+            (Type::INT4_ARRAY, Type::TEXT_ARRAY),
+            (Type::FLOAT4, Type::FLOAT8),
+            (Type::FLOAT4_ARRAY, Type::FLOAT8_ARRAY),
+            (Type::INT8, Type::INT4),
+        ] {
+            let (destination, store) = test_destination();
+            let (before, after) = transition_schemas(from, to, true);
+            store.store_table_schema(before.inner().clone()).await.unwrap();
+            let metadata = DestinationTableMetadata::new_applied(
+                "PUBLIC_EVENTS".into(),
+                before.inner().snapshot_id,
+                before.replication_mask().clone(),
+            );
+            store.store_destination_table_metadata(before.id(), metadata.clone()).await.unwrap();
+
+            let error = destination.writer.handle_relation_event(&after).await.unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::SourceSchemaError);
+            assert_eq!(error.retryability(), Retryability::Permanent);
+            assert!(error.to_string().contains("Resynchronize"));
+            assert_eq!(
+                store.get_destination_table_metadata(before.id()).await.unwrap(),
+                Some(metadata)
+            );
+            assert!(!destination.writer.client.has_channel(before.id()).await);
+
+            let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
+            let error = destination
+                .writer
+                .client
+                .apply_schema_plan("PUBLIC_EVENTS", &plan)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::Config(_)));
+        }
+    }
+
     /// Rejection and restart leave metadata applied and send no DDL or channel
     /// requests.
     #[tokio::test]
     async fn json_type_change_rejects_before_schema_effects_and_on_restart() {
-        for after_type in [Type::JSON, Type::JSONB] {
-            for rename in [false, true] {
-                let (before, after) =
-                    json_transition_schemas(Type::TEXT, after_type.clone(), rename);
+        for rename in [false, true] {
+            for (from, to) in [(Type::JSON, Type::JSONB), (Type::JSONB, Type::JSON)] {
+                let (before, after) = transition_schemas(from, to, rename);
                 let response = json_transition_columns("TEXT");
                 let (url, server) = serve_sql_responses(vec![response.clone(), response]).await;
                 let store = TestStore::new();
@@ -1228,18 +1309,17 @@ mod tests {
         }
     }
 
-    /// Physical VARIANT is accepted even after legacy drift or a simultaneous
-    /// rename.
+    /// Simultaneous renames use the pre-DDL name for the physical VARIANT
+    /// check.
     #[tokio::test]
     async fn json_type_preflight_accepts_variant_without_changing_defaults() {
-        for (before_type, after_type) in
-            [(Type::TEXT, Type::JSONB), (Type::JSON, Type::JSONB), (Type::JSONB, Type::JSON)]
-        {
-            let (before, after) = json_transition_schemas(before_type, after_type, true);
+        for (before_type, after_type) in [(Type::JSON, Type::JSONB), (Type::JSONB, Type::JSON)] {
+            let (before, after) = transition_schemas(before_type, after_type, true);
             let (url, server) = serve_sql_responses(vec![json_transition_columns("VARIANT")]).await;
             let destination = local_destination(&url, TestStore::new());
             let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
 
+            schema::validate_type_changes("PUBLIC_EVENTS", &plan).unwrap();
             destination
                 .writer
                 .client
@@ -1259,7 +1339,7 @@ mod tests {
     /// read.
     #[tokio::test]
     async fn json_type_preflight_ignores_additions_and_non_json_changes() {
-        let (before, after) = json_transition_schemas(Type::TEXT, Type::INT8, true);
+        let (before, after) = transition_schemas(Type::INT4, Type::INT8, true);
         let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
         let (destination, _) = test_destination();
 
