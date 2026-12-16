@@ -19,6 +19,22 @@ pub(crate) mod crash_replay;
 pub(crate) mod crypto;
 #[cfg(feature = "ducklake")]
 pub mod ducklake;
+#[cfg(any(
+    feature = "ducklake",
+    all(
+        feature = "test-utils",
+        any(feature = "bigquery", feature = "clickhouse", feature = "snowflake")
+    )
+))]
+pub(crate) mod pipeline;
+#[cfg(any(
+    feature = "ducklake",
+    all(
+        feature = "test-utils",
+        any(feature = "bigquery", feature = "clickhouse", feature = "snowflake")
+    )
+))]
+pub(crate) mod schema;
 #[cfg(all(
     feature = "test-utils",
     any(feature = "bigquery", feature = "clickhouse", feature = "snowflake")

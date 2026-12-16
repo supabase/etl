@@ -31,21 +31,27 @@ use chrono::NaiveDate;
 use chrono::{TimeDelta, Utc};
 use duckdb::Connection;
 use etl::{
-    data::{Cell, Date, OldTableRow, PartialTableRow, SizeHint, TableRow, UpdatedTableRow},
+    data::{
+        ArrayCell, Cell, Date, OldTableRow, PartialTableRow, PgNumeric, SizeHint, TableRow,
+        Timestamp, UpdatedTableRow,
+    },
     destination::{
         Destination, DestinationTableMetadata, DestinationTableSchema, DestinationWriteStatus,
         TableCopyAttemptId, TableCopyBatchId,
     },
     error::{ErrorKind, EtlResult, Retryability},
-    event::{DeleteEvent, Event},
+    event::{DeleteEvent, Event, InsertEvent, RelationEvent},
     schema::{
         ColumnSchema, IdentityMask, PgLsn, ReplicatedTableSchema, ReplicationMask, SnapshotId,
         TableId, TableName, TableSchema, Type as PgType,
     },
     store::{DestinationStore, MemoryStore, SchemaStore, StateStore, TableStateLifecycleStore},
-    test_utils::destination::{
-        drop_table_for_copy as drop_table_for_copy_with_result,
-        write_table_rows as write_table_rows_with_status, write_table_rows_with_batch_id,
+    test_utils::{
+        destination::{
+            drop_table_for_copy as drop_table_for_copy_with_result,
+            write_table_rows as write_table_rows_with_status, write_table_rows_with_batch_id,
+        },
+        store::TestStore,
     },
 };
 use etl_config::shared::{
@@ -94,12 +100,15 @@ use url::Url;
 
 #[cfg(feature = "test-utils")]
 use crate::support::ducklake::run_lake_test_on_current_thread;
-use crate::support::ducklake::{
-    catalog_attach_target, create_test_lake, ducklake_load_sql, open_verification_connection,
-    path_to_file_url,
-};
 #[cfg(feature = "test-utils")]
 use crate::support::transaction_pooler::TransactionPoolerGuard;
+use crate::support::{
+    ducklake::{
+        catalog_attach_target, create_test_lake, ducklake_load_sql, open_verification_connection,
+        path_to_file_url,
+    },
+    schema::write_varchar_changes,
+};
 
 #[cfg(feature = "test-utils")]
 static DUCKLAKE_TEST_HOOKS_GUARD: LazyLock<Arc<Semaphore>> =
@@ -3383,16 +3392,40 @@ async fn write_events_skips_applied_stale_prefix_and_rejects_pending_stale_row()
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn varchar_type_change_applies_widening_and_rejects_narrowing() {
+    let lake = create_test_lake("varchar_type_change").await;
+    let table = TableName::new("public".into(), "orders".into());
+    let store = TestStore::new();
+    let destination =
+        new_unbuffered_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+
+    write_varchar_changes(&destination, &store, &table).await;
+
+    let table = table_name_to_ducklake_table_name(&table).unwrap();
+    let conn =
+        open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table]).await;
+    let rows = conn
+        .prepare(&format!(
+            "select id, description from {} order by id",
+            qualified_lake_table_name(&table)
+        ))
+        .map_err(RedactedDuckDbError::from)
+        .unwrap()
+        .query_map([], |row| Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?)))
+        .map_err(RedactedDuckDbError::from)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(RedactedDuckDbError::from)
+        .unwrap();
+
+    assert_eq!(rows, vec![(1, "old".into()), (2, "longer".into())]);
+}
+
 /// Existing rows are read through the wider types and later writes can use
 /// their full range, including after a rename in the same schema change.
 #[tokio::test(flavor = "multi_thread")]
 async fn write_events_promotes_numeric_columns_without_backfill() {
-    use etl::{
-        data::ArrayCell,
-        event::{InsertEvent, RelationEvent},
-        test_utils::store::TestStore,
-    };
-
     let lake = create_test_lake("promote_numeric_columns").await;
     let schema = |snapshot, columns| {
         TableSchema::with_snapshot_id(
@@ -6568,8 +6601,6 @@ async fn record_legacy_skipped_type_change(store: &MemoryStore, schema: &Replica
 
 #[tokio::test(flavor = "multi_thread")]
 async fn numeric_infinities_fail_in_legacy_decimal_after_relaxing_source_precision() {
-    use etl::{data::PgNumeric, event::InsertEvent};
-
     let lake = create_test_lake("numeric_infinities").await;
     let original = numeric_schema(numeric_typmod(10, 2), 1);
     let relaxed = numeric_schema(-1, 2);
@@ -6616,8 +6647,6 @@ async fn numeric_infinities_fail_in_legacy_decimal_after_relaxing_source_precisi
 
 #[tokio::test(flavor = "multi_thread")]
 async fn numeric_nan_survives_tightening_source_precision_on_legacy_varchar() {
-    use etl::{data::PgNumeric, event::InsertEvent};
-
     let lake = create_test_lake("numeric_nan_varchar").await;
     let original = numeric_schema(-1, 1);
     let constrained = numeric_schema(numeric_typmod(10, 2), 2);
@@ -7196,8 +7225,6 @@ async fn partition_layout_timestamptz_preserves_copied_rows_during_cdc() {
 /// changes and native errors such as dropping a partition key still propagate.
 #[tokio::test(flavor = "multi_thread")]
 async fn partition_layout_handles_source_schema_changes() {
-    use etl::event::{InsertEvent, RelationEvent};
-
     for (change, recover_pending) in [
         ("rename", false),
         ("rename", true),
@@ -7271,7 +7298,7 @@ async fn partition_layout_handles_source_schema_changes() {
                 &old_replicated,
                 vec![TableRow::new(vec![
                     Cell::I32(1),
-                    Cell::Timestamp(etl::data::Timestamp::Value(timestamp)),
+                    Cell::Timestamp(Timestamp::Value(timestamp)),
                 ])],
             )
             .await
@@ -7342,7 +7369,7 @@ async fn partition_layout_handles_source_schema_changes() {
 
         let restarted = build().await.unwrap();
         restarted.startup().await.unwrap();
-        let row = vec![Cell::I32(2), Cell::Timestamp(etl::data::Timestamp::Value(timestamp))];
+        let row = vec![Cell::I32(2), Cell::Timestamp(Timestamp::Value(timestamp))];
         restarted
             .write_events(vec![Event::Insert(InsertEvent {
                 commit_lsn: PgLsn::from(101_u64),

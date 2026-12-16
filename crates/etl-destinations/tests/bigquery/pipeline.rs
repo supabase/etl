@@ -13,6 +13,7 @@ use etl::{
     config::BatchConfig,
     data::{Cell, OldTableRow, PgNumeric, TableRow, UpdatedTableRow},
     event::{Event, EventType},
+    schema::Type,
     store::StateStore,
     test_utils::{
         database::{spawn_source_database, test_table_name},
@@ -20,7 +21,7 @@ use etl::{
         pipeline::{create_pipeline, create_pipeline_with_batch_config, random_pipeline_id},
         store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
-        test_schema::{TableSelection, insert_mock_data, setup_test_database_schema},
+        test_schema::{TableSelection, setup_test_database_schema},
     },
 };
 use etl_config::shared::{
@@ -38,11 +39,16 @@ use rand::{Rng, distr::Alphanumeric};
 
 use crate::support::{
     bigquery::{
-        BigQueryDefaultsRow, BigQueryOrder, BigQuerySchemaChangeRow, BigQuerySchemaDivergenceRow,
-        BigQueryUser, NonNullableColsScalar, NullableColsArray, NullableColsScalar,
-        parse_bigquery_table_rows,
+        BigQueryDefaultsRow, BigQueryOrder, BigQuerySchemaDivergenceRow, BigQueryUser,
+        NonNullableColsScalar, NullableColsArray, NullableColsScalar, parse_bigquery_table_rows,
     },
     crypto::install_crypto_provider,
+    pipeline::{notify_on_relation_and_insert, start_synced_pipeline, users_and_orders},
+    schema::{
+        add_columns_with_defaults,
+        name_reuse::{self, NameReuseRow},
+        replicate_type_change,
+    },
 };
 
 const REPLICA_IDENTITY_LARGE_TEXT_SIZE_BYTES: usize = 8192;
@@ -140,17 +146,16 @@ async fn pipeline_creates_partitioned_and_clustered_tables_without_reconfiguring
         )
         .await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination,
-    );
-    let sync_complete = store.notify_on_table_sync_complete(users_schema.id).await;
+        &[users_schema.id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
-    sync_complete.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
     let physical_table_id = store
@@ -236,14 +241,7 @@ async fn table_copy_and_streaming_with_restart() {
 
     let bigquery_database = setup_bigquery_database().await;
 
-    insert_mock_data(
-        &mut database,
-        &database_schema.users_schema().name,
-        &database_schema.orders_schema().name,
-        1..=2,
-        false,
-    )
-    .await;
+    users_and_orders::insert(&mut database, &database_schema, 1..=2).await;
 
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
@@ -251,23 +249,15 @@ async fn table_copy_and_streaming_with_restart() {
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-    );
-
-    let users_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
-    let orders_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.orders_schema().id).await;
-
-    pipeline.start().await.unwrap();
-
-    users_sync_complete_notify.notified().await;
-    orders_sync_complete_notify.notified().await;
+        &[database_schema.users_schema().id, database_schema.orders_schema().id],
+    )
+    .await;
 
     pipeline.shutdown_and_wait().await.unwrap();
 
@@ -301,21 +291,10 @@ async fn table_copy_and_streaming_with_restart() {
 
     pipeline.start().await.unwrap();
 
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Insert, database_schema.users_schema().id, 2),
-            EventCondition::TableCount(EventType::Insert, database_schema.orders_schema().id, 2),
-        ])
-        .await;
+    let events_notify =
+        users_and_orders::notify_on_inserts(&destination, &database_schema, 2).await;
 
-    insert_mock_data(
-        &mut database,
-        &database_schema.users_schema().name,
-        &database_schema.orders_schema().name,
-        3..=4,
-        false,
-    )
-    .await;
+    users_and_orders::insert(&mut database, &database_schema, 3..=4).await;
 
     events_notify.notified().await;
 
@@ -381,21 +360,15 @@ async fn table_copy_reset_drops_destination_table_before_recopy() {
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-    );
-
-    let users_sync_complete_notify = store.notify_on_table_sync_complete(users_schema.id).await;
-    let orders_sync_complete_notify = store.notify_on_table_sync_complete(orders_schema.id).await;
-
-    pipeline.start().await.unwrap();
-
-    users_sync_complete_notify.notified().await;
-    orders_sync_complete_notify.notified().await;
+        &[users_schema.id, orders_schema.id],
+    )
+    .await;
 
     pipeline.shutdown_and_wait().await.unwrap();
 
@@ -494,20 +467,15 @@ async fn table_insert_update_delete() {
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-    );
-
-    let users_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
-
-    pipeline.start().await.unwrap();
-
-    users_sync_complete_notify.notified().await;
+        &[database_schema.users_schema().id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(
@@ -598,20 +566,15 @@ async fn table_subsequent_updates() {
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database_1.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-    );
-
-    let users_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
-
-    pipeline.start().await.unwrap();
-
-    users_sync_complete_notify.notified().await;
+        &[database_schema.users_schema().id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![
@@ -689,20 +652,15 @@ async fn table_primary_key_update_rewrites_row() {
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-    );
-
-    let users_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
-
-    pipeline.start().await.unwrap();
-
-    users_sync_complete_notify.notified().await;
+        &[database_schema.users_schema().id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(
@@ -810,19 +768,15 @@ async fn table_full_replica_identity_update_preserves_unchanged_toasted_columns(
         .await
         .unwrap();
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         publication_name,
         store.clone(),
         destination.clone(),
-    );
-
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     // With REPLICA IDENTITY FULL, PostgreSQL sends a full old row for updates.
     // That means unchanged external TOAST values can be reconstructed and the
@@ -955,26 +909,12 @@ async fn table_truncate_with_batching() {
         ])
         .await;
 
-    insert_mock_data(
-        &mut database,
-        &database_schema.users_schema().name,
-        &database_schema.orders_schema().name,
-        1..=2,
-        false,
-    )
-    .await;
+    users_and_orders::insert(&mut database, &database_schema, 1..=2).await;
 
     database.truncate_table(database_schema.users_schema().name.clone()).await.unwrap();
     database.truncate_table(database_schema.orders_schema().name.clone()).await.unwrap();
 
-    insert_mock_data(
-        &mut database,
-        &database_schema.users_schema().name,
-        &database_schema.orders_schema().name,
-        3..=4,
-        false,
-    )
-    .await;
+    users_and_orders::insert(&mut database, &database_schema, 3..=4).await;
 
     events_notify.notified().await;
 
@@ -1059,19 +999,15 @@ async fn table_nullable_scalar_columns() {
         .await
         .unwrap();
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         publication_name,
         store.clone(),
         destination.clone(),
-    );
-
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
@@ -1257,19 +1193,15 @@ async fn table_non_nullable_scalar_columns() {
         .await
         .unwrap();
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         publication_name,
         store.clone(),
         destination.clone(),
-    );
-
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
@@ -1495,19 +1427,15 @@ async fn table_non_nullable_array_columns() {
         .await
         .unwrap();
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         publication_name,
         store.clone(),
         destination.clone(),
-    );
-
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
@@ -1759,18 +1687,15 @@ async fn literal_defaults_preserve_unicode_and_numeric_values() {
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-    let copy_complete = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-
-    copy_complete.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let streamed = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 2)])
@@ -1956,49 +1881,19 @@ async fn schema_change_add_column_defaults() {
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         publication_name,
         store.clone(),
         destination.clone(),
-    );
+        &[table_id],
+    )
+    .await;
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
+    let events_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
-
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
-
-    database
-        .alter_table(
-            table_name.clone(),
-            &[
-                TableModification::AddColumn {
-                    name: "status",
-                    data_type: "text default 'new'::text",
-                },
-                TableModification::AddColumn { name: "score", data_type: "integer default 15" },
-                TableModification::AddColumn { name: "active", data_type: "boolean default true" },
-            ],
-        )
-        .await
-        .unwrap();
-
-    database
-        .run_sql(&format!(
-            "insert into {} (name) values ('Bob')",
-            table_name.as_quoted_identifier()
-        ))
-        .await
-        .unwrap();
+    add_columns_with_defaults(&database, &table_name).await;
 
     events_notify.notified().await;
 
@@ -2106,24 +2001,18 @@ async fn publication_mask_adds_nullable_columns_with_future_only_defaults() {
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
+        &[table_id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+    let events_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
     database
         .run_sql(&format!(
             "alter publication {publication_name} set table {} (id, name, status, score, active)",
@@ -2140,6 +2029,7 @@ async fn publication_mask_adds_nullable_columns_with_future_only_defaults() {
         .unwrap();
 
     events_notify.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
 
     let destination_metadata =
@@ -2229,26 +2119,17 @@ async fn schema_change_tolerates_nullability_and_default_divergence() {
     let raw_destination =
         bigquery_database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
     let destination = TestDestinationWrapper::wrap(raw_destination);
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         publication_name,
         store.clone(),
         destination.clone(),
-    );
+        &[table_id],
+    )
+    .await;
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
-
-    let set_not_null_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
+    let set_not_null_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
     database
         .alter_table(
@@ -2380,7 +2261,47 @@ async fn schema_change_tolerates_nullability_and_default_divergence() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn schema_change_applies_rename_cycle_and_same_name_replacement() {
+async fn integer_type_change_preserves_copy_and_streams_bigint() {
+    if skip_if_missing_bigquery_env_vars() {
+        return;
+    }
+    init_test_tracing();
+    install_crypto_provider();
+
+    let database = setup_bigquery_database().await;
+    let table = test_table_name("integer_type_change");
+    let store = TestStore::new();
+    let pipeline_id = random_pipeline_id();
+    let destination = database.build_destination(pipeline_id.as_str().into(), store.clone()).await;
+
+    replicate_type_change(
+        TestDestinationWrapper::wrap(destination),
+        store,
+        &pipeline_id,
+        &table,
+        "integer",
+        Type::INT8,
+    )
+    .await;
+
+    let rows = database.query_table(table).await.unwrap();
+    let mut rows = rows
+        .into_iter()
+        .map(|row| {
+            let columns = row.columns.unwrap();
+            let id = parse_table_cell::<i64>(columns[0].clone()).unwrap();
+            let amount = parse_table_cell::<i64>(columns[1].clone()).unwrap();
+
+            (id, amount)
+        })
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+
+    assert_eq!(rows, [(1, 1), (2, 5_000_000_000)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn schema_change_ordered_name_reuse() {
     if skip_if_missing_bigquery_env_vars() {
         return;
     }
@@ -2390,14 +2311,8 @@ async fn schema_change_applies_rename_cycle_and_same_name_replacement() {
     let database = spawn_source_database().await;
     let bigquery_database = setup_bigquery_database().await;
     let table_name = test_table_name("schema_multi_ops");
-    let table_id = database
-        .create_table(
-            table_name.clone(),
-            true,
-            &[("name", "text not null"), ("age", "integer not null"), ("status", "text")],
-        )
-        .await
-        .unwrap();
+    let table_id =
+        database.create_table(table_name.clone(), true, name_reuse::COLUMNS).await.unwrap();
 
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
@@ -2411,19 +2326,15 @@ async fn schema_change_applies_rename_cycle_and_same_name_replacement() {
         .await
         .unwrap();
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         publication_name,
         store.clone(),
         destination.clone(),
-    );
-
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let initial_state = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
     assert!(initial_state.is_applied());
@@ -2433,16 +2344,10 @@ async fn schema_change_applies_rename_cycle_and_same_name_replacement() {
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
         .await;
 
-    database
-        .insert_values(table_name.clone(), &["name", "age", "status"], &[&"Alice", &25, &"active"])
-        .await
-        .unwrap();
+    name_reuse::insert_before(&database, &table_name).await;
 
     events_notify.notified().await;
 
-    // PostgreSQL requires each column rename to be a separate statement. With
-    // no intervening DML, pgoutput emits no intermediate Relation, so the
-    // destination observes the old and final names as one rename cycle.
     let events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Relation, table_id, 2),
@@ -2450,57 +2355,7 @@ async fn schema_change_applies_rename_cycle_and_same_name_replacement() {
         ])
         .await;
 
-    database
-        .alter_table(
-            table_name.clone(),
-            &[TableModification::RenameColumn {
-                old_name: "name",
-                new_name: "supabase_etl_source_swap",
-            }],
-        )
-        .await
-        .unwrap();
-
-    database
-        .alter_table(
-            table_name.clone(),
-            &[TableModification::RenameColumn { old_name: "status", new_name: "name" }],
-        )
-        .await
-        .unwrap();
-
-    database
-        .alter_table(
-            table_name.clone(),
-            &[TableModification::RenameColumn {
-                old_name: "supabase_etl_source_swap",
-                new_name: "status",
-            }],
-        )
-        .await
-        .unwrap();
-
-    // Exercise same-name replacement in one multi-action ALTER TABLE. DDL
-    // capture records only its final snapshot, where `age` has a new attnum.
-    database
-        .alter_table(
-            table_name.clone(),
-            &[
-                TableModification::DropColumn { name: "age" },
-                TableModification::AddColumn { name: "age", data_type: "text" },
-            ],
-        )
-        .await
-        .unwrap();
-
-    database
-        .insert_values(
-            table_name.clone(),
-            &["status", "name", "age"],
-            &[&"Bob", &"pending", &"thirty"],
-        )
-        .await
-        .unwrap();
+    name_reuse::swap_names_and_replace_age(&database, &table_name).await;
 
     events_notify.notified().await;
 
@@ -2521,23 +2376,7 @@ async fn schema_change_applies_rename_cycle_and_same_name_replacement() {
     );
 
     let rows = bigquery_database.query_table(table_name).await.unwrap();
-    let mut rows = parse_bigquery_table_rows::<BigQuerySchemaChangeRow>(rows);
-    rows.sort();
-    assert_eq!(
-        rows,
-        vec![
-            BigQuerySchemaChangeRow {
-                id: 1,
-                status: "Alice".to_owned(),
-                name: Some("active".to_owned()),
-                age: None,
-            },
-            BigQuerySchemaChangeRow {
-                id: 2,
-                status: "Bob".to_owned(),
-                name: Some("pending".to_owned()),
-                age: Some("thirty".to_owned()),
-            },
-        ]
-    );
+    let rows = parse_bigquery_table_rows::<NameReuseRow>(rows);
+
+    assert_eq!(rows, name_reuse::expected_rows());
 }

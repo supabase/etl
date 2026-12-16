@@ -3,13 +3,22 @@
 use std::sync::Arc;
 
 use etl::schema::{ColumnSchema, ReplicatedTableSchema, TableId, TableName, TableSchema, Type};
+#[cfg(any(feature = "bigquery", feature = "clickhouse"))]
+use etl::{
+    data::{Cell, TableRow},
+    destination::{Destination, WriteEventsDurability},
+    event::{Event, InsertEvent, TruncateEvent},
+    schema::PgLsn,
+    test_utils::destination::write_events,
+};
+use uuid::Uuid;
 
 /// Returns an ambiguous legacy pair, repeated boundary underscores, an
 /// unchanged legacy name, mixed-case names, and maximum-length standard
 /// PostgreSQL identifiers.
 pub(crate) fn table_name_schemas() -> Vec<(ReplicatedTableSchema, String)> {
     // Snowflake tests share a schema, so every invocation owns unique names.
-    let namespace = format!("n{}", uuid::Uuid::new_v4().simple());
+    let namespace = format!("n{}", Uuid::new_v4().simple());
     let trailing_namespace = format!("{namespace}_");
     let long_ascii_schema = format!("_{namespace}{}_", "a".repeat(28));
     let long_table = "_".repeat(63);
@@ -45,4 +54,45 @@ pub(crate) fn table_name_schemas() -> Vec<(ReplicatedTableSchema, String)> {
         (ReplicatedTableSchema::all(Arc::new(schema)), expected)
     })
     .collect()
+}
+
+/// Write to the table by its source name after rebuilding the destination.
+#[cfg(any(feature = "bigquery", feature = "clickhouse"))]
+pub(crate) async fn insert_after_restart(
+    destination: &impl Destination,
+    schema: &ReplicatedTableSchema,
+) {
+    let insert = Event::Insert(InsertEvent {
+        commit_lsn: PgLsn::from(10_u64),
+        tx_ordinal: 1,
+        replicated_table_schema: schema.clone(),
+        table_row: TableRow::new(vec![Cell::I32(2), Cell::String("streamed".to_owned())]),
+    });
+
+    write_events(destination, WriteEventsDurability::RequireDurable, vec![insert]).await.unwrap();
+}
+
+/// Only the selected table should lose its copied and streamed rows.
+#[cfg(any(feature = "bigquery", feature = "clickhouse"))]
+pub(crate) async fn truncate_and_insert(
+    destination: &impl Destination,
+    schema: &ReplicatedTableSchema,
+) {
+    let commit_lsn = PgLsn::from(20_u64);
+    let events = vec![
+        Event::Truncate(TruncateEvent {
+            commit_lsn,
+            tx_ordinal: 1,
+            options: 0,
+            truncated_tables: vec![schema.clone()],
+        }),
+        Event::Insert(InsertEvent {
+            commit_lsn,
+            tx_ordinal: 2,
+            replicated_table_schema: schema.clone(),
+            table_row: TableRow::new(vec![Cell::I32(3), Cell::String("after".to_owned())]),
+        }),
+    ];
+
+    write_events(destination, WriteEventsDurability::RequireDurable, events).await.unwrap();
 }

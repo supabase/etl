@@ -6,7 +6,7 @@ use etl::{
     test_utils::{
         database::{spawn_source_database, test_table_name},
         event::EventCondition,
-        pipeline::{create_pipeline, random_pipeline_id},
+        pipeline::random_pipeline_id,
         store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
     },
@@ -15,7 +15,10 @@ use etl_config::shared::ClickHouseEngine;
 use etl_destinations::clickhouse::test_utils::setup_clickhouse_database;
 use etl_telemetry::tracing::init_test_tracing;
 
-use crate::support::{clickhouse::current_state_query, crypto::install_crypto_provider};
+use crate::support::{
+    clickhouse::current_state_query, crypto::install_crypto_provider,
+    pipeline::start_synced_pipeline,
+};
 
 const TX_ORDER_SELECT: &str = concat!(
     "select id, value, cdc_operation, cdc_lsn, cdc_tx_ordinal ",
@@ -78,18 +81,15 @@ async fn sequential_transactions_preserve_commit_order_merge_tree() {
             .await,
     );
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database_1.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 2)])
@@ -171,17 +171,15 @@ async fn same_transaction_primary_key_change_preserves_order_merge_tree() {
             .build_destination_with_engine(store.clone(), ClickHouseEngine::MergeTree)
             .await,
     );
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         random_pipeline_id(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 3)])
