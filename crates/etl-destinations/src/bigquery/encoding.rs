@@ -87,7 +87,7 @@ fn timestamp_micros(value: &Timestamp<chrono::DateTime<chrono::Utc>>) -> EtlResu
 /// keeping only the resulting bytes means formatting happens exactly once per
 /// row and the source cells don't have to be kept alive alongside their
 /// encoding.
-pub(super) struct BigQueryTableRow(Vec<u8>);
+pub(super) struct BigQueryTableRow(Box<[u8]>);
 
 impl fmt::Debug for BigQueryTableRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -137,7 +137,7 @@ impl BigQueryTableRow {
         })
     }
 
-    /// Encodes tagged cells into `scratch` and copies out the exact bytes.
+    /// Encodes tagged cells into `scratch` and returns an exact-sized row.
     fn encode(
         tagged_cells: impl IntoIterator<Item = (usize, Cell)>,
         scratch: &mut EncodeScratch,
@@ -175,7 +175,14 @@ impl BigQueryTableRow {
 
         encode_tail(scratch);
 
-        Ok(BigQueryTableRow(scratch.row.as_slice().to_vec()))
+        // Reuse oversized buffers that trim would otherwise discard. Ordinary
+        // rows keep the scratch allocation available for the next encoding.
+        let bytes = if scratch.row.capacity() > MAX_RETAINED_SCRATCH_BYTES {
+            std::mem::take(&mut scratch.row).into_boxed_slice()
+        } else {
+            Box::from(scratch.row.as_slice())
+        };
+        Ok(Self(bytes))
     }
 }
 
@@ -227,7 +234,7 @@ impl prost::Message for BigQueryTableRow {
 
     /// Clears the table row's encoded bytes.
     fn clear(&mut self) {
-        self.0.clear();
+        self.0 = Box::default();
     }
 }
 
@@ -453,6 +460,27 @@ mod tests {
     use serde_json::from_str;
 
     use super::*;
+
+    #[test]
+    fn row_debug_reports_only_the_encoded_length() {
+        let row =
+            BigQueryTableRow::try_from(TableRow::new(vec![Cell::String("sample".into())])).unwrap();
+        assert_eq!(format!("{row:?}"), "BigQueryTableRow { encoded_bytes: 8 }");
+    }
+
+    #[test]
+    fn oversized_encoding_releases_scratch_and_preserves_wire_bytes() {
+        let payload = vec![7; MAX_RETAINED_SCRATCH_BYTES + 1];
+        let mut expected = Vec::new();
+        prost::encoding::bytes::encode(1, &payload, &mut expected);
+        let mut row =
+            BigQueryTableRow::try_from(TableRow::new(vec![Cell::Bytes(payload)])).unwrap();
+
+        ENCODE_SCRATCH.with_borrow(|scratch| assert_eq!(scratch.row.capacity(), 0));
+        assert_eq!(row.encode_to_vec(), expected);
+        row.clear();
+        assert_eq!(row.encoded_len(), 0);
+    }
 
     /// One mixed row exercises the field positions around an omitted NULL
     /// and a repeated field. The wire property below checks decoded values.

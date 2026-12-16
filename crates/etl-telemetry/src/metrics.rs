@@ -24,6 +24,10 @@ const METRICS_PORT: u16 = 9000;
 /// Interval for maintaining the recorder's metric storage.
 const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Drain per-row observations more frequently in the standalone replicator.
+/// Web services using [`init_metrics_handle`] keep the slower cadence.
+const REPLICATOR_UPKEEP_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Errors while initializing the standalone metrics endpoint.
 #[derive(Debug, Error)]
 pub enum MetricsError {
@@ -148,7 +152,7 @@ pub fn init_metrics(
             tokio::select! {
                 result = &mut server => return result,
 
-                _ = tokio::time::sleep(UPKEEP_INTERVAL) => {
+                _ = tokio::time::sleep(REPLICATOR_UPKEEP_INTERVAL) => {
                     trace!("running metrics upkeep");
 
                     handle.run_upkeep();

@@ -61,7 +61,7 @@ use crate::{
             RETRY_SCOPE_LABEL, SUB_BATCH_KIND_LABEL,
         },
         replay_epoch::LEGACY_REPLAY_EPOCH,
-        sql::{qualified_lake_table_name, quote_identifier},
+        sql::{format_literals, qualified_lake_table_name, quote_identifier},
     },
     retry::{
         ClassifiedError, RetryAttempt, RetryPolicy, classified_error, classified_error_with_detail,
@@ -2756,18 +2756,17 @@ fn insert_rows_into_staging_with_sql(
     staging: &str,
     row_literals: &[String],
 ) -> EtlResult<()> {
-    let staging_table = quote_identifier(staging);
+    let prefix = format!("insert into {} values ", quote_identifier(staging));
     for chunk in row_literals.chunks(SQL_INSERT_BATCH_SIZE) {
-        conn.execute_batch(&format!("INSERT INTO {staging_table} VALUES {};", chunk.join(", ")))
-            .map_err(|err| {
-                let err = RedactedDuckDbError::from(err);
-                tracing::error!(error = %err, "error insert_rows_into_staging_with_sql");
-                classified_error(
-                    ErrorKind::DestinationQueryFailed,
-                    "DuckLake staging row insert failed",
-                    err,
-                )
-            })?;
+        conn.execute_batch(&format_literals(&prefix, chunk, ";")).map_err(|err| {
+            let err = RedactedDuckDbError::from(err);
+            tracing::error!(error = %err, "error insert_rows_into_staging_with_sql");
+            classified_error(
+                ErrorKind::DestinationQueryFailed,
+                "DuckLake staging row insert failed",
+                err,
+            )
+        })?;
     }
 
     Ok(())
@@ -3427,6 +3426,20 @@ mod tests {
             read_table_streaming_progress_event_position(&conn, &table_name, LEGACY_REPLAY_EPOCH)
                 .unwrap();
         assert_eq!(legacy_position, Some(EventPosition::new(PgLsn::from(30), 0)));
+    }
+
+    #[test]
+    fn staging_sql_preserves_rows_across_chunk_boundaries() {
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch("create table stage (id integer primary key, label varchar)").unwrap();
+        let rows =
+            (0..=SQL_INSERT_BATCH_SIZE).map(|id| format!("({id}, 'a, b')")).collect::<Vec<_>>();
+        insert_rows_into_staging_with_sql(&conn, "stage", &rows).unwrap();
+
+        let count: usize = conn
+            .query_row("select count(*) from stage where label = 'a, b'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, rows.len());
     }
 
     #[test]
