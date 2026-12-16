@@ -107,6 +107,48 @@ impl<'a> CdcMeta<'a> {
     }
 }
 
+/// Returns the sentinel label when `value` is `NaN`, `Infinity`, or `-Infinity`.
+fn non_finite_float_label(value: f64) -> Option<&'static str> {
+    if value.is_nan() {
+        Some("NaN")
+    } else if value.is_infinite() {
+        if value.is_sign_negative() { Some("-Infinity") } else { Some("Infinity") }
+    } else {
+        None
+    }
+}
+
+/// Validates a cell against destination JSON encoding constraints before any
+/// bytes of the row are written.
+fn validate_row_cell(column_name: &str, cell: &Cell) -> Result<()> {
+    let non_finite_label = match cell {
+        Cell::F32(value) => non_finite_float_label(f64::from(*value)),
+        Cell::F64(value) => non_finite_float_label(*value),
+        Cell::Array(ArrayCell::F32(elements)) => {
+            elements.iter().flatten().find_map(|value| non_finite_float_label(f64::from(*value)))
+        }
+        Cell::Array(ArrayCell::F64(elements)) => {
+            elements.iter().flatten().find_map(|value| non_finite_float_label(*value))
+        }
+        Cell::Array(ArrayCell::Json(elements)) => {
+            if let Some(element_index) = elements.iter().position(Option::is_none) {
+                return Err(Error::NullJsonArrayElement {
+                    column_name: column_name.to_owned(),
+                    element_index,
+                });
+            }
+            None
+        }
+        _ => None,
+    };
+
+    if let Some(value) = non_finite_label {
+        return Err(Error::NonFiniteFloat { column_name: column_name.to_owned(), value });
+    }
+
+    Ok(())
+}
+
 /// Serialize a single row as an NDJSON line into any `Write` sink.
 pub(crate) fn serialize_row(
     writer: &mut impl Write,
@@ -123,17 +165,10 @@ pub(crate) fn serialize_row(
         )));
     }
 
-    // JSON has only one null token, so an array element cannot encode SQL NULL
-    // separately from JSON null. Reject before writing any part of the row.
+    // JSON cannot represent non-finite floats or distinguish SQL NULL inside a
+    // JSON array from JSON null. Reject before writing any part of the row.
     for (column, cell) in cols.iter().zip(cells) {
-        if let Cell::Array(ArrayCell::Json(elements)) = cell
-            && let Some(element_index) = elements.iter().position(Option::is_none)
-        {
-            return Err(Error::NullJsonArrayElement {
-                column_name: column.name.clone(),
-                element_index,
-            });
-        }
+        validate_row_cell(&column.name, cell)?;
     }
 
     let serializable = RowSerializer {
@@ -710,17 +745,33 @@ mod tests {
 
     #[test]
     fn rejects_non_finite_floats() {
-        let cases: Vec<Cell> = vec![
-            Cell::F64(f64::NAN),
-            Cell::F64(f64::INFINITY),
-            Cell::F64(f64::NEG_INFINITY),
-            Cell::F32(f32::NAN),
-            Cell::F32(f32::INFINITY),
-            Cell::F32(f32::NEG_INFINITY),
+        let cases = [
+            (Cell::F64(f64::NAN), Type::FLOAT8, "NaN"),
+            (Cell::F64(f64::INFINITY), Type::FLOAT8, "Infinity"),
+            (Cell::F64(f64::NEG_INFINITY), Type::FLOAT8, "-Infinity"),
+            (Cell::F32(f32::NAN), Type::FLOAT4, "NaN"),
+            (Cell::F32(f32::INFINITY), Type::FLOAT4, "Infinity"),
+            (Cell::F32(f32::NEG_INFINITY), Type::FLOAT4, "-Infinity"),
         ];
-        for cell in cases {
-            let dbg = format!("{cell:?}");
-            assert!(push_single_cell(cell).is_err(), "should reject: {dbg}");
+        for (cell, typ, expected_value) in cases {
+            for operation in [CdcOperation::Insert, CdcOperation::Update, CdcOperation::Delete] {
+                let cols = [ColumnSchema::new("ratio".to_owned(), typ.clone(), -1, 1, true)];
+                let row = TableRow::new(vec![cell.clone()]);
+                let cdc = CdcMeta::new(operation, "0");
+                let mut bytes = Vec::new();
+                let error = serialize_row(&mut bytes, &cols, &row, cdc).unwrap_err();
+                assert!(
+                    matches!(&error, Error::NonFiniteFloat { column_name, value }
+                    if column_name == "ratio" && *value == expected_value),
+                    "unexpected error for {cell:?}: {error:?}"
+                );
+                assert!(bytes.is_empty());
+                assert_eq!(EtlError::from(error).kind(), ErrorKind::UnsupportedValueInDestination);
+                assert!(matches!(
+                    serialized_row_len(&cols, &row, cdc),
+                    Err(Error::NonFiniteFloat { .. })
+                ));
+            }
         }
     }
 
@@ -768,13 +819,36 @@ mod tests {
 
     #[test]
     fn array_rejects_non_finite_floats() {
-        let cases: Vec<Cell> = vec![
-            Cell::Array(ArrayCell::F64(vec![Some(f64::NAN)])),
-            Cell::Array(ArrayCell::F32(vec![Some(f32::INFINITY)])),
+        let cases = [
+            (
+                Cell::Array(ArrayCell::F64(vec![Some(1.0), Some(f64::NAN)])),
+                Type::FLOAT8_ARRAY,
+                "NaN",
+            ),
+            (
+                Cell::Array(ArrayCell::F64(vec![None, Some(f64::NEG_INFINITY)])),
+                Type::FLOAT8_ARRAY,
+                "-Infinity",
+            ),
+            (
+                Cell::Array(ArrayCell::F32(vec![Some(f32::INFINITY)])),
+                Type::FLOAT4_ARRAY,
+                "Infinity",
+            ),
         ];
-        for cell in cases {
-            let dbg = format!("{cell:?}");
-            assert!(push_single_cell(cell).is_err(), "should reject: {dbg}");
+        for (cell, typ, expected_value) in cases {
+            let cols = [ColumnSchema::new("metrics".to_owned(), typ, -1, 1, true)];
+            let row = TableRow::new(vec![cell.clone()]);
+            let cdc = CdcMeta::new(CdcOperation::Insert, "0");
+            let mut bytes = Vec::new();
+            let error = serialize_row(&mut bytes, &cols, &row, cdc).unwrap_err();
+            assert!(
+                matches!(&error, Error::NonFiniteFloat { column_name, value }
+                if column_name == "metrics" && *value == expected_value),
+                "unexpected error for {cell:?}: {error:?}"
+            );
+            assert!(bytes.is_empty());
+            assert_eq!(EtlError::from(error).kind(), ErrorKind::UnsupportedValueInDestination);
         }
     }
 

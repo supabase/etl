@@ -65,6 +65,19 @@ pub enum Error {
         element_index: usize,
     },
 
+    /// A PostgreSQL float value (`NaN`, `Infinity`, or `-Infinity`) cannot be
+    /// encoded in the Snowpipe JSON request without changing it.
+    #[error(
+        "Non-finite float value ({value}) in column '{column_name}' cannot be encoded in \
+         Snowflake JSON ingestion"
+    )]
+    NonFiniteFloat {
+        /// Source column containing the non-finite value.
+        column_name: String,
+        /// Sentinel description (`NaN`, `Infinity`, or `-Infinity`).
+        value: &'static str,
+    },
+
     /// The source or physical table cannot satisfy the CDC layout requirements.
     #[error("Snowflake CDC layout is unsupported: {0}")]
     UnsupportedLayout(String),
@@ -190,7 +203,9 @@ impl Error {
             | Self::Channel(_) => AppendFailureType::Channel,
             Self::Snowpipe(SnowpipeError::ApiStatus { .. }) => AppendFailureType::SnowpipeApi,
             Self::Snowpipe(SnowpipeError::HttpStatus { .. }) => AppendFailureType::Provider,
-            Self::Encoding(_) | Self::NullJsonArrayElement { .. } => AppendFailureType::Encoding,
+            Self::Encoding(_) | Self::NullJsonArrayElement { .. } | Self::NonFiniteFloat { .. } => {
+                AppendFailureType::Encoding
+            }
             Self::RowTooLarge { .. } => AppendFailureType::RowTooLarge,
             Self::UnsupportedIdentity(_)
             | Self::UnsupportedLayout(_)
@@ -231,6 +246,7 @@ impl ClassifiedError for Error {
             | Self::Channel(_)
             | Self::Encoding(_)
             | Self::NullJsonArrayElement { .. }
+            | Self::NonFiniteFloat { .. }
             | Self::UnsupportedIdentity(_)
             | Self::UnsupportedLayout(_)
             | Self::CompanionViewUnsupported { .. }
@@ -288,6 +304,10 @@ impl From<Error> for EtlError {
             Error::NullJsonArrayElement { .. } => (
                 ErrorKind::NullValuesNotSupportedInArrayInDestination,
                 "Snowflake cannot preserve SQL NULL elements in JSON arrays",
+            ),
+            Error::NonFiniteFloat { .. } => (
+                ErrorKind::UnsupportedValueInDestination,
+                "Snowflake cannot encode non-finite float values",
             ),
             Error::DatabaseNotFound(_) => (ErrorKind::ConfigError, "Snowflake database not found"),
             Error::SchemaNotFound { .. } => (ErrorKind::ConfigError, "Snowflake schema not found"),
@@ -649,6 +669,11 @@ mod tests {
                 Error::UnsupportedLayout("invalid layout".into()),
                 ErrorKind::DestinationLayoutUnsupported,
                 "Snowflake CDC layout is unsupported",
+            ),
+            (
+                Error::NonFiniteFloat { column_name: "ratio".into(), value: "NaN" },
+                ErrorKind::UnsupportedValueInDestination,
+                "Snowflake cannot encode non-finite float values",
             ),
         ] {
             assert_eq!(source.retryability(), Retryability::Permanent);

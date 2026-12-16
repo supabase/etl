@@ -563,11 +563,48 @@ mod tests {
         let error = builder
             .push_row(&cols, &bad, CdcMeta::new(CdcOperation::Insert, "x"), &offset(2))
             .unwrap_err();
-        assert!(matches!(&error, Error::Encoding(message) if message.contains("non-finite")));
+        assert!(matches!(
+            &error,
+            Error::NonFiniteFloat { column_name, value } if column_name == "ratio" && *value == "NaN"
+        ));
+        assert_eq!(EtlError::from(error).kind(), ErrorKind::UnsupportedValueInDestination);
 
         assert!(push(&mut builder, 2, "after".into()).unwrap().is_empty());
         let batches: Vec<RowBatch> = builder.finish().unwrap().into_iter().collect();
         assert_rows_in_order(&batches, 2, REQUEST_LIMIT);
+    }
+
+    /// A rejected non-finite float changes neither buffered rows nor their
+    /// offsets, on both the small-row and independent-frame paths.
+    #[test]
+    fn non_finite_float_is_an_unsupported_value_and_does_not_advance_request() {
+        for padding in [0, SMALL_ROW_LIMIT * 2] {
+            let mut builder = builder();
+            assert!(push(&mut builder, 1, "accepted".to_owned()).unwrap().is_empty());
+            let columns = [
+                ColumnSchema::new("padding".to_owned(), Type::TEXT, -1, 1, true),
+                ColumnSchema::new("ratio".to_owned(), Type::FLOAT8, -1, 2, true),
+            ];
+            let row =
+                TableRow::new(vec![Cell::String("x".repeat(padding)), Cell::F64(f64::INFINITY)]);
+            let rejected_offset = offset(2);
+            let error = builder
+                .push_row(
+                    &columns,
+                    &row,
+                    CdcMeta::new(CdcOperation::Insert, rejected_offset.as_ref()),
+                    &rejected_offset,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                &error,
+                Error::NonFiniteFloat { column_name, value }
+                    if column_name == "ratio" && *value == "Infinity"
+            ));
+            assert_eq!(EtlError::from(error).kind(), ErrorKind::UnsupportedValueInDestination);
+            let batches: Vec<_> = builder.finish().unwrap().into_iter().collect();
+            assert_rows_in_order(&batches, 1, REQUEST_LIMIT);
+        }
     }
 
     #[test]
