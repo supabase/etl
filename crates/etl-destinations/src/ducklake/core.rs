@@ -110,11 +110,9 @@ use crate::{
         },
         sql::{qualified_lake_table_name, quote_identifier},
     },
-    recovery::{
-        ensure_destination_schema_matches_metadata, ensure_relation_schema_transition,
-        ensure_supported_type_changes,
-    },
+    recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
     retry::{classified_error, classified_error_with_detail},
+    type_change::ensure_supported_type_changes,
 };
 
 /// Maximum SQLx connections per catalog endpoint. Replay bookkeeping and
@@ -5567,11 +5565,13 @@ mod tests {
 
     #[test]
     fn type_change_matrix() {
-        use crate::type_change_tests::{Destination, assert_type_change_matrix};
+        use etl_config::shared::DestinationKind;
+
+        use crate::type_change::tests::assert_type_change_matrix;
 
         let table = ducklake_table_name();
         assert_type_change_matrix(
-            Destination::DuckLake,
+            DestinationKind::Ducklake,
             DUCKLAKE_COLUMN_NAME_MAPPING,
             |_, plan| ensure_ducklake_type_changes_are_supported(&table, plan),
         );

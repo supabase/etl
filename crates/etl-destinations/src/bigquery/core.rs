@@ -21,7 +21,7 @@ use etl::{
     schema::{
         ColumnAlterationKind, ColumnPresenceChangeReason, IdentityType, ReplicatedTableSchema,
         ReplicationMask, SchemaOperation, SchemaPlan, SnapshotId, TableId, TableName, Type,
-        is_array_type, partial_update_remediation,
+        is_array_type, numeric_modifiers, partial_update_remediation,
     },
     store::DestinationStore,
     task::TaskRegistry,
@@ -44,11 +44,9 @@ use crate::{
             column_default_sql, column_schemas_to_table_descriptor, postgres_to_bigquery_type,
         },
     },
-    recovery::{
-        ensure_destination_schema_matches_metadata, ensure_relation_schema_transition,
-        ensure_supported_type_changes, is_compatible_type_change, widens_decimal,
-    },
+    recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
     table_name::try_stringify_table_name,
+    type_change::{ensure_supported_type_changes, is_compatible_type_change, widens_decimal},
 };
 
 /// Width of a full 128-bit UUID encoded in base 36, distinct from legacy u64
@@ -1613,7 +1611,11 @@ fn validate_bigquery_schema_plan(
             // BIGNUMERIC stores a number even when the writer sends text.
             if before.typ == after.typ && matches!(before.typ, Type::NUMERIC | Type::NUMERIC_ARRAY)
             {
-                return after.modifier == -1 || widens_decimal(before.modifier, after.modifier);
+                return after.modifier == -1
+                    || matches!(
+                        (numeric_modifiers(before.modifier), numeric_modifiers(after.modifier)),
+                        (Some(old), Some(new)) if widens_decimal(old, new)
+                    );
             }
 
             is_compatible_type_change(before, after)
@@ -4019,10 +4021,12 @@ mod tests {
     /// Type changes that BigQuery keeps must not change what new values mean.
     #[test]
     fn type_change_matrix() {
-        use crate::type_change_tests::{Destination, assert_type_change_matrix};
+        use etl_config::shared::DestinationKind;
+
+        use crate::type_change::tests::assert_type_change_matrix;
 
         assert_type_change_matrix(
-            Destination::BigQuery,
+            DestinationKind::BigQuery,
             BIGQUERY_COLUMN_NAME_MAPPING,
             validate_bigquery_schema_plan,
         );
@@ -4037,7 +4041,10 @@ mod tests {
         use gcp_bigquery_client::storage::{ColumnMode, ColumnType};
 
         use super::*;
-        use crate::{bigquery::schema::postgres_to_bigquery_type, type_change_tests::builtins};
+        use crate::{
+            bigquery::schema::postgres_to_bigquery_type,
+            type_change::tests::{builtins, element},
+        };
 
         /// How BigQuery reads a writer field into an existing column.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4078,44 +4085,18 @@ mod tests {
             OtherText,
         }
 
-        /// Returns the element type of an array type, or the type itself.
-        fn element_type(typ: &Type) -> Type {
-            match *typ {
-                Type::BOOL_ARRAY => Type::BOOL,
-                Type::INT2_ARRAY => Type::INT2,
-                Type::INT4_ARRAY => Type::INT4,
-                Type::INT8_ARRAY => Type::INT8,
-                Type::FLOAT4_ARRAY => Type::FLOAT4,
-                Type::FLOAT8_ARRAY => Type::FLOAT8,
-                Type::NUMERIC_ARRAY => Type::NUMERIC,
-                Type::BYTEA_ARRAY => Type::BYTEA,
-                Type::DATE_ARRAY => Type::DATE,
-                Type::TIME_ARRAY => Type::TIME,
-                Type::TIMETZ_ARRAY => Type::TIMETZ,
-                Type::TIMESTAMP_ARRAY => Type::TIMESTAMP,
-                Type::TIMESTAMPTZ_ARRAY => Type::TIMESTAMPTZ,
-                Type::UUID_ARRAY => Type::UUID,
-                Type::JSON_ARRAY => Type::JSON,
-                Type::JSONB_ARRAY => Type::JSONB,
-                Type::OID_ARRAY => Type::OID,
-                Type::TEXT_ARRAY => Type::TEXT,
-                Type::VARCHAR_ARRAY => Type::VARCHAR,
-                _ => typ.clone(),
-            }
-        }
-
         /// Returns what a writer field of `column_type` means for `typ`.
         fn meaning(column_type: ColumnType, typ: &Type) -> Meaning {
-            let element = element_type(typ);
+            let element = element(typ).unwrap_or(typ);
             match column_type {
                 ColumnType::Bool => Meaning::Boolean,
-                ColumnType::Int32 | ColumnType::Int64 if element == Type::TIMESTAMPTZ => {
+                ColumnType::Int32 | ColumnType::Int64 if *element == Type::TIMESTAMPTZ => {
                     Meaning::EpochMicros
                 }
                 ColumnType::Int32 | ColumnType::Int64 => Meaning::Integer,
                 ColumnType::Float | ColumnType::Double => Meaning::Float,
                 ColumnType::Bytes => Meaning::Bytes,
-                ColumnType::String => match element {
+                ColumnType::String => match *element {
                     Type::NUMERIC => Meaning::DecimalText,
                     Type::DATE => Meaning::DateText,
                     Type::TIME => Meaning::TimeText,

@@ -23,7 +23,7 @@ use crate::{
             quote_identifier,
         },
     },
-    recovery::{is_compatible_type_change, widens_decimal},
+    type_change::{comparable_types, is_compatible_type_change, widens_decimal},
 };
 
 /// Returns the DuckLake SQL type string for a given Postgres scalar type.
@@ -102,36 +102,35 @@ fn is_ducklake_compatible(nm: &NumericModifiers) -> bool {
 /// DuckLake also accepts lossy integer-to-float casts and session-dependent
 /// timestamp conversions, which cannot safely reproduce a Postgres rewrite.
 fn is_exact_promotion(before: &ColumnSchema, after: &ColumnSchema) -> bool {
-    match (&before.typ, &after.typ) {
-        (&Type::INT2, &Type::INT4 | &Type::INT8 | &Type::FLOAT4 | &Type::FLOAT8)
-        | (&Type::INT4, &Type::INT8 | &Type::FLOAT8)
-        | (
-            &Type::INT2_ARRAY,
-            &Type::INT4_ARRAY | &Type::INT8_ARRAY | &Type::FLOAT4_ARRAY | &Type::FLOAT8_ARRAY,
-        )
-        | (&Type::INT4_ARRAY, &Type::INT8_ARRAY | &Type::FLOAT8_ARRAY)
+    // Numeric arrays use VARCHAR[], so only scalar targets can be decimals.
+    if after.typ == Type::NUMERIC {
+        let Some(target) = numeric_modifiers(after.modifier).filter(is_ducklake_compatible) else {
+            return false;
+        };
+
+        // Every possible signed source value must fit, including MIN.
+        let integral = target.p - target.s;
+        return match before.typ {
+            Type::INT2 => integral >= 5,
+            Type::INT4 => integral >= 10,
+            Type::INT8 => integral >= 19,
+            Type::NUMERIC => numeric_modifiers(before.modifier)
+                .filter(is_ducklake_compatible)
+                .is_some_and(|old| widens_decimal(old, target)),
+            _ => false,
+        };
+    }
+
+    match comparable_types(&before.typ, &after.typ) {
+        Some(
+            (&Type::INT2, &Type::INT4 | &Type::INT8 | &Type::FLOAT4 | &Type::FLOAT8)
+            | (&Type::INT4, &Type::INT8 | &Type::FLOAT8),
+        ) => true,
         // A scalar FLOAT initial default such as 0.1 is reparsed as DOUBLE
         // for older files, unlike the widened binary value in newer files.
-        // Dropping the current default does not remove that historical
-        // default. ETL never sets LIST defaults.
-        | (&Type::FLOAT4_ARRAY, &Type::FLOAT8_ARRAY) => true,
-        (_, &Type::NUMERIC) => {
-            let Some(target) = numeric_modifiers(after.modifier).filter(is_ducklake_compatible) else {
-                return false;
-            };
-
-            // Every possible signed source value must fit, including MIN.
-            let integral = target.p - target.s;
-            match before.typ {
-                Type::INT2 => integral >= 5,
-                Type::INT4 => integral >= 10,
-                Type::INT8 => integral >= 19,
-                Type::NUMERIC => numeric_modifiers(before.modifier).is_some_and(|old| {
-                    is_ducklake_compatible(&old) && widens_decimal(before.modifier, after.modifier)
-                }),
-                _ => false,
-            }
-        }
+        // Dropping the current default does not remove that history.
+        // ETL never sets LIST defaults.
+        Some((&Type::FLOAT4, &Type::FLOAT8)) => before.typ == Type::FLOAT4_ARRAY,
         _ => false,
     }
 }
@@ -506,37 +505,6 @@ mod tests {
 
     fn table_name(table: &str) -> DuckLakeTableName {
         DuckLakeTableName::new("public", table)
-    }
-
-    #[test]
-    fn type_changes_require_an_exact_promotion_or_compatible_storage() {
-        let column = |typ, modifier| ColumnSchema::new("value".to_owned(), typ, modifier, 1, true);
-        let decimal = |precision, scale| column(Type::NUMERIC, ((precision << 16) | scale) + 4);
-
-        for (old, new) in [
-            (column(Type::INT2, -1), column(Type::FLOAT4, -1)),
-            (column(Type::INT4_ARRAY, -1), column(Type::FLOAT8_ARRAY, -1)),
-            (column(Type::VARCHAR, 24), column(Type::TEXT, -1)),
-            (decimal(8, 2), decimal(38, 2)),
-        ] {
-            assert!(supports_ducklake_type_change(&old, &new));
-            assert!(!supports_ducklake_type_change(&new, &old));
-        }
-
-        for (old, new) in [
-            (column(Type::INT4, -1), column(Type::FLOAT4, -1)),
-            (column(Type::INT8_ARRAY, -1), column(Type::FLOAT8_ARRAY, -1)),
-            (column(Type::INT4, -1), column(Type::INT8_ARRAY, -1)),
-            (column(Type::TIMESTAMP, -1), column(Type::TIMESTAMPTZ, -1)),
-            (column(Type::UUID, -1), column(Type::TEXT, -1)),
-            (column(Type::JSON, -1), column(Type::JSONB, -1)),
-            (column(Type::JSON_ARRAY, -1), column(Type::JSONB_ARRAY, -1)),
-            (decimal(8, 2), decimal(10, 1)),
-            (decimal(8, 2), decimal(39, 2)),
-            (decimal(8, 2), column(Type::NUMERIC, -1)),
-        ] {
-            assert!(!supports_ducklake_type_change(&old, &new));
-        }
     }
 
     #[test]

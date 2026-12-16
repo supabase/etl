@@ -1188,10 +1188,12 @@ mod tests {
 
     #[test]
     fn type_change_matrix() {
-        use crate::type_change_tests::{Destination, assert_type_change_matrix};
+        use etl_config::shared::DestinationKind;
+
+        use crate::type_change::tests::assert_type_change_matrix;
 
         assert_type_change_matrix(
-            Destination::Snowflake,
+            DestinationKind::Snowflake,
             SNOWFLAKE_COLUMN_NAME_MAPPING,
             |_, plan| schema::validate_type_changes("events", plan),
         );

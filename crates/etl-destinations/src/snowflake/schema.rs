@@ -8,11 +8,11 @@ use etl::{
 use tracing::warn;
 
 use crate::{
-    recovery::{ensure_supported_type_changes, is_compatible_type_change},
     snowflake::{
         Error, Result,
         sql::{quote_identifier, quote_string_literal},
     },
+    type_change::{ensure_supported_type_changes, is_compatible_type_change},
 };
 
 /// Name of the column storing the CDC operation.

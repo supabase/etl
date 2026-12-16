@@ -44,12 +44,10 @@ use crate::{
             drop_current_view_sql, supports_column_default, trailing_cdc_columns,
         },
     },
-    recovery::{
-        ensure_destination_schema_matches_metadata, ensure_relation_schema_transition,
-        ensure_supported_type_changes, is_compatible_type_change,
-    },
+    recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
     retry::{RetryPolicy, retry_with_backoff},
     table_name::try_stringify_table_name,
+    type_change::{ensure_supported_type_changes, is_compatible_type_change},
 };
 
 const MAX_ERROR_COLUMN_NAMES: usize = 12;
@@ -2890,10 +2888,12 @@ mod tests {
 
     #[test]
     fn type_change_matrix() {
-        use crate::type_change_tests::{Destination, assert_type_change_matrix};
+        use etl_config::shared::DestinationKind;
+
+        use crate::type_change::tests::assert_type_change_matrix;
 
         assert_type_change_matrix(
-            Destination::ClickHouse,
+            DestinationKind::ClickHouse,
             CLICKHOUSE_COLUMN_NAME_MAPPING,
             |_, plan| ensure_clickhouse_type_changes_are_supported("events", plan),
         );

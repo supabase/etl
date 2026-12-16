@@ -10,17 +10,11 @@ use etl::{
         TableSchema, Type,
     },
 };
+use etl_config::shared::DestinationKind::{self, BigQuery, ClickHouse, Ducklake, Snowflake};
 use tokio_postgres::types::Kind;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Destination {
-    BigQuery,
-    ClickHouse,
-    DuckLake,
-    Snowflake,
-}
-
-use Destination::*;
+/// Shortest, longest and the boundary around a printed UUID.
+const VARCHAR_LIMITS: [i32; 5] = [1, 35, 36, 37, 10_485_760];
 
 /// Enumerate the driver's built-ins below Postgres FirstNormalObjectId.
 /// This includes fallback types and pseudo-types, not just the dedicated
@@ -30,7 +24,7 @@ pub(crate) fn builtins() -> Vec<Type> {
 }
 
 /// Return the regular array element, excluding oidvector and int2vector.
-fn element(typ: &Type) -> Option<&Type> {
+pub(crate) fn element(typ: &Type) -> Option<&Type> {
     match typ.kind() {
         Kind::Array(inner) if typ.name().starts_with('_') => Some(inner),
         _ => None,
@@ -39,7 +33,7 @@ fn element(typ: &Type) -> Option<&Type> {
 
 /// The documented allowlist for unmodified columns. Avoid consulting the
 /// production predicates or inferring compatibility from a storage type.
-fn accepts(destination: Destination, from: &Type, to: &Type) -> bool {
+fn accepts(destination: DestinationKind, from: &Type, to: &Type) -> bool {
     if from == to {
         return true;
     }
@@ -62,10 +56,10 @@ fn accepts(destination: Destination, from: &Type, to: &Type) -> bool {
             destination == BigQuery || destination == Snowflake
         }
         (&Type::FLOAT4, &Type::FLOAT8) => {
-            destination == BigQuery || (array && destination == DuckLake)
+            destination == BigQuery || (array && destination == Ducklake)
         }
         (&Type::INT2, &Type::FLOAT4 | &Type::FLOAT8) | (&Type::INT4, &Type::FLOAT8) => {
-            destination == DuckLake
+            destination == Ducklake
         }
         _ => false,
     }
@@ -104,7 +98,7 @@ fn numeric(precision: i32, scale: i32) -> i32 {
 /// Exercise the real schema planner and destination preflight in both
 /// directions, including no-ops, scalar/array mismatches and typmod edges.
 pub(crate) fn assert_type_change_matrix(
-    destination: Destination,
+    destination: DestinationKind,
     mapping: ColumnNameMapping,
     validate: impl Fn(&ReplicatedTableSchema, &SchemaPlan) -> EtlResult<()>,
 ) {
@@ -157,7 +151,7 @@ pub(crate) fn assert_type_change_matrix(
         (Type::VARCHAR, Type::TEXT, Type::UUID, Type::BPCHAR),
         (Type::VARCHAR_ARRAY, Type::TEXT_ARRAY, Type::UUID_ARRAY, Type::BPCHAR_ARRAY),
     ] {
-        for limit in [1, 35, 36, 37, 10_485_760] {
+        for limit in VARCHAR_LIMITS {
             let modifier = limit + 4;
             check(&varchar, modifier, &varchar, -1, true);
             check(&varchar, -1, &varchar, modifier, false);
@@ -171,7 +165,7 @@ pub(crate) fn assert_type_change_matrix(
                 limit >= 36 && accepts(destination, &uuid, &varchar),
             );
             check(&fixed, modifier, &text, -1, false);
-            for other in [1, 35, 36, 37, 10_485_760] {
+            for other in VARCHAR_LIMITS {
                 check(&varchar, modifier, &varchar, other + 4, limit <= other);
                 check(&fixed, modifier, &fixed, other + 4, limit == other);
             }
@@ -179,10 +173,12 @@ pub(crate) fn assert_type_change_matrix(
     }
 
     for typ in [Type::NUMERIC, Type::NUMERIC_ARRAY] {
-        let decimal = destination == DuckLake && typ == Type::NUMERIC;
+        let decimal = destination == Ducklake && typ == Type::NUMERIC;
         let native = destination == BigQuery || decimal;
         for (old, new, expected) in [
             (numeric(8, 2), numeric(38, 2), true),
+            (numeric(8, 2), numeric(39, 2), !decimal),
+            (numeric(8, 2), -1, !decimal),
             (numeric(8, 2), numeric(9, 3), native),
             (numeric(8, 2), numeric(9, 4), false),
             (numeric(8, 2), numeric(10, 1), false),
@@ -208,7 +204,7 @@ pub(crate) fn assert_type_change_matrix(
     ] {
         for scale in [0, 2, 38 - digits] {
             let target = numeric(digits + scale, scale);
-            check(&integer, -1, &Type::NUMERIC, target, destination == DuckLake);
+            check(&integer, -1, &Type::NUMERIC, target, destination == Ducklake);
             check(&integer, -1, &Type::NUMERIC, numeric(digits + scale - 1, scale), false);
             check(&integer, -1, &Type::NUMERIC, numeric(39, scale), false);
             check(&list, -1, &Type::NUMERIC_ARRAY, target, false);
