@@ -1195,8 +1195,8 @@ impl ColumnAlteration {
 /// One ordered operation in a destination schema transition.
 ///
 /// Destinations preserve this order and decide whether each alteration is
-/// supported. Built-in destinations that execute schema plans currently warn
-/// and skip unsupported type alterations.
+/// supported. Built-in destinations reject unsupported type changes before
+/// executing any operation in the plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaOperation {
     /// Drop a column that is absent from the after endpoint schema.
@@ -1227,9 +1227,8 @@ pub enum SchemaOperation {
 /// It does not apply destination identifier semantics or contain generated
 /// temporary renames. Use [`ReplicatedTableSchema::plan_schema_change`] to
 /// validate destination name compatibility and produce an executable
-/// [`SchemaPlan`]. Type and type-modifier changes are planned explicitly even
-/// though built-in destinations that execute schema plans currently warn and
-/// skip their execution.
+/// [`SchemaPlan`]. Type and type-modifier changes are explicit so destinations
+/// can check compatibility even when no physical DDL is needed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaDiff {
     /// Columns that need to be added to the destination.

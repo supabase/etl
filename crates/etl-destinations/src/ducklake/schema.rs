@@ -1,8 +1,12 @@
 use std::borrow::Cow;
 
-use etl::schema::{
-    ColumnSchema, DefaultExpression, NumericModifiers, Type, is_array_type, numeric_modifiers,
-    parse_default_expression,
+use etl::{
+    error::{ErrorKind, EtlResult},
+    etl_error,
+    schema::{
+        ColumnSchema, DefaultExpression, NumericModifiers, SchemaPlan, Type, is_array_type,
+        numeric_modifiers, parse_default_expression,
+    },
 };
 use etl_config::shared::{
     DuckLakePartitionColumn, DuckLakePartitionTransform, DuckLakeSortColumn, DuckLakeSortDirection,
@@ -11,11 +15,17 @@ use etl_config::shared::{
 use pg_escape::quote_literal;
 use tracing::warn;
 
-use crate::ducklake::{
-    DuckLakeTableName, LAKE_CATALOG,
-    sql::{
-        qualified_lake_schema_name, qualified_lake_schema_path, qualified_lake_table_name,
-        quote_identifier,
+use crate::{
+    ducklake::{
+        DuckLakeTableName, LAKE_CATALOG,
+        sql::{
+            qualified_lake_schema_name, qualified_lake_schema_path, qualified_lake_table_name,
+            quote_identifier,
+        },
+    },
+    type_change::{
+        comparable_types, ensure_supported_type_changes, is_compatible_source_type_change,
+        widens_decimal,
     },
 };
 
@@ -68,7 +78,7 @@ fn postgres_array_type_to_ducklake_sql(typ: &Type, _modifier: i32) -> &'static s
 }
 
 /// Returns the DuckLake SQL type string for a Postgres column type.
-fn postgres_column_type_to_ducklake_sql(typ: &Type, modifier: i32) -> Cow<'static, str> {
+pub(super) fn postgres_column_type_to_ducklake_sql(typ: &Type, modifier: i32) -> Cow<'static, str> {
     if is_array_type(typ) {
         postgres_array_type_to_ducklake_sql(typ, modifier).into()
     } else {
@@ -88,6 +98,99 @@ const DUCKDB_MAX_DECIMAL_PRECISION: i16 = 38;
 /// to `varchar`.
 fn is_ducklake_compatible(nm: &NumericModifiers) -> bool {
     nm.p >= 1 && nm.p <= DUCKDB_MAX_DECIMAL_PRECISION && nm.s >= 0 && nm.s <= nm.p
+}
+
+/// DuckLake reads old files through the new type. Only allow promotions
+/// that preserve every source value, including every element of a list.
+/// DuckLake also accepts lossy integer-to-float casts and session-dependent
+/// timestamp conversions, which cannot safely reproduce a Postgres rewrite.
+fn is_exact_promotion(before: &ColumnSchema, after: &ColumnSchema) -> bool {
+    // Numeric arrays use VARCHAR[], so only scalar targets can be decimals.
+    if after.typ == Type::NUMERIC {
+        let Some(target) = numeric_modifiers(after.modifier).filter(is_ducklake_compatible) else {
+            return false;
+        };
+
+        // Every possible signed source value must fit, including MIN.
+        let integral = target.p - target.s;
+        return match before.typ {
+            Type::INT2 => integral >= 5,
+            Type::INT4 => integral >= 10,
+            Type::INT8 => integral >= 19,
+            Type::NUMERIC => numeric_modifiers(before.modifier)
+                .filter(is_ducklake_compatible)
+                .is_some_and(|old| widens_decimal(old, target)),
+            _ => false,
+        };
+    }
+
+    match comparable_types(&before.typ, &after.typ) {
+        Some(
+            (&Type::INT2, &Type::INT4 | &Type::INT8 | &Type::FLOAT4 | &Type::FLOAT8)
+            | (&Type::INT4, &Type::INT8 | &Type::FLOAT8),
+        ) => true,
+        // A scalar FLOAT initial default such as 0.1 is reparsed as DOUBLE
+        // for older files, unlike the widened binary value in newer files.
+        // Dropping the current default does not remove that history.
+        // ETL never sets LIST defaults.
+        Some((&Type::FLOAT4, &Type::FLOAT8)) => before.typ == Type::FLOAT4_ARRAY,
+        _ => false,
+    }
+}
+
+/// A compatible source change can reuse the existing column only if its
+/// storage type also stays the same, e.g. `varchar` becoming `text`.
+fn supports_type_change(before: &ColumnSchema, after: &ColumnSchema) -> bool {
+    let old = postgres_column_type_to_ducklake_sql(&before.typ, before.modifier);
+    let new = postgres_column_type_to_ducklake_sql(&after.typ, after.modifier);
+    if old == new {
+        is_compatible_source_type_change(before, after)
+    } else {
+        is_exact_promotion(before, after)
+    }
+}
+
+/// Rejects unsupported changes before either metadata or DDL can advance.
+pub(super) fn validate_type_changes(
+    table_name: &DuckLakeTableName,
+    plan: &SchemaPlan,
+) -> EtlResult<()> {
+    ensure_supported_type_changes(
+        table_name,
+        plan,
+        "DuckLake cannot apply a source column type change",
+        supports_type_change,
+    )
+}
+
+/// Only physical promotions need DDL. Repeating a committed promotion on
+/// replay would create another DuckLake schema version.
+pub(super) fn build_set_type_sql_ducklake(
+    table_name: &DuckLakeTableName,
+    before: &ColumnSchema,
+    after: &ColumnSchema,
+    physical: &str,
+) -> EtlResult<Option<String>> {
+    let old = postgres_column_type_to_ducklake_sql(&before.typ, before.modifier);
+    let new = postgres_column_type_to_ducklake_sql(&after.typ, after.modifier);
+
+    // DuckDB reports DECIMAL(p,s) without a space after the comma.
+    let matches_catalog = |sql: &str| physical.eq_ignore_ascii_case(&sql.replace(", ", ","));
+    if old == new || matches_catalog(&new) {
+        return Ok(None);
+    }
+
+    if !matches_catalog(&old) {
+        return Err(etl_error!(
+            ErrorKind::CorruptedTableSchema,
+            "DuckLake column type does not match either schema snapshot",
+            format!("Table '{table_name}', column '{}'. Resynchronize the table.", after.name)
+        ));
+    }
+
+    let table = qualified_lake_table_name(table_name);
+    let column = quote_identifier(&after.name);
+    Ok(Some(format!("alter table {table} alter column {column} set type {new}")))
 }
 
 /// Builds one DuckLake column definition.
@@ -410,6 +513,24 @@ mod tests {
 
     fn table_name(table: &str) -> DuckLakeTableName {
         DuckLakeTableName::new("public", table)
+    }
+
+    #[test]
+    fn compatible_type_changes_need_no_ddl() {
+        for (typ, old, new, physical) in [
+            (Type::VARCHAR, 24, 104, "VARCHAR"),
+            (Type::TIMESTAMPTZ_ARRAY, 3, 6, "TIMESTAMP WITH TIME ZONE[]"),
+        ] {
+            let before = ColumnSchema::new("value".to_owned(), typ.clone(), old, 1, true);
+            let after = ColumnSchema::new("value".to_owned(), typ, new, 1, true);
+
+            assert!(supports_type_change(&before, &after));
+            assert_eq!(
+                build_set_type_sql_ducklake(&table_name("users"), &before, &after, physical)
+                    .unwrap(),
+                None
+            );
+        }
     }
 
     #[test]

@@ -12,9 +12,9 @@ icon: RefreshCw
 </Callout>
 
 ETL automatically applies the simple column changes listed below when the
-destination can represent them safely. For unsupported destination changes,
-ETL either skips the destination DDL with a warning or rejects the change
-before applying it. These compatibility checks are separate from the source
+destination can represent them safely. Unsupported column type changes stop
+replication. ETL can skip other changes, such as unsupported defaults,
+with a warning. These compatibility checks are separate from the source
 schema-capture behavior described below.
 
 This page describes structural DDL compatibility. Row values are not validated
@@ -30,7 +30,7 @@ handling](/reference/destinations/#row-value-handling).
 | Add, replace, or remove a column default | Supported literal defaults are translated on a best-effort basis |
 | Drop `NOT NULL` | Applied by BigQuery, ClickHouse, and DuckLake; Snowflake columns are already nullable |
 | Set `NOT NULL` | Detected, but not applied to existing destination columns |
-| Change a type or type modifier | DuckLake and Snowflake skip physical type DDL with a warning; BigQuery and ClickHouse reject changes to their mapped type, and ClickHouse also rejects changes between `timestamp` and `timestamptz` |
+| Change a type or type modifier | ETL applies [compatible changes](#column-type-changes) and stops replication on unsupported changes |
 | Publish an existing column | Added using the historical-value policy described below |
 | Stop publishing a column | The destination column is dropped |
 
@@ -45,17 +45,108 @@ rename. A source table rename preserves its relation OID, but ETL does not
 rename the corresponding destination object. Coordinate table renames as
 [maintenance](#operating-within-the-current-limits).
 
-<Callout className="etl-callout" type="warn" title="Type changes require a resync">
-  DuckLake and Snowflake currently leave the destination type unchanged after
-  a PostgreSQL type change. Later schema changes or row writes may fail
-  because the logical and physical schemas have diverged. BigQuery and
-  ClickHouse fail the schema change instead when the mapped destination type
-  changes, and ClickHouse also fails it between `timestamp` and `timestamptz`.
-  Snowflake checks changes to scalar `json` or `jsonb` before applying the
-  schema plan and rejects them if the existing physical column is not `VARIANT`.
-  This leaves the previous schema and view intact; it does not convert the column.
-  Resynchronize the table after changing a replicated column type.
+## Column type changes
+
+ETL checks every type change in the [ordered schema plan](#ordered-schema-plans)
+before it changes destination metadata or issues DDL. If one change requires a
+resync, the whole plan stops with `SourceSchemaError`, including any unrelated
+drops, renames, and additions. Resynchronize the table with initial copy enabled.
+Restarting a persistent pipeline alone encounters the same change.
+
+<Callout className="etl-callout" type="warn" title="Check USING before relying on the table below">
+  The compatibility table assumes an ordinary PostgreSQL cast. A custom
+  [`USING` expression](https://www.postgresql.org/docs/18/sql-altertable.html)
+  can change existing values **without ETL detecting it**. For example, start
+  with an `integer` column containing `12` and a destination that supports
+  widening it to `bigint`.
+
+  | Alternative migrations | PostgreSQL | Existing destination row |
+  | --- | --- | --- |
+  | `alter column amount type bigint` | `12` | `12` |
+  | `alter column amount type bigint using amount::bigint` | `12` | `12` |
+  | `alter column amount type bigint using amount * 100` | `1200` | `12` |
+
+  The event trigger captures the same resulting type in all three cases.
+  PostgreSQL's [rewrite event](https://www.postgresql.org/docs/19/functions-event-triggers.html)
+  reports the reason for the rewrite. It does not supply the transformed rows.
+  If the expression changes historical values beyond the ordinary cast, stop
+  the affected pipelines before the migration and resynchronize the table
+  afterwards. This also applies when the column type stays the same.
 </Callout>
+
+### Compatibility by destination
+
+**Reuse** keeps the existing destination column. **Promote** changes its
+type in a DuckLake schema transaction so old files read through the wider
+type. Neither operation backfills rows. **Resync** requires a new copy.
+
+| PostgreSQL change | BigQuery | ClickHouse | DuckLake | Snowflake |
+| --- | --- | --- | --- | --- |
+| Increase or remove a `varchar` limit, or change `varchar` to `text` | Reuse | Reuse | Reuse | Reuse |
+| `text` to unbounded `varchar`, or `name` to either unbounded string type | Reuse | Reuse | Reuse | Reuse |
+| Increase fractional precision within a time or timestamp type | Reuse | Reuse | Reuse | Reuse |
+| `smallint` to `integer` or `bigint`, or `integer` to `bigint` | Reuse | Resync | Promote | Reuse |
+| `real` to `double precision` | Reuse | Resync | Resync | Resync |
+| `real[]` to `double precision[]` | Reuse | Resync | Promote | Resync |
+| `smallint` to `real` or `double precision`, or `integer` to `double precision` | Resync | Resync | Promote | Resync |
+| `oid` to `bigint` | Reuse | Resync | Resync | Reuse |
+| `uuid` to `text` or `varchar` with room for at least 36 characters | Reuse | Resync | Resync | Reuse |
+| `jsonb` to `json` | Reuse | Reuse | Reuse | Reuse |
+| `json` to `jsonb` | Resync | Resync | Resync | Resync |
+| Increase `numeric` precision at the same scale | Reuse | Reuse | Promote or reuse within the same storage family | Reuse |
+| Increase `numeric` scale while preserving all integral digits | Reuse | Resync | Promote scalar `DECIMAL` only | Resync |
+| Signed integer to `numeric(p,s)` covering the full integer range | Resync | Resync | Promote scalar to `DECIMAL` only | Resync |
+| Remove `numeric` precision and scale limits | Reuse | Reuse | Reuse only with string storage | Reuse |
+| All other detected changes, including narrowing, `integer` to `text`, and time zone changes | Resync | Resync | Resync | Resync |
+
+Unless listed separately, array elements follow the scalar rules. Changing
+between a scalar and an array always requires a resync. Key and replica
+identity requirements still apply. Time and timestamp types without a
+precision use six fractional digits, equivalent to explicit precision six.
+
+### Numeric limits
+
+For `numeric(p,s)`, increasing the scale requires preserving the number
+of places before the decimal point (`p - s`). For example, `numeric(8,2)`
+to `numeric(9,3)` keeps six integral digits. Changing to `numeric(9,4)`
+leaves only five and requires a resync everywhere. When ETL stores a
+number as text, even an exact scale increase can change `1.20` to `1.200`.
+
+[DuckLake](https://ducklake.select/docs/stable/duckdb/usage/schema_evolution#type-promotion)
+uses `DECIMAL` for scalar precision 1 through 38 and scale between zero
+and precision. Other numeric columns use `VARCHAR`, and numeric arrays
+always use `VARCHAR[]`. Switching between decimal and string storage
+requires a resync. To promote `smallint`, `integer`, or `bigint` to
+`DECIMAL`, reserve at least 5, 10, or 19 integral digits respectively.
+
+### Why some changes require a resync
+
+- [BigQuery](https://docs.cloud.google.com/bigquery/docs/reference/standard-sql/data-definition-language#alter_column_set_data_type_statement)
+  requires streaming to stop before altering a column type. Even when the
+  storage type stays `INT64`, changing `integer` to `oid` would turn `-1` into
+  `4294967295` in PostgreSQL.
+- [ClickHouse](https://clickhouse.com/docs/reference/statements/alter/column#modify-column)
+  rewrites stored data to widen an integer. It also stores both `bytea` and
+  `text` as `String`, but ETL encodes binary values as hex without the
+  PostgreSQL prefix.
+- DuckLake can read a historical scalar default of `0.1` as a new double
+  while widening a stored single-precision value to `0.10000000149011612`.
+  Dropping the current default does not remove that history. ETL never
+  sets array defaults in DuckLake.
+- [Snowflake integer aliases](https://docs.snowflake.com/en/sql-reference/data-types-numeric)
+  already use `NUMBER(38,0)`. Widening `real` to `double precision` can change
+  the number ETL sends to Snowpipe. ETL also checks that existing scalar JSON
+  columns use `VARIANT` before applying a compatible JSON type change.
+- [PostgreSQL normalizes JSON numbers](https://www.postgresql.org/docs/18/datatype-json.html)
+  when converting to `jsonb`. For example, `9007199254740993e0` becomes
+  `9007199254740993`. This changes text comparisons and can change whether
+  a destination reads a [floating-point or exact number](https://docs.snowflake.com/en/sql-reference/functions/parse_json).
+
+The table covers changes ETL can distinguish between schema snapshots.
+Unknown PostgreSQL type identifiers fall back to `text`. Schedule changes
+to [custom types as maintenance](#operating-within-the-current-limits).
+Resynchronize any table where an older ETL version skipped a type change
+and left the destination out of sync.
 
 ## Initial-copy schema protection
 
@@ -269,8 +360,12 @@ produces one destination-aware plan. Operations are ordered as follows:
 3. Add new columns.
 4. Apply type, nullability, and default alterations in order.
 
-Every alteration includes adjacent before and after column schemas. A default
-addition, removal, or replacement is represented by one `Default` alteration.
+Every alteration includes adjacent before and after column schemas. If a
+column is renamed and widened while another column takes its old name, ETL
+widens the renamed column. Validation checks all type operations before
+step 1, even though execution applies them in step 4.
+
+A single `Default` alteration adds, removes, or replaces a default.
 For a replacement, destinations that support existing-column defaults first
 remove the old default idempotently, then set the new default only if it is
 supported by the current destination renderer.
@@ -355,12 +450,14 @@ which affects only future inserts.
 
 ## Destination behavior
 
+For type compatibility, see [Column type changes](#column-type-changes).
+
 | Destination | Schema-change policy |
 | --- | --- |
-| **[BigQuery](https://cloud.google.com/bigquery/docs/managing-table-schemas)** | Applies non-primary-key add, drop, rename, `NOT NULL` relaxation, and supported literal defaults. Publication-added scalars remain `NULL` for old rows and may receive a future-only default. Publication-added arrays are rejected. Primary-key definitions must remain stable. Type changes that change the BigQuery type are rejected and require a resynchronization; changes that keep the BigQuery type, such as `integer` to `bigint`, need no DDL. |
-| **[ClickHouse](https://clickhouse.com/docs/reference/statements/alter/column)** | Applies add, drop, rename, `NOT NULL` relaxation, create-time defaults, and supported literal add-column defaults. Later existing-column default changes are skipped because ClickHouse would apply them to rows stored before the column was added. Publication-added scalars are nullable and default-free; publication-added arrays are default-free and read as empty arrays for existing rows, because [`Nullable(Array(...))`](https://clickhouse.com/docs/reference/data-types/nullable) is unsupported. Type changes that change the ClickHouse type, and changes between `timestamp` and `timestamptz`, are rejected and require a resynchronization; changes that keep the ClickHouse type, such as a longer `varchar`, need no DDL. `ReplacingMergeTree` also rejects primary-key changes. |
-| **[DuckLake](https://ducklake.select/docs/stable/duckdb/usage/schema_evolution)** | Applies add, drop, rename, `NOT NULL` relaxation, and supported literal defaults transactionally. Publication-added columns are nullable and omit DuckLake initial defaults. ETL does not emit `DEFAULT(NULL)`; some catalog clients display an omitted default as `NULL`. Type DDL is skipped. |
-| **[Snowflake](https://docs.snowflake.com/en/sql-reference/sql/alter-table)** | Applies add, drop, rename, create-time defaults, and supported literal add-column defaults. Destination columns remain nullable. Publication-added columns omit defaults because Snowflake would populate old rows. Later existing-column default changes are skipped. Type DDL is skipped. |
+| **[BigQuery](https://cloud.google.com/bigquery/docs/managing-table-schemas)** | Applies non-primary-key add, drop, rename, `NOT NULL` relaxation, and supported literal defaults. Publication-added scalars remain `NULL` for old rows and may receive a future-only default. Publication-added arrays are rejected. Primary-key definitions must remain stable. |
+| **[ClickHouse](https://clickhouse.com/docs/reference/statements/alter/column)** | Applies add, drop, rename, `NOT NULL` relaxation, create-time defaults, and supported literal add-column defaults. Later existing-column default changes are skipped because ClickHouse would apply them to rows stored before the column was added. Publication-added scalars are nullable and default-free; publication-added arrays are default-free and read as empty arrays for existing rows, because [`Nullable(Array(...))`](https://clickhouse.com/docs/reference/data-types/nullable) is unsupported. `ReplacingMergeTree` also rejects primary-key changes. |
+| **[DuckLake](https://ducklake.select/docs/stable/duckdb/usage/schema_evolution)** | Applies add, drop, rename, `NOT NULL` relaxation, and supported literal defaults transactionally. Publication-added columns are nullable and omit DuckLake initial defaults. ETL does not emit `DEFAULT(NULL)`; some catalog clients display an omitted default as `NULL`. |
+| **[Snowflake](https://docs.snowflake.com/en/sql-reference/sql/alter-table)** | Applies add, drop, rename, create-time defaults, and supported literal add-column defaults. Destination columns remain nullable. Publication-added columns omit defaults because Snowflake would populate old rows. Later existing-column default changes are skipped. |
 
 See [Destinations](/reference/destinations/) for setup requirements
 and broader destination limitations.
@@ -533,7 +630,8 @@ objects they depend on:
 | Table DDL, truncation, or publication changes during initial copy | Wait for the affected table to finish initial sync, or stop the affected pipelines for maintenance |
 | Supported column DDL or publication column-list changes during CDC | Run one migration at a time in a short, fresh source-side `READ COMMITTED` transaction |
 | Publication membership, row filters, published operations, or partition topology | Stop affected pipelines and follow the lifecycle and resynchronization requirements for the change |
-| Types, enum values, functions, or namespaces used by replicated tables | Plan maintenance with affected pipelines stopped and resynchronize affected tables as needed |
+| [Column conversions that transform existing values](#column-type-changes), including custom `USING` expressions | Stop affected pipelines for the migration and resynchronize the affected tables before resuming |
+| Custom types, enum values, functions, or namespaces used by replicated tables | Plan maintenance with affected pipelines stopped and resynchronize affected tables as needed |
 | Primary keys or replica identity | Stop affected pipelines for maintenance, check destination compatibility, and plan any required resynchronization before changing row identity |
 
 The initial-copy implementation can preserve snapshot-visible publication

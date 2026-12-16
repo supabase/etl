@@ -40,9 +40,7 @@ use crate::{
         client::{BigQueryClient, BigQueryOperationType},
         encoding::BigQueryTableRow,
         metrics::{ETL_BQ_APPEND_BATCHES_BATCH_SIZE, register_metrics},
-        schema::{
-            column_default_sql, column_schemas_to_table_descriptor, postgres_to_bigquery_type,
-        },
+        schema::{column_default_sql, column_schemas_to_table_descriptor, validate_type_changes},
     },
     recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
     table_name::try_stringify_table_name,
@@ -1584,65 +1582,35 @@ fn validate_bigquery_table_shape(replicated_table_schema: &ReplicatedTableSchema
 /// field is added. That would turn an unknown value from publication filtering
 /// into invented data, so this transition requires a table resynchronization.
 ///
-/// ETL does not alter BigQuery column types. Postgres rewrites existing rows
-/// with its own cast or `USING` expression and emits no row events for that
-/// rewrite, and BigQuery allows only a few in-place widenings. Writing new
-/// rows into the old column would instead make BigQuery reject every append
-/// or store different values, such as epoch microseconds read as a packed
-/// civil time after `timestamp` becomes `timestamptz`. Changes that keep the
-/// mapped type, such as `int4` to `int8` or `varchar(50)` to `text`, need no
-/// DDL and are accepted.
+/// BigQuery requires streaming to stop before ALTER COLUMN SET DATA TYPE.
+/// Only reuse a column if the incoming writer and historical values agree.
 fn validate_bigquery_schema_plan(
     new_schema: &ReplicatedTableSchema,
     plan: &SchemaPlan,
 ) -> EtlResult<()> {
     for operation in plan.ordered_operations() {
-        match operation {
-            SchemaOperation::AddColumn { after_column_schema, reason }
-                if *reason == ColumnPresenceChangeReason::ReplicationMask
-                    && is_array_type(&after_column_schema.typ) =>
-            {
-                bail!(
-                    ErrorKind::SourceSchemaError,
-                    "BigQuery cannot add a source array through publication filtering",
-                    format!(
-                        "Table '{}' column '{}' is an array newly included by the publication. \
-                         BigQuery repeated fields cannot be NULL and initialize existing rows to \
-                         an empty array, so ETL cannot preserve unknown historical values. \
-                         Resynchronize the table to replicate this column.",
-                        new_schema.name(),
-                        after_column_schema.name
-                    )
-                );
-            }
-            SchemaOperation::AlterColumn { alteration }
-                if alteration.kind() == ColumnAlterationKind::Type =>
-            {
-                let before = alteration.before_column_schema();
-                let after = alteration.after_column_schema();
-                let before_type = postgres_to_bigquery_type(&before.typ);
-                let after_type = postgres_to_bigquery_type(&after.typ);
-                if before_type != after_type {
-                    bail!(
-                        ErrorKind::SourceSchemaError,
-                        "BigQuery cannot apply a source column type change",
-                        format!(
-                            "Table '{}' changes column '{}' from {} to {}, which changes its \
-                             BigQuery type from '{before_type}' to '{after_type}'. ETL does not \
-                             convert existing BigQuery rows. Resynchronize the table.",
-                            new_schema.name(),
-                            after.name,
-                            before.typ.name(),
-                            after.typ.name(),
-                        )
-                    );
-                }
-            }
-            _ => {}
+        let SchemaOperation::AddColumn { after_column_schema, reason } = operation else {
+            continue;
+        };
+        if *reason == ColumnPresenceChangeReason::ReplicationMask
+            && is_array_type(&after_column_schema.typ)
+        {
+            bail!(
+                ErrorKind::SourceSchemaError,
+                "BigQuery cannot add a source array through publication filtering",
+                format!(
+                    "Table '{}' column '{}' is an array newly included by the publication. \
+                     BigQuery repeated fields cannot be NULL and initialize existing rows to an \
+                     empty array, so ETL cannot preserve unknown historical values. Resynchronize \
+                     the table to replicate this column.",
+                    new_schema.name(),
+                    after_column_schema.name
+                )
+            );
         }
     }
 
-    Ok(())
+    validate_type_changes(new_schema.name(), plan)
 }
 
 /// Rejects source primary-key changes that BigQuery cannot apply in place.
@@ -2212,6 +2180,7 @@ mod tests {
         store::{MemoryStore, SchemaStore, StateStore},
         test_utils::destination::{write_events, write_table_rows},
     };
+    use etl_config::shared::DestinationKind;
     use futures::FutureExt;
     use gcp_bigquery_client::{
         auth::Authenticator,
@@ -2226,6 +2195,13 @@ mod tests {
     };
 
     use super::*;
+    use crate::{
+        test_utils::{
+            replicated_schema, replicated_schema_with_column_name,
+            replicated_schema_with_partial_primary_key,
+        },
+        type_change::tests::assert_type_change_matrix,
+    };
 
     /// Bounds lifecycle failures without using time to order cleanup.
     const CLEANUP_TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2297,26 +2273,6 @@ mod tests {
         ))
     }
 
-    fn replicated_schema(identity_type: IdentityType) -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 2, true),
-            ],
-        ));
-        let replication_mask = ReplicationMask::all(&table_schema);
-        let identity_mask = match identity_type {
-            IdentityType::Full => IdentityMask::from_bytes(vec![1, 1]),
-            IdentityType::PrimaryKey => IdentityMask::from_bytes(vec![1, 0]),
-            IdentityType::AlternativeKey => IdentityMask::from_bytes(vec![0, 1]),
-            IdentityType::Missing => IdentityMask::from_bytes(vec![0, 0]),
-        };
-
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
-    }
-
     /// Builds distinct keyed tables for concurrency tests.
     fn schema_for_table(id: u32) -> ReplicatedTableSchema {
         let mut schema = replicated_schema(IdentityType::PrimaryKey).inner().clone();
@@ -2344,41 +2300,10 @@ mod tests {
         destination.lock_table(schema.id()).await.view_target = Some(target);
     }
 
-    /// Builds a keyed schema with one caller-named non-key column.
-    fn replicated_schema_with_column_name(column_name: &str) -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
-                ColumnSchema::new(column_name.to_owned(), Type::TEXT, -1, 2, true),
-            ],
-        ));
-
-        ReplicatedTableSchema::all(table_schema)
-    }
-
     /// Encodes tagged cells the same way [`BigQueryTableRow`] does, for
     /// comparison against a row produced by the code under test.
     fn expected_row_bytes(tagged_cells: Vec<(usize, Cell)>) -> Vec<u8> {
         BigQueryTableRow::try_from_tagged_cells(tagged_cells).unwrap().encode_to_vec()
-    }
-
-    fn replicated_schema_with_partial_primary_key() -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("tenant_id".to_owned(), Type::INT4, -1, 1, false)
-                    .with_primary_key(1),
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 2, false).with_primary_key(2),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 3, true),
-            ],
-        ));
-        let replication_mask = etl::schema::ReplicationMask::from_bytes(vec![0, 1, 1]);
-        let identity_mask = IdentityMask::from_bytes(vec![0, 1, 0]);
-
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
     }
 
     /// Builds a two-column schema with caller-selected primary-key membership
@@ -4045,7 +3970,15 @@ mod tests {
     }
 
     /// Type changes that BigQuery keeps must not change what new values mean.
-    ///
+    #[test]
+    fn type_change_matrix() {
+        assert_type_change_matrix(
+            DestinationKind::BigQuery,
+            BIGQUERY_COLUMN_NAME_MAPPING,
+            validate_bigquery_schema_plan,
+        );
+    }
+
     /// ETL does not alter BigQuery column types. An accepted type change keeps
     /// the column created for the old source type while later rows are written
     /// with the new type's writer descriptor. The compatibility oracle follows
@@ -4055,50 +3988,10 @@ mod tests {
         use gcp_bigquery_client::storage::{ColumnMode, ColumnType};
 
         use super::*;
-        use crate::bigquery::schema::postgres_to_bigquery_type;
-
-        /// Source types with a dedicated BigQuery mapping, plus representative
-        /// string-fallback types.
-        const SUPPORTED_TYPES: &[Type] = &[
-            Type::BOOL,
-            Type::INT2,
-            Type::INT4,
-            Type::INT8,
-            Type::FLOAT4,
-            Type::FLOAT8,
-            Type::NUMERIC,
-            Type::BYTEA,
-            Type::DATE,
-            Type::TIME,
-            Type::TIMETZ,
-            Type::TIMESTAMP,
-            Type::TIMESTAMPTZ,
-            Type::UUID,
-            Type::JSON,
-            Type::JSONB,
-            Type::OID,
-            Type::TEXT,
-            Type::VARCHAR,
-            Type::BOOL_ARRAY,
-            Type::INT2_ARRAY,
-            Type::INT4_ARRAY,
-            Type::INT8_ARRAY,
-            Type::FLOAT4_ARRAY,
-            Type::FLOAT8_ARRAY,
-            Type::NUMERIC_ARRAY,
-            Type::BYTEA_ARRAY,
-            Type::DATE_ARRAY,
-            Type::TIME_ARRAY,
-            Type::TIMETZ_ARRAY,
-            Type::TIMESTAMP_ARRAY,
-            Type::TIMESTAMPTZ_ARRAY,
-            Type::UUID_ARRAY,
-            Type::JSON_ARRAY,
-            Type::JSONB_ARRAY,
-            Type::OID_ARRAY,
-            Type::TEXT_ARRAY,
-            Type::VARCHAR_ARRAY,
-        ];
+        use crate::{
+            bigquery::schema::postgres_to_bigquery_type,
+            type_change::tests::{accepts, builtins, element},
+        };
 
         /// How BigQuery reads a writer field into an existing column.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4139,44 +4032,18 @@ mod tests {
             OtherText,
         }
 
-        /// Returns the element type of an array type, or the type itself.
-        fn element_type(typ: &Type) -> Type {
-            match *typ {
-                Type::BOOL_ARRAY => Type::BOOL,
-                Type::INT2_ARRAY => Type::INT2,
-                Type::INT4_ARRAY => Type::INT4,
-                Type::INT8_ARRAY => Type::INT8,
-                Type::FLOAT4_ARRAY => Type::FLOAT4,
-                Type::FLOAT8_ARRAY => Type::FLOAT8,
-                Type::NUMERIC_ARRAY => Type::NUMERIC,
-                Type::BYTEA_ARRAY => Type::BYTEA,
-                Type::DATE_ARRAY => Type::DATE,
-                Type::TIME_ARRAY => Type::TIME,
-                Type::TIMETZ_ARRAY => Type::TIMETZ,
-                Type::TIMESTAMP_ARRAY => Type::TIMESTAMP,
-                Type::TIMESTAMPTZ_ARRAY => Type::TIMESTAMPTZ,
-                Type::UUID_ARRAY => Type::UUID,
-                Type::JSON_ARRAY => Type::JSON,
-                Type::JSONB_ARRAY => Type::JSONB,
-                Type::OID_ARRAY => Type::OID,
-                Type::TEXT_ARRAY => Type::TEXT,
-                Type::VARCHAR_ARRAY => Type::VARCHAR,
-                _ => typ.clone(),
-            }
-        }
-
         /// Returns what a writer field of `column_type` means for `typ`.
         fn meaning(column_type: ColumnType, typ: &Type) -> Meaning {
-            let element = element_type(typ);
+            let element = element(typ).unwrap_or(typ);
             match column_type {
                 ColumnType::Bool => Meaning::Boolean,
-                ColumnType::Int32 | ColumnType::Int64 if element == Type::TIMESTAMPTZ => {
+                ColumnType::Int32 | ColumnType::Int64 if *element == Type::TIMESTAMPTZ => {
                     Meaning::EpochMicros
                 }
                 ColumnType::Int32 | ColumnType::Int64 => Meaning::Integer,
                 ColumnType::Float | ColumnType::Double => Meaning::Float,
                 ColumnType::Bytes => Meaning::Bytes,
-                ColumnType::String => match element {
+                ColumnType::String => match *element {
                     Type::NUMERIC => Meaning::DecimalText,
                     Type::DATE => Meaning::DateText,
                     Type::TIME => Meaning::TimeText,
@@ -4272,53 +4139,25 @@ mod tests {
                     .is_ok_and(|plan| validate_bigquery_schema_plan(&new, &plan).is_ok())
         }
 
-        /// Returns every accepted type change BigQuery reads as `reading`.
-        fn accepted_changes_read_as(reading: Reading) -> Vec<String> {
-            SUPPORTED_TYPES
-                .iter()
-                .flat_map(|before| SUPPORTED_TYPES.iter().map(move |after| (before, after)))
-                .filter(|(before, after)| before != after)
-                .filter(|(before, after)| {
-                    change_is_accepted(before, after)
-                        && reading_after_change(before, after) == reading
-                })
-                .map(|(before, after)| {
-                    format!("{before} -> {after} ({})", postgres_to_bigquery_type(before))
-                })
-                .collect()
-        }
-
-        /// Every supported type is written with a protobuf type its own
-        /// BigQuery column reads without changing the value, so the descriptor
-        /// and DDL mappings cannot drift apart.
+        /// Check the writer descriptor against the existing column for every
+        /// allowed pair, including unchanged types. The shared matrix covers
+        /// rejections even when the underlying wire types happen to match.
         #[test]
-        fn every_type_is_written_with_a_wire_type_its_column_reads_unchanged() {
-            for typ in SUPPORTED_TYPES {
-                assert_eq!(reading_after_change(typ, typ), Reading::Same, "{typ}");
-            }
-        }
+        fn accepted_type_changes_preserve_wire_meaning() {
+            let types = builtins();
+            for before in &types {
+                for after in &types {
+                    if !accepts(DestinationKind::BigQuery, before, after) {
+                        continue;
+                    }
 
-        /// Common widening migrations stay accepted and keep their meaning.
-        #[test]
-        fn widening_type_changes_keep_wire_meaning() {
-            for (before, after) in [
-                (Type::INT2, Type::INT4),
-                (Type::INT2, Type::INT8),
-                (Type::INT4, Type::INT8),
-                (Type::FLOAT4, Type::FLOAT8),
-                (Type::VARCHAR, Type::TEXT),
-                (Type::UUID, Type::TEXT),
-                (Type::TIMETZ, Type::TEXT),
-                (Type::JSON, Type::JSONB),
-                (Type::INT4_ARRAY, Type::INT8_ARRAY),
-                (Type::VARCHAR_ARRAY, Type::TEXT_ARRAY),
-            ] {
-                assert!(change_is_accepted(&before, &after), "{before} -> {after}");
-                assert_eq!(
-                    reading_after_change(&before, &after),
-                    Reading::Same,
-                    "{before} -> {after}"
-                );
+                    assert!(change_is_accepted(before, after), "{before} -> {after}");
+                    assert_eq!(
+                        reading_after_change(before, after),
+                        Reading::Same,
+                        "{before} -> {after}"
+                    );
+                }
             }
         }
 
@@ -4333,21 +4172,6 @@ mod tests {
                 Reading::Reinterpreted
             );
             assert!(!change_is_accepted(&Type::TIMESTAMP, &Type::TIMESTAMPTZ));
-        }
-
-        /// No accepted type change may make BigQuery store a different value
-        /// without an error.
-        #[test]
-        fn type_changes_bigquery_would_reinterpret_are_rejected_before_ddl() {
-            let changes = accepted_changes_read_as(Reading::Reinterpreted);
-            assert!(changes.is_empty(), "accepted reinterpreting changes:\n{}", changes.join("\n"));
-        }
-
-        /// No accepted type change may make every later append fail.
-        #[test]
-        fn type_changes_bigquery_cannot_read_are_rejected_before_ddl() {
-            let changes = accepted_changes_read_as(Reading::Rejected);
-            assert!(changes.is_empty(), "accepted unreadable changes:\n{}", changes.join("\n"));
         }
     }
 }

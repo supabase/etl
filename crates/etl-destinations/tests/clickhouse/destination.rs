@@ -85,8 +85,10 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::support::{
-    clickhouse::current_state_query, crypto::install_crypto_provider,
-    table_name::table_name_schemas,
+    clickhouse::current_state_query,
+    crypto::install_crypto_provider,
+    schema::write_varchar_changes,
+    table_name::{insert_after_restart, table_name_schemas, truncate_and_insert},
 };
 
 /// Checks name and view isolation across copy, CDC, restart, truncate, and
@@ -116,18 +118,8 @@ async fn boundary_underscore_names_survive_lifecycle(engine: ClickHouseEngine) {
 
     let restarted = database.build_destination_with_engine(store.clone(), engine).await;
     for ((schema, name), metadata) in cases.iter().zip(&original_metadata) {
-        write_events_via_trait(
-            &restarted,
-            WriteEventsDurability::RequireDurable,
-            vec![Event::Insert(InsertEvent {
-                commit_lsn: PgLsn::from(10_u64),
-                tx_ordinal: 1,
-                replicated_table_schema: schema.clone(),
-                table_row: TableRow::new(vec![Cell::I32(2), Cell::String("streamed".to_owned())]),
-            })],
-        )
-        .await
-        .unwrap();
+        insert_after_restart(&restarted, schema).await;
+
         assert_eq!(
             store.get_destination_table_metadata(schema.id()).await.unwrap().as_ref(),
             Some(metadata)
@@ -148,26 +140,8 @@ async fn boundary_underscore_names_survive_lifecycle(engine: ClickHouseEngine) {
     }
 
     let (schema, name) = &cases[0];
-    write_events_via_trait(
-        &restarted,
-        WriteEventsDurability::RequireDurable,
-        vec![
-            Event::Truncate(TruncateEvent {
-                commit_lsn: PgLsn::from(20_u64),
-                tx_ordinal: 1,
-                options: 0,
-                truncated_tables: vec![schema.clone()],
-            }),
-            Event::Insert(InsertEvent {
-                commit_lsn: PgLsn::from(20_u64),
-                tx_ordinal: 2,
-                replicated_table_schema: schema.clone(),
-                table_row: TableRow::new(vec![Cell::I32(3), Cell::String("after".to_owned())]),
-            }),
-        ],
-    )
-    .await
-    .unwrap();
+    truncate_and_insert(&restarted, schema).await;
+
     let query = current_state_query(engine, name, "id, name", &["id"], "id");
     assert_eq!(database.query::<(i32, String)>(&query).await, vec![(3, "after".to_owned())]);
 
@@ -1994,17 +1968,15 @@ fn amount_insert(schema: &ReplicatedTableSchema, id: i64, amount: Cell) -> Event
     })
 }
 
-/// A source type change that changes the ClickHouse column type fails before
-/// ETL records or applies it, so no row is written in the new encoding.
-async fn type_changes_that_change_the_clickhouse_type_fail_before_applying_inner(
-    engine: ClickHouseEngine,
-) {
+/// ETL rejects incompatible changes before recording a new schema or
+/// writing a row in the new encoding.
+async fn incompatible_type_changes_fail_before_applying_inner(engine: ClickHouseEngine) {
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
     let timestamp = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap().and_hms_opt(12, 0, 0).unwrap();
-    // Same byte width, a wider type, and a time zone change that keeps the
-    // ClickHouse type but not the meaning of existing rows.
+    // Exercise both physical type changes and a timestamp reinterpretation
+    // that would otherwise pass a physical type comparison.
     let cases = [
         (4301, "amountfloat", Type::INT8, Cell::I64(12), Type::FLOAT8, Cell::F64(12.5)),
         (4302, "amountwide", Type::INT4, Cell::I32(12), Type::INT8, Cell::I64(12)),
@@ -2054,6 +2026,8 @@ async fn type_changes_that_change_the_clickhouse_type_fail_before_applying_inner
             .await
             .unwrap_err();
 
+        destination.shutdown().await.unwrap();
+
         assert_eq!(error.kind(), ErrorKind::SourceSchemaError, "{table}");
         let metadata = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
         assert!(!metadata.is_pending(), "{table}");
@@ -2067,23 +2041,17 @@ async fn type_changes_that_change_the_clickhouse_type_fail_before_applying_inner
     }
 }
 
-/// MergeTree tables reject type changes that change the ClickHouse type.
+/// MergeTree tables reject incompatible type changes.
 #[tokio::test(flavor = "multi_thread")]
-async fn type_changes_that_change_the_clickhouse_type_fail_before_applying_merge_tree() {
-    type_changes_that_change_the_clickhouse_type_fail_before_applying_inner(
-        ClickHouseEngine::MergeTree,
-    )
-    .await;
+async fn incompatible_type_changes_fail_before_applying_merge_tree() {
+    incompatible_type_changes_fail_before_applying_inner(ClickHouseEngine::MergeTree).await;
 }
 
-/// ReplacingMergeTree tables reject type changes that change the ClickHouse
-/// type.
+/// ReplacingMergeTree tables reject incompatible type changes.
 #[tokio::test(flavor = "multi_thread")]
-async fn type_changes_that_change_the_clickhouse_type_fail_before_applying_replacing_merge_tree() {
-    type_changes_that_change_the_clickhouse_type_fail_before_applying_inner(
-        ClickHouseEngine::ReplacingMergeTree,
-    )
-    .await;
+async fn incompatible_type_changes_fail_before_applying_replacing_merge_tree() {
+    incompatible_type_changes_fail_before_applying_inner(ClickHouseEngine::ReplacingMergeTree)
+        .await;
 }
 
 /// Stores one version of `public.arraynull` whose `tags` array column has the
@@ -2159,63 +2127,26 @@ async fn array_column_drop_not_null_continues_replicating() {
     );
 }
 
-/// A source type change that keeps the ClickHouse column type, such as a
-/// longer `varchar`, is applied without DDL and replication continues.
 #[tokio::test(flavor = "multi_thread")]
-async fn type_changes_that_keep_the_clickhouse_type_continue_replicating() {
+async fn varchar_type_change_applies_widening_and_rejects_narrowing() {
     init_test_tracing();
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
-    let store = MemoryStore::new();
-    let table_id = TableId::new(4304);
-    // Postgres stores `varchar(n)` with type modifier `n + 4`.
-    let before = store_amount_schema(
-        &store,
-        table_id,
-        "amountlabel",
-        test_snapshot_id(100, 100),
-        Type::VARCHAR,
-        54,
-    )
-    .await;
-    let after = store_amount_schema(
-        &store,
-        table_id,
-        "amountlabel",
-        test_snapshot_id(400, 400),
-        Type::VARCHAR,
-        104,
-    )
-    .await;
+    let store = TestStore::new();
+    let table = TableName::new("public".into(), "amountlabel".into());
     let destination = database
         .build_destination_with_engine(store.clone(), ClickHouseEngine::ReplacingMergeTree)
         .await;
-    destination
-        .write_table_rows(
-            &before,
-            vec![TableRow::new(vec![Cell::I64(1), Cell::String("a".into())])],
+
+    write_varchar_changes(&destination, &store, &table).await;
+
+    let rows = database
+        .query::<(i32, String)>(
+            "select id, description from public_amountlabel__current order by id",
         )
-        .await
-        .unwrap();
+        .await;
 
-    destination
-        .write_events(vec![
-            Event::Relation(RelationEvent { replicated_table_schema: after.clone() }),
-            amount_insert(&after, 2, Cell::String("b".into())),
-        ])
-        .await
-        .unwrap();
-
-    assert_eq!(
-        database
-            .query::<(i64, String)>(
-                "select id, amount from public_amountlabel__current order by id"
-            )
-            .await,
-        vec![(1, "a".to_owned()), (2, "b".to_owned())]
-    );
-    let metadata = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
-    assert_eq!(metadata.snapshot_id(), test_snapshot_id(400, 400));
+    assert_eq!(rows, vec![(1, "old".into()), (2, "longer".into())]);
 }
 
 /// A `timestamp` column matches its source wall-clock value as a filter
