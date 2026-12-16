@@ -35,6 +35,7 @@ pub(crate) fn comparable_types<'a>(
 /// Native decimal storage can grow the scale if all integral digits still fit.
 pub(crate) fn widens_decimal(old: NumericModifiers, new: NumericModifiers) -> bool {
     let integral = |n: NumericModifiers| i32::from(n.p) - i32::from(n.s);
+
     new.s >= old.s && integral(new) >= integral(old)
 }
 
