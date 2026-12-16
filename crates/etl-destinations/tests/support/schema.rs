@@ -2,7 +2,7 @@
 //! pipelines. The calling tests check each destination's physical schema and
 //! stored rows.
 
-use std::{slice::from_ref, sync::Arc};
+use std::slice::from_ref;
 
 use etl::{
     data::{Cell, TableRow},
@@ -30,6 +30,23 @@ use tokio_postgres::Client;
 
 use crate::support::pipeline::{notify_on_relation_and_insert, start_synced_pipeline};
 
+/// The first insert after a schema change carries the new relation.
+pub(crate) fn relation_and_insert(
+    schema: ReplicatedTableSchema,
+    commit_lsn: u64,
+    row: TableRow,
+) -> Vec<Event> {
+    vec![
+        Event::Relation(RelationEvent { replicated_table_schema: schema.clone() }),
+        Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(commit_lsn),
+            tx_ordinal: 0,
+            replicated_table_schema: schema,
+            table_row: row,
+        }),
+    ]
+}
+
 /// The destination string types do not track PostgreSQL varchar limits.
 /// Widening must advance the snapshot, but narrowing must reject the entire
 /// batch, including the earlier rename and the insert that follows the
@@ -54,18 +71,6 @@ pub(crate) async fn write_varchar_changes(
         )
     };
     let row = |key, value: &str| TableRow::new(vec![Cell::I32(key), Cell::String(value.into())]);
-    let batch = |schema, lsn, row| {
-        let schema = ReplicatedTableSchema::all(schema);
-        vec![
-            Event::Relation(RelationEvent { replicated_table_schema: schema.clone() }),
-            Event::Insert(InsertEvent {
-                commit_lsn: PgLsn::from(lsn),
-                tx_ordinal: 0,
-                replicated_table_schema: schema,
-                table_row: row,
-            }),
-        ]
-    };
 
     let initial = store.store_table_schema(schema(100, "description", 4)).await.unwrap();
     let initial = ReplicatedTableSchema::all(initial);
@@ -74,16 +79,17 @@ pub(crate) async fn write_varchar_changes(
     write_table_rows(destination, &initial, vec![]).await.unwrap();
 
     let wider = store.store_table_schema(schema(200, "description", 16)).await.unwrap();
-    let events = batch(Arc::clone(&wider), 201_u64, row(2, "longer"));
+    let snapshot_id = wider.snapshot_id;
+    let events = relation_and_insert(ReplicatedTableSchema::all(wider), 201, row(2, "longer"));
     write_events(destination, WriteEventsDurability::RequireDurable, events).await.unwrap();
 
     let applied = store.get_destination_table_metadata(id).await.unwrap().unwrap();
 
     assert!(applied.is_applied());
-    assert_eq!(applied.snapshot_id(), wider.snapshot_id);
+    assert_eq!(applied.snapshot_id(), snapshot_id);
 
     let narrower = store.store_table_schema(schema(300, "renamed", 4)).await.unwrap();
-    let events = batch(narrower, 301_u64, row(3, "new"));
+    let events = relation_and_insert(ReplicatedTableSchema::all(narrower), 301, row(3, "new"));
     let error =
         write_events(destination, WriteEventsDurability::RequireDurable, events).await.unwrap_err();
 

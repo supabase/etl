@@ -831,20 +831,16 @@ async fn table_insert_update_delete() {
 
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
-    let users_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
-
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    users_sync_complete_notify.notified().await;
+        &[database_schema.users_schema().id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(

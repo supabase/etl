@@ -3975,7 +3975,7 @@ mod tests {
         use super::*;
         use crate::{
             bigquery::schema::postgres_to_bigquery_type,
-            type_change::tests::{builtins, element},
+            type_change::tests::{accepts, builtins, element},
         };
 
         /// How BigQuery reads a writer field into an existing column.
@@ -4124,69 +4124,25 @@ mod tests {
                     .is_ok_and(|plan| validate_bigquery_schema_plan(&new, &plan).is_ok())
         }
 
-        /// Returns every accepted type change BigQuery reads as `reading`.
-        fn accepted_changes_read_as(reading: Reading) -> Vec<String> {
+        /// Check the writer descriptor against the existing column for every
+        /// allowed pair, including unchanged types. The shared matrix covers
+        /// rejections even when the underlying wire types happen to match.
+        #[test]
+        fn accepted_type_changes_preserve_wire_meaning() {
             let types = builtins();
-            types
-                .iter()
-                .flat_map(|before| types.iter().map(move |after| (before, after)))
-                .filter(|(before, after)| before != after)
-                .filter(|(before, after)| {
-                    change_is_accepted(before, after)
-                        && reading_after_change(before, after) == reading
-                })
-                .map(|(before, after)| {
-                    format!("{before} -> {after} ({})", postgres_to_bigquery_type(before))
-                })
-                .collect()
-        }
+            for before in &types {
+                for after in &types {
+                    if !accepts(DestinationKind::BigQuery, before, after) {
+                        continue;
+                    }
 
-        /// Every supported type is written with a protobuf type its own
-        /// BigQuery column reads without changing the value, so the descriptor
-        /// and DDL mappings cannot drift apart.
-        #[test]
-        fn every_type_is_written_with_a_wire_type_its_column_reads_unchanged() {
-            for typ in builtins() {
-                assert_eq!(reading_after_change(&typ, &typ), Reading::Same, "{typ}");
-            }
-        }
-
-        /// Common widening migrations stay accepted and keep their meaning.
-        #[test]
-        fn widening_type_changes_keep_wire_meaning() {
-            for (before, after) in [
-                (Type::INT2, Type::INT4),
-                (Type::INT2, Type::INT8),
-                (Type::INT4, Type::INT8),
-                (Type::OID, Type::INT8),
-                (Type::FLOAT4, Type::FLOAT8),
-                (Type::VARCHAR, Type::TEXT),
-                (Type::UUID, Type::TEXT),
-                (Type::JSONB, Type::JSON),
-                (Type::INT4_ARRAY, Type::INT8_ARRAY),
-                (Type::VARCHAR_ARRAY, Type::TEXT_ARRAY),
-            ] {
-                assert!(change_is_accepted(&before, &after), "{before} -> {after}");
-                assert_eq!(
-                    reading_after_change(&before, &after),
-                    Reading::Same,
-                    "{before} -> {after}"
-                );
-            }
-        }
-
-        /// Matching wire types cannot protect historical rows from sign
-        /// changes or a different fractional-second text representation.
-        #[test]
-        fn rejects_changes_that_reinterpret_existing_values_in_the_same_column_type() {
-            for (before, after) in [
-                (Type::INT4, Type::OID),
-                (Type::OID_ARRAY, Type::INT4_ARRAY),
-                (Type::TIMETZ, Type::TEXT),
-                (Type::FLOAT8, Type::FLOAT4),
-            ] {
-                assert_eq!(postgres_to_bigquery_type(&before), postgres_to_bigquery_type(&after));
-                assert!(!change_is_accepted(&before, &after), "{before} -> {after}");
+                    assert!(change_is_accepted(before, after), "{before} -> {after}");
+                    assert_eq!(
+                        reading_after_change(before, after),
+                        Reading::Same,
+                        "{before} -> {after}"
+                    );
+                }
             }
         }
 
@@ -4201,21 +4157,6 @@ mod tests {
                 Reading::Reinterpreted
             );
             assert!(!change_is_accepted(&Type::TIMESTAMP, &Type::TIMESTAMPTZ));
-        }
-
-        /// No accepted type change may make BigQuery store a different value
-        /// without an error.
-        #[test]
-        fn type_changes_bigquery_would_reinterpret_are_rejected_before_ddl() {
-            let changes = accepted_changes_read_as(Reading::Reinterpreted);
-            assert!(changes.is_empty(), "accepted reinterpreting changes:\n{}", changes.join("\n"));
-        }
-
-        /// No accepted type change may make every later append fail.
-        #[test]
-        fn type_changes_bigquery_cannot_read_are_rejected_before_ddl() {
-            let changes = accepted_changes_read_as(Reading::Rejected);
-            assert!(changes.is_empty(), "accepted unreadable changes:\n{}", changes.join("\n"));
         }
     }
 }

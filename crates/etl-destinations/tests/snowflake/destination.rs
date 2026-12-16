@@ -151,7 +151,8 @@ fn first_copy_request_offset() -> OffsetToken {
 }
 
 /// Writes one nonempty copy batch and completes its terminal durability
-/// barrier.
+/// barrier. Subsequent schema changes must use the metadata committed by
+/// the copy, just as a running pipeline does.
 async fn write_table_copy_and_wait(
     destination: &SnowflakeTestDestination,
     schema: &ReplicatedTableSchema,
@@ -1379,7 +1380,6 @@ async fn schema_evolution_add_column_rejects_stale_replay() {
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1006);
-    let copy_offset = first_copy_request_offset();
 
     let initial_schema = TableSchema::new(
         table_id,
@@ -1414,25 +1414,6 @@ async fn schema_evolution_add_column_rejects_stale_replay() {
             vec![TableRow::new(vec![Cell::I32(1), Cell::String("Alice".into())])],
         )
         .await;
-
-        // Wait for initial data to commit before DDL, channel refresh loses
-        // uncommitted rows.
-        let committed = poll_destination_offset(
-            &harness.destination,
-            table_id,
-            &copy_offset,
-            DESTINATION_OFFSET_POLL_INTERVAL,
-            DESTINATION_OFFSET_MAX_ATTEMPTS,
-        )
-        .await;
-        assert!(committed.is_some());
-
-        let initial_metadata = DestinationTableMetadata::new_applied(
-            sf_table.clone(),
-            SnapshotId::initial(),
-            initial_replicated.replication_mask().clone(),
-        );
-        harness.store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
 
         invoke_write_events(
             &harness.destination,
@@ -1547,7 +1528,6 @@ async fn schema_evolution_add_column_defaults() {
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1011);
-    let copy_offset = first_copy_request_offset();
 
     let initial_schema = TableSchema::new(
         table_id,
@@ -1587,24 +1567,6 @@ async fn schema_evolution_add_column_defaults() {
             vec![TableRow::new(vec![Cell::I32(1), Cell::String("Alice".into())])],
         )
         .await;
-
-        let committed = poll_destination_offset(
-            &harness.destination,
-            table_id,
-            &copy_offset,
-            DESTINATION_OFFSET_POLL_INTERVAL,
-            DESTINATION_OFFSET_MAX_ATTEMPTS,
-        )
-        .await;
-        // The initial row must be durable before the schema transition begins.
-        assert!(committed.is_some());
-
-        let initial_metadata = DestinationTableMetadata::new_applied(
-            sf_table.clone(),
-            SnapshotId::initial(),
-            initial_replicated.replication_mask().clone(),
-        );
-        harness.store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
 
         invoke_write_events(
             &harness.destination,
@@ -1860,7 +1822,6 @@ async fn schema_evolution_applies_ordered_name_reuse_plan() {
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1007);
-    let copy_offset = first_copy_request_offset();
 
     let initial_schema = TableSchema::new(
         table_id,
@@ -1903,25 +1864,6 @@ async fn schema_evolution_applies_ordered_name_reuse_plan() {
             ])],
         )
         .await;
-
-        // Wait for initial data to commit before DDL because channel refresh
-        // loses uncommitted rows.
-        let committed = poll_destination_offset(
-            &harness.destination,
-            table_id,
-            &copy_offset,
-            DESTINATION_OFFSET_POLL_INTERVAL,
-            DESTINATION_OFFSET_MAX_ATTEMPTS,
-        )
-        .await;
-        assert!(committed.is_some());
-
-        let initial_metadata = DestinationTableMetadata::new_applied(
-            sf_table.clone(),
-            SnapshotId::initial(),
-            initial_replicated.replication_mask().clone(),
-        );
-        harness.store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
 
         invoke_write_events(
             &harness.destination,
@@ -2006,7 +1948,6 @@ async fn schema_evolution_drop_column() {
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1008);
-    let copy_offset = first_copy_request_offset();
 
     let initial_schema = TableSchema::new(
         table_id,
@@ -2045,25 +1986,6 @@ async fn schema_evolution_drop_column() {
             ])],
         )
         .await;
-
-        // Wait for initial data to commit before DDL -- channel refresh loses
-        // uncommitted rows.
-        let committed = poll_destination_offset(
-            &harness.destination,
-            table_id,
-            &copy_offset,
-            DESTINATION_OFFSET_POLL_INTERVAL,
-            DESTINATION_OFFSET_MAX_ATTEMPTS,
-        )
-        .await;
-        assert!(committed.is_some(), "initial data should commit before DDL");
-
-        let initial_metadata = DestinationTableMetadata::new_applied(
-            sf_table.clone(),
-            SnapshotId::initial(),
-            initial_replicated.replication_mask().clone(),
-        );
-        harness.store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
 
         invoke_write_events(
             &harness.destination,
@@ -2209,25 +2131,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
             vec![TableRow::new(vec![Cell::I32(1), Cell::String("Alice".into())])],
         )
         .await;
-
-        // The channel refresh for DDL discards uncommitted rows.
-        let copy_offset = first_copy_request_offset();
-        let committed = poll_destination_offset(
-            &harness.destination,
-            table_id,
-            &copy_offset,
-            DESTINATION_OFFSET_POLL_INTERVAL,
-            DESTINATION_OFFSET_MAX_ATTEMPTS,
-        )
-        .await;
-        assert!(committed.is_some(), "initial data should commit before DDL");
-
-        let initial_metadata = DestinationTableMetadata::new_applied(
-            sf_table.clone(),
-            SnapshotId::initial(),
-            replicated_v1.replication_mask().clone(),
-        );
-        harness.store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
 
         invoke_write_events(
             &harness.destination,

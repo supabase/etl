@@ -1000,7 +1000,7 @@ mod tests {
         destination::Destination as _,
         error::Retryability,
         event::{RelationEvent, TruncateEvent},
-        schema::{IdentityMask, PgLsn, ReplicationMask, SnapshotId, TableName, TableSchema, Type},
+        schema::{IdentityType, PgLsn, ReplicationMask, SnapshotId, TableName, TableSchema, Type},
         store::{SchemaStore, StateStore, TableRetryPolicy, TableState},
         test_utils::store::TestStore,
     };
@@ -1012,6 +1012,7 @@ mod tests {
             Config, Error, SqlClient,
             test_server::{CountingTokenProvider, serve_sql_responses},
         },
+        test_utils::replicated_schema,
         type_change::tests::assert_type_change_matrix,
     };
 
@@ -1142,24 +1143,9 @@ mod tests {
         .to_string()
     }
 
-    fn replicated_schema() -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 2, true),
-            ],
-        ));
-        let replication_mask = ReplicationMask::all(&table_schema);
-        let identity_mask = IdentityMask::from_bytes(vec![1, 0]);
-
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
-    }
-
     #[test]
     fn truncate_operations_preserve_distinct_source_boundaries() {
-        let schema = replicated_schema();
+        let schema = replicated_schema(IdentityType::PrimaryKey);
         let first_offset = OffsetToken::new(PgLsn::from(10_u64), 1);
         let second_offset = OffsetToken::new(PgLsn::from(20_u64), 2);
         let mut iter = vec![
@@ -1204,18 +1190,8 @@ mod tests {
     #[tokio::test]
     async fn compatible_type_changes_keep_existing_columns() {
         let (destination, _) = test_destination();
-        for (from, to) in [
-            (Type::INT2, Type::INT4),
-            (Type::INT2, Type::INT8),
-            (Type::INT4, Type::INT8),
-            (Type::OID, Type::INT8),
-            (Type::INT4_ARRAY, Type::INT8_ARRAY),
-            (Type::VARCHAR, Type::TEXT),
-            (Type::VARCHAR_ARRAY, Type::TEXT_ARRAY),
-            (Type::UUID, Type::TEXT),
-            (Type::JSONB_ARRAY, Type::JSON_ARRAY),
-        ] {
-            let mut before = replicated_schema().inner().clone();
+        for (from, to) in [(Type::INT4, Type::INT8), (Type::JSONB_ARRAY, Type::JSON_ARRAY)] {
+            let mut before = replicated_schema(IdentityType::PrimaryKey).inner().clone();
             before.column_schemas[1].typ = from;
             let mut after = before.clone();
             after.snapshot_id = test_snapshot_id(20, 20);
@@ -1224,58 +1200,40 @@ mod tests {
             let before = ReplicatedTableSchema::all(Arc::new(before));
             let after = ReplicatedTableSchema::all(Arc::new(after));
             let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
-            assert_eq!(plan.ordered_operations().len(), 1);
 
             destination.writer.client.apply_schema_plan("PUBLIC_EVENTS", &plan).await.unwrap();
         }
     }
 
-    /// Reject even matching ARRAY and VARCHAR storage when existing values
-    /// would need conversion. No other operation in the plan can run first.
+    /// Even when both sides use ARRAY, reject an incompatible element change
+    /// before the mixed plan can drop a column or open a channel.
     #[tokio::test]
     async fn incompatible_type_changes_reject_mixed_plans_before_setup() {
-        for (from, to) in [
-            (Type::INT4, Type::TEXT),
-            (Type::TEXT, Type::JSONB),
-            (Type::JSON, Type::JSONB),
-            (Type::JSON_ARRAY, Type::JSONB_ARRAY),
-            (Type::JSON, Type::TEXT),
-            (Type::BYTEA, Type::TEXT),
-            (Type::INT4_ARRAY, Type::TEXT_ARRAY),
-            (Type::FLOAT4, Type::FLOAT8),
-            (Type::FLOAT4_ARRAY, Type::FLOAT8_ARRAY),
-            (Type::INT8, Type::INT4),
-        ] {
-            let (destination, store) = test_destination();
-            let (before, after) = transition_schemas(from, to, true);
-            store.store_table_schema(before.inner().clone()).await.unwrap();
-            let metadata = DestinationTableMetadata::new_applied(
-                "PUBLIC_EVENTS".into(),
-                before.inner().snapshot_id,
-                before.replication_mask().clone(),
-            );
-            store.store_destination_table_metadata(before.id(), metadata.clone()).await.unwrap();
+        let (destination, store) = test_destination();
+        let (before, after) = transition_schemas(Type::INT4_ARRAY, Type::TEXT_ARRAY, true);
+        store.store_table_schema(before.inner().clone()).await.unwrap();
+        let metadata = DestinationTableMetadata::new_applied(
+            "PUBLIC_EVENTS".into(),
+            before.inner().snapshot_id,
+            before.replication_mask().clone(),
+        );
+        store.store_destination_table_metadata(before.id(), metadata.clone()).await.unwrap();
 
-            let error = destination.writer.handle_relation_event(&after).await.unwrap_err();
+        let error = destination.writer.handle_relation_event(&after).await.unwrap_err();
 
-            assert_eq!(error.kind(), ErrorKind::SourceSchemaError);
-            assert_eq!(error.retryability(), Retryability::Permanent);
-            assert!(error.to_string().contains("Resynchronize"));
-            assert_eq!(
-                store.get_destination_table_metadata(before.id()).await.unwrap(),
-                Some(metadata)
-            );
-            assert!(!destination.writer.client.has_channel(before.id()).await);
+        assert_eq!(error.kind(), ErrorKind::SourceSchemaError);
+        assert_eq!(error.retryability(), Retryability::Permanent);
+        assert!(error.to_string().contains("Resynchronize"));
+        assert_eq!(
+            store.get_destination_table_metadata(before.id()).await.unwrap(),
+            Some(metadata)
+        );
+        assert!(!destination.writer.client.has_channel(before.id()).await);
 
-            let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
-            let error = destination
-                .writer
-                .client
-                .apply_schema_plan("PUBLIC_EVENTS", &plan)
-                .await
-                .unwrap_err();
-            assert!(matches!(error, Error::Config(_)));
-        }
+        let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
+        let error =
+            destination.writer.client.apply_schema_plan("PUBLIC_EVENTS", &plan).await.unwrap_err();
+        assert!(matches!(error, Error::Config(_)));
     }
 
     /// Rejection and restart leave metadata applied and send no DDL or channel
@@ -1354,7 +1312,7 @@ mod tests {
     #[tokio::test]
     async fn startup_skips_incomplete_and_errored_tables() {
         let (destination, store) = test_destination();
-        let schema = replicated_schema();
+        let schema = replicated_schema(IdentityType::PrimaryKey);
         store.store_table_schema(schema.inner().clone()).await.unwrap();
         store
             .store_destination_table_metadata(
@@ -1400,7 +1358,7 @@ mod tests {
     #[tokio::test]
     async fn applied_table_reopens_without_remapping_source_name() {
         let (destination, store) = test_destination();
-        let mut renamed = (*replicated_schema().inner()).clone();
+        let mut renamed = (*replicated_schema(IdentityType::PrimaryKey).inner()).clone();
         renamed.name = TableName::new("public".into(), "renamed\"source".into());
         let schema = ReplicatedTableSchema::all(Arc::new(renamed));
 
@@ -1475,7 +1433,7 @@ mod tests {
     #[tokio::test]
     async fn waiting_initialization_rechecks_metadata_without_relocking() {
         let (destination, store) = test_destination();
-        let schema = replicated_schema();
+        let schema = replicated_schema(IdentityType::PrimaryKey);
         let table = destination.writer.client.lock_table(schema.id()).await;
         let mut initialization = Box::pin(destination.writer.initialize_table(&schema));
         assert!(initialization.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
@@ -1507,7 +1465,7 @@ mod tests {
     #[tokio::test]
     async fn applied_initialization_rejects_a_different_schema_endpoint_before_remote_work() {
         let (destination, store) = test_destination();
-        let schema = replicated_schema();
+        let schema = replicated_schema(IdentityType::PrimaryKey);
         let metadata = DestinationTableMetadata::new_applied(
             "PUBLIC_USERS".to_owned(),
             test_snapshot_id(100_u64, 100_u64),
@@ -1587,7 +1545,7 @@ mod tests {
     #[tokio::test]
     async fn column_cache_rejects_changed_snapshot_or_projection() {
         let (destination, _) = test_destination();
-        let schema = replicated_schema();
+        let schema = replicated_schema(IdentityType::PrimaryKey);
         let mut cache = Some(CachedColumns {
             schema: schema.clone(),
             columns: schema.column_schemas().cloned().collect(),

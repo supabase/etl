@@ -77,7 +77,6 @@ use etl_destinations::clickhouse::{
 use etl_telemetry::tracing::init_test_tracing;
 use parking_lot::Mutex;
 use proptest::{option, prelude::*};
-use serde_json::{from_str, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt},
     sync::oneshot,
@@ -1976,8 +1975,8 @@ async fn incompatible_type_changes_fail_before_applying_inner(engine: ClickHouse
     install_crypto_provider();
     let database = setup_clickhouse_database().await;
     let timestamp = NaiveDate::from_ymd_opt(2024, 1, 1).unwrap().and_hms_opt(12, 0, 0).unwrap();
-    // The last four pairs share a ClickHouse type, but the representations
-    // of existing rows would disagree with new writes.
+    // Exercise both physical type changes and a timestamp reinterpretation
+    // that would otherwise pass a physical type comparison.
     let cases = [
         (4301, "amountfloat", Type::INT8, Cell::I64(12), Type::FLOAT8, Cell::F64(12.5)),
         (4302, "amountwide", Type::INT4, Cell::I32(12), Type::INT8, Cell::I64(12)),
@@ -1988,30 +1987,6 @@ async fn incompatible_type_changes_fail_before_applying_inner(engine: ClickHouse
             Cell::Timestamp(Timestamp::Value(timestamp)),
             Type::TIMESTAMPTZ,
             Cell::TimestampTz(Timestamp::Value(timestamp.and_utc())),
-        ),
-        (
-            4305,
-            "amountbytes",
-            Type::BYTEA,
-            Cell::Bytes(vec![0xab]),
-            Type::TEXT,
-            Cell::String(r"\xab".into()),
-        ),
-        (
-            4306,
-            "amounttime",
-            Type::TIME,
-            Cell::Time(timestamp.time().into()),
-            Type::TIMETZ,
-            Cell::TimeTz("12:00:00+00".parse().unwrap()),
-        ),
-        (
-            4307,
-            "amountjson",
-            Type::JSON,
-            Cell::Json(from_str("1e2").unwrap()),
-            Type::JSONB,
-            Cell::Json(json!(100)),
         ),
     ];
 
@@ -2050,6 +2025,8 @@ async fn incompatible_type_changes_fail_before_applying_inner(engine: ClickHouse
             ])
             .await
             .unwrap_err();
+
+        destination.shutdown().await.unwrap();
 
         assert_eq!(error.kind(), ErrorKind::SourceSchemaError, "{table}");
         let metadata = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();

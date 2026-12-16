@@ -168,7 +168,7 @@ pub(crate) mod tests {
 
     /// The documented allowlist for unmodified columns. Avoid consulting the
     /// production predicates or inferring compatibility from a storage type.
-    fn accepts(destination: DestinationKind, from: &Type, to: &Type) -> bool {
+    pub(crate) fn accepts(destination: DestinationKind, from: &Type, to: &Type) -> bool {
         if from == to {
             return true;
         }

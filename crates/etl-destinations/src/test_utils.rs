@@ -37,6 +37,7 @@ pub(crate) fn replicated_schema_with_primary_key_type(
 }
 
 /// Names the non-key column to exercise destination identifier rules.
+#[cfg(any(feature = "bigquery", feature = "clickhouse"))]
 pub(crate) fn replicated_schema_with_column_name(column_name: &str) -> ReplicatedTableSchema {
     let table_schema = Arc::new(TableSchema::new(
         TableId::new(1),
@@ -51,6 +52,7 @@ pub(crate) fn replicated_schema_with_column_name(column_name: &str) -> Replicate
 }
 
 /// Publishes only the second column of a composite primary key.
+#[cfg(any(feature = "bigquery", feature = "clickhouse"))]
 pub(crate) fn replicated_schema_with_partial_primary_key() -> ReplicatedTableSchema {
     let table_schema = Arc::new(TableSchema::new(
         TableId::new(1),

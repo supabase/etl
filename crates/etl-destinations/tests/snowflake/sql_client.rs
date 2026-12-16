@@ -18,18 +18,16 @@ fn build_sql_client() -> SqlClient<AuthManager<HttpExchanger>> {
 #[ignore = "requires Snowflake credentials — see crates/etl-destinations/src/snowflake/README.md"]
 async fn ddl_lifecycle() {
     let client = build_sql_client();
-    let table = format!("etl_test_{}", uuid::Uuid::new_v4().simple());
+    let table = format!("etl_test_{}", Uuid::new_v4().simple());
 
     with_table_cleanup(&client, &[&table], || async {
-        client
-            .create_table_if_not_exists(&table, r#""id" NUMBER(10,0), "name" VARCHAR"#)
-            .await
-            .expect("create table failed");
+        assert!(!client.table_exists(&table).await.unwrap());
 
-        assert!(
-            client.table_exists(&table).await.expect("table_exists failed"),
-            "table should exist after creation"
-        );
+        let columns = r#""id" NUMBER(10,0), "name" VARCHAR"#;
+        client.create_table_if_not_exists(&table, columns).await.unwrap();
+        client.create_table_if_not_exists(&table, columns).await.expect("retrying create failed");
+
+        assert!(client.table_exists(&table).await.unwrap());
 
         client.truncate_table(&table, Uuid::new_v4()).await.expect("truncate failed");
 
@@ -97,41 +95,9 @@ async fn truncate_request_id_is_idempotent_across_clients() {
 
 #[tokio::test]
 #[ignore = "requires Snowflake credentials — see crates/etl-destinations/src/snowflake/README.md"]
-async fn table_exists_returns_false_for_nonexistent() {
-    let client = build_sql_client();
-    let table = format!("etl_nonexistent_{}", uuid::Uuid::new_v4().simple());
-
-    assert!(
-        !client.table_exists(&table).await.expect("table_exists failed"),
-        "table that was never created should not exist"
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires Snowflake credentials — see crates/etl-destinations/src/snowflake/README.md"]
-async fn create_table_idempotent() {
-    let client = build_sql_client();
-    let table = format!("etl_test_{}", uuid::Uuid::new_v4().simple());
-
-    with_table_cleanup(&client, &[&table], || async {
-        client
-            .create_table_if_not_exists(&table, r#""id" NUMBER(10,0)"#)
-            .await
-            .expect("first create failed");
-
-        client
-            .create_table_if_not_exists(&table, r#""id" NUMBER(10,0)"#)
-            .await
-            .expect("second create should succeed silently");
-    })
-    .await;
-}
-
-#[tokio::test]
-#[ignore = "requires Snowflake credentials — see crates/etl-destinations/src/snowflake/README.md"]
 async fn schema_evolution_ddl() {
     let client = build_sql_client();
-    let table = format!("etl_test_{}", uuid::Uuid::new_v4().simple());
+    let table = format!("etl_test_{}", Uuid::new_v4().simple());
 
     with_table_cleanup(&client, &[&table], || async {
         client
