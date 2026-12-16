@@ -447,7 +447,8 @@ pub(super) fn normalize_delete_row<'a>(
     }
 }
 
-/// Checks that a delivered old tuple preserves the replicated primary-key value.
+/// Checks that a delivered old tuple preserves the replicated primary-key
+/// value.
 fn ensure_primary_key_unchanged(
     schema: &ReplicatedTableSchema,
     row: &TableRow,
