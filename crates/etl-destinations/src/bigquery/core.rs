@@ -20,8 +20,8 @@ use etl::{
     pipeline::PipelineId,
     schema::{
         ColumnAlterationKind, ColumnPresenceChangeReason, IdentityType, ReplicatedTableSchema,
-        ReplicationMask, SchemaOperation, SchemaPlan, SnapshotId, TableId, TableName, Type,
-        is_array_type, numeric_modifiers, partial_update_remediation,
+        ReplicationMask, SchemaOperation, SchemaPlan, SnapshotId, TableId, TableName,
+        is_array_type, partial_update_remediation,
     },
     store::DestinationStore,
     task::TaskRegistry,
@@ -40,13 +40,10 @@ use crate::{
         client::{BigQueryClient, BigQueryOperationType},
         encoding::BigQueryTableRow,
         metrics::{ETL_BQ_APPEND_BATCHES_BATCH_SIZE, register_metrics},
-        schema::{
-            column_default_sql, column_schemas_to_table_descriptor, postgres_to_bigquery_type,
-        },
+        schema::{column_default_sql, column_schemas_to_table_descriptor, validate_type_changes},
     },
     recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
     table_name::try_stringify_table_name,
-    type_change::{ensure_supported_type_changes, is_compatible_type_change, widens_decimal},
 };
 
 /// Width of a full 128-bit UUID encoded in base 36, distinct from legacy u64
@@ -1603,25 +1600,7 @@ fn validate_bigquery_schema_plan(
         }
     }
 
-    ensure_supported_type_changes(
-        new_schema.name(),
-        plan,
-        "BigQuery cannot apply a source column type change",
-        |before, after| {
-            // BIGNUMERIC stores a number even when the writer sends text.
-            if before.typ == after.typ && matches!(before.typ, Type::NUMERIC | Type::NUMERIC_ARRAY)
-            {
-                return after.modifier == -1
-                    || matches!(
-                        (numeric_modifiers(before.modifier), numeric_modifiers(after.modifier)),
-                        (Some(old), Some(new)) if widens_decimal(old, new)
-                    );
-            }
-
-            is_compatible_type_change(before, after)
-                && postgres_to_bigquery_type(&before.typ) == postgres_to_bigquery_type(&after.typ)
-        },
-    )
+    validate_type_changes(new_schema.name(), plan)
 }
 
 /// Rejects source primary-key changes that BigQuery cannot apply in place.
@@ -2190,6 +2169,7 @@ mod tests {
         store::{MemoryStore, SchemaStore, StateStore},
         test_utils::destination::{write_events, write_table_rows},
     };
+    use etl_config::shared::DestinationKind;
     use futures::FutureExt;
     use gcp_bigquery_client::{
         auth::Authenticator,
@@ -2204,6 +2184,13 @@ mod tests {
     };
 
     use super::*;
+    use crate::{
+        test_utils::{
+            replicated_schema, replicated_schema_with_column_name,
+            replicated_schema_with_partial_primary_key,
+        },
+        type_change::tests::assert_type_change_matrix,
+    };
 
     /// Bounds lifecycle failures without using time to order cleanup.
     const CLEANUP_TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2275,26 +2262,6 @@ mod tests {
         ))
     }
 
-    fn replicated_schema(identity_type: IdentityType) -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 2, true),
-            ],
-        ));
-        let replication_mask = ReplicationMask::all(&table_schema);
-        let identity_mask = match identity_type {
-            IdentityType::Full => IdentityMask::from_bytes(vec![1, 1]),
-            IdentityType::PrimaryKey => IdentityMask::from_bytes(vec![1, 0]),
-            IdentityType::AlternativeKey => IdentityMask::from_bytes(vec![0, 1]),
-            IdentityType::Missing => IdentityMask::from_bytes(vec![0, 0]),
-        };
-
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
-    }
-
     /// Builds distinct keyed tables for concurrency tests.
     fn schema_for_table(id: u32) -> ReplicatedTableSchema {
         let mut schema = replicated_schema(IdentityType::PrimaryKey).inner().clone();
@@ -2322,41 +2289,10 @@ mod tests {
         destination.lock_table(schema.id()).await.view_target = Some(target);
     }
 
-    /// Builds a keyed schema with one caller-named non-key column.
-    fn replicated_schema_with_column_name(column_name: &str) -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
-                ColumnSchema::new(column_name.to_owned(), Type::TEXT, -1, 2, true),
-            ],
-        ));
-
-        ReplicatedTableSchema::all(table_schema)
-    }
-
     /// Encodes tagged cells the same way [`BigQueryTableRow`] does, for
     /// comparison against a row produced by the code under test.
     fn expected_row_bytes(tagged_cells: Vec<(usize, Cell)>) -> Vec<u8> {
         BigQueryTableRow::try_from_tagged_cells(tagged_cells).unwrap().encode_to_vec()
-    }
-
-    fn replicated_schema_with_partial_primary_key() -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("tenant_id".to_owned(), Type::INT4, -1, 1, false)
-                    .with_primary_key(1),
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 2, false).with_primary_key(2),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 3, true),
-            ],
-        ));
-        let replication_mask = etl::schema::ReplicationMask::from_bytes(vec![0, 1, 1]);
-        let identity_mask = IdentityMask::from_bytes(vec![0, 1, 0]);
-
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
     }
 
     /// Builds a two-column schema with caller-selected primary-key membership
@@ -4021,10 +3957,6 @@ mod tests {
     /// Type changes that BigQuery keeps must not change what new values mean.
     #[test]
     fn type_change_matrix() {
-        use etl_config::shared::DestinationKind;
-
-        use crate::type_change::tests::assert_type_change_matrix;
-
         assert_type_change_matrix(
             DestinationKind::BigQuery,
             BIGQUERY_COLUMN_NAME_MAPPING,

@@ -63,9 +63,13 @@ fn compatible_modifiers(typ: &Type, old: i32, new: i32) -> bool {
     }
 }
 
-/// A shared destination type alone is insufficient. For example, Postgres
-/// can reinterpret a negative signed integer as a positive OID.
-pub(crate) fn is_compatible_type_change(before: &ColumnSchema, after: &ColumnSchema) -> bool {
+/// Checks the ordinary Postgres cast before a destination reuses storage.
+/// Each destination must also check its physical type and encoding. Equal
+/// storage alone could hide a negative integer reinterpreted as a positive OID.
+pub(crate) fn is_compatible_source_type_change(
+    before: &ColumnSchema,
+    after: &ColumnSchema,
+) -> bool {
     let Some((from, to)) = comparable_types(&before.typ, &after.typ) else {
         return false;
     };

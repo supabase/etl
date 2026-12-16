@@ -1004,11 +1004,15 @@ mod tests {
         store::{SchemaStore, StateStore, TableRetryPolicy, TableState},
         test_utils::store::TestStore,
     };
+    use etl_config::shared::DestinationKind;
 
     use super::*;
-    use crate::snowflake::{
-        Config, Error, SqlClient,
-        test_server::{CountingTokenProvider, serve_sql_responses},
+    use crate::{
+        snowflake::{
+            Config, Error, SqlClient,
+            test_server::{CountingTokenProvider, serve_sql_responses},
+        },
+        type_change::tests::assert_type_change_matrix,
     };
 
     /// Creates a synthetic composite snapshot ID for tests.
@@ -1188,10 +1192,6 @@ mod tests {
 
     #[test]
     fn type_change_matrix() {
-        use etl_config::shared::DestinationKind;
-
-        use crate::type_change::tests::assert_type_change_matrix;
-
         assert_type_change_matrix(
             DestinationKind::Snowflake,
             SNOWFLAKE_COLUMN_NAME_MAPPING,

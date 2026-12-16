@@ -4,8 +4,8 @@ use etl::{
     error::{ErrorKind, EtlResult},
     etl_error,
     schema::{
-        ColumnSchema, DefaultExpression, NumericModifiers, Type, is_array_type, numeric_modifiers,
-        parse_default_expression,
+        ColumnSchema, DefaultExpression, NumericModifiers, SchemaPlan, Type, is_array_type,
+        numeric_modifiers, parse_default_expression,
     },
 };
 use etl_config::shared::{
@@ -23,7 +23,10 @@ use crate::{
             quote_identifier,
         },
     },
-    type_change::{comparable_types, is_compatible_type_change, widens_decimal},
+    type_change::{
+        comparable_types, ensure_supported_type_changes, is_compatible_source_type_change,
+        widens_decimal,
+    },
 };
 
 /// Returns the DuckLake SQL type string for a given Postgres scalar type.
@@ -137,14 +140,27 @@ fn is_exact_promotion(before: &ColumnSchema, after: &ColumnSchema) -> bool {
 
 /// A compatible source change can reuse the existing column only if its
 /// storage type also stays the same, e.g. `varchar` becoming `text`.
-pub(super) fn supports_ducklake_type_change(before: &ColumnSchema, after: &ColumnSchema) -> bool {
+fn supports_type_change(before: &ColumnSchema, after: &ColumnSchema) -> bool {
     let old = postgres_column_type_to_ducklake_sql(&before.typ, before.modifier);
     let new = postgres_column_type_to_ducklake_sql(&after.typ, after.modifier);
     if old == new {
-        is_compatible_type_change(before, after)
+        is_compatible_source_type_change(before, after)
     } else {
         is_exact_promotion(before, after)
     }
+}
+
+/// Rejects unsupported changes before either metadata or DDL can advance.
+pub(super) fn validate_type_changes(
+    table_name: &DuckLakeTableName,
+    plan: &SchemaPlan,
+) -> EtlResult<()> {
+    ensure_supported_type_changes(
+        table_name,
+        plan,
+        "DuckLake cannot apply a source column type change",
+        supports_type_change,
+    )
 }
 
 /// Compares DuckDB's catalog spelling with the SQL type used for table
@@ -516,7 +532,7 @@ mod tests {
             let before = ColumnSchema::new("value".to_owned(), typ.clone(), old, 1, true);
             let after = ColumnSchema::new("value".to_owned(), typ, new, 1, true);
 
-            assert!(supports_ducklake_type_change(&before, &after));
+            assert!(supports_type_change(&before, &after));
             assert_eq!(
                 build_set_type_sql_ducklake(&table_name("users"), &before, &after, physical)
                     .unwrap(),

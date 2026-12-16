@@ -8,7 +8,10 @@ use std::{
     time::Duration,
 };
 
-use duckdb::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
+use duckdb::{
+    Connection,
+    types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
+};
 use etl::{
     data::{OldTableRow, PartialTableRow, TableRow, UpdatedTableRow},
     destination::{
@@ -106,13 +109,12 @@ use crate::{
             build_reset_sorted_by_sql_ducklake, build_set_default_sql_ducklake,
             build_set_sorted_by_sql_ducklake, build_set_type_sql_ducklake,
             ducklake_default_expression, postgres_column_type_to_ducklake_sql,
-            supports_ducklake_type_change,
+            validate_type_changes,
         },
         sql::{qualified_lake_table_name, quote_identifier},
     },
     recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
     retry::{classified_error, classified_error_with_detail},
-    type_change::ensure_supported_type_changes,
 };
 
 /// Maximum SQLx connections per catalog endpoint. Replay bookkeeping and
@@ -1126,19 +1128,19 @@ fn ducklake_table_columns_sql(table_name: &DuckLakeTableName) -> String {
 }
 
 /// Live column properties needed to distinguish pending DDL from committed DDL.
-struct DuckLakeColumn {
+struct DuckLakeTableColumn {
     name: String,
-    data_type: String,
+    type_name: String,
     nullable: bool,
 }
 
 /// Reads the table shape in a single catalog query, in physical column order.
 fn read_ducklake_table_columns_blocking(
-    conn: &duckdb::Connection,
+    conn: &Connection,
     table_name: &DuckLakeTableName,
-) -> EtlResult<Vec<DuckLakeColumn>> {
+) -> EtlResult<Vec<DuckLakeTableColumn>> {
     let sql = ducklake_table_columns_sql(table_name);
-    let lookup_error = |source: duckdb::Error| {
+    let lookup_error = |source| {
         classified_error_with_detail(
             ErrorKind::DestinationQueryFailed,
             "DuckLake table schema lookup failed",
@@ -1149,7 +1151,11 @@ fn read_ducklake_table_columns_blocking(
     let mut statement = conn.prepare(&sql).map_err(lookup_error)?;
     let rows = statement
         .query_map([], |row| {
-            Ok(DuckLakeColumn { name: row.get(0)?, data_type: row.get(1)?, nullable: row.get(2)? })
+            Ok(DuckLakeTableColumn {
+                name: row.get(0)?,
+                type_name: row.get(1)?,
+                nullable: row.get(2)?,
+            })
         })
         .map_err(lookup_error)?;
 
@@ -1158,7 +1164,7 @@ fn read_ducklake_table_columns_blocking(
 
 /// Reads column names for tombstone cleanup and missing-column reconciliation.
 fn read_ducklake_table_column_names_blocking(
-    conn: &duckdb::Connection,
+    conn: &Connection,
     table_name: &DuckLakeTableName,
 ) -> EtlResult<Vec<String>> {
     Ok(read_ducklake_table_columns_blocking(conn, table_name)?
@@ -1168,7 +1174,7 @@ fn read_ducklake_table_column_names_blocking(
 }
 
 /// Finds a destination column using DuckLake identifier semantics.
-fn find_ducklake_column(columns: &[DuckLakeColumn], column_name: &str) -> Option<usize> {
+fn find_ducklake_column(columns: &[DuckLakeTableColumn], column_name: &str) -> Option<usize> {
     columns
         .iter()
         .position(|column| DUCKLAKE_COLUMN_NAME_MAPPING.equivalent(&column.name, column_name))
@@ -1269,19 +1275,6 @@ fn tombstone_columns_to_cleanup_ducklake(
         .collect()
 }
 
-/// Rejects unsupported changes before either metadata or DDL can advance.
-fn ensure_ducklake_type_changes_are_supported(
-    table_name: &DuckLakeTableName,
-    plan: &SchemaPlan,
-) -> EtlResult<()> {
-    ensure_supported_type_changes(
-        table_name,
-        plan,
-        "DuckLake cannot apply a source column type change",
-        supports_ducklake_type_change,
-    )
-}
-
 /// Rejects recovery plans whose old and target schemas have the same cycle name
 /// set and therefore cannot be distinguished without a durable marker.
 fn ensure_ducklake_schema_plan_recoverable(
@@ -1346,7 +1339,7 @@ fn plan_ducklake_column_default(
 /// Renders a shared plan using the live DuckLake table shape.
 fn plan_ducklake_schema_ddl_for_columns(
     table_name: &DuckLakeTableName,
-    mut columns: Vec<DuckLakeColumn>,
+    mut columns: Vec<DuckLakeTableColumn>,
     plan: &SchemaPlan,
 ) -> EtlResult<DuckLakeSchemaDdlPlan> {
     let diff = plan.diff();
@@ -1535,9 +1528,9 @@ fn plan_ducklake_schema_ddl_for_columns(
                     }
                 }
 
-                columns.push(DuckLakeColumn {
+                columns.push(DuckLakeTableColumn {
                     name: after_column_schema.name.clone(),
-                    data_type: postgres_column_type_to_ducklake_sql(
+                    type_name: postgres_column_type_to_ducklake_sql(
                         &after_column_schema.typ,
                         after_column_schema.modifier,
                     )
@@ -1634,7 +1627,7 @@ fn plan_ducklake_schema_ddl_for_columns(
                     table_name,
                     before,
                     after,
-                    &columns[index].data_type,
+                    &columns[index].type_name,
                 )? {
                     statements.push(DuckLakeSchemaDdlStatement {
                         sql,
@@ -3081,7 +3074,7 @@ where
         );
         let plan = current_schema
             .plan_schema_change(new_replicated_table_schema, DUCKLAKE_COLUMN_NAME_MAPPING)?;
-        ensure_ducklake_type_changes_are_supported(&table_name, &plan)?;
+        validate_type_changes(&table_name, &plan)?;
         self.cleanup_tombstone_columns_after_applied(&table_name, &current_schema).await;
 
         let updated_metadata = DestinationTableMetadata::new_applied(
@@ -4270,7 +4263,7 @@ where
                 );
                 let plan =
                     old_schema.plan_schema_change(&target_schema, DUCKLAKE_COLUMN_NAME_MAPPING)?;
-                ensure_ducklake_type_changes_are_supported(table_name, &plan)?;
+                validate_type_changes(table_name, &plan)?;
                 ensure_ducklake_schema_plan_recoverable(table_name, &plan)?;
                 self.apply_schema_plan(table_name, &plan).await?;
             }
@@ -4890,7 +4883,7 @@ where
     async fn run_duckdb_blocking<R, F>(&self, operation: F) -> EtlResult<R>
     where
         R: Send + 'static,
-        F: FnOnce(&duckdb::Connection) -> EtlResult<R> + Send + 'static,
+        F: FnOnce(&Connection) -> EtlResult<R> + Send + 'static,
     {
         run_duckdb_blocking(self.streaming_pool()?, Arc::clone(&self.blocking_slots), operation)
             .await
@@ -5114,6 +5107,7 @@ mod tests {
         },
         store::{MemoryStore, SchemaStore},
     };
+    use etl_config::shared::DestinationKind;
     use etl_maintenance::ducklake::{
         CleanupOldFilesMaintenanceConfig, DuckLakeMaintenanceConfig,
         ExpireSnapshotsMaintenanceConfig, InlineFlushMaintenanceConfig,
@@ -5138,6 +5132,7 @@ mod tests {
             config::catalog_conninfo_from_url,
             metrics::{query_catalog_maintenance_metrics, query_table_storage_metrics},
         },
+        type_change::tests::assert_type_change_matrix,
         verification_connection,
     };
 
@@ -5162,7 +5157,7 @@ mod tests {
             ErrorKind::DestinationQueryFailed,
             "Synthetic DuckLake inlining failure",
             RedactedDuckDbError::from(
-                duckdb::Connection::open_in_memory()
+                Connection::open_in_memory()
                     .unwrap()
                     .execute_batch("call missing_procedure()")
                     .unwrap_err(),
@@ -5565,15 +5560,11 @@ mod tests {
 
     #[test]
     fn type_change_matrix() {
-        use etl_config::shared::DestinationKind;
-
-        use crate::type_change::tests::assert_type_change_matrix;
-
         let table = ducklake_table_name();
         assert_type_change_matrix(
             DestinationKind::Ducklake,
             DUCKLAKE_COLUMN_NAME_MAPPING,
-            |_, plan| ensure_ducklake_type_changes_are_supported(&table, plan),
+            |_, plan| validate_type_changes(&table, plan),
         );
     }
 
@@ -5606,7 +5597,11 @@ mod tests {
     ) -> EtlResult<DuckLakeSchemaDdlPlan> {
         let columns = column_names
             .into_iter()
-            .map(|name| DuckLakeColumn { name, data_type: "VARCHAR".to_owned(), nullable: false })
+            .map(|name| DuckLakeTableColumn {
+                name,
+                type_name: "VARCHAR".to_owned(),
+                nullable: false,
+            })
             .collect();
 
         plan_ducklake_schema_ddl_for_columns(table_name, columns, plan)
@@ -5625,9 +5620,9 @@ mod tests {
 
         let old_state = plan_ducklake_schema_ddl_for_columns(
             &ducklake_table_name(),
-            vec![DuckLakeColumn {
+            vec![DuckLakeTableColumn {
                 name: "value".to_owned(),
-                data_type: "VARCHAR".to_owned(),
+                type_name: "VARCHAR".to_owned(),
                 nullable: false,
             }],
             &plan,
@@ -5635,9 +5630,9 @@ mod tests {
         .unwrap();
         let target_state = plan_ducklake_schema_ddl_for_columns(
             &ducklake_table_name(),
-            vec![DuckLakeColumn {
+            vec![DuckLakeTableColumn {
                 name: "value".to_owned(),
-                data_type: "VARCHAR".to_owned(),
+                type_name: "VARCHAR".to_owned(),
                 nullable: true,
             }],
             &plan,
@@ -5777,14 +5772,14 @@ mod tests {
             ["Amount", "Removed"],
             ["Total", "Amount"],
         );
-        let column = |name: &str, typ: &str, nullable| DuckLakeColumn {
+        let column = |name: &str, typ: &str, nullable| DuckLakeTableColumn {
             name: name.to_owned(),
-            data_type: typ.to_owned(),
+            type_name: typ.to_owned(),
             nullable,
         };
         let table = ducklake_table_name();
 
-        ensure_ducklake_type_changes_are_supported(&table, &plan).unwrap();
+        validate_type_changes(&table, &plan).unwrap();
         let ddl = plan_ducklake_schema_ddl_for_columns(
             &table,
             vec![column("amount", "INTEGER", false), column("removed", "VARCHAR", true)],
@@ -5816,7 +5811,7 @@ mod tests {
     }
 
     #[test]
-    fn ducklake_type_promotion_skips_an_already_committed_change() {
+    fn type_promotion_skips_an_already_committed_change() {
         let before_column_schema = ColumnSchema::new("value".to_owned(), PgType::INT4, -1, 1, true);
         let after_column_schema = ColumnSchema::new("value".to_owned(), PgType::INT8, -1, 1, true);
         let shared_plan = shared_schema_plan(
@@ -5832,12 +5827,12 @@ mod tests {
             ["value"],
         );
 
-        let plan = |data_type: &str| {
+        let plan = |type_name: &str| {
             plan_ducklake_schema_ddl_for_columns(
                 &ducklake_table_name(),
-                vec![DuckLakeColumn {
+                vec![DuckLakeTableColumn {
                     name: "value".to_owned(),
-                    data_type: data_type.to_owned(),
+                    type_name: type_name.to_owned(),
                     nullable: true,
                 }],
                 &shared_plan,

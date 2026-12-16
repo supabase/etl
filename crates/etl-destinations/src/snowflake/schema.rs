@@ -12,7 +12,7 @@ use crate::{
         Error, Result,
         sql::{quote_identifier, quote_string_literal},
     },
-    type_change::{ensure_supported_type_changes, is_compatible_type_change},
+    type_change::{ensure_supported_type_changes, is_compatible_source_type_change},
 };
 
 /// Name of the column storing the CDC operation.
@@ -56,8 +56,8 @@ pub(crate) fn type_name(typ: &Type) -> &'static str {
 /// so check the source types and modifiers too. Although FLOAT and DOUBLE are
 /// aliases, Snowpipe receives the shortest JSON number for each float width.
 /// For example, widening 0.1f32 would send 0.10000000149011612 instead of 0.1.
-fn preserves_storage(before: &ColumnSchema, after: &ColumnSchema) -> bool {
-    if !is_compatible_type_change(before, after) {
+fn supports_type_change(before: &ColumnSchema, after: &ColumnSchema) -> bool {
+    if !is_compatible_source_type_change(before, after) {
         return false;
     }
 
@@ -74,7 +74,7 @@ pub(super) fn validate_type_changes(table_name: &str, plan: &SchemaPlan) -> EtlR
         table_name,
         plan,
         "Snowflake cannot apply a source column type change",
-        preserves_storage,
+        supports_type_change,
     )
 }
 
