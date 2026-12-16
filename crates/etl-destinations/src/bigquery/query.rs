@@ -459,6 +459,49 @@ mod tests {
         (client, server)
     }
 
+    /// Confirmed failures reading streamed data replace the job. Quota,
+    /// storage and concurrency backoff must keep the original request or poll.
+    #[tokio::test]
+    async fn streamed_data_failures_replace_jobs_and_transient_requests_keep_their_identity() {
+        let failure = |code, reason| {
+            (
+                code,
+                json!({"error":{"code":code, "message":"fixture", "errors":[{"reason":reason}]}}),
+            )
+        };
+        let (client, server) = query_http_fixture(vec![
+            failure(403, "apiLimitExceeded"),
+            failure(400, "streamingDataUnavailable"),
+            failure(409, "abortd"),
+            (200, json!({"jobComplete":false, "jobReference":{"jobId":"reading"}})),
+            failure(400, "storageUnusable"),
+            failure(400, "vortexDataUnavailable"),
+            (200, json!({"jobComplete":true})),
+        ])
+        .await;
+
+        let result = timeout(
+            Duration::from_secs(30),
+            execute_query(&client, "test-project", QueryRequest::new("select 1")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.job_complete, Some(true));
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 7);
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(requests[2], requests[3]);
+        assert!(requests[4].0.contains("/queries/reading?"));
+        assert_eq!(requests[4], requests[5]);
+        for index in [0, 2, 6] {
+            assert!(requests[index].1["requestId"].is_string());
+        }
+        assert_ne!(requests[0].1["requestId"], requests[2].1["requestId"]);
+        assert_ne!(requests[2].1["requestId"], requests[6].1["requestId"]);
+    }
+
     /// Gateway errors with no BigQuery details used to fail during JSON
     /// decoding. Recover with the original request identity, even for 4xx.
     #[tokio::test]
@@ -858,6 +901,15 @@ mod tests {
             ("jobBackendError", 400, Retryability::Retryable, true),
             ("jobInternalError", 400, Retryability::Retryable, true),
             ("jobRateLimitExceeded", 400, Retryability::Retryable, true),
+            ("streamingDataUnavailable", 400, Retryability::Retryable, true),
+            ("vortexDataUnavailable", 400, Retryability::Retryable, true),
+            ("storageUnusable", 400, Retryability::Retryable, false),
+            ("apiLimitExceeded", 403, Retryability::Retryable, false),
+            ("abortd", 409, Retryability::Retryable, false),
+            ("streamingDataUnavailable", 503, Retryability::Retryable, false),
+            ("vortexDataUnavailable", 403, Retryability::Permanent, false),
+            ("duplicate", 409, Retryability::Permanent, false),
+            ("tableUnavailable", 400, Retryability::Permanent, false),
             ("backendError", 500, Retryability::Retryable, false),
             ("internalError", 500, Retryability::Retryable, false),
             ("rateLimitExceeded", 403, Retryability::Retryable, false),
@@ -935,6 +987,8 @@ mod tests {
             ("jobBackendError", 1, 2),
             ("jobInternalError", 1, 2),
             ("jobRateLimitExceeded", 10, 5),
+            ("streamingDataUnavailable", 1, 2),
+            ("vortexDataUnavailable", 10, 5),
             ("invalidQuery", 1, 1),
             ("backendError", 1, 1),
         ] {

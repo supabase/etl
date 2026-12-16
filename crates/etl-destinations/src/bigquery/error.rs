@@ -15,35 +15,43 @@ use tonic::Code;
 
 use crate::retry::{ClassifiedError, classified_error, classified_error_with_detail};
 
-/// BigQuery response reasons that are transient even when surfaced with a 4xx
-/// status code.
-const TRANSIENT_BIGQUERY_RESPONSE_REASONS: &[&str] = &[
-    "backendError",
-    "internalError",
-    "badGateway",
-    "jobBackendError",
-    "jobInternalError",
-    "jobRateLimitExceeded",
-    "rateLimitExceeded",
-];
+/// A query can retry a request in place or replace a confirmed failed job.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestRetry {
+    SameRequest,
+    NewJob,
+}
 
-/// BigQuery response reasons documented as identifying a created, failed query
-/// job that should be retried as a new job.
-/// See <https://cloud.google.com/bigquery/docs/error-messages#jobBackendError>.
-const FAILED_BIGQUERY_QUERY_JOB_REASONS: &[&str] =
-    &["jobBackendError", "jobInternalError", "jobRateLimitExceeded"];
+/// Only explicit job failures permit replay with a fresh request ID. Keep
+/// scanning nested reasons for the existing job and transport signals. For
+/// the more specific cases below, require the documented HTTP status and
+/// primary reason so a secondary diagnostic cannot trigger a new job.
+/// See <https://docs.cloud.google.com/bigquery/docs/errors>.
+fn rest_retry(error: &ResponseError) -> Option<RestRetry> {
+    let code = error.error.code;
+    let mut retry = (code >= 500 || code == 429).then_some(RestRetry::SameRequest);
+
+    for (index, entry) in error.error.errors.iter().enumerate() {
+        let Some(reason) = entry.get("reason").map(String::as_str) else { continue };
+        match (index, code, reason) {
+            (_, _, "jobBackendError" | "jobInternalError" | "jobRateLimitExceeded")
+            | (0, 400, "streamingDataUnavailable" | "vortexDataUnavailable") => {
+                return Some(RestRetry::NewJob);
+            }
+            (_, _, "backendError" | "internalError" | "badGateway" | "rateLimitExceeded")
+            | (0, 400, "storageUnusable")
+            | (0, 403, "apiLimitExceeded")
+            | (0, 409, "abortd") => retry = Some(RestRetry::SameRequest),
+            _ => {}
+        }
+    }
+
+    retry
+}
 
 /// Returns whether retrying a query error requires creating a new query job.
 pub(super) fn query_retry_requires_new_request_id(error: &BQError) -> bool {
-    let BQError::ResponseError { error } = error else {
-        return false;
-    };
-
-    error.error.errors.iter().any(|nested_error| {
-        nested_error
-            .get("reason")
-            .is_some_and(|reason| FAILED_BIGQUERY_QUERY_JOB_REASONS.contains(&reason.as_str()))
-    })
+    matches!(error, BQError::ResponseError { error } if rest_retry(error) == Some(RestRetry::NewJob))
 }
 
 /// Extracts the gRPC status code as a string from a [`BQError`] for metrics
@@ -87,15 +95,7 @@ impl ClassifiedError for BQError {
             BQError::TonicTransportError(_) | BQError::InvalidResponse { .. } => {
                 Retryability::Retryable
             }
-            BQError::ResponseError { error }
-                if error.error.code >= 500
-                    || error.error.code == 429
-                    || error.error.errors.iter().any(|nested_error| {
-                        nested_error.get("reason").is_some_and(|reason| {
-                            TRANSIENT_BIGQUERY_RESPONSE_REASONS.contains(&reason.as_str())
-                        })
-                    }) =>
-            {
+            BQError::ResponseError { error } if rest_retry(error).is_some() => {
                 Retryability::Retryable
             }
             BQError::TonicStatusError(status) => match status.code() {
@@ -690,6 +690,21 @@ mod tests {
         assert!(!detail.contains("jobInternalError"));
         assert!(requires_new_job(&error));
         assert_eq!(error.retryability(), Retryability::Retryable);
+    }
+
+    #[test]
+    fn secondary_streaming_and_quota_reasons_do_not_override_the_primary_failure() {
+        for (code, reasons, retryability) in [
+            (400, ["invalidQuery", "vortexDataUnavailable"], Retryability::Permanent),
+            (403, ["accessDenied", "apiLimitExceeded"], Retryability::Permanent),
+            (409, ["duplicate", "abortd"], Retryability::Permanent),
+            (400, ["backendError", "streamingDataUnavailable"], Retryability::Retryable),
+        ] {
+            let error = bq_error_to_etl_error(rest(code, &reasons, "untrusted"));
+            assert_eq!(error.retryability(), retryability);
+            assert!(!requires_new_job(&error));
+            assert_redacted(&error);
+        }
     }
 
     #[test]
