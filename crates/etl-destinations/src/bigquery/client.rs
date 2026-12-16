@@ -4,7 +4,7 @@ use etl::{
     error::{ErrorKind, EtlError, EtlResult, Retryability},
     etl_error,
     pipeline::PipelineId,
-    schema::{ColumnSchema, ReplicatedTableSchema, TableId, Type, is_array_type},
+    schema::{ColumnSchema, ReplicatedTableSchema, TableId, TableName, Type, is_array_type},
 };
 use etl_config::shared::{
     BigQueryPartitionBy, BigQueryTableOptions, BigQueryTimePartitionGranularity,
@@ -349,6 +349,25 @@ struct RetryableAppendRequest {
     detail: String,
 }
 
+/// Source identity for diagnostics, independent of the physical BigQuery table.
+#[derive(Debug, Clone)]
+struct SourceTable {
+    id: TableId,
+    name: TableName,
+}
+
+impl From<&ReplicatedTableSchema> for SourceTable {
+    fn from(schema: &ReplicatedTableSchema) -> Self {
+        Self { id: schema.id(), name: schema.name().clone() }
+    }
+}
+
+impl fmt::Display for SourceTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "source_table={}, source_table_id={}", self.name, self.id)
+    }
+}
+
 /// A BigQuery append request with local retry context.
 ///
 /// Retries retain the same physical target and encoded rows, including their
@@ -357,8 +376,8 @@ struct RetryableAppendRequest {
 pub(super) struct BigQueryAppendRequest {
     /// Request sent to the Storage Write API client.
     request: AppendRequest<BigQueryTableRow>,
-    /// Source OID identifies the table without exposing its destination path.
-    source_table_id: TableId,
+    /// Source table at the time the rows were encoded.
+    source_table: SourceTable,
     /// BigQuery dataset id targeted by the request.
     dataset_id: BigQueryDatasetId,
     /// BigQuery table id targeted by the request.
@@ -554,7 +573,7 @@ fn storage_write_retry_timeout_error(detail: &str) -> EtlError {
 }
 
 /// Converts BigQuery row errors to ETL destination errors.
-fn row_error_to_etl_error(source_table_id: TableId, err: RowError) -> EtlError {
+fn row_error_to_etl_error(source_table: &SourceTable, err: RowError) -> EtlError {
     let code = RowErrorCode::try_from(err.code)
         .map_or("UNKNOWN_ROW_ERROR_CODE", |code| code.as_str_name());
 
@@ -562,8 +581,8 @@ fn row_error_to_etl_error(source_table_id: TableId, err: RowError) -> EtlError {
         ErrorKind::DestinationError,
         "BigQuery rejected a row in the append request",
         format!(
-            "BigQuery rejected row {} with code {} for source table {source_table_id}. The \
-             detailed BigQuery message was omitted to avoid exposing source row values.",
+            "BigQuery rejected row {} with code {} ({source_table}). The detailed BigQuery \
+             message was omitted to avoid exposing source row values.",
             err.index, code
         )
     )
@@ -731,7 +750,7 @@ pub(super) fn bq_error_to_etl_error(err: BQError) -> EtlError {
 
 /// Retains the client's sanitized row summary in the detail because Sentry
 /// omits source chains when several append requests fail together.
-fn append_error_to_etl_error(source_table_id: TableId, error: BQError) -> EtlError {
+fn append_error_to_etl_error(source_table: &SourceTable, error: BQError) -> EtlError {
     if let BQError::TonicStatusError(status) = &error
         && let Some((summary, count)) = append_row_errors(status)
     {
@@ -740,7 +759,7 @@ fn append_error_to_etl_error(source_table_id: TableId, error: BQError) -> EtlErr
         return classified_error_with_detail(
             ErrorKind::DestinationError,
             "BigQuery rejected rows in the append request",
-            format!("source_table_id={source_table_id}, {summary}"),
+            format!("{source_table}, {summary}"),
             error,
         );
     }
@@ -778,7 +797,8 @@ fn is_retryable_schema_propagation_error(error: &BQError) -> bool {
         return false;
     };
 
-    if status.code() != Code::InvalidArgument {
+    // A verified column name may itself match a schema propagation message.
+    if status.code() != Code::InvalidArgument || append_row_errors(status).is_some() {
         return false;
     }
 
@@ -1501,7 +1521,7 @@ impl BigQueryClient {
                     }
 
                     for row_error in row_errors {
-                        errors.push(row_error_to_etl_error(request.source_table_id, row_error));
+                        errors.push(row_error_to_etl_error(&request.source_table, row_error));
                     }
                 }
                 AppendRequestProcessResult::RequestError { error: request_error } => {
@@ -1517,7 +1537,8 @@ impl BigQueryClient {
                     let error_code = error_code_label(&request_error);
                     warn!(
                         request_index,
-                        source_table_id = %request.source_table_id,
+                        source_table_id = %request.source_table.id,
+                        source_table = %request.source_table.name,
                         error = %request_error,
                         "append request failed after library retries"
                     );
@@ -1528,7 +1549,7 @@ impl BigQueryClient {
                     )
                     .increment(1);
 
-                    errors.push(append_error_to_etl_error(request.source_table_id, request_error));
+                    errors.push(append_error_to_etl_error(&request.source_table, request_error));
                 }
             }
         }
@@ -1567,7 +1588,7 @@ impl BigQueryClient {
         pipeline_id: PipelineId,
         request_index: usize,
         dataset_id: &BigQueryDatasetId,
-        (source_table_id, table_id): (TableId, &BigQueryTableId),
+        (schema, table_id): (&ReplicatedTableSchema, &BigQueryTableId),
         table_descriptor: TableDescriptor,
         validated_rows: Vec<BigQueryTableRow>,
     ) -> BigQueryAppendRequest {
@@ -1578,7 +1599,7 @@ impl BigQueryClient {
 
         BigQueryAppendRequest {
             request: AppendRequest::new(stream_name, table_descriptor, validated_rows, trace_id),
-            source_table_id,
+            source_table: schema.into(),
             dataset_id: dataset_id.clone(),
             table_id: table_id.clone(),
         }
@@ -1611,7 +1632,7 @@ impl fmt::Debug for BigQueryClient {
 mod tests {
     use std::sync::Arc;
 
-    use etl::schema::{TableName, TableSchema};
+    use etl::schema::TableSchema;
     use gcp_bigquery_client::{
         error::NestedResponseError,
         google::cloud::bigquery::storage::v1::{AppendRowsResponse, append_rows_response},
@@ -2021,7 +2042,10 @@ mod tests {
         let status = tonic::Status::invalid_argument(
             "BigQuery rejected append [row_index=7, code=FIELDS_ERROR]",
         );
-        let error = append_error_to_etl_error(TableId::new(42), BQError::from(status));
+        let error = append_error_to_etl_error(
+            &SourceTable::from(&replicated_schema()),
+            BQError::from(status),
+        );
 
         assert_eq!(error.kind(), ErrorKind::DestinationError);
         assert_eq!(error.retryability(), Retryability::Permanent);
@@ -2032,7 +2056,7 @@ mod tests {
     #[test]
     fn row_error_omits_provider_message() {
         let error = row_error_to_etl_error(
-            TableId::new(42),
+            &SourceTable::from(&replicated_schema_with_identity(42, "events")),
             RowError {
                 index: 7,
                 code: RowErrorCode::FieldsError as i32,
@@ -2044,8 +2068,9 @@ mod tests {
         assert_eq!(
             error.detail(),
             Some(
-                "BigQuery rejected row 7 with code FIELDS_ERROR for source table 42. The detailed \
-                 BigQuery message was omitted to avoid exposing source row values."
+                "BigQuery rejected row 7 with code FIELDS_ERROR (source_table=public.events, \
+                 source_table_id=42). The detailed BigQuery message was omitted to avoid exposing \
+                 source row values."
             )
         );
         assert!(!error.to_string().contains("customer@example.com"));

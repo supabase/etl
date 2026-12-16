@@ -862,7 +862,7 @@ where
                     self.pipeline_id.clone(),
                     request_index,
                     &self.dataset_id,
-                    (replicated_table_schema.id(), physical_table_id),
+                    (replicated_table_schema, physical_table_id),
                     table_descriptor.as_ref().clone(),
                     table_rows,
                 );
@@ -1283,7 +1283,7 @@ where
                         self.pipeline_id.clone(),
                         request_index,
                         &self.dataset_id,
-                        (replicated_table_schema.id(), physical_table_id),
+                        (&replicated_table_schema, physical_table_id),
                         table_descriptor.as_ref().clone(),
                         table_rows,
                     );
