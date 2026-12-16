@@ -4,7 +4,7 @@ use etl::{
     error::{ErrorKind, EtlError, EtlResult, Retryability},
     etl_error,
     pipeline::PipelineId,
-    schema::{ColumnSchema, ReplicatedTableSchema, Type, is_array_type},
+    schema::{ColumnSchema, ReplicatedTableSchema, SchemaPlan, Type, is_array_type},
 };
 use etl_config::shared::{
     BigQueryPartitionBy, BigQueryTableOptions, BigQueryTimePartitionGranularity,
@@ -47,10 +47,11 @@ use crate::{
             ETL_BQ_APPEND_BATCHES_BATCH_ERRORS_TOTAL, ETL_BQ_APPEND_BATCHES_BATCH_ROW_ERRORS_TOTAL,
         },
         query::execute_query,
-        schema::{create_columns_spec, postgres_to_bigquery_type},
+        schema::{create_columns_spec, matches_physical_type, postgres_to_bigquery_type},
         sql::{quote_identifier, quote_information_schema_tables_path, quote_table_path},
     },
     retry::{ClassifiedError, classified_error, classified_error_with_detail},
+    type_change::columns_before_type_change,
 };
 
 /// Multiplier for calculating max inflight requests from pool size.
@@ -1247,6 +1248,44 @@ impl BigQueryClient {
                 );
             }
             Err(error) => return Err(error),
+        }
+
+        Ok(())
+    }
+
+    /// Check the versioned table before reusing its columns for a type change.
+    pub(super) async fn validate_physical_type_changes(
+        &self,
+        dataset_id: &BigQueryDatasetId,
+        table_id: &BigQueryTableId,
+        plan: &SchemaPlan,
+    ) -> EtlResult<()> {
+        let mut changes = columns_before_type_change(plan).peekable();
+        if changes.peek().is_none() {
+            return Ok(());
+        }
+
+        let table = self
+            .client
+            .table()
+            .get(&self.project_id, dataset_id, table_id, None)
+            .await
+            .map_err(bq_error_to_etl_error)?;
+        let fields = table.schema.fields.unwrap_or_default();
+        for column in changes {
+            let field = fields
+                .iter()
+                .find(|field| BIGQUERY_COLUMN_NAME_MAPPING.equivalent(&field.name, &column.name));
+            if !field.is_some_and(|field| matches_physical_type(field, &column.typ)) {
+                return Err(etl_error!(
+                    ErrorKind::CorruptedTableSchema,
+                    "BigQuery destination column is missing or has an unexpected type",
+                    format!(
+                        "Table '{table_id}', column '{}'. Resynchronize the table.",
+                        column.name
+                    )
+                ));
+            }
         }
 
         Ok(())

@@ -47,7 +47,10 @@ use crate::{
     snowflake::common::{
         build_auth, poll_destination_offset, quote, snowflake_table_name, with_table_cleanup,
     },
-    support::{schema::write_varchar_changes, table_name::table_name_schemas},
+    support::{
+        schema::{reject_type_change_on_drift, write_varchar_changes},
+        table_name::table_name_schemas,
+    },
 };
 
 const DESTINATION_OFFSET_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -1343,6 +1346,19 @@ async fn cold_open_rejects_unexpected_column() {
             .expect("destination metadata should remain applied");
         assert!(metadata.is_applied());
         assert_eq!(metadata.snapshot_id(), SnapshotId::initial());
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires Snowflake credentials"]
+async fn type_change_rejects_physical_drift_before_recording_pending_metadata() {
+    let harness = TestHarness::new();
+    let table = TableName::new("public".into(), format!("orders_{}", Uuid::new_v4().simple()));
+    let name = snowflake_table_name(&table.schema, &table.name);
+
+    with_table_cleanup(&harness.sql, &[&name], || async {
+        reject_type_change_on_drift(&harness.destination, &harness.store, table, false).await;
     })
     .await;
 }

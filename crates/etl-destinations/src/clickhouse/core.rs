@@ -48,6 +48,7 @@ use crate::{
     recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
     retry::{RetryPolicy, retry_with_backoff},
     table_name::try_stringify_table_name,
+    type_change::columns_before_type_change,
 };
 
 const MAX_ERROR_COLUMN_NAMES: usize = 12;
@@ -471,6 +472,18 @@ fn row_binary_layout_from_clickhouse_columns(
     expected_columns: &[ClickHouseTableColumn],
     actual_columns: &[ClickHouseTableColumn],
 ) -> EtlResult<Arc<RowBinaryLayout>> {
+    validate_clickhouse_columns(clickhouse_table_name, expected_columns, actual_columns)?;
+
+    Ok(Arc::new(RowBinaryLayout::new(actual_columns)))
+}
+
+/// Verifies the physical layout before building a writer or reusing its
+/// storage across a type change.
+fn validate_clickhouse_columns(
+    clickhouse_table_name: &str,
+    expected_columns: &[ClickHouseTableColumn],
+    actual_columns: &[ClickHouseTableColumn],
+) -> EtlResult<()> {
     reject_legacy_merge_tree_layout(clickhouse_table_name, expected_columns, actual_columns)?;
     let expected_names =
         || summarize_column_names(expected_columns.iter().map(|c| c.name.as_str()));
@@ -533,7 +546,7 @@ fn row_binary_layout_from_clickhouse_columns(
         }
     }
 
-    Ok(Arc::new(RowBinaryLayout::new(actual_columns)))
+    Ok(())
 }
 
 /// Controls intermediate flushing inside a single `write_table_rows` /
@@ -1654,13 +1667,22 @@ where
                 new_schema,
             )?;
         }
-        // Reject legacy layouts before mutating cached or persisted state.
+
+        // Type changes reuse the existing storage. Check it before mutating
+        // cached or persisted state, using the same read as the legacy check.
         let actual_columns = self.client.table_columns(clickhouse_table_name).await?;
-        reject_legacy_merge_tree_layout(
-            clickhouse_table_name,
-            &expected_clickhouse_columns(&current_schema, self.inserter_config.engine),
-            &actual_columns,
-        )?;
+        let expected_columns =
+            expected_clickhouse_columns(&current_schema, self.inserter_config.engine);
+        if columns_before_type_change(&plan).next().is_some() {
+            validate_clickhouse_columns(clickhouse_table_name, &expected_columns, &actual_columns)?;
+        } else {
+            reject_legacy_merge_tree_layout(
+                clickhouse_table_name,
+                &expected_columns,
+                &actual_columns,
+            )?;
+        }
+
         // A cached RowBinary layout is valid only for Applied metadata. Remove
         // it before persisting Applying so cancellation cannot leave pending
         // durable metadata reachable through the old cache. If the metadata

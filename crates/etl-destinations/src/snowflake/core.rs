@@ -694,10 +694,8 @@ where
             current_schema.destination_column_schemas(SNOWFLAKE_COLUMN_NAME_MAPPING).collect();
         let table_name = metadata.table_id().to_owned();
         let plan = current_schema.plan_schema_change(new_schema, SNOWFLAKE_COLUMN_NAME_MAPPING)?;
-        // Validate the entire plan before setup, view parking, or DDL. Scalar
-        // JSON changes also require a physical VARIANT column on older tables.
-        schema::validate_type_changes(&table_name, &plan)?;
-        self.client.validate_json_type_changes(&table_name, &plan).await.map_err(EtlError::from)?;
+
+        self.client.validate_type_changes(&table_name, &plan).await?;
         self.client
             .prepare_existing_table(table_id, &table_name, &current_columns)
             .await
@@ -1005,6 +1003,7 @@ mod tests {
         test_utils::store::TestStore,
     };
     use etl_config::shared::DestinationKind;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::{
@@ -1111,16 +1110,16 @@ mod tests {
 
     /// Returns the old raw-table metadata, including a default that must not
     /// change.
-    fn json_transition_columns(physical_type: &str) -> String {
+    fn transition_columns(physical_type: &str) -> String {
         let columns = [
-            ("id", "FIXED", serde_json::Value::Null),
-            ("payload", physical_type, serde_json::json!("'{}'")),
-            ("removed", "TEXT", serde_json::Value::Null),
-            (schema::CDC_OPERATION_COLUMN, "TEXT", serde_json::Value::Null),
-            (schema::CDC_SEQUENCE_COLUMN, "TEXT", serde_json::Value::Null),
-            (schema::CDC_MISSING_COLUMNS_COLUMN, "ARRAY", serde_json::Value::Null),
+            ("id", "FIXED", Value::Null),
+            ("payload", physical_type, json!("'{}'")),
+            ("removed", "TEXT", Value::Null),
+            (schema::CDC_OPERATION_COLUMN, "TEXT", Value::Null),
+            (schema::CDC_SEQUENCE_COLUMN, "TEXT", Value::Null),
+            (schema::CDC_MISSING_COLUMNS_COLUMN, "ARRAY", Value::Null),
         ];
-        serde_json::json!({
+        json!({
             "statementHandle": "test-statement",
             "resultSetMetaData": {
                 "numRows": columns.len(),
@@ -1133,11 +1132,12 @@ mod tests {
                     name,
                     "id" | schema::CDC_OPERATION_COLUMN | schema::CDC_SEQUENCE_COLUMN
                 );
-                serde_json::json!([
-                    name,
-                    serde_json::json!({"type": typ, "nullable": nullable}).to_string(),
-                    default
-                ])
+                let metadata = if typ == "FIXED" {
+                    json!({"type": typ, "nullable": nullable, "precision": 38, "scale": 0})
+                } else {
+                    json!({"type": typ, "nullable": nullable})
+                };
+                json!([name, metadata.to_string(), default])
             }).collect::<Vec<_>>()
         })
         .to_string()
@@ -1185,13 +1185,18 @@ mod tests {
         );
     }
 
-    /// Integer aliases and compatible ARRAY elements need no DDL or remote
-    /// lookup.
+    /// Compatible changes inspect the physical column but need no DDL.
     #[tokio::test]
     async fn compatible_type_changes_keep_existing_columns() {
-        let (destination, _) = test_destination();
-        for (from, to) in [(Type::INT4, Type::INT8), (Type::JSONB_ARRAY, Type::JSON_ARRAY)] {
+        for (from, to, physical) in [
+            (Type::INT4, Type::INT8, "FIXED"),
+            (Type::VARCHAR, Type::TEXT, "TEXT"),
+            (Type::JSONB_ARRAY, Type::JSON_ARRAY, "ARRAY"),
+            (Type::JSONB, Type::JSON, "VARIANT"),
+            (Type::OID, Type::INT8, "FIXED"),
+        ] {
             let mut before = replicated_schema(IdentityType::PrimaryKey).inner().clone();
+            before.column_schemas[1].name = "payload".into();
             before.column_schemas[1].typ = from;
             let mut after = before.clone();
             after.snapshot_id = test_snapshot_id(20, 20);
@@ -1200,8 +1205,16 @@ mod tests {
             let before = ReplicatedTableSchema::all(Arc::new(before));
             let after = ReplicatedTableSchema::all(Arc::new(after));
             let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
+            let (url, server) = serve_sql_responses(vec![transition_columns(physical)]).await;
+            let destination = local_destination(&url, TestStore::new());
 
             destination.writer.client.apply_schema_plan("PUBLIC_EVENTS", &plan).await.unwrap();
+
+            let requests = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
+            assert_eq!(
+                requests,
+                [r#"show columns in table "test-db"."test-schema"."PUBLIC_EVENTS""#]
+            );
         }
     }
 
@@ -1231,18 +1244,27 @@ mod tests {
         assert!(!destination.writer.client.has_channel(before.id()).await);
 
         let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
-        let error =
+        let client_error =
             destination.writer.client.apply_schema_plan("PUBLIC_EVENTS", &plan).await.unwrap_err();
-        assert!(matches!(error, Error::Config(_)));
+        let client_error = EtlError::from(client_error);
+
+        assert_eq!(client_error.kind(), error.kind());
+        assert_eq!(client_error.retryability(), error.retryability());
+        assert_eq!(client_error.detail(), error.detail());
     }
 
     /// Rejection and restart leave metadata applied and send no DDL or channel
     /// requests.
     #[tokio::test]
-    async fn json_type_change_rejects_before_schema_effects_and_on_restart() {
-        for rename in [false, true] {
-            let (before, after) = transition_schemas(Type::JSONB, Type::JSON, rename);
-            let response = json_transition_columns("TEXT");
+    async fn type_change_rejects_physical_drift_before_recording_pending_metadata() {
+        for (from, to, rename) in [
+            (Type::JSONB, Type::JSON, false),
+            (Type::JSONB, Type::JSON, true),
+            (Type::INT4, Type::INT8, true),
+            (Type::INT4_ARRAY, Type::INT8_ARRAY, false),
+        ] {
+            let (before, after) = transition_schemas(from, to, rename);
+            let response = transition_columns("TEXT");
             let (url, server) = serve_sql_responses(vec![response.clone(), response]).await;
             let store = TestStore::new();
             store.store_table_schema(before.inner().clone()).await.unwrap();
@@ -1259,8 +1281,9 @@ mod tests {
             for _ in 0..2 {
                 let destination = local_destination(&url, store.clone());
                 let error = destination.writer.handle_relation_event(&after).await.unwrap_err();
-                assert_eq!(error.kind(), ErrorKind::ConfigError);
-                assert!(error.to_string().contains("must have physical type VARIANT"));
+                assert_eq!(error.kind(), ErrorKind::CorruptedTableSchema);
+                assert_eq!(error.retryability(), Retryability::Permanent);
+                assert!(error.to_string().contains("payload"));
                 assert!(error.to_string().contains("Resynchronize"));
                 assert_eq!(
                     store.get_destination_table_metadata(before.id()).await.unwrap(),
@@ -1282,12 +1305,11 @@ mod tests {
     #[tokio::test]
     async fn json_type_preflight_accepts_variant_without_changing_defaults() {
         let (before, after) = transition_schemas(Type::JSONB, Type::JSON, true);
-        let (url, server) = serve_sql_responses(vec![json_transition_columns("VARIANT")]).await;
+        let (url, server) = serve_sql_responses(vec![transition_columns("VARIANT")]).await;
         let destination = local_destination(&url, TestStore::new());
         let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
 
-        schema::validate_type_changes("PUBLIC_EVENTS", &plan).unwrap();
-        destination.writer.client.validate_json_type_changes("PUBLIC_EVENTS", &plan).await.unwrap();
+        destination.writer.client.validate_type_changes("PUBLIC_EVENTS", &plan).await.unwrap();
 
         let requests = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
         assert_eq!(
@@ -1296,15 +1318,14 @@ mod tests {
         );
     }
 
-    /// New JSON columns and unrelated type changes do not trigger a metadata
-    /// read.
+    /// Additions, drops and renames alone do not trigger a type lookup.
     #[tokio::test]
-    async fn json_type_preflight_ignores_additions_and_non_json_changes() {
-        let (before, after) = transition_schemas(Type::INT4, Type::INT8, true);
+    async fn type_preflight_ignores_unrelated_schema_changes() {
+        let (before, after) = transition_schemas(Type::INT4, Type::INT4, true);
         let plan = before.plan_schema_change(&after, SNOWFLAKE_COLUMN_NAME_MAPPING).unwrap();
         let (destination, _) = test_destination();
 
-        destination.writer.client.validate_json_type_changes("PUBLIC_EVENTS", &plan).await.unwrap();
+        destination.writer.client.validate_type_changes("PUBLIC_EVENTS", &plan).await.unwrap();
     }
 
     /// Startup only prepares destinations whose initial synchronization

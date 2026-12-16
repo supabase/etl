@@ -989,6 +989,14 @@ where
                 .await;
         }
 
+        self.client
+            .validate_physical_type_changes(
+                &self.dataset_id,
+                &versioned_table_id.to_string(),
+                &plan,
+            )
+            .await?;
+
         // Persist Applying before DDL. BigQuery DDL is not transactional, so
         // an interruption can leave the table partially altered. Retain the
         // previous endpoint for manual recovery.

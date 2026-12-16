@@ -87,7 +87,7 @@ use uuid::Uuid;
 use crate::support::{
     clickhouse::current_state_query,
     crypto::install_crypto_provider,
-    schema::write_varchar_changes,
+    schema::{reject_type_change_on_drift, write_varchar_changes},
     table_name::{insert_after_restart, table_name_schemas, truncate_and_insert},
 };
 
@@ -2125,6 +2125,22 @@ async fn array_column_drop_not_null_continues_replicating() {
             .await,
         vec![(1, "[1]".to_owned()), (2, "[]".to_owned())]
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn type_change_rejects_physical_drift_before_recording_pending_metadata() {
+    init_test_tracing();
+    install_crypto_provider();
+    let database = setup_clickhouse_database().await;
+    let table = TableName::new("public".into(), "orders".into());
+    let store = TestStore::new();
+    let destination = database
+        .build_destination_with_engine(store.clone(), ClickHouseEngine::ReplacingMergeTree)
+        .await;
+
+    reject_type_change_on_drift(&destination, &store, table, false).await;
+
+    assert_eq!(database.column_types("public_orders").await[1].0, "amount");
 }
 
 #[tokio::test(flavor = "multi_thread")]

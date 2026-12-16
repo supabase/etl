@@ -174,26 +174,38 @@ fn matches_ducklake_type(physical: &str, column: &ColumnSchema) -> bool {
     }
 }
 
+/// The current snapshot must still describe the live column before ETL
+/// records a new transition. Older replicators could skip physical changes.
+pub(super) fn validate_physical_type(
+    table_name: &DuckLakeTableName,
+    column: &ColumnSchema,
+    physical: Option<&str>,
+) -> EtlResult<()> {
+    let description = match physical {
+        Some(typ) if matches_ducklake_type(typ, column) => return Ok(()),
+        Some(_) => "DuckLake column type does not match the stored schema",
+        None => "DuckLake destination column for type change is missing",
+    };
+
+    Err(etl_error!(
+        ErrorKind::CorruptedTableSchema,
+        description,
+        format!("Table '{table_name}', column '{}'. Resynchronize the table.", column.name)
+    ))
+}
+
 /// Skips a committed promotion on replay. Even a redundant `SET TYPE` creates
-/// another DuckLake schema version. An unrelated physical type could indicate
-/// a change skipped by an older replicator and must not be silently cast.
+/// another DuckLake schema version.
 pub(super) fn build_set_type_sql_ducklake(
     table_name: &DuckLakeTableName,
     before: &ColumnSchema,
     after: &ColumnSchema,
-    physical: &str,
+    physical: Option<&str>,
 ) -> EtlResult<Option<String>> {
-    if matches_ducklake_type(physical, after) {
+    if physical.is_some_and(|typ| matches_ducklake_type(typ, after)) {
         return Ok(None);
     }
-
-    if !matches_ducklake_type(physical, before) {
-        return Err(etl_error!(
-            ErrorKind::CorruptedTableSchema,
-            "DuckLake column type does not match either schema snapshot",
-            format!("Table '{table_name}', column '{}'. Resynchronize the table.", after.name)
-        ));
-    }
+    validate_physical_type(table_name, before, physical)?;
 
     let table = qualified_lake_table_name(table_name);
     let column = quote_identifier(&after.name);
@@ -534,7 +546,7 @@ mod tests {
 
             assert!(supports_type_change(&before, &after));
             assert_eq!(
-                build_set_type_sql_ducklake(&table_name("users"), &before, &after, physical)
+                build_set_type_sql_ducklake(&table_name("users"), &before, &after, Some(physical))
                     .unwrap(),
                 None
             );

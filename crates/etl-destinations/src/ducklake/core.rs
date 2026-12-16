@@ -109,12 +109,13 @@ use crate::{
             build_reset_sorted_by_sql_ducklake, build_set_default_sql_ducklake,
             build_set_sorted_by_sql_ducklake, build_set_type_sql_ducklake,
             ducklake_default_expression, postgres_column_type_to_ducklake_sql,
-            validate_type_changes,
+            validate_physical_type, validate_type_changes,
         },
         sql::{qualified_lake_table_name, quote_identifier},
     },
     recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
     retry::{classified_error, classified_error_with_detail},
+    type_change::columns_before_type_change,
 };
 
 /// Maximum SQLx connections per catalog endpoint. Replay bookkeeping and
@@ -1180,6 +1181,11 @@ fn find_ducklake_column(columns: &[DuckLakeTableColumn], column_name: &str) -> O
         .position(|column| DUCKLAKE_COLUMN_NAME_MAPPING.equivalent(&column.name, column_name))
 }
 
+/// Looks up a type using the column name at this point in the transition.
+fn physical_column_type<'a>(columns: &'a [DuckLakeTableColumn], name: &str) -> Option<&'a str> {
+    find_ducklake_column(columns, name).map(|index| columns[index].type_name.as_str())
+}
+
 /// One planned DuckLake DDL statement.
 #[derive(Debug, PartialEq, Eq)]
 struct DuckLakeSchemaDdlStatement {
@@ -1615,19 +1621,11 @@ fn plan_ducklake_schema_ddl_for_columns(
             {
                 let before = alteration.before_column_schema();
                 let after = alteration.after_column_schema();
-                let index = find_ducklake_column(&columns, &after.name).ok_or_else(|| {
-                    etl_error!(
-                        ErrorKind::CorruptedTableSchema,
-                        "DuckLake destination column for type change is missing",
-                        format!("Table '{table_name}', column '{}'", after.name)
-                    )
-                })?;
-
                 if let Some(sql) = build_set_type_sql_ducklake(
                     table_name,
                     before,
                     after,
-                    &columns[index].type_name,
+                    physical_column_type(&columns, &after.name),
                 )? {
                     statements.push(DuckLakeSchemaDdlStatement {
                         sql,
@@ -2979,6 +2977,45 @@ where
         .with_retryability(Retryability::Retryable)
     }
 
+    /// Reads the catalog before planning a transition or repairing missing
+    /// columns.
+    async fn read_table_columns(
+        &self,
+        table_name: &DuckLakeTableName,
+    ) -> EtlResult<Vec<DuckLakeTableColumn>> {
+        let table_name = table_name.clone();
+        let checkpoint_guard = self.acquire_mutation_guard().await;
+        run_duckdb_blocking(self.streaming_pool()?, Arc::clone(&self.blocking_slots), move |conn| {
+            let _checkpoint_guard = checkpoint_guard;
+            read_ducklake_table_columns_blocking(conn, &table_name)
+        })
+        .await
+    }
+
+    /// Reject drift before persisting `Applying`, which startup must replay
+    /// before a table reset can run.
+    async fn validate_physical_type_changes(
+        &self,
+        table_name: &DuckLakeTableName,
+        plan: &SchemaPlan,
+    ) -> EtlResult<()> {
+        let mut changes = columns_before_type_change(plan).peekable();
+        if changes.peek().is_none() {
+            return Ok(());
+        }
+
+        let columns = self.read_table_columns(table_name).await?;
+        for before in changes {
+            validate_physical_type(
+                table_name,
+                before,
+                physical_column_type(&columns, &before.name),
+            )?;
+        }
+
+        Ok(())
+    }
+
     /// Handles relation metadata, applying the schema diff and advancing
     /// destination metadata when the snapshot advances.
     async fn handle_relation_event(
@@ -3075,6 +3112,7 @@ where
         let plan = current_schema
             .plan_schema_change(new_replicated_table_schema, DUCKLAKE_COLUMN_NAME_MAPPING)?;
         validate_type_changes(&table_name, &plan)?;
+        self.validate_physical_type_changes(&table_name, &plan).await?;
         self.cleanup_tombstone_columns_after_applied(&table_name, &current_schema).await;
 
         let updated_metadata = DestinationTableMetadata::new_applied(
@@ -3474,19 +3512,12 @@ where
         table_name: &DuckLakeTableName,
         target_schema: &ReplicatedTableSchema,
     ) -> EtlResult<()> {
-        let table_name_for_read = table_name.clone();
-        let ducklake_columns = {
-            let checkpoint_guard = self.acquire_mutation_guard().await;
-            run_duckdb_blocking(
-                self.streaming_pool()?,
-                Arc::clone(&self.blocking_slots),
-                move |conn| {
-                    let _checkpoint_guard = checkpoint_guard;
-                    read_ducklake_table_column_names_blocking(conn, &table_name_for_read)
-                },
-            )
+        let ducklake_columns: Vec<_> = self
+            .read_table_columns(table_name)
             .await?
-        };
+            .into_iter()
+            .map(|column| column.name)
+            .collect();
         if ducklake_columns.is_empty() {
             return Err(etl_error!(
                 ErrorKind::DestinationTableMissing,

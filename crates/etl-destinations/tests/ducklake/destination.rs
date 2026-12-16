@@ -107,7 +107,10 @@ use crate::support::{
         catalog_attach_target, create_test_lake, ducklake_load_sql, open_verification_connection,
         path_to_file_url,
     },
-    schema::{relation_and_insert, write_varchar_changes},
+    schema::{
+        record_legacy_skipped_type_change, reject_type_change_on_drift, relation_and_insert,
+        write_varchar_changes,
+    },
 };
 
 #[cfg(feature = "test-utils")]
@@ -3257,6 +3260,26 @@ async fn varchar_type_change_applies_widening_and_rejects_narrowing() {
     assert_eq!(rows, vec![(1, "old".into()), (2, "longer".into())]);
 }
 
+/// Startup must still reach the table reset after rejecting a transition.
+#[tokio::test(flavor = "multi_thread")]
+async fn type_change_rejects_physical_drift_before_recording_pending_metadata() {
+    for missing in [false, true] {
+        let lake = create_test_lake("type_change_drift").await;
+        let table = TableName::new("public".into(), "orders".into());
+        let store = TestStore::new();
+        let destination =
+            new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+
+        let after = reject_type_change_on_drift(&destination, &store, table, missing).await;
+        drop(destination);
+
+        let restarted = new_test_destination(&lake.catalog_url, &lake.data_url, store).await;
+        restarted.startup().await.unwrap();
+        drop_table_for_copy_with_result(&restarted, &after).await.unwrap();
+        restarted.shutdown().await.unwrap();
+    }
+}
+
 /// Existing rows are read through the wider types and later writes can use
 /// their full range, including after a rename in the same schema change.
 #[tokio::test(flavor = "multi_thread")]
@@ -6088,17 +6111,6 @@ async fn numeric_nan_in_decimal_reports_column_on_copy_and_streaming() {
     assert_eq!(count_rows(&conn, &table), 0);
     assert_eq!(count_applied_batches(&conn, &table, "copy"), 0);
     assert_eq!(read_streaming_progress(&conn, &table), None);
-}
-
-/// Earlier replicators advanced metadata without altering the physical column.
-/// Retain coverage of numeric writes on tables already in this state.
-async fn record_legacy_skipped_type_change(store: &MemoryStore, schema: &ReplicatedTableSchema) {
-    let metadata = store.get_destination_table_metadata(schema.id()).await.unwrap().unwrap();
-    let applied = metadata
-        .with_schema_change(schema.inner().snapshot_id, schema.replication_mask().clone())
-        .unwrap()
-        .to_applied();
-    store.store_destination_table_metadata(schema.id(), applied).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

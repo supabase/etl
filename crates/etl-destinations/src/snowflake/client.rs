@@ -18,25 +18,29 @@ use tokio::{
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::snowflake::{
-    Config, Error, Result, SNOWFLAKE_COLUMN_NAME_MAPPING, SnowpipeError,
-    auth::{AuthManager, HttpExchanger, TokenProvider},
-    config::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT},
-    identity::{LegacyCompatiblePipelineId, legacy_compatible_pipeline_id},
-    metrics::{
-        ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_FAILURES_TOTAL,
-        ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_SECONDS, ETL_SNOWFLAKE_STREAMING_PENDING_BYTES,
-        ETL_SNOWFLAKE_STREAMING_PENDING_CHANNELS, ETL_SNOWFLAKE_STREAMING_PENDING_ROW_BATCHES,
+use crate::{
+    snowflake::{
+        Config, Error, Result, SNOWFLAKE_COLUMN_NAME_MAPPING, SnowpipeError,
+        auth::{AuthManager, HttpExchanger, TokenProvider},
+        config::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT},
+        identity::{LegacyCompatiblePipelineId, legacy_compatible_pipeline_id},
+        metrics::{
+            ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_FAILURES_TOTAL,
+            ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_SECONDS, ETL_SNOWFLAKE_STREAMING_PENDING_BYTES,
+            ETL_SNOWFLAKE_STREAMING_PENDING_CHANNELS, ETL_SNOWFLAKE_STREAMING_PENDING_ROW_BATCHES,
+        },
+        private_key::KeyUse,
+        schema,
+        sql::{quote_identifier, quote_string_literal},
+        sql_client::SqlClient,
+        streaming::{
+            AcceptedRowBatch, ChannelHandle, DEFAULT_COMMIT_POLL_INTERVAL,
+            DEFAULT_COMMIT_WAIT_TIMEOUT, OffsetToken, PendingDurabilityTarget, RestStreamClient,
+            RowBatch, StreamClient,
+        },
+        view::CompanionView,
     },
-    private_key::KeyUse,
-    schema,
-    sql::{quote_identifier, quote_string_literal},
-    sql_client::SqlClient,
-    streaming::{
-        AcceptedRowBatch, ChannelHandle, DEFAULT_COMMIT_POLL_INTERVAL, DEFAULT_COMMIT_WAIT_TIMEOUT,
-        OffsetToken, PendingDurabilityTarget, RestStreamClient, RowBatch, StreamClient,
-    },
-    view::CompanionView,
+    type_change::columns_before_type_change,
 };
 
 /// Cached, successfully opened channels shared by client clones.
@@ -573,38 +577,32 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
             .await
     }
 
-    /// Checks existing columns becoming scalar JSON before transition effects.
-    pub(super) async fn validate_json_type_changes(
+    /// Older writers could advance the snapshot without changing storage.
+    /// Check the live types before setup, view changes, or recording
+    /// `Applying`.
+    pub(super) async fn validate_type_changes(
         &self,
         table_name: &str,
         plan: &SchemaPlan,
     ) -> Result<()> {
-        // The endpoint diff retains pre-DDL names, unlike ordered alterations
-        // whose names already reflect earlier renames in the same plan.
-        let column_names: Vec<_> = plan
-            .diff()
-            .altered_columns
-            .iter()
-            .filter(|change| {
-                change.data_type_changed()
-                    && schema::is_json_type(&change.after_column_schema().typ)
-            })
-            .map(|change| {
-                SNOWFLAKE_COLUMN_NAME_MAPPING.map_name(&change.before_column_schema().name)
+        schema::validate_type_changes(table_name, plan)?;
+
+        let columns: Vec<_> = columns_before_type_change(plan)
+            .map(|column| {
+                let name = SNOWFLAKE_COLUMN_NAME_MAPPING.map_name(&column.name);
+                (name, schema::type_name(&column.typ))
             })
             .collect();
-        if column_names.is_empty() {
+        if columns.is_empty() {
             return Ok(());
         }
-        let column_names: Vec<_> = column_names.iter().map(String::as_str).collect();
-        self.sql_client.validate_json_columns(table_name, &column_names).await
+
+        self.sql_client.validate_column_types(table_name, &columns).await
     }
 
     /// Validates type changes before executing the plan in the supplied order.
     pub async fn apply_schema_plan(&self, table_name: &str, plan: &SchemaPlan) -> Result<()> {
-        schema::validate_type_changes(table_name, plan)
-            .map_err(|error| Error::Config(error.to_string()))?;
-        self.validate_json_type_changes(table_name, plan).await?;
+        self.validate_type_changes(table_name, plan).await?;
 
         self.apply_validated_schema_plan(table_name, plan).await
     }

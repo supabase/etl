@@ -32,7 +32,7 @@ use etl_telemetry::tracing::init_test_tracing;
 use crate::support::{
     bigquery::{BigQueryOrder, BigQueryUser, parse_bigquery_table_rows},
     crypto::install_crypto_provider,
-    schema::write_varchar_changes,
+    schema::{reject_type_change_on_drift, write_varchar_changes},
     table_name::{insert_after_restart, table_name_schemas, truncate_and_insert},
 };
 
@@ -82,6 +82,22 @@ fn table_options(
             cluster_by: cluster_by.iter().map(|column| (*column).to_owned()).collect(),
         }],
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn type_change_rejects_physical_drift_before_recording_pending_metadata() {
+    if skip_if_missing_bigquery_env_vars() {
+        return;
+    }
+    install_crypto_provider();
+    init_test_tracing();
+
+    let database = setup_bigquery_database().await;
+    let table = TableName::new("public".into(), "orders".into());
+    let store = TestStore::new();
+    let destination = database.build_destination("1".into(), store.clone()).await;
+
+    reject_type_change_on_drift(&destination, &store, table, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
