@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use chrono::{NaiveTime, Timelike};
 use duckdb::{
@@ -260,6 +260,29 @@ fn primitive_list<T: ArrowPrimitiveType>(
     ListBuilder::with_capacity(PrimitiveBuilder::with_capacity(child_capacity), capacity)
 }
 
+/// Counts formatted UTF-8 bytes without allocating a temporary string.
+#[derive(Default)]
+struct TextLength(usize);
+
+impl fmt::Write for TextLength {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.0 = self.0.checked_add(text.len()).ok_or(fmt::Error)?;
+        Ok(())
+    }
+}
+
+/// Use the same representation for offset validation and Arrow encoding.
+fn write_arrow_text(output: &mut impl fmt::Write, cell: &Cell) -> fmt::Result {
+    match cell {
+        Cell::String(value) => output.write_str(value),
+        Cell::Numeric(value) => write!(output, "{value}"),
+        Cell::TimeTz(value) => write!(output, "{value}"),
+        Cell::Uuid(value) => write!(output, "{value}"),
+        Cell::Json(value) => write!(output, "{value}"),
+        _ => Err(fmt::Error),
+    }
+}
+
 /// Mutable Arrow column data accumulated from copied rows.
 enum ArrowColumnValues {
     Bool(Vec<Option<bool>>),
@@ -326,6 +349,14 @@ impl ArrowColumnValues {
 
     /// Pushes one cell into the accumulator.
     fn push_cell(&mut self, column_name: &str, cell: Cell) -> EtlResult<()> {
+        let incompatible_cell = || {
+            etl_error!(
+                ErrorKind::ConversionError,
+                "DuckLake Arrow copy conversion failed",
+                format!("Column '{column_name}' has a value incompatible with its Arrow kind")
+            )
+        };
+
         match (self, cell) {
             (Self::Bool(values), Cell::Null) => values.push(None),
             (Self::Bool(values), Cell::Bool(value)) => values.push(Some(value)),
@@ -342,11 +373,11 @@ impl ArrowColumnValues {
             (Self::F64(values), Cell::Null) => values.push(None),
             (Self::F64(values), Cell::F64(value)) => values.push(Some(value)),
             (Self::Utf8(values), Cell::Null) => values.append_null(),
-            (Self::Utf8(values), Cell::String(value)) => values.append_value(value),
-            (Self::Utf8(values), Cell::Numeric(value)) => values.append_value(value.to_string()),
-            (Self::Utf8(values), Cell::TimeTz(value)) => values.append_value(value.to_string()),
-            (Self::Utf8(values), Cell::Uuid(value)) => values.append_value(value.to_string()),
-            (Self::Utf8(values), Cell::Json(value)) => values.append_value(value.to_string()),
+            (Self::Utf8(values), cell) => {
+                write_arrow_text(values, &cell).map_err(|_| incompatible_cell())?;
+                // StringBuilder commits bytes written via fmt::Write on append.
+                values.append_value("");
+            }
             (Self::Date32(values), Cell::Null) => values.push(None),
             (Self::Date32(values), Cell::Date(Date::Value(value))) => {
                 values.push(Some(value.to_epoch_days()));
@@ -407,13 +438,7 @@ impl ArrowColumnValues {
                 builder.values().extend_from_iter_option(array);
                 builder.append(true);
             }
-            _ => {
-                return Err(etl_error!(
-                    ErrorKind::ConversionError,
-                    "DuckLake Arrow copy conversion failed",
-                    format!("Column '{column_name}' has a value incompatible with its Arrow kind")
-                ));
-            }
+            _ => return Err(incompatible_cell()),
         }
         Ok(())
     }
@@ -487,11 +512,14 @@ fn arrow_column_kind(column_schema: &ColumnSchema) -> Option<ArrowColumnKind> {
     }
 }
 
-/// Counts list elements or payload bytes already available without formatting.
-/// Formatted text grows on demand so the preflight never renders a value twice.
+/// Counts list elements or payload bytes for a non-null variable-width cell.
 fn arrow_child_count(cell: &Cell, kind: ArrowColumnKind) -> Option<usize> {
     match (kind, cell) {
-        (ArrowColumnKind::Utf8, Cell::String(value)) => Some(value.len()),
+        (ArrowColumnKind::Utf8, cell) => {
+            let mut length = TextLength::default();
+            write_arrow_text(&mut length, cell).ok()?;
+            Some(length.0)
+        }
         (ArrowColumnKind::Binary, Cell::Bytes(value)) => Some(value.len()),
         (ArrowColumnKind::BoolArray, Cell::Array(ArrayCell::Bool(values))) => Some(values.len()),
         (ArrowColumnKind::I16Array, Cell::Array(ArrayCell::I16(values))) => Some(values.len()),
@@ -533,12 +561,12 @@ fn copy_rows_match_arrow_kinds(
 
         let mut cells = row.values().iter().zip(column_kinds);
         if child_capacities.is_empty() {
-            return cells.all(|(cell, kind)| cell_matches_arrow_kind(cell, *kind));
+            return cells.all(|(cell, kind)| matches_fixed_width_or_null(cell, *kind));
         }
 
         cells.zip(child_capacities.iter_mut()).all(|((cell, kind), capacity)| {
             let Some(child_count) = arrow_child_count(cell, *kind) else {
-                return cell_matches_arrow_kind(cell, *kind);
+                return matches_fixed_width_or_null(cell, *kind);
             };
 
             // Arrow uses signed 32-bit offsets for lists, strings and binary
@@ -552,8 +580,8 @@ fn copy_rows_match_arrow_kinds(
     })
 }
 
-/// Returns whether one cell can be pushed into an Arrow column kind.
-fn cell_matches_arrow_kind(cell: &Cell, kind: ArrowColumnKind) -> bool {
+/// Only nulls and fixed-width cells can skip offset validation.
+fn matches_fixed_width_or_null(cell: &Cell, kind: ArrowColumnKind) -> bool {
     if matches!(cell, Cell::Null) {
         return true;
     }
@@ -567,19 +595,10 @@ fn cell_matches_arrow_kind(cell: &Cell, kind: ArrowColumnKind) -> bool {
             | (ArrowColumnKind::U64, Cell::U32(_))
             | (ArrowColumnKind::F32, Cell::F32(_))
             | (ArrowColumnKind::F64, Cell::F64(_))
-            | (
-                ArrowColumnKind::Utf8,
-                Cell::String(_)
-                    | Cell::Numeric(_)
-                    | Cell::TimeTz(_)
-                    | Cell::Uuid(_)
-                    | Cell::Json(_)
-            )
             | (ArrowColumnKind::Date32, Cell::Date(Date::Value(_)))
             | (ArrowColumnKind::Time64Microsecond, Cell::Time(PgTime::Value(_)))
             | (ArrowColumnKind::TimestampMicrosecond, Cell::Timestamp(Timestamp::Value(_)))
             | (ArrowColumnKind::TimestampTzMicrosecond, Cell::TimestampTz(Timestamp::Value(_)))
-            | (ArrowColumnKind::Binary, Cell::Bytes(_))
     )
 }
 
@@ -1111,6 +1130,42 @@ pub(super) mod tests {
         let data = batch.column(1).as_any().downcast_ref::<BinaryArray>().unwrap();
         assert_eq!(text, &StringArray::from(vec![Some("é"), None, Some("")]));
         assert_eq!(data, &BinaryArray::from_opt_vec(vec![Some(&[0, 255, 1]), None, Some(&[])]));
+    }
+
+    #[test]
+    fn copy_checks_formatted_text_offsets_before_building_arrow_columns() {
+        for (typ, cell, text) in [
+            (PgType::NUMERIC, Cell::Numeric("1.20".parse().unwrap()), "1.20"),
+            (PgType::TIMETZ, Cell::TimeTz("12:30:00+02".parse().unwrap()), "12:30:00+02"),
+        ] {
+            let schema = copy_schema(&[("value", typ, true)]);
+            let rows = vec![
+                TableRow::new(vec![cell.clone()]),
+                TableRow::new(vec![Cell::Null]),
+                TableRow::new(vec![cell]),
+            ];
+            let limit = 2 * text.len();
+
+            let (prepared, _) =
+                prepare_copy_rows_with_offset_limit(&schema, rows.clone(), limit).unwrap();
+            let batch = arrow_batch(prepared);
+            let values = batch.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+            assert_eq!(values, &StringArray::from(vec![Some(text), None, Some(text)]));
+
+            let (prepared, _) =
+                prepare_copy_rows_with_offset_limit(&schema, rows, limit - 1).unwrap();
+            let PreparedRows::Appender(values) = prepared else {
+                panic!("expected appender fallback for oversized text");
+            };
+            assert_eq!(
+                values,
+                vec![
+                    vec![Value::Text(text.into())],
+                    vec![Value::Null],
+                    vec![Value::Text(text.into())]
+                ]
+            );
+        }
     }
 
     #[test]

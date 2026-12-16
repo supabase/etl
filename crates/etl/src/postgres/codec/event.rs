@@ -991,14 +991,16 @@ fn convert_update_tuple_to_updated_table_row(
 
     old_row_resolver.finish()?;
 
-    // Present values stay in schema order even when some columns are absent.
-    let row = TableRow::new(values);
     if missing_column_indexes.is_empty() {
-        Ok(UpdatedTableRow::Full(row))
+        Ok(UpdatedTableRow::Full(TableRow::new(values)))
     } else {
+        // TableRow charges the vector's capacity to the batch. Release the
+        // slots for missing TOAST values before it caches the size.
+        values.shrink_to_fit();
+
         Ok(UpdatedTableRow::Partial(PartialTableRow::new(
             column_count,
-            row,
+            TableRow::new(values),
             missing_column_indexes,
         )))
     }
@@ -1325,7 +1327,7 @@ mod tests {
     #[cfg(feature = "test-utils")]
     use crate::test_utils::property::{pg_text, run_property};
     use crate::{
-        data::{Cell, OldTableRow, PartialTableRow, TableRow, UpdatedTableRow},
+        data::{Cell, OldTableRow, PartialTableRow, SizeHint, TableRow, UpdatedTableRow},
         error::ErrorKind,
         event::{DeleteEvent, UpdateEvent},
         postgres::codec::event::{
@@ -2014,6 +2016,31 @@ mod tests {
                 vec![0, 2],
             ))
         );
+    }
+
+    #[test]
+    fn partial_update_only_charges_present_cells_to_the_batch() {
+        let schema = event_schema(vec![
+            ColumnSchema::new("id".to_owned(), Type::INT8, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("value".to_owned(), Type::INT8, -1, 2, false),
+            ColumnSchema::new("a".to_owned(), Type::TEXT, -1, 3, false),
+            ColumnSchema::new("b".to_owned(), Type::TEXT, -1, 4, false),
+        ]);
+        let tuple = [
+            TupleData::Text(Bytes::from_static(b"1")),
+            TupleData::Text(Bytes::from_static(b"2")),
+            TupleData::UnchangedToast,
+            TupleData::UnchangedToast,
+        ];
+
+        let row = convert_update_tuple_to_updated_table_row(&schema, &tuple, None).unwrap();
+        let UpdatedTableRow::Partial(row) = row else {
+            panic!("expected a partial update");
+        };
+
+        let expected = TableRow::new(vec![Cell::I64(1), Cell::I64(2)]);
+        assert_eq!(row.table_row(), &expected);
+        assert_eq!(row.table_row().size_hint(), expected.size_hint());
     }
 
     #[test]
