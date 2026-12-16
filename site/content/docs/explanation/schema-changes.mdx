@@ -53,13 +53,6 @@ resync, the whole plan stops with `SourceSchemaError`, including any unrelated
 drops, renames, and additions. Resynchronize the table with initial copy enabled.
 Restarting a persistent pipeline alone encounters the same change.
 
-Before recording a type change as pending, ETL checks the existing destination
-column against the stored schema. This catches missing columns and unexpected
-storage types, including changes skipped by older DuckLake or Snowflake
-writers. A failed check leaves the previous snapshot applied so you can
-resynchronize the table after restarting. If you also rename the column, ETL
-checks its original name before applying the rename.
-
 <Callout className="etl-callout" type="warn" title="Check USING before relying on the table below">
   The compatibility table assumes an ordinary PostgreSQL cast. A custom
   [`USING` expression](https://www.postgresql.org/docs/18/sql-altertable.html)

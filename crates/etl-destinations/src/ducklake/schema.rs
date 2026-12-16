@@ -163,54 +163,34 @@ pub(super) fn validate_type_changes(
     )
 }
 
-/// Compares DuckDB's catalog spelling with the SQL type used for table
-/// creation.
-fn matches_ducklake_type(physical: &str, column: &ColumnSchema) -> bool {
-    let sql = postgres_column_type_to_ducklake_sql(&column.typ, column.modifier);
-    match sql.as_ref() {
-        "timestamptz" => physical.eq_ignore_ascii_case("timestamp with time zone"),
-        "timestamptz[]" => physical.eq_ignore_ascii_case("timestamp with time zone[]"),
-        _ => physical.eq_ignore_ascii_case(&sql.replace(", ", ",")),
-    }
-}
-
-/// The current snapshot must still describe the live column before ETL
-/// records a new transition. Older replicators could skip physical changes.
-pub(super) fn validate_physical_type(
-    table_name: &DuckLakeTableName,
-    column: &ColumnSchema,
-    physical: Option<&str>,
-) -> EtlResult<()> {
-    let description = match physical {
-        Some(typ) if matches_ducklake_type(typ, column) => return Ok(()),
-        Some(_) => "DuckLake column type does not match the stored schema",
-        None => "DuckLake destination column for type change is missing",
-    };
-
-    Err(etl_error!(
-        ErrorKind::CorruptedTableSchema,
-        description,
-        format!("Table '{table_name}', column '{}'. Resynchronize the table.", column.name)
-    ))
-}
-
-/// Skips a committed promotion on replay. Even a redundant `SET TYPE` creates
-/// another DuckLake schema version.
+/// Only physical promotions need DDL. Repeating a committed promotion on
+/// replay would create another DuckLake schema version.
 pub(super) fn build_set_type_sql_ducklake(
     table_name: &DuckLakeTableName,
     before: &ColumnSchema,
     after: &ColumnSchema,
-    physical: Option<&str>,
+    physical: &str,
 ) -> EtlResult<Option<String>> {
-    if physical.is_some_and(|typ| matches_ducklake_type(typ, after)) {
+    let old = postgres_column_type_to_ducklake_sql(&before.typ, before.modifier);
+    let new = postgres_column_type_to_ducklake_sql(&after.typ, after.modifier);
+
+    // DuckDB reports DECIMAL(p,s) without a space after the comma.
+    let matches_catalog = |sql: &str| physical.eq_ignore_ascii_case(&sql.replace(", ", ","));
+    if old == new || matches_catalog(&new) {
         return Ok(None);
     }
-    validate_physical_type(table_name, before, physical)?;
+
+    if !matches_catalog(&old) {
+        return Err(etl_error!(
+            ErrorKind::CorruptedTableSchema,
+            "DuckLake column type does not match either schema snapshot",
+            format!("Table '{table_name}', column '{}'. Resynchronize the table.", after.name)
+        ));
+    }
 
     let table = qualified_lake_table_name(table_name);
     let column = quote_identifier(&after.name);
-    let typ = postgres_column_type_to_ducklake_sql(&after.typ, after.modifier);
-    Ok(Some(format!("alter table {table} alter column {column} set type {typ}")))
+    Ok(Some(format!("alter table {table} alter column {column} set type {new}")))
 }
 
 /// Builds one DuckLake column definition.
@@ -546,7 +526,7 @@ mod tests {
 
             assert!(supports_type_change(&before, &after));
             assert_eq!(
-                build_set_type_sql_ducklake(&table_name("users"), &before, &after, Some(physical))
+                build_set_type_sql_ducklake(&table_name("users"), &before, &after, physical)
                     .unwrap(),
                 None
             );

@@ -9,8 +9,8 @@ use etl::{
     error::{ErrorKind, EtlResult},
     etl_error,
     schema::{
-        ColumnAlterationKind, ColumnMetadataChange, ColumnSchema, NumericModifiers,
-        SchemaOperation, SchemaPlan, Type, is_array_type, numeric_modifiers,
+        ColumnAlterationKind, ColumnSchema, NumericModifiers, SchemaOperation, SchemaPlan, Type,
+        is_array_type, numeric_modifiers,
     },
 };
 use tokio_postgres::types::Kind;
@@ -89,16 +89,6 @@ pub(crate) fn is_compatible_source_type_change(
         (&Type::UUID, &Type::VARCHAR) => after.modifier == -1 || after.modifier >= 36 + 4,
         _ => false,
     }
-}
-
-/// Live checks run before DDL and need the original names, even when the
-/// ordered type operations refer to a renamed column or its old name is reused.
-pub(crate) fn columns_before_type_change(plan: &SchemaPlan) -> impl Iterator<Item = &ColumnSchema> {
-    plan.diff()
-        .altered_columns
-        .iter()
-        .filter(|change| change.data_type_changed())
-        .map(ColumnMetadataChange::before_column_schema)
 }
 
 /// Validates all type operations before recording a pending transition or

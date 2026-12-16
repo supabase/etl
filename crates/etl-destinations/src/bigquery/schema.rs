@@ -6,10 +6,7 @@ use etl::{
         unquote_postgres_string_literal,
     },
 };
-use gcp_bigquery_client::{
-    model::{field_type::FieldType, table_field_schema::TableFieldSchema},
-    storage::{ColumnMode, ColumnType, FieldDescriptor, TableDescriptor},
-};
+use gcp_bigquery_client::storage::{ColumnMode, ColumnType, FieldDescriptor, TableDescriptor};
 use tracing::warn;
 
 use crate::{
@@ -265,58 +262,40 @@ pub(super) fn create_columns_spec(
 
 /// Converts Postgres data types to BigQuery equivalent types.
 pub(super) fn postgres_to_bigquery_type(typ: &Type) -> String {
-    let element = bigquery_field_type(typ);
-    if is_array_type(typ) { format!("array<{element}>") } else { element.to_owned() }
-}
+    if is_array_type(typ) {
+        let element_type = match typ {
+            &Type::BOOL_ARRAY => "bool",
+            &Type::INT2_ARRAY | &Type::INT4_ARRAY | &Type::INT8_ARRAY => "int64",
+            &Type::FLOAT4_ARRAY | &Type::FLOAT8_ARRAY => "float64",
+            &Type::NUMERIC_ARRAY => "bignumeric",
+            &Type::DATE_ARRAY => "date",
+            &Type::TIME_ARRAY => "time",
+            &Type::TIMESTAMP_ARRAY => "datetime",
+            &Type::TIMESTAMPTZ_ARRAY => "timestamp",
+            &Type::JSON_ARRAY | &Type::JSONB_ARRAY => "json",
+            &Type::OID_ARRAY => "int64",
+            &Type::BYTEA_ARRAY => "bytes",
+            _ => "string",
+        };
 
-/// BigQuery stores array shape in the field mode, separately from its type.
-fn bigquery_field_type(typ: &Type) -> &'static str {
+        return format!("array<{element_type}>");
+    }
+
     match typ {
-        &Type::BOOL | &Type::BOOL_ARRAY => "bool",
-        &Type::INT2
-        | &Type::INT4
-        | &Type::INT8
-        | &Type::OID
-        | &Type::INT2_ARRAY
-        | &Type::INT4_ARRAY
-        | &Type::INT8_ARRAY
-        | &Type::OID_ARRAY => "int64",
-        &Type::FLOAT4 | &Type::FLOAT8 | &Type::FLOAT4_ARRAY | &Type::FLOAT8_ARRAY => "float64",
-        &Type::NUMERIC | &Type::NUMERIC_ARRAY => "bignumeric",
-        &Type::DATE | &Type::DATE_ARRAY => "date",
-        &Type::TIME | &Type::TIME_ARRAY => "time",
-        &Type::TIMESTAMP | &Type::TIMESTAMP_ARRAY => "datetime",
-        &Type::TIMESTAMPTZ | &Type::TIMESTAMPTZ_ARRAY => "timestamp",
-        &Type::JSON | &Type::JSONB | &Type::JSON_ARRAY | &Type::JSONB_ARRAY => "json",
-        &Type::BYTEA | &Type::BYTEA_ARRAY => "bytes",
+        &Type::BOOL => "bool",
+        &Type::INT2 | &Type::INT4 | &Type::INT8 => "int64",
+        &Type::FLOAT4 | &Type::FLOAT8 => "float64",
+        &Type::NUMERIC => "bignumeric",
+        &Type::DATE => "date",
+        &Type::TIME => "time",
+        &Type::TIMESTAMP => "datetime",
+        &Type::TIMESTAMPTZ => "timestamp",
+        &Type::JSON | &Type::JSONB => "json",
+        &Type::OID => "int64",
+        &Type::BYTEA => "bytes",
         _ => "string",
     }
-}
-
-/// Compares the REST schema with the type used for table creation. The API
-/// can return either spelling of the integer, floating-point and boolean types.
-pub(super) fn matches_physical_type(field: &TableFieldSchema, typ: &Type) -> bool {
-    let physical = match field.r#type {
-        FieldType::Integer | FieldType::Int64 => "int64",
-        FieldType::Float | FieldType::Float64 => "float64",
-        FieldType::Boolean | FieldType::Bool => "bool",
-        FieldType::String => "string",
-        FieldType::Bytes => "bytes",
-        FieldType::Bignumeric => "bignumeric",
-        FieldType::Date => "date",
-        FieldType::Time => "time",
-        FieldType::Datetime => "datetime",
-        FieldType::Timestamp => "timestamp",
-        FieldType::Json => "json",
-        _ => return false,
-    };
-    let repeated = match field.mode.as_deref() {
-        Some("REPEATED") => true,
-        None | Some("NULLABLE" | "REQUIRED") => false,
-        _ => return false,
-    };
-
-    repeated == is_array_type(typ) && physical == bigquery_field_type(typ)
+    .to_owned()
 }
 
 /// Converts Postgres column schemas to a BigQuery [`TableDescriptor`].
@@ -463,48 +442,48 @@ mod tests {
         ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
     }
 
-    /// Creation SQL and live REST metadata must agree for scalars, arrays,
-    /// alternate REST spellings and fallback string storage.
     #[test]
-    fn physical_types_match_creation_sql_and_field_mode() {
-        for (scalar, array, sql, physical) in [
-            (Type::BOOL, Type::BOOL_ARRAY, "bool", FieldType::Boolean),
-            (Type::BOOL, Type::BOOL_ARRAY, "bool", FieldType::Bool),
-            (Type::TEXT, Type::TEXT_ARRAY, "string", FieldType::String),
-            (Type::INT2, Type::INT2_ARRAY, "int64", FieldType::Integer),
-            (Type::INT4, Type::INT4_ARRAY, "int64", FieldType::Int64),
-            (Type::INT8, Type::INT8_ARRAY, "int64", FieldType::Integer),
-            (Type::FLOAT4, Type::FLOAT4_ARRAY, "float64", FieldType::Float),
-            (Type::FLOAT8, Type::FLOAT8_ARRAY, "float64", FieldType::Float64),
-            (Type::NUMERIC, Type::NUMERIC_ARRAY, "bignumeric", FieldType::Bignumeric),
-            (Type::MONEY, Type::MONEY_ARRAY, "string", FieldType::String),
-            (Type::OID, Type::OID_ARRAY, "int64", FieldType::Integer),
-            (Type::DATE, Type::DATE_ARRAY, "date", FieldType::Date),
-            (Type::TIME, Type::TIME_ARRAY, "time", FieldType::Time),
-            (Type::TIMETZ, Type::TIMETZ_ARRAY, "string", FieldType::String),
-            (Type::TIMESTAMP, Type::TIMESTAMP_ARRAY, "datetime", FieldType::Datetime),
-            (Type::TIMESTAMPTZ, Type::TIMESTAMPTZ_ARRAY, "timestamp", FieldType::Timestamp),
-            (Type::INTERVAL, Type::INTERVAL_ARRAY, "string", FieldType::String),
-            (Type::JSON, Type::JSON_ARRAY, "json", FieldType::Json),
-            (Type::JSONB, Type::JSONB_ARRAY, "json", FieldType::Json),
-            (Type::BYTEA, Type::BYTEA_ARRAY, "bytes", FieldType::Bytes),
-            (Type::INET, Type::INET_ARRAY, "string", FieldType::String),
-            (Type::INT4_RANGE, Type::INT4_RANGE_ARRAY, "string", FieldType::String),
-        ] {
-            assert_eq!(postgres_to_bigquery_type(&scalar), sql);
-            assert_eq!(postgres_to_bigquery_type(&array), format!("array<{sql}>"));
+    fn postgres_to_bigquery_type_basic_types() {
+        assert_eq!(postgres_to_bigquery_type(&Type::BOOL), "bool");
+        assert_eq!(postgres_to_bigquery_type(&Type::TEXT), "string");
+        assert_eq!(postgres_to_bigquery_type(&Type::INT2), "int64");
+        assert_eq!(postgres_to_bigquery_type(&Type::INT4), "int64");
+        assert_eq!(postgres_to_bigquery_type(&Type::INT8), "int64");
+        assert_eq!(postgres_to_bigquery_type(&Type::FLOAT4), "float64");
+        assert_eq!(postgres_to_bigquery_type(&Type::FLOAT8), "float64");
+        assert_eq!(postgres_to_bigquery_type(&Type::NUMERIC), "bignumeric");
+        assert_eq!(postgres_to_bigquery_type(&Type::MONEY), "string");
+        assert_eq!(postgres_to_bigquery_type(&Type::OID), "int64");
+        assert_eq!(postgres_to_bigquery_type(&Type::DATE), "date");
+        assert_eq!(postgres_to_bigquery_type(&Type::TIME), "time");
+        assert_eq!(postgres_to_bigquery_type(&Type::TIMETZ), "string");
+        assert_eq!(postgres_to_bigquery_type(&Type::TIMESTAMP), "datetime");
+        assert_eq!(postgres_to_bigquery_type(&Type::TIMESTAMPTZ), "timestamp");
+        assert_eq!(postgres_to_bigquery_type(&Type::INTERVAL), "string");
+        assert_eq!(postgres_to_bigquery_type(&Type::JSON), "json");
+        assert_eq!(postgres_to_bigquery_type(&Type::BYTEA), "bytes");
+    }
 
-            let mut field = TableFieldSchema::new("value", physical);
-            assert!(matches_physical_type(&field, &scalar));
-            assert!(!matches_physical_type(&field, &array));
-
-            field.mode = Some("REPEATED".into());
-            assert!(matches_physical_type(&field, &array));
-            assert!(!matches_physical_type(&field, &scalar));
-        }
-
-        let field = TableFieldSchema::integer("value");
-        assert!(!matches_physical_type(&field, &Type::TEXT));
+    #[test]
+    fn postgres_to_bigquery_type_array_types() {
+        assert_eq!(postgres_to_bigquery_type(&Type::BOOL_ARRAY), "array<bool>");
+        assert_eq!(postgres_to_bigquery_type(&Type::TEXT_ARRAY), "array<string>");
+        assert_eq!(postgres_to_bigquery_type(&Type::INT2_ARRAY), "array<int64>");
+        assert_eq!(postgres_to_bigquery_type(&Type::INT4_ARRAY), "array<int64>");
+        assert_eq!(postgres_to_bigquery_type(&Type::INT8_ARRAY), "array<int64>");
+        assert_eq!(postgres_to_bigquery_type(&Type::FLOAT4_ARRAY), "array<float64>");
+        assert_eq!(postgres_to_bigquery_type(&Type::FLOAT8_ARRAY), "array<float64>");
+        assert_eq!(postgres_to_bigquery_type(&Type::NUMERIC_ARRAY), "array<bignumeric>");
+        assert_eq!(postgres_to_bigquery_type(&Type::MONEY_ARRAY), "array<string>");
+        assert_eq!(postgres_to_bigquery_type(&Type::OID_ARRAY), "array<int64>");
+        assert_eq!(postgres_to_bigquery_type(&Type::DATE_ARRAY), "array<date>");
+        assert_eq!(postgres_to_bigquery_type(&Type::TIME_ARRAY), "array<time>");
+        assert_eq!(postgres_to_bigquery_type(&Type::TIMETZ_ARRAY), "array<string>");
+        assert_eq!(postgres_to_bigquery_type(&Type::TIMESTAMP_ARRAY), "array<datetime>");
+        assert_eq!(postgres_to_bigquery_type(&Type::TIMESTAMPTZ_ARRAY), "array<timestamp>");
+        assert_eq!(postgres_to_bigquery_type(&Type::INTERVAL_ARRAY), "array<string>");
+        assert_eq!(postgres_to_bigquery_type(&Type::INET_ARRAY), "array<string>");
+        assert_eq!(postgres_to_bigquery_type(&Type::INT4_RANGE_ARRAY), "array<string>");
     }
 
     #[test]

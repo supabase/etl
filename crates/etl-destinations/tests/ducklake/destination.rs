@@ -107,10 +107,7 @@ use crate::support::{
         catalog_attach_target, create_test_lake, ducklake_load_sql, open_verification_connection,
         path_to_file_url,
     },
-    schema::{
-        record_legacy_skipped_type_change, reject_type_change_on_drift, relation_and_insert,
-        write_varchar_changes,
-    },
+    schema::{relation_and_insert, write_varchar_changes},
 };
 
 #[cfg(feature = "test-utils")]
@@ -3260,26 +3257,6 @@ async fn varchar_type_change_applies_widening_and_rejects_narrowing() {
     assert_eq!(rows, vec![(1, "old".into()), (2, "longer".into())]);
 }
 
-/// Startup must still reach the table reset after rejecting a transition.
-#[tokio::test(flavor = "multi_thread")]
-async fn type_change_rejects_physical_drift_before_recording_pending_metadata() {
-    for missing in [false, true] {
-        let lake = create_test_lake("type_change_drift").await;
-        let table = TableName::new("public".into(), "orders".into());
-        let store = TestStore::new();
-        let destination =
-            new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
-
-        let after = reject_type_change_on_drift(&destination, &store, table, missing).await;
-        drop(destination);
-
-        let restarted = new_test_destination(&lake.catalog_url, &lake.data_url, store).await;
-        restarted.startup().await.unwrap();
-        drop_table_for_copy_with_result(&restarted, &after).await.unwrap();
-        restarted.shutdown().await.unwrap();
-    }
-}
-
 /// Existing rows are read through the wider types and later writes can use
 /// their full range, including after a rename in the same schema change.
 #[tokio::test(flavor = "multi_thread")]
@@ -6025,7 +6002,7 @@ fn numeric_typmod(precision: i32, scale: i32) -> i32 {
     ((precision << 16) | scale) + 4
 }
 
-fn numeric_schema(modifier: i32, snapshot: u64) -> TableSchema {
+fn numeric_schema(modifier: i32) -> TableSchema {
     TableSchema::with_snapshot_id(
         TableId::new(42),
         TableName::new("public".to_owned(), "payments".to_owned()),
@@ -6034,7 +6011,7 @@ fn numeric_schema(modifier: i32, snapshot: u64) -> TableSchema {
             ColumnSchema::new("note".to_owned(), PgType::TEXT, -1, 2, true),
             ColumnSchema::new("amount".to_owned(), PgType::NUMERIC, modifier, 3, true),
         ],
-        test_snapshot_id(snapshot, snapshot),
+        test_snapshot_id(1, 1),
     )
 }
 
@@ -6046,10 +6023,10 @@ async fn numeric_nan_in_decimal_reports_column_on_copy_and_streaming() {
     };
 
     let lake = create_test_lake("numeric_nan_decimal").await;
-    let schema = numeric_schema(numeric_typmod(10, 2), 1);
+    let schema = numeric_schema(numeric_typmod(10, 2));
     let table = table_name_to_ducklake_table_name(&schema.name).unwrap();
     let replicated = make_replicated_table_schema(&schema);
-    let store = MemoryStore::new();
+    let store = TestStore::new();
     store.store_table_schema(schema).await.unwrap();
     let row = || TableRow::new(vec![Cell::I32(1), Cell::Null, Cell::Numeric(PgNumeric::NaN)]);
     let buffered = DuckLakeDestination::builder(
@@ -6114,75 +6091,30 @@ async fn numeric_nan_in_decimal_reports_column_on_copy_and_streaming() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn numeric_infinities_fail_in_legacy_decimal_after_relaxing_source_precision() {
-    let lake = create_test_lake("numeric_infinities").await;
-    let original = numeric_schema(numeric_typmod(10, 2), 1);
-    let relaxed = numeric_schema(-1, 2);
-    let store = MemoryStore::new();
-    store.store_table_schema(original.clone()).await.unwrap();
-    store.store_table_schema(relaxed.clone()).await.unwrap();
-    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+async fn unconstrained_numeric_preserves_non_finite_values_on_copy_and_streaming() {
+    let lake = create_test_lake("numeric_varchar").await;
+    let schema = numeric_schema(-1);
+    let table = table_name_to_ducklake_table_name(&schema.name).unwrap();
+    let replicated = make_replicated_table_schema(&schema);
+    let store = TestStore::new();
+    store.store_table_schema(schema).await.unwrap();
+    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store).await;
     let row = |id, value| TableRow::new(vec![Cell::I32(id), Cell::Null, Cell::Numeric(value)]);
 
     destination
         .write_table_rows_for_tests(
-            &make_replicated_table_schema(&original),
-            vec![row(1, "1.25".parse().unwrap())],
+            &replicated,
+            vec![row(1, PgNumeric::NaN), row(2, PgNumeric::PositiveInfinity)],
         )
         .await
         .unwrap();
 
-    // Postgres now accepts infinities, but DuckLake still has DECIMAL(10,2).
-    let replicated = make_replicated_table_schema(&relaxed);
-    record_legacy_skipped_type_change(&store, &replicated).await;
-
-    for value in [PgNumeric::PositiveInfinity, PgNumeric::NegativeInfinity] {
-        let expected = format!("received {value}");
-        let error = destination
-            .write_events(vec![Event::Insert(InsertEvent {
-                commit_lsn: PgLsn::from(3_u64),
-                tx_ordinal: 0,
-                replicated_table_schema: replicated.clone(),
-                table_row: row(2, value),
-            })])
-            .await
-            .unwrap_err();
-
-        assert_eq!(error.kind(), ErrorKind::UnsupportedValueInDestination);
-        assert_eq!(error.retryability(), Retryability::Permanent);
-        let detail = error.detail().unwrap();
-        assert!(detail.contains(&expected));
-        assert!(detail.contains("DECIMAL(10,2)"));
-    }
-
-    destination.shutdown().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn numeric_nan_survives_tightening_source_precision_on_legacy_varchar() {
-    let lake = create_test_lake("numeric_nan_varchar").await;
-    let original = numeric_schema(-1, 1);
-    let constrained = numeric_schema(numeric_typmod(10, 2), 2);
-    let table = table_name_to_ducklake_table_name(&original.name).unwrap();
-    let store = MemoryStore::new();
-    store.store_table_schema(original.clone()).await.unwrap();
-    store.store_table_schema(constrained.clone()).await.unwrap();
-    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
-    let row = |id| TableRow::new(vec![Cell::I32(id), Cell::Null, Cell::Numeric(PgNumeric::NaN)]);
-    destination
-        .write_table_rows_for_tests(&make_replicated_table_schema(&original), vec![row(1)])
-        .await
-        .unwrap();
-
-    let replicated = make_replicated_table_schema(&constrained);
-    record_legacy_skipped_type_change(&store, &replicated).await;
-
     destination
         .write_events(vec![Event::Insert(InsertEvent {
-            commit_lsn: PgLsn::from(3_u64),
+            commit_lsn: PgLsn::from(2_u64),
             tx_ordinal: 0,
             replicated_table_schema: replicated,
-            table_row: row(2),
+            table_row: row(3, PgNumeric::NegativeInfinity),
         })])
         .await
         .unwrap();
@@ -6190,11 +6122,16 @@ async fn numeric_nan_survives_tightening_source_precision_on_legacy_varchar() {
 
     let conn =
         open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table]).await;
-    let sql = format!(
-        "select count(*) from {} where typeof(amount) = 'VARCHAR' and amount = 'NaN'",
-        qualified_lake_table_name(&table)
-    );
-    assert_eq!(conn.query_row(&sql, [], |row| row.get::<_, i64>(0)).unwrap(), 2);
+    let sql = format!("select amount from {} order by id", qualified_lake_table_name(&table));
+    let amounts = conn
+        .prepare(&sql)
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+
+    assert_eq!(amounts, ["NaN", "Infinity", "-Infinity"]);
 }
 
 /// FULL-identity deletes compare every column with a SQL literal, while rows

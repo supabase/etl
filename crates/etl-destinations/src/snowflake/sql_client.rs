@@ -1,9 +1,7 @@
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
-use etl::{error::ErrorKind, etl_error};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, from_str as parse_json};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -63,7 +61,7 @@ pub(crate) struct StatementResponse {
     #[serde(default)]
     pub(crate) statement_handle: Option<String>,
     #[serde(default)]
-    pub(crate) data: Option<Vec<Vec<Value>>>,
+    pub(crate) data: Option<Vec<Vec<serde_json::Value>>>,
     /// Names and positions for values in each result row.
     #[serde(default)]
     result_set_meta_data: Option<ResultSetMetadata>,
@@ -113,7 +111,7 @@ struct ShowColumn<'a> {
     /// Provider type metadata, interpreted only for columns we validate.
     data_type: &'a str,
     /// Default expression or SQL NULL returned by Snowflake.
-    default: &'a Value,
+    default: &'a serde_json::Value,
 }
 
 impl<T: TokenProvider> SqlClient<T> {
@@ -196,37 +194,25 @@ impl<T: TokenProvider> SqlClient<T> {
         Ok(())
     }
 
-    /// Checks all changed columns with one read-only catalog request.
-    pub(super) async fn validate_column_types(
+    /// Checks existing JSON storage without changing defaults or table layout.
+    pub(super) async fn validate_json_columns(
         &self,
         table_name: &str,
-        expected: &[(String, &str)],
+        column_names: &[&str],
     ) -> Result<()> {
         let fqn = self.fully_qualified_name(table_name);
         let response = self.execute_statement(&format!("show columns in table {fqn}")).await?;
-        let columns = parse_table_columns(&response, parse_show_columns(&response)?)?;
-
-        for (name, sql_type) in expected {
-            let column = columns.iter().find(|column| column.name == name).ok_or_else(|| {
-                Error::MissingTableColumn {
+        let names = parse_show_columns(&response)?;
+        for &column_name in column_names {
+            if !names.contains(&column_name) {
+                return Err(Error::MissingTableColumn {
                     table_name: table_name.to_owned(),
-                    column_name: name.clone(),
-                }
-            })?;
-            let physical = parse_column_type(&response, column)?;
-            if !physical.matches(sql_type) {
-                return Err(etl_error!(
-                    ErrorKind::CorruptedTableSchema,
-                    "Snowflake column type does not match the stored schema",
-                    format!(
-                        "Table '{table_name}', column '{name}' requires {sql_type}. Resynchronize \
-                         the table."
-                    )
-                )
-                .into());
+                    column_name: column_name.to_owned(),
+                });
             }
         }
-
+        let columns = parse_table_columns(&response, names)?;
+        json_columns_with_defaults(&response, &columns, column_names)?;
         Ok(())
     }
 
@@ -281,8 +267,8 @@ impl<T: TokenProvider> SqlClient<T> {
             .zip(comments)
             .map(|((name, kind), comment)| {
                 let comment = match comment {
-                    Value::Null => "",
-                    Value::String(value) => value,
+                    serde_json::Value::Null => "",
+                    serde_json::Value::String(value) => value,
                     _ => {
                         return Err(Error::Config(
                             "Snowflake object comment is not a string".to_owned(),
@@ -511,7 +497,7 @@ fn parse_named_show_values<'a>(
     response: &'a StatementResponse,
     command: &str,
     result_column: &str,
-) -> Result<Vec<&'a Value>> {
+) -> Result<Vec<&'a serde_json::Value>> {
     fn malformed_show_response(response: &StatementResponse, message: String) -> Error {
         Error::Sql { statement_handle: response.statement_handle.clone(), message }
     }
@@ -584,42 +570,6 @@ fn parse_named_show_column<'a>(
         .collect()
 }
 
-/// Snowflake reports storage families and optional modifiers in SHOW COLUMNS.
-#[derive(Deserialize)]
-struct ColumnType<'a> {
-    #[serde(rename = "type")]
-    family: &'a str,
-    precision: Option<u16>,
-    scale: Option<i16>,
-}
-
-impl ColumnType<'_> {
-    fn matches(&self, sql_type: &str) -> bool {
-        match sql_type {
-            "SMALLINT" | "INTEGER" | "BIGINT" => {
-                self.family == "FIXED" && self.precision == Some(38) && self.scale == Some(0)
-            }
-            "VARCHAR" => self.family == "TEXT",
-            "FLOAT" | "DOUBLE" => self.family == "REAL",
-            _ => self.family == sql_type,
-        }
-    }
-}
-
-/// Keeps malformed provider metadata out of diagnostics.
-fn parse_column_type<'a>(
-    response: &StatementResponse,
-    column: &ShowColumn<'a>,
-) -> Result<ColumnType<'a>> {
-    parse_json(column.data_type).map_err(|_| Error::Sql {
-        statement_handle: response.statement_handle.clone(),
-        message: format!(
-            "SHOW COLUMNS has invalid data_type metadata for column '{}'",
-            column.name
-        ),
-    })
-}
-
 /// Finds defaults that would override SQL NULL in replicated JSON columns.
 ///
 /// Check the physical type before changing defaults so an incompatible table
@@ -633,21 +583,29 @@ fn json_columns_with_defaults<'a>(
         return Ok(Vec::new());
     }
     let mut conflicts = Vec::new();
-    for column in columns {
-        let ShowColumn { name, default, .. } = *column;
+    for &ShowColumn { name, data_type, default } in columns {
         if !json_column_names.contains(&name) {
             continue;
         }
-        if !parse_column_type(response, column)?.matches("VARIANT") {
+        let typ = serde_json::from_str::<serde_json::Value>(data_type).ok();
+        let typ = typ
+            .as_ref()
+            .and_then(|typ| typ.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| Error::Sql {
+                statement_handle: response.statement_handle.clone(),
+                message: format!("SHOW COLUMNS has invalid data_type metadata for column '{name}'"),
+            })?;
+        if typ != "VARIANT" {
             return Err(Error::Config(format!(
                 "Snowflake JSON column '{name}' must have physical type VARIANT. Resynchronize \
                  the table to restore its JSON storage layout."
             )));
         }
         match default {
-            Value::Null => {}
-            Value::String(expression) if expression.is_empty() => {}
-            Value::String(_) => conflicts.push(name),
+            serde_json::Value::Null => {}
+            serde_json::Value::String(expression) if expression.is_empty() => {}
+            serde_json::Value::String(_) => conflicts.push(name),
             _ => {
                 return Err(Error::Sql {
                     statement_handle: response.statement_handle.clone(),
@@ -683,11 +641,11 @@ fn validate_cdc_metadata(columns: &[ShowColumn<'_>]) -> Result<()> {
             CDC_MISSING_COLUMNS_COLUMN => "ARRAY",
             _ => continue,
         };
-        let metadata: Value = parse_json(data_type).map_err(|_| {
+        let metadata: serde_json::Value = serde_json::from_str(data_type).map_err(|_| {
             Error::UnsupportedLayout(format!("Column '{name}' has malformed type metadata"))
         })?;
-        if metadata.get("type").and_then(Value::as_str) != Some(expected)
-            || metadata.get("nullable").and_then(Value::as_bool)
+        if metadata.get("type").and_then(serde_json::Value::as_str) != Some(expected)
+            || metadata.get("nullable").and_then(serde_json::Value::as_bool)
                 != Some(name == CDC_MISSING_COLUMNS_COLUMN)
             || (name == CDC_MISSING_COLUMNS_COLUMN
                 && !(default.is_null() || default.as_str() == Some("")))
@@ -783,7 +741,10 @@ mod tests {
     }
 
     /// Build a resolved statement response with named result columns.
-    fn statement_response(column_names: &[&str], data: Vec<Vec<Value>>) -> StatementResponse {
+    fn statement_response(
+        column_names: &[&str],
+        data: Vec<Vec<serde_json::Value>>,
+    ) -> StatementResponse {
         let row_count = u64::try_from(data.len()).expect("test result row count should fit in u64");
         StatementResponse {
             statement_handle: Some("test-statement".to_owned()),
@@ -860,7 +821,7 @@ mod tests {
     fn parses_show_columns_by_result_metadata_name() {
         let response = statement_response(
             &["ignored", "column_name"],
-            vec![vec![Value::Null, Value::String("id".to_owned())]],
+            vec![vec![serde_json::Value::Null, serde_json::Value::String("id".to_owned())]],
         );
 
         let columns = parse_show_columns(&response).expect("SHOW COLUMNS should parse");
@@ -869,7 +830,7 @@ mod tests {
     }
 
     /// Builds column metadata with deliberately reordered result fields.
-    fn column_response(columns: &[(&str, &str, Value)]) -> StatementResponse {
+    fn column_response(columns: &[(&str, &str, serde_json::Value)]) -> StatementResponse {
         statement_response(
             &["default", "data_type", "column_name"],
             columns
@@ -907,17 +868,6 @@ mod tests {
         assert!(validate_table_response(&response, "events", &expected, &[]).unwrap().is_empty());
     }
 
-    /// Integer aliases require the full range of NUMBER(38,0).
-    #[test]
-    fn integer_storage_rejects_narrower_or_fractional_numbers() {
-        for (precision, scale) in [(37, 0), (38, 1)] {
-            let column =
-                ColumnType { family: "FIXED", precision: Some(precision), scale: Some(scale) };
-
-            assert!(!column.matches("INTEGER"));
-        }
-    }
-
     /// Malformed metadata and incompatible types cannot authorize migration.
     #[test]
     fn json_default_migration_rejects_invalid_metadata() {
@@ -950,7 +900,7 @@ mod tests {
     fn parses_show_table_names_by_result_metadata_name() {
         let response = statement_response(
             &["name", "created_on"],
-            vec![vec![Value::String("EVENTS".to_owned()), Value::Null]],
+            vec![vec![serde_json::Value::String("EVENTS".to_owned()), serde_json::Value::Null]],
         );
 
         let table_names =
@@ -961,7 +911,7 @@ mod tests {
 
     #[test]
     fn malformed_show_table_metadata_is_a_structural_sql_error() {
-        let response = statement_response(&["created_on"], vec![vec![Value::Null]]);
+        let response = statement_response(&["created_on"], vec![vec![serde_json::Value::Null]]);
 
         let error = parse_show_table_names(&response).expect_err("name metadata is required");
 
@@ -1012,7 +962,7 @@ mod tests {
 
     #[test]
     fn malformed_show_metadata_is_a_structural_sql_error() {
-        let response = statement_response(&["ignored"], vec![vec![Value::Null]]);
+        let response = statement_response(&["ignored"], vec![vec![serde_json::Value::Null]]);
 
         let error = validate_table_response(&response, "events", &["id"], &[]).unwrap_err();
 
@@ -1028,8 +978,10 @@ mod tests {
 
     #[test]
     fn incomplete_show_result_fails_closed() {
-        let mut response =
-            statement_response(&["column_name"], vec![vec![Value::String("id".to_owned())]]);
+        let mut response = statement_response(
+            &["column_name"],
+            vec![vec![serde_json::Value::String("id".to_owned())]],
+        );
         let metadata =
             response.result_set_meta_data.as_mut().expect("test response should contain metadata");
         metadata.num_rows = Some(2);
@@ -1162,7 +1114,7 @@ mod tests {
     }
     #[test]
     fn cdc_metadata_is_paired_by_actual_show_row_and_requires_exact_contract() {
-        let response = |mask_type: &str, nullable: bool, default: Value| {
+        let response = |mask_type: &str, nullable: bool, default: serde_json::Value| {
             statement_response(
                 &["default", "data_type", "column_name"],
                 vec![
@@ -1174,12 +1126,12 @@ mod tests {
                         "_cdc_missing_columns".into(),
                     ],
                     vec![
-                        Value::Null,
+                        serde_json::Value::Null,
                         serde_json::json!({"type": "TEXT", "nullable": false}).to_string().into(),
                         "_cdc_sequence_number".into(),
                     ],
                     vec![
-                        Value::Null,
+                        serde_json::Value::Null,
                         serde_json::json!({"type": "FIXED", "nullable": true}).to_string().into(),
                         "id".into(),
                     ],
@@ -1192,7 +1144,7 @@ mod tests {
             )
         };
         let expected = ["id", "_cdc_operation", "_cdc_sequence_number", "_cdc_missing_columns"];
-        for default in [Value::Null, "".into()] {
+        for default in [serde_json::Value::Null, "".into()] {
             let response = response("ARRAY", true, default);
             validate_table_response(&response, "events", &expected, &[]).unwrap();
         }
