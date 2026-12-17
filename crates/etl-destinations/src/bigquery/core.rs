@@ -142,15 +142,17 @@ impl VersionedBigQueryTableId {
         &self.0 == base_table_id
     }
 
-    /// Returns whether the version uses the random ID format.
-    fn is_random(&self) -> bool {
+    /// A base-36 UUID can consist entirely of digits. In that case we need
+    /// established metadata just as we do for legacy numeric versions.
+    fn can_drop_by_name(&self) -> bool {
         matches!(self.1, TableVersionId::Random(_))
+            && self.1.to_string().bytes().any(|byte| byte.is_ascii_lowercase())
     }
 
     /// Creating is recorded before DDL and cannot establish ownership of a
     /// numeric table. Applied and Applying refer to an existing target.
     fn can_drop_on_reset(&self, metadata: &DestinationTableMetadata) -> bool {
-        self.is_random() || !metadata.is_creating()
+        !metadata.is_creating() || self.can_drop_by_name()
     }
 
     /// Only random versions of this base can be identified for cleanup by name.
@@ -158,7 +160,7 @@ impl VersionedBigQueryTableId {
         table_id
             .parse::<Self>()
             .ok()
-            .filter(|id| id.is_random() && id.belongs_to_base(base_table_id))
+            .filter(|id| id.belongs_to_base(base_table_id) && id.can_drop_by_name())
     }
 }
 
@@ -2806,12 +2808,20 @@ mod tests {
     fn cleanup_discovery_only_accepts_random_versions_of_the_same_base() {
         let base_table_id = "users_table".to_owned();
 
-        for id in ["users_table", "users_table_backup", "users_table_2", "orders_table_2"] {
+        for id in [
+            "users_table",
+            "users_table_backup",
+            "users_table_2",
+            "users_table_2024121712000000000000000",
+            "orders_table_2",
+        ] {
             assert_eq!(VersionedBigQueryTableId::parse_for_cleanup(id, &base_table_id), None);
         }
 
-        let current = VersionedBigQueryTableId::new(base_table_id.clone());
-        let neighboring = VersionedBigQueryTableId::new(format!("{base_table_id}_archive"));
+        let version =
+            TableVersionId::Random(Uuid::from_u128(0x00112233_4455_4677_8899_aabbccddeeff));
+        let current = VersionedBigQueryTableId(base_table_id.clone(), version.clone());
+        let neighboring = VersionedBigQueryTableId(format!("{base_table_id}_archive"), version);
         assert_eq!(
             VersionedBigQueryTableId::parse_for_cleanup(&current.to_string(), &base_table_id),
             Some(current)
@@ -2825,15 +2835,17 @@ mod tests {
     #[test]
     fn reset_requires_an_established_target_for_numeric_versions() {
         let schema = replicated_schema(IdentityType::PrimaryKey);
-        let id = VersionedBigQueryTableId("users_table".to_owned(), TableVersionId::Legacy(3));
-        let creating = DestinationTableMetadata::new_creating(
-            id.to_string(),
-            schema.inner().snapshot_id,
-            schema.replication_mask().clone(),
-        );
+        for name in ["users_table_3", "users_table_2024121712000000000000000"] {
+            let creating = DestinationTableMetadata::new_creating(
+                name.to_owned(),
+                schema.inner().snapshot_id,
+                schema.replication_mask().clone(),
+            );
+            let id = name.parse::<VersionedBigQueryTableId>().unwrap();
 
-        assert!(!id.can_drop_on_reset(&creating));
-        assert!(id.can_drop_on_reset(&creating.to_applied()));
+            assert!(!id.can_drop_on_reset(&creating));
+            assert!(id.can_drop_on_reset(&creating.to_applied()));
+        }
     }
 
     #[test]
