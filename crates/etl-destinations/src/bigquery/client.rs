@@ -304,15 +304,11 @@ impl fmt::Display for BigQueryOperationType {
     }
 }
 
-/// Result of processing one append request, used to determine retry strategy.
-#[derive(Debug)]
-enum AppendRequestProcessResult {
-    /// Request succeeded.
-    Success,
-    /// Request had row-level errors.
-    RowErrors { errors: Vec<RowError> },
-    /// Request had a request-level error.
-    RequestError { error: BQError },
+/// Failures from all wire messages in one managed append.
+#[derive(Default)]
+struct AppendFailures {
+    row_errors: Vec<RowError>,
+    request_errors: Vec<BQError>,
 }
 
 /// Aggregated result of processing a set of append requests.
@@ -437,33 +433,19 @@ fn retry_delay_with_jitter(delay: Duration) -> Duration {
     random_range((delay / 2)..=delay)
 }
 
-/// Processes one append result and determines its success or failure mode.
-///
-/// Row errors are permanent failures (bad data, schema mismatch) and fail
-/// immediately. Request errors are surfaced for retry decision by the caller.
-fn process_append_result(append_result: AppendResult) -> AppendRequestProcessResult {
-    let mut row_errors = Vec::new();
-
+/// The SDK splits large appends into wire messages. Each rejection has its
+/// own row indexes and count, and a later permanent failure must prevent
+/// retrying the whole append even if the first failure was transient.
+fn process_append_result(append_result: AppendResult) -> AppendFailures {
+    let mut failures = AppendFailures::default();
     for response in append_result.responses {
         match response {
-            Ok(response) => {
-                // Row-level errors are permanent failures (bad data, schema
-                // mismatch, etc).
-                if !response.row_errors.is_empty() {
-                    row_errors.extend(response.row_errors);
-                }
-            }
-            Err(status) => {
-                return AppendRequestProcessResult::RequestError { error: BQError::from(status) };
-            }
+            Ok(response) => failures.row_errors.extend(response.row_errors),
+            Err(status) => failures.request_errors.push(BQError::from(status)),
         }
     }
 
-    if !row_errors.is_empty() {
-        AppendRequestProcessResult::RowErrors { errors: row_errors }
-    } else {
-        AppendRequestProcessResult::Success
-    }
+    failures
 }
 
 /// Builds the error returned when local Storage Write retries are exhausted.
@@ -1226,58 +1208,75 @@ impl BigQueryClient {
             let request_index = append_result.request_index;
             let request = &append_requests[request_index];
 
-            match process_append_result(append_result) {
-                AppendRequestProcessResult::Success => {
-                    debug!(request_index, "append request processed successfully");
-                }
-                AppendRequestProcessResult::RowErrors { errors: row_errors } => {
-                    let error_count = row_errors.len();
-                    if error_count > 0 {
-                        error!(
-                            request_index,
-                            error_count, "append request has row errors, failing append operation"
-                        );
+            let AppendFailures { row_errors, request_errors } =
+                process_append_result(append_result);
+            if row_errors.is_empty() && request_errors.is_empty() {
+                debug!(request_index, "append request processed successfully");
+                continue;
+            }
 
-                        counter!(ETL_BQ_APPEND_BATCHES_BATCH_ROW_ERRORS_TOTAL)
-                            .increment(error_count as u64);
-                    }
+            if !row_errors.is_empty() {
+                error!(
+                    request_index,
+                    error_count = row_errors.len(),
+                    "append request has row errors, failing append operation"
+                );
 
-                    for row_error in row_errors {
-                        errors.push(row_error_to_etl_error(&request.source_table, row_error));
-                    }
-                }
-                AppendRequestProcessResult::RequestError { error: request_error } => {
-                    // Request-level errors retain their request index, so only
-                    // the affected request needs to be classified and retried.
-                    if let Some(detail) =
-                        retryable_storage_write_error_detail(self, request, &request_error).await?
-                    {
-                        retryable_request_details[request_index] = Some(detail);
+                counter!(ETL_BQ_APPEND_BATCHES_BATCH_ROW_ERRORS_TOTAL)
+                    .increment(row_errors.len() as u64);
+                errors.extend(
+                    row_errors
+                        .into_iter()
+                        .map(|error| row_error_to_etl_error(&request.source_table, error)),
+                );
+            }
+
+            // All wire messages target the same stream. Check its table at
+            // most once and retain at most one retry per managed append.
+            let mut checked_table = false;
+            for request_error in request_errors {
+                if is_storage_write_not_found(&request_error) {
+                    if checked_table {
                         continue;
                     }
-
-                    let error_code = error_code_label(&request_error);
-                    let error = append_error_to_etl_error(
-                        &request.source_table,
-                        request.request.table_descriptor(),
-                        request_error,
-                    );
-                    warn!(
-                        request_index,
-                        source_table_id = %request.source_table.id,
-                        source_table = %request.source_table.name,
-                        error = %error,
-                        "append request failed after library retries"
-                    );
-
-                    counter!(
-                        ETL_BQ_APPEND_BATCHES_BATCH_ERRORS_TOTAL,
-                        "error_code" => error_code
-                    )
-                    .increment(1);
-
-                    errors.push(error);
+                    checked_table = true;
                 }
+
+                match retryable_storage_write_error_detail(self, request, &request_error).await {
+                    Ok(Some(detail)) => {
+                        retryable_request_details[request_index].get_or_insert(detail);
+                        continue;
+                    }
+                    Err(error) => {
+                        // A failed metadata lookup must not hide a permanent
+                        // row rejection.
+                        errors.push(error);
+                        continue;
+                    }
+                    Ok(None) => {}
+                }
+
+                let error_code = error_code_label(&request_error);
+                let error = append_error_to_etl_error(
+                    &request.source_table,
+                    request.request.table_descriptor(),
+                    request_error,
+                );
+                warn!(
+                    request_index,
+                    source_table_id = %request.source_table.id,
+                    source_table = %request.source_table.name,
+                    error = %error,
+                    "append request failed after library retries"
+                );
+
+                counter!(
+                    ETL_BQ_APPEND_BATCHES_BATCH_ERRORS_TOTAL,
+                    "error_code" => error_code
+                )
+                .increment(1);
+
+                errors.push(error);
             }
         }
 
@@ -2070,7 +2069,28 @@ mod tests {
             successful_bytes_sent: 0,
         });
 
-        assert!(matches!(result, AppendRequestProcessResult::RequestError { .. }));
+        assert_eq!(result.request_errors.len(), 1);
+    }
+
+    #[test]
+    fn split_append_retains_permanent_rejections_after_a_transient_failure() {
+        let mut rejected = successful_append_response();
+        rejected.row_errors.push(RowError { index: 1, ..Default::default() });
+        let result = process_append_result(AppendResult {
+            request_index: 0,
+            responses: vec![
+                Err(tonic::Status::unavailable("busy")),
+                Ok(rejected),
+                Err(tonic::Status::invalid_argument("invalid row")),
+            ],
+            total_bytes_sent: 128,
+            successful_bytes_sent: 0,
+        });
+
+        assert_eq!(result.row_errors.len(), 1);
+        assert_eq!(result.request_errors.len(), 2);
+        assert_eq!(result.request_errors[0].retryability(), Retryability::Retryable);
+        assert_eq!(result.request_errors[1].retryability(), Retryability::Permanent);
     }
 
     #[test]
@@ -2083,7 +2103,8 @@ mod tests {
             successful_bytes_sent: 64,
         });
 
-        assert!(matches!(result, AppendRequestProcessResult::Success));
+        assert!(result.row_errors.is_empty());
+        assert!(result.request_errors.is_empty());
     }
 
     #[test]
@@ -2141,7 +2162,8 @@ mod tests {
             successful_bytes_sent: 0,
         });
 
-        assert!(matches!(result, AppendRequestProcessResult::RequestError { .. }));
+        assert_eq!(result.request_errors.len(), 1);
+        assert!(is_storage_write_not_found(&result.request_errors[0]));
     }
 
     #[test]

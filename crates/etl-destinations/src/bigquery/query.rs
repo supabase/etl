@@ -62,12 +62,12 @@ const QUERY_MAX_RETRY_DELAY: Duration = Duration::from_secs(32);
 
 /// Request retries absorb brief outages without starting another query job.
 ///
-/// Twenty retries allow about eight and a half minutes of backoff for an
-/// immediately failing request. The shared ten-minute deadline also includes
-/// network time, polling, and any job retries. The attempt count is an ETL
-/// bound, not a BigQuery requirement.
+/// The shared deadline must expire before the request retries run out.
+/// Otherwise the worker could replay unconfirmed DDL with a fresh request ID.
+/// Even without jitter, 24 sleeps take 1 + 2 + 4 + 8 + 16 + 19 × 32 = 639
+/// seconds.
 const QUERY_REQUEST_RETRY_POLICY: RetryPolicy = RetryPolicy {
-    max_retries: 20,
+    max_retries: 24,
     initial_delay: Duration::from_secs(1),
     max_delay: QUERY_MAX_RETRY_DELAY,
 };
@@ -103,6 +103,22 @@ fn log_query_retry(attempt: RetryAttempt<'_, BQError>) {
         error = %attempt.error,
         "retrying transient bigquery query error"
     );
+}
+
+/// Retry one submission or result poll under the caller's shared deadline.
+async fn retry_query_request<T, F, Fut>(request: F) -> Result<T, BQError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, BQError>>,
+{
+    retry_with_backoff(
+        QUERY_REQUEST_RETRY_POLICY,
+        query_retry_requires_new_request_id,
+        query_retry_delay,
+        log_query_retry,
+        request,
+    )
+    .await
 }
 
 /// Keep job correlation identifiers while excluding malformed values, URLs
@@ -224,13 +240,7 @@ async fn execute_query_attempt(
 
     let response = timeout_at(
         deadline,
-        retry_with_backoff(
-            QUERY_REQUEST_RETRY_POLICY,
-            query_retry_requires_new_request_id,
-            query_retry_delay,
-            log_query_retry,
-            || client.job().query(project_id, request.clone()),
-        ),
+        retry_query_request(|| client.job().query(project_id, request.clone())),
     )
     .await
     .map_err(|_| query_timeout_error(context, request_id, None))?
@@ -250,25 +260,19 @@ async fn execute_query_attempt(
             )
         })?;
 
-        retry_with_backoff(
-            QUERY_REQUEST_RETRY_POLICY,
-            query_retry_requires_new_request_id,
-            query_retry_delay,
-            log_query_retry,
-            || {
-                client.job().get_query_results(
-                    project_id,
-                    job_id,
-                    GetQueryResultsParameters {
-                        location: reference.location.clone(),
-                        max_results,
-                        page_token: page_token.clone(),
-                        timeout_ms: Some(QUERY_WAIT_TIMEOUT_MS),
-                        ..Default::default()
-                    },
-                )
-            },
-        )
+        retry_query_request(|| {
+            client.job().get_query_results(
+                project_id,
+                job_id,
+                GetQueryResultsParameters {
+                    location: reference.location.clone(),
+                    max_results,
+                    page_token: page_token.clone(),
+                    timeout_ms: Some(QUERY_WAIT_TIMEOUT_MS),
+                    ..Default::default()
+                },
+            )
+        })
         .await
         .map(QueryResponse::from)
         .map_err(|error| provider_error(error, &format!("{context}, phase=get_results")))
@@ -379,7 +383,7 @@ mod tests {
             query::{
                 QUERY_MAX_RETRY_DELAY, QUERY_POLL_INTERVAL, QUERY_TIMEOUT, QUERY_WAIT_TIMEOUT_MS,
                 complete_query, execute_query, execute_query_attempt, query_retry_delay,
-                query_retry_requires_new_request_id, retry_query_jobs,
+                query_retry_requires_new_request_id, retry_query_jobs, retry_query_request,
             },
         },
         retry::ClassifiedError,
@@ -865,6 +869,41 @@ mod tests {
         for value in ["", "https://example.invalid", "job\nname", "雪", &"a".repeat(1025)] {
             assert_eq!(super::diagnostic_id(Some(value)), "unknown");
         }
+    }
+
+    /// Fast throttling must reach the same manual recovery path as a stalled
+    /// poll.
+    #[tokio::test(start_paused = true)]
+    async fn repeated_poll_throttling_keeps_the_job_until_the_deadline() {
+        let response = QueryResponse {
+            job_complete: Some(false),
+            job_reference: Some(JobReference {
+                job_id: Some("pending_job".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let started = Instant::now();
+
+        let error = complete_query(
+            response,
+            started + QUERY_TIMEOUT,
+            "test-request",
+            "operation=create_or_replace_view",
+            |_, _| async {
+                retry_query_request(|| async { Err(query_response_error(403, "apiLimitExceeded")) })
+                    .await
+                    .map_err(bq_error_to_etl_error)
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(started.elapsed(), QUERY_TIMEOUT);
+        assert_eq!(error.retryability(), Retryability::Permanent);
+        let detail = error.detail().unwrap();
+        assert!(detail.contains("job_id=pending_job"));
+        assert!(detail.contains("request_id=test-request"));
     }
 
     /// Pending responses and stalled requests share one non-renewable budget.
