@@ -789,40 +789,44 @@ impl TableStateLifecycleStore for PostgresStore {
 
         match operation {
             TableStateOperation::PrepareForCopy { table_id }
+            | TableStateOperation::Detach { table_id }
             | TableStateOperation::Delete { table_id } => {
                 let worker_type = WorkerType::TableSync { table_id };
-                let delete_table_state = matches!(operation, TableStateOperation::Delete { .. });
+                let detach = matches!(operation, TableStateOperation::Detach { .. });
+                let delete_table_state =
+                    !matches!(operation, TableStateOperation::PrepareForCopy { .. });
 
                 inner.usable = false;
                 self.transaction(async |tx| {
-                    pg_destination_table_metadata::delete_destination_table_metadata(
-                        tx.executor(),
-                        self.pipeline_id.as_str(),
-                        table_id,
-                    )
-                    .await
-                    .map_err(|err| {
-                        etl_error!(
-                            ErrorKind::SourceQueryFailed,
-                            "Destination table metadata deletion failed",
-                            source: err
+                    if !detach {
+                        pg_destination_table_metadata::delete_destination_table_metadata(
+                            tx.executor(),
+                            self.pipeline_id.as_str(),
+                            table_id,
                         )
-                    })?;
+                        .await
+                        .map_err(|err| {
+                            etl_error!(
+                                ErrorKind::SourceQueryFailed,
+                                "Destination table metadata deletion failed",
+                                source: err
+                            )
+                        })?;
 
-                    schema::delete_table_schema_for_table(
-                        tx.executor(),
-                        self.pipeline_id.as_str(),
-                        table_id,
-                    )
-                    .await
-                    .map_err(|err| {
-                        etl_error!(
-                            ErrorKind::SourceQueryFailed,
-                            "Table schema deletion failed",
-                            source: err
+                        schema::delete_table_schema_for_table(
+                            tx.executor(),
+                            self.pipeline_id.as_str(),
+                            table_id,
                         )
-                    })?;
-
+                        .await
+                        .map_err(|err| {
+                            etl_error!(
+                                ErrorKind::SourceQueryFailed,
+                                "Table schema deletion failed",
+                                source: err
+                            )
+                        })?;
+                    }
                     if delete_table_state {
                         pg_table_state::delete_table_state(
                             tx.executor(),
@@ -858,8 +862,10 @@ impl TableStateLifecycleStore for PostgresStore {
                     emit_table_metrics(&inner.state_counts);
                 }
 
-                inner.table_schemas.remove_table(table_id);
-                inner.destination_tables_metadata.remove(&table_id);
+                if !detach {
+                    inner.table_schemas.remove_table(table_id);
+                    inner.destination_tables_metadata.remove(&table_id);
+                }
             }
             TableStateOperation::ResetForResync => {
                 let (state_type, metadata) = TableState::Init.to_storage_format()?;

@@ -17,6 +17,7 @@ mod core;
 mod duckdb_error;
 mod encoding;
 mod external_maintenance;
+mod identity;
 mod inline_size;
 mod metrics;
 mod replay_epoch;
@@ -33,7 +34,7 @@ use etl::{
 pub use etl_config::shared::DuckLakeWriterConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::retry::{ClassifiedError, classified_error, classified_error_with_detail};
+use crate::retry::{ClassifiedError, classified_error};
 
 /// The DuckDB catalog alias used in every `lake.<table>` qualified name.
 pub(super) const LAKE_CATALOG: &str = "lake";
@@ -119,21 +120,6 @@ impl DuckLakeTableName {
                 source,
             )
         })
-    }
-
-    /// Parses and validates a stored replication target before restoring it.
-    pub(super) fn from_metadata_id(value: &str) -> EtlResult<Self> {
-        let table_name: Self = serde_json::from_str(value).map_err(|source| {
-            classified_error_with_detail(
-                ErrorKind::InvalidState,
-                "DuckLake destination table metadata is invalid",
-                format!("destination_table_id={value}"),
-                source,
-            )
-        })?;
-        table_name.validate_source_target()?;
-
-        Ok(table_name)
     }
 
     /// Returns whether this is an internal ETL helper table.

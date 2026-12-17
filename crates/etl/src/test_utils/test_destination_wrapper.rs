@@ -253,6 +253,10 @@ where
         "wrapper"
     }
 
+    fn retain_mapping_on_unpublish() -> bool {
+        D::retain_mapping_on_unpublish()
+    }
+
     fn update_row_requirement() -> UpdateRowRequirement {
         D::update_row_requirement()
     }

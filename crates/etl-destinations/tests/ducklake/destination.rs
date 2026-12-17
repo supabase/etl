@@ -45,7 +45,10 @@ use etl::{
         ColumnSchema, IdentityMask, PgLsn, ReplicatedTableSchema, ReplicationMask, SnapshotId,
         TableId, TableName, TableSchema, Type as PgType,
     },
-    store::{DestinationStore, MemoryStore, SchemaStore, StateStore, TableStateLifecycleStore},
+    store::{
+        DestinationStore, MemoryStore, SchemaStore, StateStore, TableState,
+        TableStateLifecycleStore,
+    },
     test_utils::{
         destination::{
             drop_table_for_copy as drop_table_for_copy_with_result,
@@ -470,6 +473,7 @@ async fn assert_pending_layout_failure_does_not_block_writes(sorting: bool) {
     let replicated = make_replicated_table_schema(&schema);
     let table_name = table_name_to_ducklake_table_name(&schema.name).unwrap();
     let store = MemoryStore::new();
+    store.update_table_state(schema.id, TableState::Ready).await.unwrap();
     store.store_table_schema(schema).await.unwrap();
     let initial = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
     initial
@@ -2784,6 +2788,7 @@ async fn replay_helpers_reject_copy_and_reset() {
         // A safe source name does not make the stored target safe.
         let source = make_schema(id, "public", "ordinary_source");
         let replicated = make_replicated_table_schema(&source);
+        store.update_table_state(source.id, TableState::Ready).await.unwrap();
         store.store_table_schema(source.clone()).await.unwrap();
         let metadata = DestinationTableMetadata::new_creating(
             DuckLakeTableName::new("main", table).to_metadata_id().unwrap(),
@@ -3934,6 +3939,7 @@ async fn startup_after_restart_does_not_reconcile_applied_metadata_missing_colum
     let table_name = table_name_to_ducklake_table_name(&old_schema.name).unwrap();
 
     let store = MemoryStore::new();
+    store.update_table_state(old_schema.id, TableState::Ready).await.unwrap();
     store.store_table_schema(old_schema.clone()).await.unwrap();
     store.store_table_schema(new_schema.clone()).await.unwrap();
 
@@ -3990,6 +3996,7 @@ async fn startup_after_restart_recovers_applying_schema_change() {
     let table_name = table_name_to_ducklake_table_name(&old_schema.name).unwrap();
 
     let store = MemoryStore::new();
+    store.update_table_state(old_schema.id, TableState::Ready).await.unwrap();
     store.store_table_schema(old_schema.clone()).await.unwrap();
     store.store_table_schema(new_schema.clone()).await.unwrap();
 
@@ -4064,6 +4071,7 @@ async fn startup_after_restart_recovers_publication_mask_expansion() {
     let table_name = table_name_to_ducklake_table_name(&previous_schema.name).unwrap();
 
     let store = MemoryStore::new();
+    store.update_table_state(previous_schema.id, TableState::Ready).await.unwrap();
     store.store_table_schema(previous_schema.clone()).await.unwrap();
     store.store_table_schema(target_schema.clone()).await.unwrap();
 
@@ -4180,6 +4188,7 @@ async fn startup_after_restart_drops_stale_rename_source_when_target_exists() {
     let table_name = table_name_to_ducklake_table_name(&old_schema.name).unwrap();
 
     let store = MemoryStore::new();
+    store.update_table_state(old_schema.id, TableState::Ready).await.unwrap();
     store.store_table_schema(old_schema.clone()).await.unwrap();
     store.store_table_schema(new_schema.clone()).await.unwrap();
 
@@ -4274,6 +4283,7 @@ async fn startup_after_restart_rejects_applying_schema_change_with_pruned_previo
     let table_name = table_name_to_ducklake_table_name(&old_schema.name).unwrap();
 
     let store = MemoryStore::new();
+    store.update_table_state(old_schema.id, TableState::Ready).await.unwrap();
     store.store_table_schema(old_schema.clone()).await.unwrap();
     store.store_table_schema(new_schema.clone()).await.unwrap();
 
@@ -4333,6 +4343,7 @@ async fn startup_after_restart_recovers_creating_metadata() {
     let table_name = table_name_to_ducklake_table_name(&schema.name).unwrap();
 
     let store = MemoryStore::new();
+    store.update_table_state(schema.id, TableState::Ready).await.unwrap();
     store.store_table_schema(schema.clone()).await.unwrap();
     let creating_metadata = DestinationTableMetadata::new_creating(
         table_name.to_metadata_id().unwrap(),
@@ -4364,6 +4375,7 @@ async fn startup_after_restart_does_not_recreate_missing_applied_table() {
     let replicated_table_schema = make_replicated_table_schema(&schema);
     let table_name = table_name_to_ducklake_table_name(&schema.name).unwrap();
     let store = MemoryStore::new();
+    store.update_table_state(schema.id, TableState::Ready).await.unwrap();
     store.store_table_schema(schema.clone()).await.unwrap();
     store
         .store_destination_table_metadata(
@@ -6457,6 +6469,7 @@ async fn partition_layout_reconciles_without_rewriting_historical_files() {
     let replicated = make_replicated_table_schema(&schema);
     let table_name = table_name_to_ducklake_table_name(&schema.name).unwrap();
     let store = MemoryStore::new();
+    store.update_table_state(schema.id, TableState::Ready).await.unwrap();
     store.store_table_schema(schema).await.unwrap();
     let mut previous_files = Vec::<String>::new();
     for (index, keys) in [
@@ -6613,6 +6626,7 @@ async fn partition_layout_rejects_unreplicated_and_incompatible_columns() {
         let schema = make_schema(1, "public", "events");
         let replicated = make_replicated_table_schema(&schema);
         let store = MemoryStore::new();
+        store.update_table_state(schema.id, TableState::Ready).await.unwrap();
         store.store_table_schema(schema).await.unwrap();
         let config = DuckLakeTablePartitioningConfig::new(vec![DuckLakeTablePartitionConfig::new(
             "public".to_owned(),
@@ -6768,6 +6782,7 @@ async fn partition_layout_timestamptz_preserves_copied_rows_during_cdc() {
     let replicated = make_replicated_table_schema(&schema);
     let table_name = table_name_to_ducklake_table_name(&schema.name).unwrap();
     let store = MemoryStore::new();
+    store.update_table_state(schema.id, TableState::Ready).await.unwrap();
     store.store_table_schema(schema).await.unwrap();
     let row = |id, day| {
         let timestamp = NaiveDate::from_ymd_opt(2026, 11, day)
@@ -6905,6 +6920,7 @@ async fn partition_layout_handles_source_schema_changes() {
         let new_replicated = make_replicated_table_schema(&new_schema);
         let table_name = table_name_to_ducklake_table_name(&old_schema.name).unwrap();
         let store = MemoryStore::new();
+        store.update_table_state(old_schema.id, TableState::Ready).await.unwrap();
         store.store_table_schema(old_schema.clone()).await.unwrap();
         store.store_table_schema(new_schema.clone()).await.unwrap();
         let config = DuckLakeTablePartitioningConfig::new(vec![DuckLakeTablePartitionConfig::new(
@@ -7059,7 +7075,9 @@ async fn startup_layout_failure_is_isolated_and_retried() {
         let healthy_replicated = make_replicated_table_schema(&healthy);
         let broken_replicated = make_replicated_table_schema(&broken);
         let store = MemoryStore::new();
+        store.update_table_state(healthy.id, TableState::Ready).await.unwrap();
         store.store_table_schema(healthy).await.unwrap();
+        store.update_table_state(broken.id, TableState::Ready).await.unwrap();
         store.store_table_schema(broken).await.unwrap();
         let initial = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
         for schema in [&healthy_replicated, &broken_replicated] {
@@ -7172,6 +7190,7 @@ async fn check_periodic_layout_reconciliation(catalog_url: Url, data_url: Url) {
     for (id, name) in [(1, "events"), (2, "broken"), (3, "unmanaged")] {
         let schema = make_schema(id, "public", name);
         schemas.push(make_replicated_table_schema(&schema));
+        store.update_table_state(schema.id, TableState::Ready).await.unwrap();
         store.store_table_schema(schema).await.unwrap();
     }
     let initial = new_test_destination(&catalog_url, &data_url, store.clone()).await;

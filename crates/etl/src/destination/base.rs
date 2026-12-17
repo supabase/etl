@@ -43,6 +43,13 @@ pub trait Destination {
     /// Returns the name of the destination.
     fn name() -> &'static str;
 
+    /// Whether publication removal must preserve the destination mapping and
+    /// its source schemas for a subsequent drop before re-copy. Opt in only
+    /// when the destination can verify ownership before dropping the table.
+    fn retain_mapping_on_unpublish() -> bool {
+        false
+    }
+
     /// Returns whether this destination can apply partial update rows.
     ///
     /// ETL uses this before copying a table to warn when the table's replica
@@ -70,10 +77,11 @@ pub trait Destination {
     ///
     /// ETL calls this hook during pipeline startup, after destination table
     /// metadata, table schemas, and table states have been loaded and tables
-    /// removed from the publication have been purged from ETL-owned state. It
+    /// removed from the publication have released their replication state. It
     /// runs before workers begin submitting table-specific writes. Destinations
     /// can use it to reconcile durable destination state with their physical
-    /// objects after a process restart. The default implementation is a no-op.
+    /// objects after a process restart. Destinations retaining mappings must
+    /// exclude unpublished tables from recovery. The default is a no-op.
     fn startup(&self) -> impl Future<Output = EtlResult<()>> + Send {
         async { Ok(()) }
     }

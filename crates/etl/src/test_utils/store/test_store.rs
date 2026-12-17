@@ -392,7 +392,7 @@ impl TableStateLifecycleStore for TestStore {
                     inner.table_state_history.entry(table_id).or_default().push(state.clone());
                 }
             }
-            TableStateOperation::Delete { table_id } => {
+            TableStateOperation::Detach { table_id } | TableStateOperation::Delete { table_id } => {
                 inner.table_state_history.remove(&table_id);
             }
             TableStateOperation::PrepareForCopy { .. } => {}
