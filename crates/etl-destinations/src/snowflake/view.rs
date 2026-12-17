@@ -21,6 +21,20 @@ use crate::snowflake::{
     sql_client::SqlClient,
 };
 
+/// A parked view with this suffix needs a fresh copy, even if the stored
+/// schema appears to support materialization.
+const BLOCKED_SUFFIX: &str = ":blocked";
+
+/// When the public and pending names must be free of foreign objects.
+enum Lookup {
+    /// A new view needs both names.
+    Create,
+    /// Only an existing managed view reserves the names.
+    Reconcile,
+    /// Cleanup and unsupported schemas leave foreign objects alone.
+    OwnedOnly,
+}
+
 /// Fingerprints a definition or a long raw name using the same stable encoding.
 fn fingerprint(value: &str) -> String {
     Sha256::digest(value.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
@@ -35,7 +49,7 @@ pub(super) struct CompanionView<'a> {
     /// Reserved name that retains ownership and grants while the view is
     /// offline.
     pending: String,
-    /// Exact owner prefix; the remaining comment is the definition fingerprint.
+    /// Exact owner prefix followed by a fingerprint and optional block marker.
     /// Numeric owner markers are retained to recognize existing views.
     owner: String,
 }
@@ -69,21 +83,31 @@ impl<'a> CompanionView<'a> {
     /// Restores a view only after the caller has established a usable raw
     /// schema.
     ///
-    /// Initial creation is retriable under Creating; later replacements require
-    /// Applied metadata. A failed replacement leaves the parked view and grants
-    /// available for the next attempt. Unsupported complete-row schemas retain
-    /// their existing raw-only behavior.
+    /// Only a fresh copy can start a view. An applied table without an owned
+    /// view may contain deletes that cannot be matched by primary key, even
+    /// if the current source identity would support a view.
     pub(super) async fn prepare<T: TokenProvider>(
         &self,
         sql: &SqlClient<T>,
         schema: &ReplicatedTableSchema,
+        creating: bool,
     ) -> Result<()> {
         let table = self.table;
         let query = match view_query(table, schema) {
             Ok(query) => query,
             Err(error @ (Error::UnsupportedIdentity(_) | Error::Config(_))) => {
-                if self.existing(sql, false).await?.is_some() {
-                    self.park(sql).await?;
+                if let Some((name, comment)) = self.existing(sql, Lookup::OwnedOnly).await? {
+                    // Mark first so an interrupted rename cannot look like
+                    // recoverable DDL.
+                    if !comment.ends_with(BLOCKED_SUFFIX) {
+                        sql.execute_ddl(&format!(
+                            "alter view {} set comment = {}",
+                            sql.fully_qualified_name(&name),
+                            quote_string_literal(&format!("{comment}{BLOCKED_SUFFIX}")),
+                        ))
+                        .await?;
+                    }
+                    self.park_owned(sql, &name).await?;
                     return Err(Error::CompanionViewUnsupported {
                         name: self.name.clone(),
                         pending: self.pending.clone(),
@@ -99,6 +123,25 @@ impl<'a> CompanionView<'a> {
             }
             Err(error) => return Err(error),
         };
+
+        let lookup = if creating { Lookup::Create } else { Lookup::Reconcile };
+        let existing = self.existing(sql, lookup).await?;
+        if !creating {
+            let Some((name, comment)) = &existing else {
+                return Ok(());
+            };
+            if comment.ends_with(BLOCKED_SUFFIX) {
+                // Finish parking if the process stopped after marking the
+                // public view.
+                self.park_owned(sql, name).await?;
+                return Err(Error::Config(format!(
+                    "Snowflake companion view '{}' is blocked. Resynchronize the table with a \
+                     supported replica identity and source column names",
+                    self.name
+                )));
+            }
+        }
+
         let mut columns = schema
             .column_schemas()
             .map(|column| {
@@ -126,7 +169,6 @@ impl<'a> CompanionView<'a> {
         ]);
         let definition = format!("({}) as {query}", columns.join(", "));
         let marker = format!("{}{}", self.owner, fingerprint(&definition));
-        let existing = self.existing(sql, true).await?;
         match existing {
             Some((name, comment)) if name == self.name && comment == marker => Ok(()),
             Some((name, _)) => {
@@ -143,9 +185,15 @@ impl<'a> CompanionView<'a> {
     /// Removes the public name before any raw-table DDL, retaining access
     /// grants.
     pub(super) async fn park<T: TokenProvider>(&self, sql: &SqlClient<T>) -> Result<()> {
-        if let Some((name, _)) = self.existing(sql, false).await?
-            && name == self.name
-        {
+        if let Some((name, _)) = self.existing(sql, Lookup::OwnedOnly).await? {
+            self.park_owned(sql, &name).await?;
+        }
+        Ok(())
+    }
+
+    /// Parks an already verified public view, leaving a pending one in place.
+    async fn park_owned<T: TokenProvider>(&self, sql: &SqlClient<T>, name: &str) -> Result<()> {
+        if name == self.name {
             self.rename(sql, &self.name, &self.pending).await?;
         }
         Ok(())
@@ -153,10 +201,18 @@ impl<'a> CompanionView<'a> {
 
     /// Removes a view when resync moves this source to another physical name.
     pub(super) async fn remove<T: TokenProvider>(&self, sql: &SqlClient<T>) -> Result<()> {
-        if let Some((name, _)) = self.existing(sql, false).await? {
+        if let Some((name, _)) = self.existing(sql, Lookup::OwnedOnly).await? {
             sql.execute_ddl(&format!("drop view {}", sql.fully_qualified_name(&name))).await?;
         }
         Ok(())
+    }
+
+    /// Accepts only the original v1 signature and its exact blocked form.
+    fn owns(&self, comment: &str) -> bool {
+        let comment = comment.strip_suffix(BLOCKED_SUFFIX).unwrap_or(comment);
+        comment.strip_prefix(&self.owner).is_some_and(|digest| {
+            digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        })
     }
 
     /// Returns the sole owned view. Creation requires both names to be free of
@@ -164,26 +220,17 @@ impl<'a> CompanionView<'a> {
     async fn existing<T: TokenProvider>(
         &self,
         sql: &SqlClient<T>,
-        reject_foreign: bool,
+        lookup: Lookup,
     ) -> Result<Option<(String, String)>> {
         let objects = sql.objects_starting_with(&self.name).await?;
         let mut existing = None;
+        let mut foreign = None;
         for (name, kind, comment) in objects {
             if name != self.name && name != self.pending {
                 continue;
             }
-            let signature = comment.strip_prefix(&self.owner);
-            if kind != "VIEW"
-                || !signature.is_some_and(|value| {
-                    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
-                })
-            {
-                if reject_foreign {
-                    return Err(Error::Config(format!(
-                        "Snowflake object '{name}' conflicts with an ETL companion view; use an \
-                         unused destination namespace or resolve the collision"
-                    )));
-                }
+            if kind != "VIEW" || !self.owns(&comment) {
+                foreign = Some(name);
                 continue;
             }
             if existing.is_some() {
@@ -194,6 +241,17 @@ impl<'a> CompanionView<'a> {
                 )));
             }
             existing = Some((name, comment));
+        }
+        let reject_foreign = match lookup {
+            Lookup::Create => true,
+            Lookup::Reconcile => existing.is_some(),
+            Lookup::OwnedOnly => false,
+        };
+        if reject_foreign && let Some(name) = foreign {
+            return Err(Error::Config(format!(
+                "Snowflake object '{name}' conflicts with an ETL companion view; use an unused \
+                 destination namespace or resolve the collision"
+            )));
         }
         Ok(existing)
     }
@@ -244,6 +302,19 @@ mod tests {
     use etl::schema::{TableId, TableName};
 
     use crate::{snowflake::view::CompanionView, table_name::try_stringify_table_name};
+
+    #[test]
+    fn ownership_requires_an_exact_fingerprint_and_optional_block_marker() {
+        let view = CompanionView::new(&"150".into(), TableId::new(42), "PUBLIC_USERS");
+        let marker = format!("{}{}", view.owner, "a".repeat(64));
+        assert!(view.owns(&marker));
+        assert!(view.owns(&format!("{marker}:blocked")));
+        assert!(!view.owns(&format!("{marker}:blocked:blocked")));
+        assert!(!view.owns(&format!("{marker}:unknown")));
+        assert!(!view.owns(&format!("{}:blocked", view.owner)));
+        assert!(!view.owns(&format!("{}{}:blocked", view.owner, "z".repeat(64))));
+        assert!(!view.owns(&format!("{}:blocked", marker.replace("150", "151"))));
+    }
 
     #[test]
     fn companion_names_do_not_collide_with_encoded_source_names() {
