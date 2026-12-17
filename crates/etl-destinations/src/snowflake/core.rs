@@ -179,7 +179,7 @@ where
         && metadata.is_applied()
     {
         ensure_destination_schema_matches_metadata("Snowflake", table_id, &metadata, table_schema)?;
-        if client.is_table_ready(table_id).await {
+        if client.is_table_ready(table_schema).await {
             return Ok(());
         }
     }
@@ -238,10 +238,7 @@ where
                 .prepare_table(&table, metadata.table_id(), &columns, false)
                 .await
                 .map_err(EtlError::from)?;
-            client
-                .prepare_view(&table, metadata.table_id(), table_schema)
-                .await
-                .map_err(EtlError::from)?;
+            client.prepare_view(&table, &metadata, table_schema).await.map_err(EtlError::from)?;
             return Ok(());
         }
         Some(metadata) if metadata.is_creating() => {
@@ -286,7 +283,7 @@ where
     let table_name = creating_metadata.table_id();
     client.prepare_table(&table, table_name, &columns, true).await.map_err(EtlError::from)?;
 
-    client.prepare_view(&table, table_name, table_schema).await.map_err(EtlError::from)?;
+    client.prepare_view(&table, &creating_metadata, table_schema).await.map_err(EtlError::from)?;
 
     // Publish completion only after the table, channel, and view are ready.
     store.store_destination_table_metadata(table_id, creating_metadata.to_applied()).await?;
@@ -388,7 +385,7 @@ where
             })?;
         ensure_snowflake_metadata_applied(table_id, &metadata)?;
         ensure_destination_schema_matches_metadata("Snowflake", table_id, &metadata, table_schema)?;
-        if self.client.is_table_ready(table_id).await {
+        if self.client.is_table_ready(table_schema).await {
             return Ok(());
         }
 
@@ -614,6 +611,10 @@ where
                         "Snowflake data segment contains multiple schema snapshots or projections"
                     );
                 }
+                if cached.schema.identity_type() != table_schema.identity_type() {
+                    self.prepare_table_for_writes(table_schema).await?;
+                    cached.schema = table_schema.clone();
+                }
                 Ok(cached)
             }
             None => {
@@ -711,7 +712,14 @@ where
 
         let table = self.client.lock_table(table_id).await;
         self.client.invalidate_view(&table).await;
-        if plan.ordered_operations().iter().any(|operation| match operation {
+        // The applied snapshot loses the replica identity. Block a managed
+        // view before parking it for DDL could make it look recoverable.
+        if !schema::supports_primary_key_identity(new_schema) {
+            self.client
+                .prepare_view(&table, &metadata, new_schema)
+                .await
+                .map_err(EtlError::from)?;
+        } else if plan.ordered_operations().iter().any(|operation| match operation {
             SchemaOperation::DropColumn { .. } => true,
             SchemaOperation::AlterColumn { alteration } => {
                 alteration.kind() == ColumnAlterationKind::Rename
@@ -744,13 +752,12 @@ where
         }
 
         self.client.refresh_table(&table_id, &target_columns).await.map_err(EtlError::from)?;
-        self.store
-            .store_destination_table_metadata(table_id, updated_metadata.to_applied())
-            .await?;
+        let applied = updated_metadata.to_applied();
+        self.store.store_destination_table_metadata(table_id, applied.clone()).await?;
 
         // Raw schema completion is durable before derived-view work. Failure
         // here retries view reconciliation without replaying successful DDL.
-        self.client.prepare_view(&table, &table_name, new_schema).await.map_err(EtlError::from)?;
+        self.client.prepare_view(&table, &applied, new_schema).await.map_err(EtlError::from)?;
 
         info!(table_id = ?table_id, "schema change applied");
         Ok(true)
@@ -815,7 +822,7 @@ where
                     .map_err(EtlError::from)?;
                 self.writer
                     .client
-                    .prepare_view(&table, metadata.table_id(), &schema)
+                    .prepare_view(&table, &metadata, &schema)
                     .await
                     .map_err(EtlError::from)
             })

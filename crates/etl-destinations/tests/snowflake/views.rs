@@ -5,9 +5,11 @@ use std::sync::Arc;
 use etl::{
     data::{Cell, TableRow},
     destination::{Destination as _, DestinationTableMetadata, WriteEventsDurability},
+    error::ErrorKind,
     event::{Event, RelationEvent},
     schema::{
-        ColumnSchema, ReplicatedTableSchema, SnapshotId, TableId, TableName, TableSchema, Type,
+        ColumnSchema, IdentityMask, ReplicatedTableSchema, SnapshotId, TableId, TableName,
+        TableSchema, Type,
     },
     store::{SchemaStore, StateStore, TableState, TableStateLifecycleStore},
     test_utils::{
@@ -21,6 +23,83 @@ use serde_json::json;
 use crate::snowflake::common::{
     build_auth, companion_name, companion_query, quote, with_table_cleanup,
 };
+
+/// A primary key in the stored snapshot does not prove that deletes carry it.
+#[tokio::test]
+#[ignore = "requires Snowflake test credentials"]
+async fn restart_keeps_raw_only_and_blocked_views_offline() {
+    let auth = build_auth();
+    let config = auth.config().clone_without_credentials();
+    let sql = SqlClient::new(
+        config.clone_without_credentials(),
+        Arc::clone(&auth),
+        reqwest::Client::new(),
+    );
+    let name = format!("identity{}", uuid::Uuid::new_v4().simple());
+    let physical = format!("PUBLIC_{name}").to_uppercase();
+    let namespace = format!("{}.{}", quote(config.database()), quote(config.schema()));
+    let public = format!("{namespace}.{physical}_CURRENT");
+    let pending = format!("{public}_PENDING");
+    let id = TableId::new(1181);
+    let schema = ReplicatedTableSchema::all(Arc::new(TableSchema::new(
+        id,
+        TableName::new("public".into(), name),
+        vec![
+            ColumnSchema::new("id".into(), Type::INT4, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("code".into(), Type::TEXT, -1, 2, false),
+        ],
+    )));
+    let alternate = ReplicatedTableSchema::from_masks(
+        Arc::new(schema.inner().clone()),
+        schema.replication_mask().clone(),
+        IdentityMask::from_bytes(vec![0, 1]),
+    );
+    let store = TestStore::new();
+    let fresh = || Destination::new(Client::new(Arc::clone(&auth), "1181".into()), store.clone());
+    let views = format!("show views in schema {namespace} starts with '{physical}_CURRENT'");
+    with_table_cleanup(&sql, &[&physical], || async {
+        store.store_table_schema(schema.inner().clone()).await.unwrap();
+        write_table_rows(&fresh(), &alternate, vec![]).await.unwrap();
+        store.update_table_state(id, TableState::Ready).await.unwrap();
+        let reopened = fresh();
+        reopened.startup().await.unwrap();
+        assert!(query_rows(&sql, &views).await.unwrap().is_empty());
+        write_table_rows(&reopened, &alternate, vec![]).await.unwrap();
+        // A later primary-key identity cannot repair alternate-key deletes.
+        write_table_rows(&reopened, &schema, vec![]).await.unwrap();
+        assert!(query_rows(&sql, &views).await.unwrap().is_empty());
+
+        store.reset_table_states_for_resync().await.unwrap();
+        drop_table_for_copy(&reopened, &schema).await.unwrap();
+        store.prepare_table_state_for_copy(id).await.unwrap();
+        store.store_table_schema(schema.inner().clone()).await.unwrap();
+        write_table_rows(&reopened, &schema, vec![]).await.unwrap();
+        store.update_table_state(id, TableState::Ready).await.unwrap();
+        query_rows(&sql, &format!("select * from {public}")).await.unwrap();
+
+        // An unchanged snapshot must still recheck the identity on the stream.
+        let restarted = fresh();
+        restarted.startup().await.unwrap();
+        let error = write_events(
+            &restarted,
+            WriteEventsDurability::RequireDurable,
+            vec![Event::Relation(RelationEvent { replicated_table_schema: alternate })],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ConfigError);
+        let retry = write_table_rows(&restarted, &schema, vec![]).await.unwrap_err();
+        assert_eq!(retry.kind(), ErrorKind::ConfigError);
+        assert_eq!(fresh().startup().await.unwrap_err().kind(), ErrorKind::ConfigError);
+        assert!(query_rows(&sql, &format!("select * from {public}")).await.is_err());
+
+        // Simulate interruption between writing the block marker and parking.
+        sql.execute_ddl(&format!("alter view {pending} rename to {public}")).await.unwrap();
+        assert_eq!(fresh().startup().await.unwrap_err().kind(), ErrorKind::ConfigError);
+        query_rows(&sql, &format!("select * from {pending}")).await.unwrap();
+    })
+    .await;
+}
 
 /// Covers view ownership, restart recovery, grants, mappings, and raw-only
 /// tables with three tiny tables. Row correctness across real pgoutput DDL is
@@ -364,8 +443,9 @@ async fn companion_view_lifecycle_and_ownership() {
             vec![ColumnSchema::new("id".into(), Type::INT4, -1, 1, false).with_primary_key(1)],
         )));
         store.store_table_schema(long.inner().clone()).await.unwrap();
-        // Seed an applied raw table directly to isolate SQL/view identifier
-        // handling from the separate Snowpipe pipe/channel naming limits.
+        // Seed an applied raw table and owned view to isolate SQL/view
+        // identifier handling from the separate Snowpipe pipe/channel
+        // naming limits.
         sql.create_table_if_not_exists(
             &long_physical,
             "\"id\" integer, \"_cdc_operation\" varchar not null, \"_cdc_sequence_number\" \
@@ -391,12 +471,19 @@ async fn companion_view_lifecycle_and_ownership() {
             )
             .await
             .unwrap();
+        let long_public = fqn(&companion_name(&long_physical));
+        let long_pending = fqn(&format!("{}_PENDING", companion_name(&long_physical)));
+        sql.execute_ddl(&format!(
+            "create view {long_public} comment = \
+             'supabase-etl:view:v1:[1178,1180,\"{long_physical}\"]:{}' as select 1 as sentinel",
+            "0".repeat(64)
+        ))
+        .await
+        .unwrap();
         fresh().startup().await.unwrap();
         assert!(
             query_rows(&sql, &companion_query(&config, &long_physical)).await.unwrap().is_empty()
         );
-        let long_public = fqn(&companion_name(&long_physical));
-        let long_pending = fqn(&format!("{}_PENDING", companion_name(&long_physical)));
         sql.execute_ddl(&format!("alter view {long_public} rename to {long_pending}"))
             .await
             .unwrap();
