@@ -1,12 +1,13 @@
 use std::{
     cell::RefCell,
-    fmt::{Display, Write},
+    fmt::{self, Display, Write},
 };
 
 use etl::{
     data::{ArrayCell, Cell, TableRow, Timestamp, format_date, format_timestamp},
     error::{ErrorKind, EtlError, EtlResult},
     etl_error,
+    schema::ReplicatedTableSchema,
 };
 use prost::bytes;
 
@@ -86,39 +87,50 @@ fn timestamp_micros(value: &Timestamp<chrono::DateTime<chrono::Utc>>) -> EtlResu
 /// keeping only the resulting bytes means formatting happens exactly once per
 /// row and the source cells don't have to be kept alive alongside their
 /// encoding.
-#[derive(Debug)]
 pub(super) struct BigQueryTableRow(Box<[u8]>);
+
+impl fmt::Debug for BigQueryTableRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BigQueryTableRow").field("encoded_bytes", &self.0.len()).finish()
+    }
+}
 
 impl BigQueryTableRow {
     /// Encodes tagged cells into a row, preserving sparse field positions.
     pub(super) fn try_from_tagged_cells(
         tagged_cells: impl IntoIterator<Item = (usize, Cell)>,
     ) -> Result<Self, EtlError> {
-        Self::try_from_cells_with_tail(tagged_cells, |_| {})
+        Self::try_from_cells_with_tail(tagged_cells, None, |_| {})
     }
 
     /// Encodes CDC metadata after the source cells at tags based on the full
     /// replicated schema width, including for sparse deletes.
     pub(super) fn try_from_cdc_cells(
         tagged_cells: impl IntoIterator<Item = (usize, Cell)>,
-        source_column_count: usize,
+        schema: &ReplicatedTableSchema,
         operation: &'static str,
         sequence_number: impl Display,
     ) -> Result<Self, EtlError> {
-        Self::try_from_cells_with_tail(tagged_cells, move |EncodeScratch { row, text }| {
-            let operation = bytes::Bytes::from_static(operation.as_bytes());
-            prost::encoding::bytes::encode((source_column_count + 1) as u32, &operation, row);
-            encode_display(sequence_number, (source_column_count + 2) as u32, text, row);
-        })
+        let source_column_count = schema.column_schemas().len();
+        Self::try_from_cells_with_tail(
+            tagged_cells,
+            Some(schema),
+            move |EncodeScratch { row, text }| {
+                let operation = bytes::Bytes::from_static(operation.as_bytes());
+                prost::encoding::bytes::encode((source_column_count + 1) as u32, &operation, row);
+                encode_display(sequence_number, (source_column_count + 2) as u32, text, row);
+            },
+        )
     }
 
     /// Reuses thread-local buffers for source cells and any trailing fields.
     fn try_from_cells_with_tail(
         tagged_cells: impl IntoIterator<Item = (usize, Cell)>,
+        schema: Option<&ReplicatedTableSchema>,
         encode_tail: impl FnOnce(&mut EncodeScratch),
     ) -> Result<Self, EtlError> {
         ENCODE_SCRATCH.with_borrow_mut(|scratch| {
-            let encoded = Self::encode(tagged_cells, scratch, encode_tail);
+            let encoded = Self::encode(tagged_cells, scratch, schema, encode_tail);
             scratch.trim();
 
             encoded
@@ -129,6 +141,7 @@ impl BigQueryTableRow {
     fn encode(
         tagged_cells: impl IntoIterator<Item = (usize, Cell)>,
         scratch: &mut EncodeScratch,
+        schema: Option<&ReplicatedTableSchema>,
         encode_tail: impl FnOnce(&mut EncodeScratch),
     ) -> Result<Self, EtlError> {
         let EncodeScratch { row, text } = scratch;
@@ -136,10 +149,25 @@ impl BigQueryTableRow {
 
         for (index, cell) in tagged_cells {
             cell_encode_prost(&cell, index as u32, text, row).map_err(|err| {
+                // Protobuf tags are one-based positions in the replicated
+                // schema. Sparse deletes may skip earlier fields entirely.
+                let position = index - 1;
+                let detail = if let Some(schema) = schema
+                    && let Some(column) = schema.column_schemas().nth(position)
+                {
+                    format!(
+                        "source_table={}, source_table_id={}, column={:?}, field_number={index}",
+                        schema.name(),
+                        schema.id(),
+                        column.name
+                    )
+                } else {
+                    format!("Cell at index {position} could not be encoded")
+                };
                 classified_error_with_detail(
                     err.kind(),
                     "Cell encoding failed for BigQuery",
-                    format!("Cell at index {} could not be encoded", index - 1),
+                    detail,
                     err,
                 )
             })?;
@@ -432,6 +460,13 @@ mod tests {
     use serde_json::from_str;
 
     use super::*;
+
+    #[test]
+    fn row_debug_reports_only_the_encoded_length() {
+        let row =
+            BigQueryTableRow::try_from(TableRow::new(vec![Cell::String("sample".into())])).unwrap();
+        assert_eq!(format!("{row:?}"), "BigQueryTableRow { encoded_bytes: 8 }");
+    }
 
     #[test]
     fn oversized_encoding_releases_scratch_and_preserves_wire_bytes() {
