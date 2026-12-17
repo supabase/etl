@@ -754,6 +754,96 @@ fn checkpoint_lake(catalog: &Url, data: &Url) {
     conn.execute_batch("CHECKPOINT").map_err(RedactedDuckDbError::from).unwrap();
 }
 
+/// Times each CDC write separately on a fresh Postgres catalog. Only the
+/// destination call is timed. Zero files selects inline data.
+async fn measure_delete_writes(sample: usize, files: i32, sizes: impl IntoIterator<Item = u64>) {
+    use std::time::Instant;
+
+    const ROWS: i32 = 100_000;
+
+    let lake = create_test_lake("bulk_deletes").await;
+    let schema = make_schema(1, "public", "bulk_deletes");
+    let replicated = make_replicated_table_schema(&schema);
+    let name = table_name_to_ducklake_table_name(&schema.name).unwrap();
+    let table = qualified_lake_table_name(&name);
+    let store = MemoryStore::new();
+    store.store_table_schema(schema).await.unwrap();
+    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store).await;
+    destination.write_table_rows_for_tests(&replicated, Vec::new()).await.unwrap();
+
+    {
+        let conn =
+            open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&name]).await;
+        let limit = if files == 0 { ROWS + 1 } else { 0 };
+        conn.execute_batch(&format!(
+            "call lake.set_option('data_inlining_row_limit', {limit}, schema => 'public', \
+             table_name => 'bulk_deletes')"
+        ))
+        .map_err(RedactedDuckDbError::from)
+        .unwrap();
+        // Separate commits force one file per range when inlining is off.
+        let chunks = files.max(1);
+        for chunk in 0..chunks {
+            let start = chunk * ROWS / chunks;
+            let end = (chunk + 1) * ROWS / chunks;
+            conn.execute_batch(&format!(
+                "insert into {table} select i, 'payload' from range({start}, {end}) r(i)"
+            ))
+            .map_err(RedactedDuckDbError::from)
+            .unwrap();
+        }
+        assert_eq!(count_rows(&conn, &name), i64::from(ROWS));
+        assert_eq!(count_table_files(&lake.data_dir, &name), usize::try_from(files).unwrap());
+    }
+
+    // A stride coprime to ROWS gives disjoint keys even across writes.
+    let mut expected = vec![true; usize::try_from(ROWS).unwrap()];
+    let mut key = i32::try_from(sample).unwrap();
+    let mut progress = None;
+    for (index, count) in sizes.into_iter().enumerate() {
+        let lsn = 200 + u64::try_from(index).unwrap();
+        let events = (0..count)
+            .map(|tx_ordinal| {
+                key = (key + 7919) % ROWS;
+                assert!(std::mem::take(&mut expected[usize::try_from(key).unwrap()]));
+                Event::Delete(DeleteEvent {
+                    commit_lsn: PgLsn::from(lsn),
+                    tx_ordinal,
+                    replicated_table_schema: replicated.clone(),
+                    old_table_row: Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(key)]))),
+                })
+            })
+            .collect();
+
+        let start = Instant::now();
+        destination.write_events(events).await.unwrap();
+        let elapsed = start.elapsed();
+        progress = Some((lsn, count - 1));
+        println!(
+            "sample={sample} files={files} write={index} keys={count} us={}",
+            elapsed.as_micros()
+        );
+    }
+    destination.shutdown().await.unwrap();
+
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    assert_eq!(read_streaming_progress(&conn, &name), progress);
+    let mut statement = conn
+        .prepare(&format!("select id from {table} order by id"))
+        .map_err(RedactedDuckDbError::from)
+        .unwrap();
+    let remaining = statement
+        .query_map([], |row| row.get::<_, usize>(0))
+        .map_err(RedactedDuckDbError::from)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(RedactedDuckDbError::from)
+        .unwrap();
+    assert!(remaining.into_iter().eq((0..expected.len()).filter(|&i| expected[i])));
+    let commits = count_streaming_progress_rows(&conn, &name);
+    println!("sample={sample} files={files} commits={commits}");
+}
+
 /// Connection setup stores the Parquet writer options in the catalog, so files
 /// written by the destination use them.
 #[tokio::test(flavor = "multi_thread")]
@@ -4549,96 +4639,6 @@ async fn write_events_without_replica_identity_rejects_mutations() {
     assert_eq!(name, "seed");
 }
 
-/// Times each CDC write separately on a fresh Postgres catalog. Only the
-/// destination call is timed. Zero files selects inline data.
-async fn measure_delete_writes(sample: usize, files: i32, sizes: impl IntoIterator<Item = u64>) {
-    use std::time::Instant;
-
-    const ROWS: i32 = 100_000;
-
-    let lake = create_test_lake("bulk_deletes").await;
-    let schema = make_schema(1, "public", "bulk_deletes");
-    let replicated = make_replicated_table_schema(&schema);
-    let name = table_name_to_ducklake_table_name(&schema.name).unwrap();
-    let table = qualified_lake_table_name(&name);
-    let store = MemoryStore::new();
-    store.store_table_schema(schema).await.unwrap();
-    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store).await;
-    destination.write_table_rows_for_tests(&replicated, Vec::new()).await.unwrap();
-
-    {
-        let conn =
-            open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&name]).await;
-        let limit = if files == 0 { ROWS + 1 } else { 0 };
-        conn.execute_batch(&format!(
-            "call lake.set_option('data_inlining_row_limit', {limit}, schema => 'public', \
-             table_name => 'bulk_deletes')"
-        ))
-        .map_err(RedactedDuckDbError::from)
-        .unwrap();
-        // Separate commits force one file per range when inlining is off.
-        let chunks = files.max(1);
-        for chunk in 0..chunks {
-            let start = chunk * ROWS / chunks;
-            let end = (chunk + 1) * ROWS / chunks;
-            conn.execute_batch(&format!(
-                "insert into {table} select i, 'payload' from range({start}, {end}) r(i)"
-            ))
-            .map_err(RedactedDuckDbError::from)
-            .unwrap();
-        }
-        assert_eq!(count_rows(&conn, &name), i64::from(ROWS));
-        assert_eq!(count_table_files(&lake.data_dir, &name), usize::try_from(files).unwrap());
-    }
-
-    // A stride coprime to ROWS gives disjoint keys even across writes.
-    let mut expected = vec![true; usize::try_from(ROWS).unwrap()];
-    let mut key = i32::try_from(sample).unwrap();
-    let mut progress = None;
-    for (index, count) in sizes.into_iter().enumerate() {
-        let lsn = 200 + u64::try_from(index).unwrap();
-        let events = (0..count)
-            .map(|tx_ordinal| {
-                key = (key + 7919) % ROWS;
-                assert!(std::mem::take(&mut expected[usize::try_from(key).unwrap()]));
-                Event::Delete(DeleteEvent {
-                    commit_lsn: PgLsn::from(lsn),
-                    tx_ordinal,
-                    replicated_table_schema: replicated.clone(),
-                    old_table_row: Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(key)]))),
-                })
-            })
-            .collect();
-
-        let start = Instant::now();
-        destination.write_events(events).await.unwrap();
-        let elapsed = start.elapsed();
-        progress = Some((lsn, count - 1));
-        println!(
-            "sample={sample} files={files} write={index} keys={count} us={}",
-            elapsed.as_micros()
-        );
-    }
-    destination.shutdown().await.unwrap();
-
-    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
-    assert_eq!(read_streaming_progress(&conn, &name), progress);
-    let mut statement = conn
-        .prepare(&format!("select id from {table} order by id"))
-        .map_err(RedactedDuckDbError::from)
-        .unwrap();
-    let remaining = statement
-        .query_map([], |row| row.get::<_, usize>(0))
-        .map_err(RedactedDuckDbError::from)
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(RedactedDuckDbError::from)
-        .unwrap();
-    assert!(remaining.into_iter().eq((0..expected.len()).filter(|&i| expected[i])));
-    let commits = count_streaming_progress_rows(&conn, &name);
-    println!("sample={sample} files={files} commits={commits}");
-}
-
 /// Measures cold writes just above the mixed cap, then steady-state writes
 /// on three layouts. Discard write zero in the warm runs. Rotating the sizes
 /// varies which writes encounter the most existing delete files.
@@ -4725,13 +4725,15 @@ async fn bulk_delete_replays_only_uncommitted_keys() {
     assert_eq!(count_streaming_progress_rows(&conn, &name), 3);
     assert_eq!(read_streaming_progress(&conn, &name), Some((200, 65)));
     assert_eq!(count_rows(&conn, &name), 1);
-    let survivor: i32 = conn
-        .query_row(&format!("select id from {}", qualified_lake_table_name(&name)), [], |row| {
-            row.get(0)
-        })
+    let survivor: (i32, String) = conn
+        .query_row(
+            &format!("select id, name from {}", qualified_lake_table_name(&name)),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
         .map_err(RedactedDuckDbError::from)
         .unwrap();
-    assert_eq!(survivor, 42);
+    assert_eq!(survivor, (42, "new".to_owned()));
 }
 
 /// Replaying the same CDC batch should be a no-op after the progress row is

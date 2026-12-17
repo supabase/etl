@@ -3145,6 +3145,13 @@ mod tests {
         RetryPolicy { max_retries, initial_delay: Duration::ZERO, max_delay: Duration::ZERO }
     }
 
+    fn tracked_delete(key: i32) -> TrackedTableMutation {
+        TrackedTableMutation::new(
+            EventPosition::new(PgLsn::from(200), u64::try_from(key).unwrap()),
+            TableMutation::Delete(OldTableRow::Key(TableRow::new(vec![Cell::I32(key)]))),
+        )
+    }
+
     /// Each batch fits its budget even though the sequence takes more than 180
     /// seconds.
     #[tokio::test]
@@ -4129,13 +4136,6 @@ mod tests {
             }
             _ => panic!("expected mutation batch"),
         }
-    }
-
-    fn tracked_delete(key: i32) -> TrackedTableMutation {
-        TrackedTableMutation::new(
-            EventPosition::new(PgLsn::from(200), u64::try_from(key).unwrap()),
-            TableMutation::Delete(OldTableRow::Key(TableRow::new(vec![Cell::I32(key)]))),
-        )
     }
 
     #[test]
