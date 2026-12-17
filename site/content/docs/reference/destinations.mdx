@@ -1,44 +1,33 @@
 ---
 title: Destinations
-description: Official built-in destinations, release status, requirements, and limitations.
+description: Choose a destination, check its requirements, and query replicated data.
 icon: DatabaseZap
 ---
 
-Supabase ETL ships official destination implementations in the
-`etl-destinations` crate. Enable only the destination feature you need when
-embedding ETL or building the standalone replicator. **ClickHouse is the
-easiest destination to start with locally:** `cargo x init` starts it, and
-`cargo x setup replicator` configures it by default. **BigQuery is the most
-mature cloud destination.**
+Start with [ClickHouse on your machine](https://github.com/supabase/etl#quickstart).
+You can follow an order from Postgres to ClickHouse without a cloud account.
+For a [standalone replicator](/guides/standalone-replicator/), choose the
+destination in your configuration. In Rust, enable the matching feature on
+`etl-destinations`.
 
-| Feature      | Destination     | Status        | Guidance                                  |
-| ------------ | --------------- | ------------- | ----------------------------------------- |
-| `clickhouse` | ClickHouse      | Public alpha  | Recommended local getting-started path    |
-| `bigquery`   | Google BigQuery | Public alpha  | Most mature cloud destination             |
-| `ducklake`   | DuckLake        | Public alpha  | Evaluate for your workload                |
-| `snowflake`  | Snowflake       | Public alpha  | Evaluate for your workload                |
-
-## Status definitions
-
-- **Public alpha:** The managed service is in public alpha. Features and
-  behavior may change. Local and self-hosted use of the open-source destinations
-  is unrestricted. Review limitations and test recovery and schema changes
-  against your workload before production use.
+| Destination | Feature | Where to read replicated data |
+| --- | --- | --- |
+| [ClickHouse](#clickhouse) | `clickhouse` | The `__current` view by default, or an append-only event table with `merge_tree` |
+| [Google BigQuery](#bigquery) | `bigquery` | A stable view over the active physical table version |
+| [DuckLake](#ducklake) | `ducklake` | A table in the source schema, optionally under a namespace |
+| [Snowflake](#snowflake) | `snowflake` | The companion view for current state or the CDC history table |
 
 ## Row value handling
 
-ETL validates structural prerequisites such as primary keys, replica identity,
-column mappings, and schema transitions. It does not pre-validate each row value
-against destination-specific domains. When ETL can represent a value in the
-destination request or wire format, it sends that value and relies on the
-destination's native coercion, rounding, canonicalization, and rejection
-behavior. These semantics apply consistently to initial copy, inserts, and
-updates.
+ETL checks keys, replica identity, column mappings, and schema transitions.
+See [Column type changes](/explanation/schema-changes/#column-type-changes)
+for the supported conversions. For **all four destinations**, resynchronize
+after a PostgreSQL `USING` expression transforms historical values beyond
+the ordinary cast. ETL can accept the new type without seeing those changes.
 
-For row values, ETL returns a local encoding error when it cannot construct a
-faithful wire representation. Known destination differences do not add per-cell runtime
-validation. Test destination-specific value semantics that matter to your
-workload.
+For copies, inserts, and updates, it sends values it can encode and reports
+an error when representation is impossible. The destination applies its
+native rounding, conversion, and rejection rules.
 
 ## Publication column additions
 
@@ -50,110 +39,129 @@ complete policy.
 
 ## Destination ownership
 
-ETL assumes exclusive ownership of every data-bearing table it creates.
-Destination metadata is the authority for whether initial setup or a schema
-change completed; process-local caches do not replace that state. Once metadata
-is `Applied`, ETL does not recreate a missing table or repair external schema
-changes during ordinary writes or restart. Such changes are unsupported and
-typically cause the destination operation to fail. Use the table
-resynchronization lifecycle when a destination table must be rebuilt.
+Leave ETL-managed tables intact. Once metadata is `Applied`, ETL trusts it.
+Restarting can rebuild derived objects such as views or streaming channels,
+but cannot repair manual schema changes or restore truncated data. To
+rebuild a table, resynchronize it with initial copy enabled.
 
-ETL may rebuild ephemeral client state and derived non-data-bearing objects,
-such as Snowflake streaming channels or BigQuery views. Direct destination
-truncation is also outside ETL's lifecycle: later behavior depends on the
-destination's offset and write semantics, and previously replicated rows are
-not restored automatically.
+## ClickHouse
+
+Choose `ReplacingMergeTree` for current state or `MergeTree` for an
+append-only log. See [queries and upgrades](https://github.com/supabase/etl/blob/main/crates/etl-destinations/src/clickhouse/README.md).
+
+ETL sets the engine at creation. If the configured engine differs from
+the existing one, revert the setting or resynchronize. A new copy also
+fails if the table or `__current` name already belongs to another object.
+Check ownership before cleanup or use an empty database.
+
+### Limitations
+
+- The default `ReplacingMergeTree` layout requires a source primary key and
+  ClickHouse 23.5 or newer.
+- Both engines require every primary-key column to be published and the key
+  to be nondeferrable. Making a key deferrable during replication stops the
+  pipeline until the table is resynchronized.
+- For keyed updates and deletes, use `DEFAULT`, `FULL`, or `USING INDEX`
+  with the same columns as the primary key. A key change writes a tombstone
+  for the old key followed by the new row.
+- Updates must supply every column. If Postgres omits unchanged TOAST values,
+  ETL stops with `SourceReplicaIdentityError`. Set `REPLICA IDENTITY FULL`
+  on the table and each partition. Resynchronize after a rejected update.
+- `MergeTree` keeps an append-only event log; current state needs a `limit 1 by`
+  query over `cdc_lsn` and `cdc_tx_ordinal`.
+- A replicated `TRUNCATE` clears the destination table in either engine,
+  including `MergeTree` event history.
+- A source type change that changes the mapped ClickHouse type, such as
+  `integer` to `bigint`, fails the schema change before ETL alters anything, as
+  does `timestamp` to `timestamptz`, which shares a ClickHouse type but
+  converts existing values through the session time zone. Replication stops
+  until you resynchronize the table. Compatible changes such as a longer
+  `varchar` continue without DDL. Every insert names its
+  columns and types, so ClickHouse also rejects writes to a column whose type
+  changed outside ETL.
+- PostgreSQL `timestamp` and `timestamptz` columns, and their arrays, map to
+  `DateTime64(6, 'UTC')`. A `timestamp` value reads back as its source
+  wall-clock value in any server or session time zone. Tables created by
+  earlier ETL versions use `DateTime64(6)` for `timestamp` and fail with a
+  column type mismatch; follow the upgrade steps in the ClickHouse destination
+  guide.
+- ClickHouse `Date32` and `DateTime64` columns support 1900-01-01 through
+  2299-12-31. ETL writes dates and timestamps outside that range exactly, and
+  ClickHouse stores them, but reads them back clamped to the nearest limit,
+  without an error. For example, `1800-06-15` reads back as `1900-01-01`.
+  Filters match neither the source value nor the clamped one. Keep replicated
+  dates and timestamps inside this range.
+- ClickHouse `Array` columns are non-nullable. As with BigQuery, ETL stores a
+  top-level PostgreSQL `NULL` array as an empty array, so the two source
+  values are indistinguishable in the destination. `NULL` array elements are
+  preserved.
+- ETL sends any value RowBinary can encode; ClickHouse applies its own
+  conversion and rejection rules.
+- You may add `MATERIALIZED`, `ALIAS`, or `EPHEMERAL` columns to a table ETL
+  created; ETL ignores them when writing. A resynchronization recreates the
+  table without them.
+- Dotted nested subcolumns can be renamed only within the same parent, matching
+  ClickHouse's documented `RENAME COLUMN` limitation.
+- Tombstone cleanup and `OPTIMIZE ... FINAL CLEANUP` are operator-managed.
+  Follow [ClickHouse's cleanup requirements](https://clickhouse.com/docs/concepts/features/operations/update/replacing-merge-tree#automatic-upserts-of-inserted-rows)
+  to avoid resurrecting deleted rows.
 
 ## BigQuery
 
-<DestinationStatus status="public-alpha" />
-
-This status applies to the managed service, not local or self-hosted use.
-
 BigQuery uses the BigQuery Storage Write API and BigQuery change data capture
 to maintain destination tables. Use it when you already have a Google Cloud
-project. For a local first pipeline, prefer [ClickHouse](#clickhouse).
+project.
 
 ### Physical table versions and upgrades
 
-Query the stable logical view for each replicated table. Initial copy, recopy,
-and source `TRUNCATE` operations create physical tables with fresh random
-version IDs. ETL does not deliberately reuse a deleted physical name:
-streaming writes after same-name recreation can be acknowledged without
-reaching the replacement table. The active logical view and its physical target
-must remain available; older physical tables are no longer needed.
+Query the logical view. A copy, recopy, or source `TRUNCATE` switches it to
+a new physical table. Reusing an old name could send acknowledged writes to
+the wrong version. Allow 26 extra bytes for the random suffix within
+[BigQuery's 1,024-byte name limit](https://docs.cloud.google.com/bigquery/docs/tables#table_naming).
 
-Cleanup is optimistic: after truncate switches the view and persists the new
-target, ETL attempts background deletion of previously discovered versions.
-Explicit drop/reset also attempts physical cleanup after removing the view.
-Listing or physical deletion failures are logged and can leave unused tables
-behind without blocking replication. A later truncate or reset can try again;
-there is no cleanup queue or periodic collector. Operators can use the table
-IDs in warnings to remove unused tables manually, after checking that they are
-not the current view target or the target recorded in destination metadata.
-Interrupted creation leaves its abandoned table for these same cleanup paths.
-Creation, view changes, and metadata persistence still propagate failures.
+Existing numeric versions stay active until the next replacement. Once ETL
+records a random suffix, rollback requires a version that reads both formats.
 
-The suffix is an underscore followed by 25 lowercase letters and digits,
-encoding a full UUID without relying on the clock. It adds 26 ASCII bytes to
-the encoded source name. BigQuery permits table names up to [1,024 UTF-8
-bytes](https://docs.cloud.google.com/bigquery/docs/tables#table_naming).
-
-Existing numeric versions remain readable and active after an upgrade.
-The next truncate or recopy allocates a random version while preserving the
-logical view name. No metadata database migration or immediate recopy is
-required. Once random IDs have been persisted, downgrading requires a release
-that understands this format; older releases that only parse numeric suffixes
-cannot resume those tables. Do not edit stored IDs to enable a downgrade. If
-rollback to an older deployment must remain possible, deploy support for
-reading both formats in that release before deploying random-ID allocation.
+After a truncate or reset, ETL attempts to delete old versions. A failed
+cleanup logs a warning and can leave unused tables until another truncate
+or reset. Before removing one manually, check **both** the view target and
+stored destination metadata. An interruption can leave them out of sync.
 
 ### Query completion and recovery
 
-ETL waits for BigQuery DDL to finish before advancing destination metadata.
-Query submission, completion polling, result pages, and retries share a
-ten-minute deadline. A pending response keeps the original job ID and location.
-Each poll requests a ten-second server wait; another incomplete response is
-followed by a one-second pause. The server wait is a hint: HTTP latency can
-exceed it, and it does not limit the remote job's lifetime. Each REST request,
-including table and dataset lookups, has a ten-second connect timeout and a
-30-second overall timeout. A query request that exceeds either is retried
-under the policy below; a lookup that exceeds either fails with a retryable
-error. Authentication token requests and Storage Write appends are not covered
-by these limits.
+ETL waits for DDL completion before advancing metadata. Submission, polling,
+result pages, and retries share a ten-minute deadline. Each REST request
+has a ten-second connection timeout and a 30-second total timeout.
+Authentication and Storage Write appends use separate policies.
 
-Transient HTTP failures allow up to 20 retries of the same request. Backoff
-starts at one second, doubles to a 32-second cap, and adds up to one second of
-jitter within that cap, following [BigQuery's reliability
-guidance](https://docs.cloud.google.com/bigquery/docs/reliability-intro#retry_failed_api_requests).
-Only BigQuery's explicit retryable failed-job responses permit resubmission
-with a new request ID, with at most four replacement jobs. The shared deadline
-can stop either retry loop sooner. Permanent SQL, permission, and configuration
-errors require correction.
+Transient HTTP failures allow up to 20 retries of the same request. Only
+an explicit retryable job failure allows a replacement job, up to four.
+Correct permanent SQL, permission, and configuration errors before retrying.
 
-A local timeout does not cancel the remote job. ETL reports an unconfirmed
-outcome and requires manual recovery instead of automatically replaying DDL.
-Use the reported request ID, job ID, and location to investigate the outcome
-before retrying or resetting the affected table. View changes and metadata
-writes are separate operations; after an interrupted transition, inspect both
-before deleting any physical table. Storage Write API propagation retries are
-separate from these query retries.
+**A local timeout can leave the remote job running.** Check the request ID,
+job ID, and location before retrying or resetting a table.
 
 ### Table partitioning and clustering
 
-Use `table_options` to select the physical layout for individual source
-tables. `table_options`, along with `max_staleness_mins`, is applied only
-when a table is created or recreated, never to a table that already exists.
-Restarting a pipeline does not modify an existing table, and changing either
-setting has no effect until the table is created again. A table is created,
-and so picks up the current settings, when it is replicated for the first
-time, when its replication state is reset, or when a source truncate makes
-ETL create a new physical table.
+Use `table_options` to set partitioning and clustering per table. ETL
+applies these settings and `max_staleness_mins` when creating a physical
+table, including after a resync or source truncate. Restarting alone leaves
+existing tables unchanged.
+
+For example, partition the seeded events by day and group each day’s
+events by user and event type. Find the table’s OID in Postgres.
+
+```sql
+select 'public.events'::regclass::oid as table_id;
+```
+
+Use that value for `table_id` in your BigQuery settings. It survives a
+rename. If you drop and recreate the source table, look up its new OID.
 
 ```yaml
 destination:
   big_query:
-    # Project, dataset, and authentication fields omitted.
+    # Add to your existing project, dataset, and authentication settings.
     table_options:
       tables:
         - table_id: 16384
@@ -161,24 +169,8 @@ destination:
             kind: time_column
             column: created_at
             granularity: day
-          cluster_by:
-            - tenant_id
-            - event_type
+          cluster_by: [user_id, event_type]
 ```
-
-`table_id` is the source PostgreSQL table OID, matching the identifiers used by
-`table_sync_copy`. Find it in your database using the qualified table name:
-
-```sql
-SELECT 'public.events'::regclass::oid AS table_id;
-```
-
-Replace `public.events` with the table you want to configure. Because the
-configuration follows the source table ID rather than
-its name, renaming the source table does not detach its physical-layout
-settings, and destination metadata can continue pointing it at a different
-physical table. If a table is dropped and recreated, PostgreSQL assigns it a
-new OID, so its configuration must use the new `table_id`.
 
 `partition_by` and `cluster_by` are independent. Set either one or both in a
 table entry: omit `cluster_by` for a partitioned-only table, or omit
@@ -276,117 +268,41 @@ or table resynchronization; deploying a new replicator alone does not rewrite it
 - A source type change that changes the mapped BigQuery type, such as
   `timestamp` to `timestamptz` or `integer` to `numeric`, fails the schema
   change before ETL alters anything. Replication stops until you resynchronize
-  the table. Changes that keep the BigQuery type, such as `integer` to
-  `bigint` or `varchar(50)` to `text`, continue without DDL. PostgreSQL data
-  rewrites from casts or `USING` expressions are not replicated, so
-  resynchronize after a kept-type change that transforms existing values.
+  the table. Compatible changes such as `integer` to `bigint` or
+  `varchar(50)` to `text` continue without DDL. ETL rejects `integer` to
+  `oid` even though both use `INT64`, because negative values change sign.
 - BigQuery column renames are subject to BigQuery's row-access-policy and
   metadata limitations. Review [BigQuery schema change
   behavior](https://cloud.google.com/bigquery/docs/managing-table-schemas)
   before renaming columns with tags, aspects, or policies.
 
-## ClickHouse
-
-<DestinationStatus status="public-alpha" />
-
-This status applies to the managed service, not local or self-hosted use.
-
-ClickHouse is the local default destination. `cargo x init` starts ClickHouse
-on `http://localhost:8123` (`etl` / `etl`), and `cargo x setup replicator`
-writes config for that service. It needs no cloud account.
-
-See the [Standalone Replicator](/guides/standalone-replicator/) guide for setup
-and the [ClickHouse destination guide](https://github.com/supabase/etl/blob/main/crates/etl-destinations/src/clickhouse/README.md)
-for queries, example flags, and upgrades.
-
-ClickHouse supports a current-state layout with `ReplacingMergeTree` and an
-append-only event log with `MergeTree`.
-
-`engine` applies only when ETL creates or recreates a table. ClickHouse cannot
-change a table's engine, so if the configured `engine` differs from an existing
-table, ETL fails the write rather than silently keeping the old layout. Drop
-and resynchronize the table, or revert `engine`.
-
-When ETL has no destination metadata for a source table, it creates the
-ClickHouse table and, for `ReplacingMergeTree`, its `__current` view. If either
-name already exists, ETL fails the table instead of reusing an object it cannot
-prove it owns. This happens when a table is re-added to the publication, when
-ETL state is reset against the same database, when two pipelines share a
-database, or when a resync after a rename would copy into another table's
-destination. Drop the conflicting object or use another database.
-
-### Limitations
-
-- The default `ReplacingMergeTree` layout requires a source primary key and
-  ClickHouse 23.5 or newer.
-- In either engine, publish every primary-key column if the source has a key.
-- In either engine, the source primary key must not be `DEFERRABLE`. A
-  deferrable key lets one statement move a row into a key before the key's
-  previous row moves out, which per-key current state cannot represent. ETL
-  fails the table during its initial copy. A schema change that makes an
-  existing key deferrable fails instead, and replication of every table stops
-  until you resynchronize this one.
-- For updates and deletes on tables with a primary key, replica identity must
-  be `DEFAULT`, `FULL`, or `USING INDEX` with the same identity columns as the
-  primary key. ETL rejects other index identities. With `NOTHING`, Postgres
-  rejects published updates and deletes before they reach ETL. A
-  primary-key-changing update writes a tombstone for the old key followed by
-  the new row.
-- Updates must carry every column. With `REPLICA IDENTITY DEFAULT` or `USING
-  INDEX`, PostgreSQL omits unchanged large (TOASTed) values, such as long
-  `text` or `jsonb`, from update rows, and replication stops with a
-  `SourceReplicaIdentityError` instead of writing `NULL`. Before copying a
-  table that can emit such updates, ETL logs a warning with the columns and
-  the `alter table ... replica identity full;` statement to run; on a
-  partitioned table, also run it on each partition. If replication already
-  stopped, run the statement from the error, then resynchronize the table.
-- `MergeTree` keeps an append-only event log; current state needs a `limit 1 by`
-  query over `cdc_lsn` and `cdc_tx_ordinal`.
-- A replicated `TRUNCATE` clears the destination table in either engine,
-  including `MergeTree` event history.
-- A source type change that changes the mapped ClickHouse type, such as
-  `integer` to `bigint`, fails the schema change before ETL alters anything, as
-  does `timestamp` to `timestamptz`, which shares a ClickHouse type but
-  converts existing values through the session time zone. Replication stops
-  until you resynchronize the table. Changes that keep the ClickHouse type,
-  such as a longer `varchar`, continue without DDL. Every insert names its
-  columns and types, so ClickHouse also rejects writes to a column whose type
-  changed outside ETL.
-- PostgreSQL `timestamp` and `timestamptz` columns, and their arrays, map to
-  `DateTime64(6, 'UTC')`. A `timestamp` value reads back as its source
-  wall-clock value in any server or session time zone. Tables created by
-  earlier ETL versions use `DateTime64(6)` for `timestamp` and fail with a
-  column type mismatch; follow the upgrade steps in the ClickHouse destination
-  guide.
-- ClickHouse `Date32` and `DateTime64` columns support 1900-01-01 through
-  2299-12-31. ETL writes dates and timestamps outside that range exactly, and
-  ClickHouse stores them, but reads them back clamped to the nearest limit,
-  without an error. For example, `1800-06-15` reads back as `1900-01-01`.
-  Filters match neither the source value nor the clamped one. Keep replicated
-  dates and timestamps inside this range.
-- ClickHouse `Array` columns are non-nullable. As with BigQuery, ETL stores a
-  top-level PostgreSQL `NULL` array as an empty array, so the two source
-  values are indistinguishable in the destination. `NULL` array elements are
-  preserved.
-- ETL sends any value RowBinary can encode; ClickHouse applies its own
-  conversion and rejection rules.
-- You may add `MATERIALIZED`, `ALIAS`, or `EPHEMERAL` columns to a table ETL
-  created; ETL ignores them when writing. A resynchronization recreates the
-  table without them.
-- Dotted nested subcolumns can be renamed only within the same parent, matching
-  ClickHouse's documented `RENAME COLUMN` limitation.
-- Tombstone cleanup and `OPTIMIZE ... FINAL CLEANUP` are operator-managed.
-  Follow [ClickHouse's cleanup requirements](https://clickhouse.com/docs/concepts/features/operations/update/replacing-merge-tree#automatic-upserts-of-inserted-rows)
-  to avoid resurrecting deleted rows.
-
 ## DuckLake
 
-<DestinationStatus status="public-alpha" />
+ETL requires a PostgreSQL **catalog** (`catalog_url`) for DuckLake table
+definitions and snapshots. DuckDB writes rows to Parquet files under
+`data_path` in local or object storage.
 
-This status applies to the managed service, not local or self-hosted use.
+### Catalog and table names
 
-DuckLake writes through DuckDB to a file or PostgreSQL catalog and local or
-object storage.
+The optional `destination.ducklake.metadata_schema` setting selects the
+schema that holds DuckLake's internal catalog tables. For example, with
+`metadata_schema: ducklake`, snapshots live in `ducklake.ducklake_snapshot`
+in the catalog database. You still query the replicated `public.orders` table
+as `lake.public.orders` when you attach the catalog as `lake`.
+
+To find existing metadata schemas, run this query in the **catalog database**.
+
+```sql
+select table_schema
+from information_schema.tables
+where table_name = 'ducklake_snapshot'
+order by table_schema;
+```
+
+If several schemas match, check which one belongs to your catalog before
+connecting. A new schema can point to an empty catalog. See the
+[DuckLake example](https://github.com/supabase/etl/tree/main/crates/etl-examples#ducklake)
+for a local Postgres catalog and Parquet files on disk.
 
 The optional `table_namespace` places replicated tables under
 `namespace.source_schema.table` and requires DuckLake catalog format `1.1`.
@@ -406,6 +322,7 @@ identifiers; partition transforms are typed values, not SQL expressions.
 destination:
   ducklake:
     # Catalog and storage settings omitted.
+    maintenance_mode: postgres
     table_sorting:
       tables:
         - schema: public
@@ -462,6 +379,11 @@ other tables keep their replication progress.
   storage, and maintenance services they configure.
 - Primary-key sorting requires source tables to have a primary key; other
   sorting modes do not add that requirement.
+- A DuckLake `DECIMAL` column cannot store PostgreSQL `numeric` values
+  such as `NaN` or infinity. During initial copy or streaming, ETL reports
+  `UnsupportedValueInDestination` with the table and column. Correct the
+  source value and reset the table with initial copy enabled. Retrying the
+  same change will fail again.
 - DuckLake adds streaming columns as nullable. Supported literal defaults are
   stored as metadata; ETL does not emit `DEFAULT(NULL)` when no source default
   exists, although a catalog client may display an omitted default as `NULL`.
@@ -473,10 +395,6 @@ other tables keep their replication progress.
   and an update or delete changes every matching row.
 
 ## Snowflake
-
-<DestinationStatus status="public-alpha" />
-
-This status applies to the managed service, not local or self-hosted use.
 
 Snowflake uses direct Snowpipe Streaming and key-pair authentication. ETL stores
 inserts, updates and deletes as CDC records. For tables meeting the requirements
@@ -496,47 +414,24 @@ for the commands to check and update the two slots.
 
 ### Partial updates and materialization
 
-Snowflake supports complete rows and partial updates. With a supported primary
-key and `REPLICA IDENTITY DEFAULT`, Postgres can omit unchanged large values
-stored using TOAST. ETL records which columns were omitted so a query can carry
-forward their last supplied values. With `REPLICA IDENTITY FULL`, ETL writes
-complete update rows.
-
 #### Choosing replica identity and a query
 
-Choose based on how much data changes and how often you query current state:
+| Replica identity | How to query current state |
+| --- | --- |
+| `DEFAULT` with a supported primary key | Use the companion view. Postgres can omit unchanged TOAST values, saving bandwidth at the cost of resolving values when you query. |
+| `FULL` with a stable primary key | The view works. If every historical insert and update is complete, you can also select the highest `_cdc_sequence_number` per key, then exclude deletes. |
 
-| Source setting | Stored updates | Query choice and trade-off |
-| --- | --- | --- |
-| `REPLICA IDENTITY DEFAULT` with a supported primary key | Complete rows and partial updates when Postgres omits unchanged TOAST values. | Use the materialization query. Omitting large unchanged values reduces the payload sent to Snowflake, while resolving individual columns requires more query work. |
-| `REPLICA IDENTITY FULL` with a stable primary key | Complete update rows, including unchanged values. | For a history of complete insert/update records, use a latest-event-per-key query. It avoids per-column value resolution, at the cost of sending more source data and repeatedly writing unchanged values. The materialization query also works. |
-
-For tables with large values that change infrequently, start with DEFAULT and
-the materialization query, subject to the requirements below. If rows are small
-or current state is queried frequently, evaluate FULL with latest-event
-selection. Measure ingestion and query costs together using representative
-history; reduced payload size alone does not establish a lower total bill.
-Query cost also depends on [warehouse size and running time](https://docs.snowflake.com/en/user-guide/cost-understanding-compute#virtual-warehouse-credit-usage).
-
-A latest-event-per-key query selects the event with the greatest
-`_cdc_sequence_number` for each primary key, then excludes keys whose selected
-event is a delete. Use it only when all relevant insert/update history is
-complete and the key and history requirements below hold. For mixed or partial
-history, use the materialization query: taking just the latest event would treat omitted
-values as NULL. Changing replica identity to FULL does not fill in earlier
-partial records.
+Switching to `FULL` leaves earlier partial records unchanged. Selecting
+only the latest event in mixed history can turn omitted values into nulls.
 
 #### Missing values and materialization
 
-Each CDC record includes `_cdc_missing_columns ARRAY`. An omitted value is stored
-as a NULL placeholder with its PostgreSQL attribute number (`pg_attribute.attnum`)
-in this array. These IDs remain stable across renames; dropping a column does
-not make its ID available for reuse within the same table. They are not row
-indexes or Snowflake column positions. An explicitly supplied
-SQL NULL has no entry; it replaces the previous value. Complete records have an
-empty array. A NULL mask in historical insert or update records also means the
-row was complete for its replicated schema at the time. Changed large values
-and initial copy rows must fit the compressed request limit.
+`_cdc_missing_columns` lists the PostgreSQL attribute numbers
+(`pg_attribute.attnum`) of omitted columns. A null placeholder with a
+listed ID inherits its previous value. An explicit SQL null replaces it.
+An empty array or historical null mask means a complete insert or update
+for that schema. IDs survive renames. Dropping and re-adding a column
+assigns a new ID.
 
 Query the automatically created `<physical_table>_CURRENT` view:
 
@@ -562,25 +457,15 @@ where table_schema = 'PUBLIC'
 order by ordinal_position;
 ```
 
-Replace the example database, schema, and view identifiers. Source-column comments
-contain JSON with `column_id` and nullable `primary_key_position`. Diagnostic
-columns have descriptive comments instead. Use `GET_DDL('VIEW',
-'ETL_DB.PUBLIC.PUBLIC_ORDERS_CURRENT')` to inspect the generated SQL. Refresh
-customer-owned SQL after DDL; Snowflake column positions cannot replace these IDs.
-The Rust `etl_destinations::snowflake::materialization_query` API is also available
-as a query-generation helper.
+Use these IDs when regenerating custom SQL after DDL. Snowflake column
+positions can differ. Inspect the view with `GET_DDL` or generate SQL with
+`etl_destinations::snowflake::materialization_query`.
 
-The query carries forward omitted values, preserves explicit NULLs and respects
-delete/reinsert boundaries. It returns `_cdc_anchored`,
-`_cdc_unresolved_columns`, and `_cdc_last_sequence` alongside source columns.
-An unanchored row or unresolved columns indicates incomplete history; these
-flags cannot detect arbitrary publication gaps or removed intermediate events.
-
-The materialization query scans retained history for insert/delete boundaries, then resolves
-values from each key's latest complete record and later partial updates. This
-limits per-column work when complete records are available, but the initial
-history scan remains. Retain the stored events; this query does not make history
-pruning safe.
+The view scans retained history for insert and delete boundaries. It
+combines each key's latest complete row with later partial updates. Check
+`_cdc_anchored`, `_cdc_unresolved_columns`, and `_cdc_last_sequence`.
+Unanchored rows or unresolved columns indicate missing history. Clean
+diagnostics cannot rule out gaps. Keep the full history.
 
 #### Requirements for materializing CDC history
 
@@ -589,7 +474,7 @@ pruning safe.
   `varchar`, PostgreSQL `"char"`, `char(n)`, `name`, `uuid`, `bytea`, `numeric`,
   `date`, `timestamp`, and `timestamptz`. Other key types need separate validation.
 - Stable key values and representation. Column renames and drops are supported;
-  ETL refreshes the companion view after applying DDL. Regenerate customer-owned
+  ETL refreshes the companion view after applying DDL. Regenerate your
   materialization queries against the updated mapping.
   The materialization query reserves names beginning with `_cdc_`. The writer
   reserves its three physical CDC column names.
@@ -598,29 +483,15 @@ pruning safe.
 - A coherent initial snapshot and all accepted history from that generation.
   Do not prune, manually edit or combine generations.
 
-Partial updates enforce the supported key structure and reject a delivered key
-change. Complete-row ingestion accepts a broader set of source schemas and
-schema changes. Successfully storing an event does not establish that its
-history meets the requirements for materializing CDC history. Publication changes are an
-operator responsibility; ETL cannot detect events Postgres never emits.
+ETL rejects key changes in partial updates. Successful ingestion of
+complete rows alone cannot guarantee valid history. ETL only sees changes
+emitted by Postgres. DDL reaches the view with the next row event.
+[Default-value limitations](/explanation/schema-changes/#defaults-and-historical-rows)
+still apply.
 
-pgoutput announces a changed relation with the next row event; DDL alone does
-not update the destination or its view.
-
-Omission metadata keeps its meaning after a rename or drop, including renaming
-a key without changing its value. `_cdc_unresolved_columns` reports current
-column names. Dropping and re-adding a name creates a new column with a new ID.
-Added columns retain the destination's existing default-value limitations: only
-supported literal defaults populate historical records. This feature does not
-add support for arbitrary defaults or type changes. See
-[Schema changes](/explanation/schema-changes) for the existing DDL behavior.
-
-After incompatible key/schema/publication changes or lost history, request a
-full resync through the supported reset operation: recreate the owned destination
-history from a new coherent snapshot. Recreate the pipeline if per-table resync
-is unavailable. Standalone deployments without reset support should use fresh
-ETL state and a fresh destination schema. A normal restart does not request a
-resync; manual truncation is not a substitute.
+After incompatible changes or lost history, resynchronize from a fresh
+snapshot. If reset is unavailable, create a pipeline with fresh state and
+an unused schema. Restarting or truncating the table cannot repair gaps.
 
 ### Companion-view permissions and lifecycle
 
@@ -650,8 +521,8 @@ Interrupted raw DDL follows the existing schema recovery/resync requirements.
 
 Explicit view grants survive definition replacement and same-name resync.
 Do not attach custom policies, tags, or streams to ETL-owned views or change
-their definitions/comments. Create a separate customer-owned view for custom
-behavior. Replacing an ETL view makes streams on it stale. During initial copy
+their definitions or comments. Create your own view for custom behavior.
+Replacing an ETL view makes streams on it stale. During initial copy
 or resync, the view may expose a snapshot that is still being copied.
 
 Complete-row ingestion for keyless tables, unsupported identities/key types, or
@@ -714,18 +585,7 @@ that another replicated table still uses.
 - Validate channel recovery, committed offsets, and account-specific resource
   limits before production use.
 
-## Custom destinations and upstream support
+## Custom destinations
 
-Adding an official destination is a long-term maintenance commitment. It
-requires durable and idempotent writes, schema-evolution behavior, restart and
-recovery coverage, integration infrastructure, credential handling, ongoing
-dependency updates, and operational support. For that reason, maintainers are
-careful about accepting new destination implementations upstream. Open an issue
-or discussion before investing in an upstream implementation; acceptance is
-not guaranteed.
-
-You do not need to contribute a destination upstream to use ETL. Implement the
-[`Destination`](/explanation/traits/#destination) trait in your own Rust
-project, wire it into `Pipeline::new`, and maintain it alongside your
-application. See [Custom Implementations](/guides/custom-implementations/) for
-a complete example.
+Implement [`Destination`](/explanation/traits/#destination) in your own
+project and pass it to `Pipeline::new`. See the [HTTP example](/guides/custom-implementations/).

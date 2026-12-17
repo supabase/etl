@@ -35,10 +35,8 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 ///   (Linux only).
 /// - `metadata_thp:auto`: Enables transparent huge pages for jemalloc metadata,
 ///   reducing TLB misses.
-/// - `dirty_decay_ms:10000`: Returns unused dirty pages to the OS after 10
-///   seconds.
-/// - `muzzy_decay_ms:10000`: Returns unused muzzy pages to the OS after 10
-///   seconds.
+/// - Keep dirty pages reusable for a short decay period, then purge them
+///   without a second period of lazy reclamation in the cgroup.
 /// - `tcache_max:8192`: Reduces thread-local cache size for better container
 ///   memory efficiency.
 /// - `abort_conf:true`: Aborts on invalid configuration for fail-fast behavior.
@@ -49,15 +47,14 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[expect(non_upper_case_globals)]
 #[unsafe(export_name = "malloc_conf")]
 static malloc_conf: &[u8] =
-    b"narenas:8,background_thread:true,metadata_thp:auto,dirty_decay_ms:10000,muzzy_decay_ms:10000,tcache_max:8192,abort_conf:true\0";
+    b"narenas:8,background_thread:true,metadata_thp:auto,dirty_decay_ms:3000,muzzy_decay_ms:0,tcache_max:8192,abort_conf:true\0";
 
-/// Jemalloc configuration for macOS (uses prefixed symbol since unprefixed not
-/// supported).
+/// macOS uses the prefixed allocator and does not support background purging.
 #[cfg(all(target_os = "macos", not(target_env = "msvc")))]
 #[expect(non_upper_case_globals)]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 static malloc_conf: &[u8] =
-    b"narenas:8,background_thread:true,metadata_thp:auto,dirty_decay_ms:10000,muzzy_decay_ms:10000,tcache_max:8192,abort_conf:true\0";
+    b"narenas:8,dirty_decay_ms:10000,muzzy_decay_ms:10000,tcache_max:8192,abort_conf:true\0";
 
 mod core;
 mod error;
@@ -134,12 +131,6 @@ fn run_async_runtime(
 
 /// Runs the replicator service and propagates typed errors.
 fn try_main() -> ReplicatorResult<()> {
-    // Phase 1: synchronous bootstrap before starting Tokio.
-    //
-    // Keep all fallible synchronous setup here so we fail fast without paying
-    // the cost of building the async runtime unless startup can actually
-    // proceed.
-
     // Install rustls crypto provider before any TLS operations.
     init::init_crypto();
 
@@ -150,7 +141,6 @@ fn try_main() -> ReplicatorResult<()> {
         return migration::run();
     }
 
-    // Load the replicator config.
     let replicator_config = init::init_config()?;
 
     // Keep the tracing and sentry guards alive until process shutdown.
@@ -159,12 +149,10 @@ fn try_main() -> ReplicatorResult<()> {
 
     debug!("replicator bootstrap initialized");
 
-    // Prepare the shared client for managed requests.
     let management_api = init::init_management_api(&replicator_config)?;
 
     debug!("starting tokio runtime");
 
-    // Phase 2: start Tokio only once synchronous bootstrap has succeeded.
     run_async_runtime(replicator_config, management_api)
 }
 

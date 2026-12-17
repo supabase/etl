@@ -1,60 +1,22 @@
 # ClickHouse Destination
 
-> **Public alpha.** This status applies to the managed service; local and
-> self-hosted use of the open-source destination is unrestricted. Expect
-> operational requirements to change.
-
 ## Requirements
 
-- `ReplacingMergeTree` (the default) needs ClickHouse **23.5 or newer** and a
-  source primary key. `MergeTree` has neither requirement.
-- In either engine, publish every primary-key column if the source has a key.
-- In either engine, the source primary key must not be `DEFERRABLE`. A
-  deferrable key lets one statement move a row into a key before the key's
-  previous row moves out, which per-key current state cannot represent. ETL
-  fails the table during its initial copy. A schema change that makes an
-  existing key deferrable fails instead, and replication of every table in the
-  pipeline stops until you resynchronize this one. Tables copied before ETL
-  recorded deferrability are checked at their next schema change or
-  resynchronization.
-- For tables with a primary key, updates and deletes need a matching replica
-  identity or `FULL`. See [Update requirements](#update-requirements).
+The default engine requires ClickHouse 23.5 or later and a primary key.
+For both engines, publish all primary-key columns and avoid deferrable
+keys. See [ClickHouse limitations](https://supabase.github.io/etl/reference/destinations/#clickhouse)
+for supported identities, types, and schema changes.
 
 ## Running the example
 
-Complete the [development setup](../../../../DEVELOPMENT.md), then run these
-commands from the repository root. Copy `.env.example` to `.env` if you have
-not already done so:
-
-```bash
-source .env
-cargo x init
-cargo x seed
-```
-
-Run the example:
-
-```bash
-cargo x example clickhouse
-```
-
-The wrapper reads the exported Postgres connection variables and defaults to
-database `etl_testdata` and publication `seed_pub`. The example reads
-`TESTS_CLICKHOUSE_*` directly. The equivalent direct command is:
-
-```bash
-cargo run -p etl-examples --bin clickhouse --features clickhouse -- \
-    --db-host "$TESTS_DATABASE_HOST" \
-    --db-port "$TESTS_DATABASE_PORT" \
-    --db-name etl_testdata \
-    --db-username "$TESTS_DATABASE_USERNAME" \
-    --publication seed_pub
-```
+Follow the [ClickHouse example](../../../etl-examples/README.md#clickhouse)
+to start the local stack and verify replication. Use
+`cargo --locked x example clickhouse --help` to see flags and defaults.
 
 ## Table engines
 
 Select a layout with the example's `--clickhouse-engine` flag or the standalone
-replicator's `destination.engine` setting:
+replicator's `destination.clickhouse.engine` setting:
 
 | Engine value                     | Engine               | Use it for                                       |
 | -------------------------------- | -------------------- | ------------------------------------------------ |
@@ -109,23 +71,25 @@ accepting the live row in a differently batched block.
 Run cleanup only when nothing can replay:
 
 1. Stop the pipeline and wait for it to exit.
-2. Confirm the checkpoint covers every write. In Postgres:
+2. Confirm the checkpoint covers every write. In the Postgres store,
+   replace `example_pipeline` with the configured pipeline ID.
 
    ```sql
    select flush_lsn - '0/0'::pg_lsn
    from etl.replication_progress
-   where pipeline_id = <pipeline id> and worker_type = 'apply'
+   where pipeline_id_v2 = 'example_pipeline' and worker_type = 'apply'
      and table_id is null;
    ```
 
-   In ClickHouse:
+   Compare with the highest commit position in ClickHouse.
 
    ```sql
    select max(bitShiftRight(_etl_version, 64)) from "public_orders";
    ```
 
-   The ClickHouse value must be lower. If it is not, start the pipeline, let
-   it pass a commit boundary, and stop it again.
+   Stop if either value is missing. The ClickHouse value must be lower.
+   Otherwise, restart the pipeline, let it pass a commit boundary,
+   then stop it and compare again.
 3. On replicated or ClickHouse Cloud tables, run
    `system sync replica "public_orders"`.
 4. Run the statements below, then restart the pipeline.
@@ -170,30 +134,9 @@ An update that changes a primary key writes a tombstone for the old key and
 then the row under the new key, so current-state queries see only the new key.
 Both rows share the source event's sequence.
 
-Postgres's replica identity controls which old values it sends. Use one of:
-
-- `REPLICA IDENTITY DEFAULT` with a primary key: sends the old primary-key values
-  when the key changes.
-- `REPLICA IDENTITY USING INDEX` with the same identity columns as the primary
-  key: ETL treats it as a primary-key identity.
-- `REPLICA IDENTITY FULL`: sends the entire old row.
-
-For tables with a primary key, ETL rejects other index identities with
-`SourceReplicaIdentityError` rather than risk leaving a stale row.
-
-With `NOTHING`, or `DEFAULT` without a primary key, Postgres rejects updates
-and deletes when the publication includes those operations. They fail at
-the source, before ETL receives an event. Inserts do not require replica
-identity.
-
-Postgres omits unchanged TOASTed (large) values from update rows. ETL fills
-them from the old row image, which only `REPLICA IDENTITY FULL` guarantees;
-when it cannot, it rejects the update instead of writing `NULL`. Use `FULL` for
-tables with large columns. Before copying such a table, ETL logs a warning with
-the `alter table ... replica identity full;` statement, and the rejection error
-repeats it. PostgreSQL does not cascade the statement to partitions, so run it
-on each partition of a partitioned table. Changing the identity only affects
-later changes, so after a rejection, resynchronize the table.
+Use `REPLICA IDENTITY FULL` on tables and partitions where updates may
+omit unchanged TOAST values. After a rejected update, resynchronize the
+table. Changing identity only affects future writes.
 
 ## Upgrading existing tables
 
@@ -267,41 +210,14 @@ Standalone HTTP and the example binary allow local connections.
 Set `TESTS_DATABASE_PASSWORD` and `TESTS_CLICKHOUSE_PASSWORD` rather than
 passing password flags to keep secrets out of process arguments.
 
-## Example CLI flags
-
-| Flag                           | Default                | Description                                                   |
-| ------------------------------ | ---------------------- | ------------------------------------------------------------- |
-| `--db-host`                    | _(required)_           | Postgres host                                                 |
-| `--db-port`                    | _(required)_           | Postgres port                                                 |
-| `--db-name`                    | _(required)_           | Postgres database name                                        |
-| `--db-username`                | _(required)_           | Postgres user (must have `REPLICATION`)                       |
-| `--db-password`                | _(optional)_           | Password; env: `TESTS_DATABASE_PASSWORD`                      |
-| `--clickhouse-url`             | _(required)_           | HTTP(S) endpoint; env: `TESTS_CLICKHOUSE_URL`                 |
-| `--clickhouse-user`            | _(required)_           | User name; env: `TESTS_CLICKHOUSE_USER`                       |
-| `--clickhouse-password`        | _(optional)_           | Password; env: `TESTS_CLICKHOUSE_PASSWORD`                    |
-| `--clickhouse-database`        | `default`              | Target database; env: `TESTS_CLICKHOUSE_DATABASE`             |
-| `--clickhouse-engine`          | `replacing_merge_tree` | Table engine: `replacing_merge_tree` or `merge_tree`          |
-| `--max-batch-fill-duration-ms` | `5000`                 | Max time to wait before flushing a batch                      |
-| `--max-table-sync-workers`     | `4`                    | Concurrent workers during initial copy                        |
-| `--max-copy-connections-per-table` | `2`                | Parallel copy connections per table                           |
-| `--publication`                | _(required)_           | Postgres publication name                                     |
-
 ## Metrics
 
 See [Metrics](./METRICS.md).
 
 ## Diagnostic logs
 
-After the startup version check passes, a background task logs one
-`clickhouse server detected` line. Replication does not wait for it. Fields:
-
-- `deployment`: `cloud` when the server's `cloud_mode` setting is `1`,
-  `self_hosted` when it is `0`, and `unknown` when the setting is missing or
-  `system.settings` is unreadable.
-- `server_version`: the full `version()` string.
-- `server_uptime_secs`: `uptime()` of the replica that answered. A low value
-  right after an outage means that replica restarted.
-- `round_trip_ms`: wall time of that request, including any connection setup.
+The `clickhouse server detected` log records deployment type, version,
+replica uptime, and round-trip time. Low uptime can indicate a restart.
 
 Each failed INSERT statement logs `clickhouse insert statement failed` with
 its `query_id`. Look that ID up in the server's `system.query_log` to see

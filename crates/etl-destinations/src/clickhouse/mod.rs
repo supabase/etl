@@ -1,3 +1,5 @@
+//! Replicate to ClickHouse. See the [local example](https://github.com/supabase/etl/tree/main/crates/etl-examples#clickhouse) for setup.
+
 #[doc(hidden)]
 #[cfg(feature = "benchmarking")]
 pub mod benchmarking;
@@ -28,3 +30,4 @@ pub use core::{
 };
 
 pub use client::ClickHouseClient;
+pub use etl_config::shared::ClickHouseEngine;

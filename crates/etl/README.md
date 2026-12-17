@@ -8,118 +8,54 @@ Start with the [First Pipeline](https://supabase.github.io/etl/guides/first-pipe
 tutorial, then see [Extension Points](https://supabase.github.io/etl/explanation/traits/)
 when you implement a store or destination.
 
+## Embedding ETL
+
+1. Use `etl::config::PipelineConfig::new(id, publication, connection)` with a publication that
+   [excludes the `etl` schema](https://supabase.github.io/etl/guides/configure-postgres/#protected-schemas).
+   Use a stable pipeline ID unique to the source Postgres cluster.
+2. Construct a `PostgresStore` with the same ID and a writable connection.
+   Share clones of that store with the destination and pipeline. For
+   disposable data, `MemoryStore` and temporary slots allow a fresh copy
+   on each start.
+3. Pass the config, store, and destination to `Pipeline::new`. Call `start()`
+   and await `wait()` to observe worker failures. A successful start can
+   precede completion of the initial copy.
+4. To stop, call `shutdown()` and continue awaiting the same completion
+   future. Use `shutdown_and_wait()` if you have no wait in progress.
+
+Generate the API reference for the code in your checkout from the repository
+root.
+
+```bash
+cargo doc --locked -p etl --no-deps --open
+```
+
 ## Features
 
-| Feature      | Description                           |
-| ------------ | ------------------------------------- |
-| `test-utils` | Enables testing utilities and helpers |
-| `failpoints` | Enables failure injection for testing |
-| `egress`     | Enables structured billing usage logs |
+| Feature | Use |
+| --- | --- |
+| `tls-rustls-ring` | Default TLS backend for SQLx |
+| `tls-rustls-aws-lc-rs` | Alternative TLS backend. Disable default features to use it alone. |
+| `test-utils` | [Test fixtures](../../DEVELOPMENT.md#postgresql-test-fixtures) |
+| `failpoints` | Failure injection for tests |
+| `egress` | Log source bytes acknowledged by the destination |
 
 ## Architecture
 
-The crate runs one pipeline per publication in two phases:
+Each table catches up with changes committed during its snapshot copy before
+the apply worker takes over. The [architecture overview](https://supabase.github.io/etl/explanation/architecture/)
+covers worker coordination, delivery guarantees, and restart behavior.
 
-1. **Initial sync:** Copy the existing rows selected by the publication, then
-   catch up changes that occurred while the copy was running.
-2. **Ongoing replication:** Capture subsequent inserts, updates, deletes, and
-   truncates, then deliver those changes as ordered events.
+### Source impact
 
-Copy and change data capture (CDC) are replication paths, not customer-visible
-phases. See the [architecture overview](https://supabase.github.io/etl/explanation/architecture/)
-for the worker model.
+During initial copy, ETL holds an `ACCESS SHARE` lock and a snapshot for
+each copy unit. Ordinary writes can continue on a primary, but a queued
+exclusive schema change can delay later queries. Slow destinations can
+extend WAL retention. Permanent slots can retain WAL even after shutdown.
 
-### Initial-copy locks and beta schema-change handling
-
-The parent transaction locks each copy unit and its descendants in
-`ACCESS SHARE` mode **before** the slot snapshot and retains those locks until
-all source copy workers finish. Workers import the snapshot and acquire their
-own locks with `NOWAIT`, retaining them across chunks. A conflict starts a fresh
-copy under the configured retry policy.
-
-For partitioned tables, the unit is the published root/subtree when
-`publish_via_partition_root = true`, otherwise an individual leaf. Ordinary
-tables are separate units. Locks never climb to ancestors.
-
-On a primary, normal DML remains compatible, while `ACCESS EXCLUSIVE` DDL can
-wait and delay later queries. Ordinary vacuum can run, but the snapshot may
-prevent cleanup. On a standby, locks affect local WAL replay and can lead to
-recovery-conflict cancellation; they do not lock tables on the primary.
-
-The 30-second copy lock timeout bounds individual lock acquisitions, not lock
-lifetime or how long migration sessions wait. ETL does not automatically stop a
-copy to release queued application traffic. Long copies and slow destinations
-extend snapshot and WAL retention; resuming an interrupted copy requires a fresh
-snapshot. `max_slot_wal_keep_size` bounds slot retention at checkpoints, not
-snapshot-related bloat or total disk usage. Losing a table-sync slot during
-copy requires a table reset and fresh initial sync. Retained slots continue
-holding WAL while the pipeline is stopped. See [Planning long initial copies](../../site/content/docs/guides/configure-postgres.mdx#planning-long-initial-copies)
-for migration scheduling, storage, and monitoring guidance.
-
-Schema-change handling is in **public beta**. The trigger captures an
-unprojected schema; each pipeline combines it with its replication mask.
-This also turns publication column-list changes into logical schema changes.
-Copy locks do not fix catalog-helper visibility, stale concurrent-DDL snapshots,
-or relation-mask ambiguity. See [Schema Changes](../../site/content/docs/explanation/schema-changes.mdx)
-for guarantees, retries, and operating cautions, and the [source migration notes](migrations/README.md#schema-capture-contract-and-limitations)
-for the trigger boundary.
-
-### Key Components
-
-- **Pipeline**: Main orchestrator that manages the replication process
-- **Postgres Client**: Connects to Postgres's logical replication protocol
-- **Apply Worker**: Main runtime worker that starts table sync workers and processes CDC events
-- **Table Sync Worker**: Copies existing table data, then processes CDC events until it has caught up to the apply worker
-- **State Store**: Stores table state, persisted replication checkpoints, and destination metadata
-- **Schema Store**: Stores versioned table schemas and prunes obsolete schema versions after acknowledged progress
-- **TableStateLifecycleStore**: Prepares fresh copies, resets resync state, and deletes ETL-owned state for tables removed from a publication
-
-### Information Flow
-
-```mermaid
-graph TB
-    subgraph "ETL Pipeline"
-        Pipeline["Pipeline"]
-
-        ApplyWorker["Apply Worker"]
-
-        subgraph "Worker Pool"
-            TSWorker1["Table Sync Worker 1"]
-            TSWorkerN["Table Sync Worker N"]
-        end
-
-        subgraph "Store"
-            StateStore["State Store"]
-            SchemaStore["Schema Store"]
-            LifecycleStore["Table State Lifecycle Store"]
-        end
-    end
-
-    PG[("Postgres<br/>Source Database")]
-
-    Destination[("Destination<br/>ClickHouse, etc.")]
-
-    Pipeline --> ApplyWorker
-
-    ApplyWorker --> TSWorker1
-    ApplyWorker --> TSWorkerN
-
-    ApplyWorker --> Destination
-    TSWorker1 --> Destination
-    TSWorkerN --> Destination
-
-    ApplyWorker <--> PG
-    TSWorker1 <--> PG
-
-    ApplyWorker <--> StateStore
-    ApplyWorker <--> SchemaStore
-    ApplyWorker <--> LifecycleStore
-
-    TSWorker1 <--> StateStore
-    TSWorker1 <--> SchemaStore
-    TSWorker1 <--> LifecycleStore
-
-    TSWorkerN <--> StateStore
-    TSWorkerN <--> SchemaStore
-    TSWorkerN <--> LifecycleStore
-```
+- [Plan long initial copies](https://supabase.github.io/etl/guides/configure-postgres/#planning-long-initial-copies)
+  before scheduling migrations.
+- Review [schema changes](https://supabase.github.io/etl/explanation/schema-changes/)
+  for supported operations and limitations.
+- See the [schema capture contract](migrations/README.md#schema-capture-contract)
+  for source helper and trigger behavior.

@@ -2,14 +2,17 @@ use etl::{
     error::{ErrorKind, EtlResult},
     etl_error,
     schema::{
-        ColumnSchema, DefaultExpression, Type, is_array_type, parse_default_expression,
+        ColumnSchema, DefaultExpression, SchemaPlan, Type, is_array_type, parse_default_expression,
         unquote_postgres_string_literal,
     },
 };
 use etl_config::shared::ClickHouseEngine;
 use tracing::warn;
 
-use crate::clickhouse::sql::{quote_identifier, quote_string_literal};
+use crate::{
+    clickhouse::sql::{quote_identifier, quote_string_literal},
+    type_change::{ensure_supported_type_changes, is_compatible_source_type_change},
+};
 
 /// (For MergeTree engine) CDC operation column.
 pub(crate) const CDC_OPERATION_COLUMN_NAME: &str = "cdc_operation";
@@ -96,6 +99,24 @@ pub(super) fn clickhouse_type(typ: &Type, nullable: bool, force_nullable: bool) 
         let base = postgres_column_type_to_clickhouse_sql(typ);
         if nullable || force_nullable { format!("Nullable({base})") } else { base.to_owned() }
     }
+}
+/// ClickHouse MODIFY COLUMN can rewrite parts, and RowBinary requires the
+/// exact physical type. Even equal types can differ in meaning, as with
+/// wall-clock timestamps and instants stored as DateTime64 in UTC.
+fn supports_type_change(before: &ColumnSchema, after: &ColumnSchema) -> bool {
+    // Nullability is a separate alteration.
+    is_compatible_source_type_change(before, after)
+        && clickhouse_type(&before.typ, false, false) == clickhouse_type(&after.typ, false, false)
+}
+
+/// Rejects unsupported changes before either metadata or DDL can advance.
+pub(super) fn validate_type_changes(table_name: &str, plan: &SchemaPlan) -> EtlResult<()> {
+    ensure_supported_type_changes(
+        table_name,
+        plan,
+        "ClickHouse cannot apply a source column type change",
+        supports_type_change,
+    )
 }
 
 /// Returns the ClickHouse default clause for a column, if supported.

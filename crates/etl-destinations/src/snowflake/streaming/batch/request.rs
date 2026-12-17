@@ -159,12 +159,12 @@ impl OpenRequest {
     }
 
     /// Appends a complete row frame after closing the stream frame.
-    pub(super) fn append_frame(&mut self, frame: &[u8], offset: &OffsetToken) -> Result<()> {
+    pub(super) fn append_frame(&mut self, frame: Vec<u8>, offset: &OffsetToken) -> Result<()> {
         self.close_stream_frame()?;
         let Body::Idle(buffer) = &mut self.body else {
             unreachable!("body is idle after closing the stream frame");
         };
-        if let Err(error) = buffer.write_all(frame) {
+        if let Err(error) = buffer.append_frame(frame) {
             let overflowed = buffer.overflow().is_some();
             return Err(self.body_write_error("frame append", overflowed, error));
         }
@@ -179,8 +179,9 @@ impl OpenRequest {
             unreachable!("body is idle after closing the stream frame");
         };
         match self.offset_range.take() {
+            // Drop spare compression capacity before the request can wait on I/O.
             Some(offset_range) if self.row_count > 0 => Ok(Some(RowBatch::new(
-                Bytes::from(buffer.into_bytes()),
+                Bytes::from(buffer.into_bytes().into_boxed_slice()),
                 self.row_count,
                 offset_range,
             ))),
@@ -252,8 +253,9 @@ mod tests {
         assert!(closed_len > 0);
 
         let large = frame(b"large 2\n");
-        request.append_frame(&large, &offset(2)).unwrap();
-        assert_eq!(request.len(), closed_len + large.len());
+        let expected_len = closed_len + large.len();
+        request.append_frame(large, &offset(2)).unwrap();
+        assert_eq!(request.len(), expected_len);
 
         request.write_small(b"small 3\n", &offset(3)).unwrap();
         let batch = request.finish().unwrap().unwrap();

@@ -170,9 +170,12 @@ async fn run_migration_set(
 /// applied on the primary and then replayed to the standby before the pipeline
 /// starts.
 ///
-/// [`crate::pipeline::Pipeline::start`] runs these migrations automatically.
-/// This function is public for applications that want to preflight or pre-apply
-/// the source-side setup.
+/// [`crate::pipeline::Pipeline::start`] runs these migrations by default.
+/// To use a separate installation role, run this function on the primary
+/// before startup and disable
+/// [`crate::config::PipelineConfig::run_source_migrations`]. For a stopped
+/// pipeline using [`crate::store::PostgresStore`], use [`run_migrations`] to
+/// apply both migration sets.
 pub async fn run_source_migrations(source_config: &PgConnectionConfig) -> EtlResult<()> {
     let in_recovery = source_database_in_recovery(source_config).await?;
 

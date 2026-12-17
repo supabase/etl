@@ -4,169 +4,70 @@ description: Essential Postgres logical replication concepts for working with Su
 icon: BookOpenText
 ---
 
-Read this first if Postgres logical replication is new to you.
-
 ## What is Logical Replication?
 
-Postgres supports two types of replication:
-
-| Type | What it copies | Use case |
-|------|----------------|----------|
-| **Physical** | Exact byte-for-byte copy of data files | Disaster recovery, read replicas |
-| **Logical** | Decoded row changes (INSERT, UPDATE, DELETE) | Data integration, ETL, CDC |
-
-ETL uses logical replication because decoded row changes can be sent to systems
-other than Postgres.
+Physical replication copies database files for a Postgres standby. Logical
+replication sends row changes, so ETL can write to a different database
+or a lakehouse.
 
 ## The Write-Ahead Log (WAL)
 
-Before Postgres modifies data on disk, it first writes the change to the **Write-Ahead Log (WAL)**. This guarantees durability: if Postgres crashes, it can replay the WAL to recover.
+Postgres records changes in its write-ahead log before writing the affected
+data pages to disk. Logical decoding turns those records into messages.
 
 ```mermaid
 flowchart LR
-    A[Transaction commits] --> B[Written to WAL] --> C[Later flushed to data files]
+    A[Postgres WAL] --> B[pgoutput] --> C[ETL] --> D[Destination]
 ```
-
-For logical replication, Postgres decodes the WAL back into **logical changes**:
-
-```mermaid
-flowchart LR
-    A[WAL bytes] --> B["Decoder (pgoutput)"] --> C[INSERT/UPDATE/DELETE events]
-```
-
-ETL receives these decoded events and forwards them to downstream consumers.
 
 ### WAL Level
 
-Postgres must be configured to record enough information for logical decoding:
-
-```ini
-# In postgresql.conf
-wal_level = logical
-```
-
-With `wal_level = logical`, Postgres records additional metadata needed to reconstruct row changes. Lower levels (`replica`, `minimal`) **do not capture enough detail**.
+[Set `wal_level = logical`](/guides/configure-postgres/#enable-logical-wal)
+so Postgres records enough detail to reconstruct row changes.
 
 ## Publications
 
-A **publication** defines which tables to replicate. Think of it as a filter that says "replicate changes from these tables."
+A **publication** tells Postgres which tables and changes to send. For example,
+this publication includes two tables and streams only inserts.
 
 ```sql
--- Replicate specific tables
-CREATE PUBLICATION my_publication FOR TABLE users, orders;
-
--- Replicate all tables (use with caution)
-CREATE PUBLICATION my_publication FOR ALL TABLES;
+create publication my_publication for table public.users, public.orders
+with (publish = 'insert');
 ```
 
-When you create an ETL pipeline, you specify which publication to consume.
-The publication selects tables and columns for replication. Its operation
-settings filter subsequent changes; they do not filter the initial copy of
-existing rows.
+ETL copies the existing rows in both tables during initial sync. The operation
+list controls which later changes it streams. By default, Postgres publishes
+inserts, updates, deletes, and truncates. On PostgreSQL 15 and later, column
+lists and row filters can narrow both the copy and the stream.
 
-### What Publications Control
-
-- **Which tables**: Only tables in the publication are replicated
-- **Which operations**: Select INSERT, UPDATE, DELETE, and TRUNCATE operations
-- **Which columns** (Postgres 15+): Replicate only specific columns
-- **Which rows** (Postgres 15+): Filter rows with a WHERE clause
+Choose tables explicitly and [exclude the `etl` schema](/guides/configure-postgres/#protected-schemas)
+so the pipeline doesn’t replicate its own progress updates.
 
 ## Replication Slots
 
-A **replication slot** is a bookmark that tracks how far a consumer has read in the WAL.
+A replication slot tracks a consumer's progress and retains the WAL it
+needs to catch up. ETL creates one slot for ongoing replication and a
+temporary or permanent slot for each table being copied.
 
-### Why Slots Exist
-
-Without slots, Postgres would delete old WAL files when it no longer needs them for crash recovery. If ETL disconnects temporarily, it needs those WAL files to catch up when it reconnects.
-
-Replication slots tell Postgres: **"Don't delete WAL files until this consumer has processed them."**
-
-```sql
--- View existing slots
-SELECT slot_name, confirmed_flush_lsn, active
-FROM pg_replication_slots;
-```
-
-### How ETL Uses Slots
-
-ETL creates replication slots automatically:
-
-| Slot | Purpose |
-|------|---------|
-| `supabase_etl_apply_{pipeline_id}` | Main slot for ongoing replication |
-| `supabase_etl_table_sync_{pipeline_id}_{table_id}` | Per-table slots for initial sync |
-
-Both kinds are persistent PostgreSQL slots. Table sync workers drop their
-slots after catch-up completes; a failed or interrupted sync can leave a slot
-behind. They are not session-scoped `TEMPORARY` slots.
-
-### Slot Risks
-
-Slots prevent WAL cleanup. If ETL stops consuming because of crashes, network issues, or a slow consumer, WAL files accumulate on disk. **This can fill your disk.**
-
-To mitigate this risk:
-
-- Monitor slot lag with `pg_replication_slots`
-- Set `max_slot_wal_keep_size` to limit WAL retention
-- Alert when slots fall behind
-
-See [Configure Postgres](/guides/configure-postgres/#wal-buildup-and-disk-usage) for details.
+Slots are permanent by default. A stopped pipeline can still
+[fill the source disk](/guides/configure-postgres/#wal-buildup-and-disk-usage).
+Use [temporary slots](/guides/configure-postgres/#temporary-slots) only
+when a fresh copy on every start is acceptable.
 
 ## The pgoutput Decoder
 
-When Postgres decodes WAL for logical replication, it uses a **decoder plugin**. ETL uses `pgoutput`, Postgres's built-in decoder.
-
-The decoder transforms WAL into logical messages, which do not necessarily
-correspond one-to-one to physical WAL records:
-
-| Message | Origin |
-|---------|--------|
-| `BEGIN` | Synthesized transaction framing |
-| `RELATION`, `TYPE` | Synthesized relation and type catalog metadata |
-| `ORIGIN` | Synthesized transaction provenance |
-| `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE` | Decoded WAL changes selected for the publication |
-| `COMMIT` | Decoded COMMIT WAL record |
-| `MESSAGE` | Decoded logical-message WAL record |
-
-Publication row filters can transform an `UPDATE` into an `INSERT` or `DELETE`.
-ETL also derives its own `RelationEvent` schema barriers, which need not map
-one-to-one to pgoutput `RELATION` messages. See
-[Events](/explanation/events/) for event and field semantics.
+Postgres's built-in `pgoutput` decoder sends transaction boundaries,
+relation metadata, and the changes selected by the publication. A row
+crossing a filter boundary can turn an update into an insert or delete.
+ETL emits its own [schema events](/explanation/events/#relation) before
+rows that use the new schema.
 
 ## Why Two Phases?
 
-ETL replicates data in two phases: **initial sync** and **ongoing
-replication**.
-
-### Phase 1: Initial Sync
-
-Logical replication only captures **changes**. It does not know about data that existed before replication started.
-
-So ETL first copies existing rows using Postgres's `COPY` command, then catches
-up WAL changes that arrived during the copy:
-
-1. Create a replication slot (captures a consistent snapshot point)
-2. Copy existing rows selected by the publication via `write_table_rows()`
-3. Catch up later changes via `write_events()` until the table is ready
-
-The slot ensures **no changes are lost** between the snapshot and ongoing
-replication.
-
-### Phase 2: Ongoing Replication
-
-After initial sync, ETL begins ongoing replication. It captures subsequent
-changes from the WAL and delivers them to the destination:
-
-```mermaid
-flowchart LR
-    A[Postgres WAL] --> B[Decoder] --> C[ETL] --> D[Destination]
-```
-
-Each change is delivered as an `Event` through `write_events()`.
-
-Large tables can spend significant time in initial sync. ETL exposes separate
-`write_table_rows()` and `write_events()` methods so destinations can optimize
-initial-copy rows and change events independently.
+A change stream omits rows that existed before replication started.
+For each table, ETL copies a consistent snapshot, then replays changes
+committed during the copy. Once caught up, the table joins the main
+stream. [Other tables can already be streaming](/explanation/architecture/#how-it-works).
 
 ## Replica Identity
 
@@ -195,58 +96,26 @@ and partial-update behavior.
 
 ### Known limitation: keyless partitioned roots published via the root
 
-Postgres enforces the **leaf** partition's replica identity, never the root's.
-A publication created with `publish_via_partition_root = true` exposes only the
-root, so ETL reads the root's identity even though the leaves are what Postgres
-checks.
-
-If the root has no usable identity, ETL has no columns to map an incoming
-old-row image onto. Postgres accepts an `UPDATE` because the leaf can identify
-the row, and emits it against the root — but decoding fails, and because that
-happens in the apply worker the whole pipeline stops. Inserts are unaffected, so
-an insert-only publication replicates such a root correctly.
-
-Give the root a primary key, or publish the partitions directly with
-`publish_via_partition_root = false`.
+With `publish_via_partition_root = true`, Postgres checks replica identity
+on the leaf while ETL decodes changes against the root. A keyless root can
+stop the pipeline on an update even if every leaf has a key. Give the root
+a primary key, publish the leaves directly, or publish only inserts.
 
 ## LSN (Log Sequence Number)
 
-Every position in the WAL has a unique **LSN** - a monotonically increasing pointer.
-
-```text
-Format: 0/16B3748 (segment/offset)
-```
+A log sequence number (LSN) identifies a byte position in the WAL. Postgres
+prints the high and low halves of this 64-bit position in hexadecimal,
+separated by a slash, for example `0/16B3748`.
 
 ### LSNs in Events
 
-Sequenced ETL events include a commit LSN and transaction-local ordinal:
-
-| Field | Meaning |
-|-------|---------|
-| `commit_lsn` | Start of the transaction's COMMIT WAL record |
-| `tx_ordinal` | Zero-based event order within the transaction |
-
-Multiple events in the same transaction share the same `commit_lsn`; their
-`tx_ordinal` values distinguish their order. Relation events are connection-local
-metadata and do not have an event position.
+Sequenced events in one transaction share a `commit_lsn`. Their
+[`tx_ordinal`](/explanation/events/#understanding-event-positions)
+distinguishes them. Relation events have no event position.
 
 ## Persisted State
 
-A durable store persists the state needed to resume safely after a restart:
-
-| State | Purpose |
-|-------|---------|
-| Table state | Track each table from initial sync through ongoing replication |
-| Persisted replication checkpoint | Resume workers from a safe replay frontier |
-| Table schemas | Decode events against the correct versioned schema |
-| Destination table metadata | Track destination table IDs, applied schema snapshots, and replication masks |
-
-The built-in `PostgresStore` persists to your Postgres database and runs its
-state-store migrations when it is created. If the pipeline reads from a
-read-only replica, configure `store_pg_connection` to point at a writable
-Postgres endpoint for this state. `MemoryStore` is for testing only - state is
-lost on restart. By default, `Pipeline::start()` runs the ETL source migrations
-that install schema helpers and the DDL event trigger. For a read-only source
-replica or `run_source_migrations: false`, apply them on the primary beforehand. See
-[Architecture](/explanation/architecture/) for the worker lifecycle and
-[Configure Postgres](/guides/configure-postgres/) for production settings.
+`PostgresStore` saves table states, checkpoints, schema versions, and
+destination metadata so a pipeline can resume. It requires a writable
+connection, even when [reading from a standby](/guides/configure-postgres/#read-replicas).
+`MemoryStore` loses that state when the process exits.

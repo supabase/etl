@@ -1,11 +1,11 @@
 export const siteConfig = {
   name: 'Supabase ETL',
   shortName: 'ETL',
-  title: 'Supabase ETL — High-performance Postgres replication in Rust',
+  title: 'Supabase ETL — Open-source Postgres replication in Rust',
   description:
-    'A high-performance Postgres replication engine written in Rust. Embed it in your Rust application or run it as a standalone binary.',
+    'An open-source Postgres replication engine written in Rust. Embed it in your Rust application or run it as a standalone binary.',
   projectStatus:
-    'Supabase ETL is under active development. We are holding the first versioned release while breaking changes to APIs and setup are still frequent.',
+    'Supabase ETL is under active development. We’re refining the API and setup before the first versioned release.',
   // Overridable so a fork, preview deployment, or custom domain does not bake in
   // supabase.github.io/etl. Keep the defaults in sync with `next.config.mjs`.
   origin: process.env.SITE_ORIGIN ?? 'https://supabase.github.io',

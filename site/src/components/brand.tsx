@@ -1,21 +1,6 @@
 import type { SVGProps } from 'react';
 
-export function PipelinesMark(props: SVGProps<SVGSVGElement>) {
-  return (
-    <svg viewBox="0 0 101 87" fill="none" aria-hidden="true" {...props}>
-      <path
-        d="M1.19025 12.0161H70.1371C80.16 12.0161 88.2852 20.1413 88.2852 30.1642C88.2852 40.1871 80.16 48.3122 70.1371 48.3122H19.8142C15.5073 48.3122 12.0159 51.8036 12.0159 56.1105V86.6631"
-        stroke="currentColor"
-        strokeWidth="24.0318"
-      />
-    </svg>
-  );
-}
-
-/* The artwork sits flush against the top-left of its natural 538x343 box, so a
-   root <svg> (which clips to the viewBox) shaves the antialiased edge rows. The
-   viewBox is padded by 2 units on every side to keep the glyph off the clip
-   boundary. */
+// Pad the viewBox to avoid clipping the antialiased edges.
 export function EtlMark(props: SVGProps<SVGSVGElement>) {
   return (
     <svg viewBox="-2 -2 541.32 346.32" fill="currentColor" aria-hidden="true" {...props}>

@@ -1,6 +1,6 @@
 //! Byte sink with a hard cap.
 
-use std::io;
+use std::io::{self, Write};
 
 /// Initial allocation for a bounded buffer.
 ///
@@ -28,7 +28,7 @@ pub(super) struct BoundedBuffer {
 impl BoundedBuffer {
     /// Creates an empty buffer that holds at most `limit` bytes.
     pub(super) fn new(limit: usize) -> Self {
-        Self { bytes: Vec::with_capacity(INITIAL_CAPACITY.min(limit)), limit, overflow: None }
+        Self { bytes: Vec::new(), limit, overflow: None }
     }
 
     /// Number of bytes written.
@@ -59,6 +59,16 @@ impl BoundedBuffer {
         self.overflow = None;
     }
 
+    /// Adopts the first complete frame without copying its compressed bytes.
+    pub(super) fn append_frame(&mut self, frame: Vec<u8>) -> io::Result<()> {
+        if self.bytes.is_empty() && frame.capacity() <= self.limit {
+            self.bytes = frame;
+            Ok(())
+        } else {
+            self.write_all(&frame)
+        }
+    }
+
     /// Returns the written bytes.
     pub(super) fn into_bytes(self) -> Vec<u8> {
         self.bytes
@@ -73,7 +83,10 @@ impl BoundedBuffer {
             self.overflow.get_or_insert(required);
             return Err(io::Error::other(LimitExceeded));
         }
-        let target = required.max(self.bytes.capacity().saturating_mul(2)).min(self.limit);
+        let target = required
+            .max(INITIAL_CAPACITY)
+            .max(self.bytes.capacity().saturating_mul(2))
+            .min(self.limit);
         self.bytes.reserve_exact(target - self.bytes.len());
         self.bytes.extend_from_slice(data);
         Ok(data.len())
@@ -114,6 +127,20 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+
+    #[test]
+    fn first_frame_reuses_storage_and_subsequent_writes_respect_the_cap() {
+        let mut buffer = BoundedBuffer::new(8);
+        assert_eq!(buffer.capacity(), 0);
+        let frame = vec![1; 6];
+        let ptr = frame.as_ptr();
+        buffer.append_frame(frame).unwrap();
+        assert_eq!(buffer.as_slice().as_ptr(), ptr);
+        buffer.append_frame(vec![2; 2]).unwrap();
+        assert!(buffer.append_frame(vec![3]).is_err());
+        assert_eq!(buffer.as_slice(), &[1, 1, 1, 1, 1, 1, 2, 2]);
+        assert_eq!(buffer.overflow(), Some(9));
+    }
 
     #[test]
     fn accepts_writes_up_to_the_limit() {

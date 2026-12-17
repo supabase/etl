@@ -203,10 +203,6 @@ where
             return Poll::Ready(None);
         }
 
-        // PRIORITY 1: Memory backpressure. If memory backpressure is active and
-        // there are buffered items, flush immediately to avoid accumulating
-        // more memory in this stream.
-        //
         // The subscription stream is polled once per outer poll rather than
         // once per item. The hot loop below still reads the current watch value
         // after each item so a memory transition during a ready-drain can flush
@@ -246,7 +242,6 @@ where
             return Poll::Pending;
         }
 
-        // PRIORITY 2: Poll underlying stream for new items.
         loop {
             match this.stream.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(item))) => {
@@ -260,7 +255,6 @@ where
                         ))));
                     }
 
-                    // Add the new item to the batch and track its size.
                     let item_size_hint_bytes = item.size_hint();
                     *this.batch_size_hint_bytes =
                         this.batch_size_hint_bytes.saturating_add(item_size_hint_bytes);
@@ -326,7 +320,6 @@ where
             }
         }
 
-        // PRIORITY 3: Time-based emission check.
         if !this.items.is_empty()
             && let Some(deadline) = this.deadline.as_mut().as_pin_mut()
         {

@@ -33,19 +33,21 @@ use etl::{
     },
 };
 use etl_destinations::snowflake::{
-    AuthManager, ChannelStatusResponse, Client, Config, Destination, Error, HttpExchanger,
+    AuthManager, ChannelStatusResponse, Client, Destination, Error, HttpExchanger,
     InsertRowsResponse, OffsetToken, OpenChannelResponse, RestStreamClient, Result, RowBatch,
     SqlClient, StreamClient,
     test_utils::{load_test_config, query_rows},
 };
 use futures::FutureExt;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
+use super::{SnowflakeTestDestination, TestHarness};
 use crate::{
     snowflake::common::{
-        build_auth, poll_destination_offset, snowflake_table_name, with_table_cleanup,
+        build_auth, poll_destination_offset, quote, snowflake_table_name, with_table_cleanup,
     },
-    support::table_name::table_name_schemas,
+    support::{schema::write_varchar_changes, table_name::table_name_schemas},
 };
 
 const DESTINATION_OFFSET_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -55,12 +57,6 @@ const DESTINATION_OFFSET_MAX_ATTEMPTS: usize = 90;
 fn test_snapshot_id(commit_lsn: u64, message_lsn: u64) -> SnapshotId {
     SnapshotId::new(PgLsn::from(commit_lsn), PgLsn::from(message_lsn))
 }
-
-type SnowflakeTestDestination = Destination<
-    TestStore,
-    AuthManager<HttpExchanger>,
-    RestStreamClient<AuthManager<HttpExchanger>>,
->;
 
 /// Real Snowflake transport that loses one successful append response.
 struct LostAppendResponse {
@@ -150,41 +146,13 @@ impl StreamClient for LostAppendResponse {
     }
 }
 
-struct TestHarness {
-    destination: SnowflakeTestDestination,
-    sql: SqlClient<AuthManager<HttpExchanger>>,
-    config: Config,
-    store: TestStore,
-}
-
-impl TestHarness {
-    fn new() -> Self {
-        Self::with_pipeline_id("1".into())
-    }
-
-    fn with_pipeline_id(pipeline_id: PipelineId) -> Self {
-        let config = load_test_config().clone_without_credentials();
-        let auth = build_auth();
-        let sql = SqlClient::new(
-            config.clone_without_credentials(),
-            Arc::clone(&auth),
-            reqwest::Client::new(),
-        );
-        let store = TestStore::new();
-
-        let client = Client::new(Arc::clone(&auth), pipeline_id);
-        let destination = Destination::new(client, store.clone());
-
-        Self { destination, sql, config, store }
-    }
-}
-
 fn first_copy_request_offset() -> OffsetToken {
     OffsetToken::new(PgLsn::from(0_u64), 1)
 }
 
 /// Writes one nonempty copy batch and completes its terminal durability
-/// barrier.
+/// barrier. Subsequent schema changes must use the metadata committed by
+/// the copy, just as a running pipeline does.
 async fn write_table_copy_and_wait(
     destination: &SnowflakeTestDestination,
     schema: &ReplicatedTableSchema,
@@ -536,7 +504,7 @@ async fn create_table_with_default_expressions() {
         )
     }
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_schema = make_default_expressions_table_schema(1012, "public", &src_table);
@@ -560,7 +528,7 @@ async fn create_table_with_default_expressions() {
 #[ignore = "requires Snowflake credentials"]
 async fn replay_of_accepted_rows_uses_remote_committed_offset() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
     let table_schema = make_table_schema(1020, "public", &src_table);
     let schema = ReplicatedTableSchema::all(Arc::new(table_schema.clone()));
@@ -655,7 +623,7 @@ async fn assert_lost_append_response_recovery(recovery_outage: bool) {
         );
         let store = TestStore::new();
         let destination = Destination::new(client, store.clone());
-        let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+        let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
         let sf_table = snowflake_table_name("public", &src_table);
         let table_schema = make_table_schema(1021, "public", &src_table);
         let schema = ReplicatedTableSchema::all(Arc::new(table_schema.clone()));
@@ -762,7 +730,7 @@ async fn replay_recovers_transient_status_and_open_outages() {
 #[ignore = "requires Snowflake credentials"]
 async fn write_table_rows_basic() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1001);
@@ -820,7 +788,7 @@ async fn write_table_rows_basic() {
 #[ignore = "requires Snowflake credentials"]
 async fn write_table_rows_empty() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_schema = make_table_schema(1002, "public", &src_table);
@@ -844,7 +812,7 @@ async fn write_table_rows_empty() {
 async fn fresh_generation_rejects_existing_table_without_destination_metadata() {
     let first = TestHarness::with_pipeline_id("1".into());
     let second = TestHarness::with_pipeline_id("2".into());
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
     let table_id = TableId::new(1013);
 
@@ -916,7 +884,7 @@ async fn fresh_generation_rejects_existing_table_without_destination_metadata() 
 /// either cached channels or a fresh client sharing the persisted metadata.
 async fn resync_after_source_name_swap(cold_client: bool) {
     let harness = TestHarness::new();
-    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let suffix = Uuid::new_v4().simple().to_string();
     let original_name = format!("orders{suffix}");
     let replacement_name = format!("ordersnew{suffix}");
     let archived_name = format!("ordersold{suffix}");
@@ -1084,7 +1052,7 @@ async fn resync_after_source_name_swap_with_cold_client() {
 #[ignore = "requires Snowflake credentials"]
 async fn write_events_insert_update_delete() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1003);
@@ -1164,7 +1132,7 @@ async fn write_events_insert_update_delete() {
 #[ignore = "requires Snowflake credentials"]
 async fn whole_transaction_replay_restores_post_truncate_rows() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1013);
@@ -1256,7 +1224,7 @@ async fn whole_transaction_replay_restores_post_truncate_rows() {
 #[ignore = "requires Snowflake credentials"]
 async fn write_events_delete_key_only() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1004);
@@ -1311,7 +1279,7 @@ async fn write_events_delete_key_only() {
 #[ignore = "requires Snowflake credentials"]
 async fn cold_open_rejects_unexpected_column() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1016);
@@ -1379,17 +1347,39 @@ async fn cold_open_rejects_unexpected_column() {
     .await;
 }
 
+#[tokio::test]
+#[ignore = "requires Snowflake credentials"]
+async fn varchar_type_change_applies_widening_and_rejects_narrowing() {
+    let harness = TestHarness::new();
+    let table = TableName::new("public".into(), format!("orders_{}", Uuid::new_v4().simple()));
+    let name = snowflake_table_name(&table.schema, &table.name);
+
+    with_table_cleanup(&harness.sql, &[&name], || async {
+        write_varchar_changes(&harness.destination, &harness.store, &table).await;
+
+        let sql = format!(
+            r#"select "id", "description" from {}.{}.{} order by "id""#,
+            quote(harness.config.database()),
+            quote(harness.config.schema()),
+            quote(&name),
+        );
+        let rows = query_rows(&harness.sql, &sql).await.unwrap();
+
+        assert_eq!(rows, vec![vec![json!("1"), json!("old")], vec![json!("2"), json!("longer")]]);
+    })
+    .await;
+}
+
 /// A restart replay must reject an older relation snapshot before reverse DDL
 /// or replayed rows can be applied.
 #[tokio::test]
 #[ignore = "requires Snowflake credentials"]
 async fn schema_evolution_add_column_rejects_stale_replay() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1006);
-    let copy_offset = first_copy_request_offset();
 
     let initial_schema = TableSchema::new(
         table_id,
@@ -1424,25 +1414,6 @@ async fn schema_evolution_add_column_rejects_stale_replay() {
             vec![TableRow::new(vec![Cell::I32(1), Cell::String("Alice".into())])],
         )
         .await;
-
-        // Wait for initial data to commit before DDL, channel refresh loses
-        // uncommitted rows.
-        let committed = poll_destination_offset(
-            &harness.destination,
-            table_id,
-            &copy_offset,
-            DESTINATION_OFFSET_POLL_INTERVAL,
-            DESTINATION_OFFSET_MAX_ATTEMPTS,
-        )
-        .await;
-        assert!(committed.is_some());
-
-        let initial_metadata = DestinationTableMetadata::new_applied(
-            sf_table.clone(),
-            SnapshotId::initial(),
-            initial_replicated.replication_mask().clone(),
-        );
-        harness.store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
 
         invoke_write_events(
             &harness.destination,
@@ -1553,11 +1524,10 @@ async fn schema_evolution_add_column_rejects_stale_replay() {
 #[ignore = "requires Snowflake credentials"]
 async fn schema_evolution_add_column_defaults() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1011);
-    let copy_offset = first_copy_request_offset();
 
     let initial_schema = TableSchema::new(
         table_id,
@@ -1597,24 +1567,6 @@ async fn schema_evolution_add_column_defaults() {
             vec![TableRow::new(vec![Cell::I32(1), Cell::String("Alice".into())])],
         )
         .await;
-
-        let committed = poll_destination_offset(
-            &harness.destination,
-            table_id,
-            &copy_offset,
-            DESTINATION_OFFSET_POLL_INTERVAL,
-            DESTINATION_OFFSET_MAX_ATTEMPTS,
-        )
-        .await;
-        // The initial row must be durable before the schema transition begins.
-        assert!(committed.is_some());
-
-        let initial_metadata = DestinationTableMetadata::new_applied(
-            sf_table.clone(),
-            SnapshotId::initial(),
-            initial_replicated.replication_mask().clone(),
-        );
-        harness.store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
 
         invoke_write_events(
             &harness.destination,
@@ -1695,7 +1647,7 @@ async fn schema_evolution_add_column_defaults() {
 #[ignore = "requires Snowflake credentials"]
 async fn publication_added_column_omits_default_and_remains_nullable() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
     let table_id = TableId::new(1013);
 
@@ -1781,7 +1733,7 @@ async fn publication_added_column_omits_default_and_remains_nullable() {
 #[ignore = "requires Snowflake credentials"]
 async fn schema_evolution_existing_column_default_changes() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1012);
@@ -1866,11 +1818,10 @@ async fn schema_evolution_existing_column_default_changes() {
 #[ignore = "requires Snowflake credentials"]
 async fn schema_evolution_applies_ordered_name_reuse_plan() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1007);
-    let copy_offset = first_copy_request_offset();
 
     let initial_schema = TableSchema::new(
         table_id,
@@ -1913,25 +1864,6 @@ async fn schema_evolution_applies_ordered_name_reuse_plan() {
             ])],
         )
         .await;
-
-        // Wait for initial data to commit before DDL because channel refresh
-        // loses uncommitted rows.
-        let committed = poll_destination_offset(
-            &harness.destination,
-            table_id,
-            &copy_offset,
-            DESTINATION_OFFSET_POLL_INTERVAL,
-            DESTINATION_OFFSET_MAX_ATTEMPTS,
-        )
-        .await;
-        assert!(committed.is_some());
-
-        let initial_metadata = DestinationTableMetadata::new_applied(
-            sf_table.clone(),
-            SnapshotId::initial(),
-            initial_replicated.replication_mask().clone(),
-        );
-        harness.store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
 
         invoke_write_events(
             &harness.destination,
@@ -2012,11 +1944,10 @@ async fn schema_evolution_applies_ordered_name_reuse_plan() {
 #[ignore = "requires Snowflake credentials"]
 async fn schema_evolution_drop_column() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1008);
-    let copy_offset = first_copy_request_offset();
 
     let initial_schema = TableSchema::new(
         table_id,
@@ -2055,25 +1986,6 @@ async fn schema_evolution_drop_column() {
             ])],
         )
         .await;
-
-        // Wait for initial data to commit before DDL -- channel refresh loses
-        // uncommitted rows.
-        let committed = poll_destination_offset(
-            &harness.destination,
-            table_id,
-            &copy_offset,
-            DESTINATION_OFFSET_POLL_INTERVAL,
-            DESTINATION_OFFSET_MAX_ATTEMPTS,
-        )
-        .await;
-        assert!(committed.is_some(), "initial data should commit before DDL");
-
-        let initial_metadata = DestinationTableMetadata::new_applied(
-            sf_table.clone(),
-            SnapshotId::initial(),
-            initial_replicated.replication_mask().clone(),
-        );
-        harness.store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
 
         invoke_write_events(
             &harness.destination,
@@ -2140,7 +2052,7 @@ async fn schema_evolution_drop_column() {
 #[ignore = "requires Snowflake credentials"]
 async fn schema_evolution_interleaved_ddl_dml() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_TEST_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_TEST_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
 
     let table_id = TableId::new(1009);
@@ -2219,25 +2131,6 @@ async fn schema_evolution_interleaved_ddl_dml() {
             vec![TableRow::new(vec![Cell::I32(1), Cell::String("Alice".into())])],
         )
         .await;
-
-        // The channel refresh for DDL discards uncommitted rows.
-        let copy_offset = first_copy_request_offset();
-        let committed = poll_destination_offset(
-            &harness.destination,
-            table_id,
-            &copy_offset,
-            DESTINATION_OFFSET_POLL_INTERVAL,
-            DESTINATION_OFFSET_MAX_ATTEMPTS,
-        )
-        .await;
-        assert!(committed.is_some(), "initial data should commit before DDL");
-
-        let initial_metadata = DestinationTableMetadata::new_applied(
-            sf_table.clone(),
-            SnapshotId::initial(),
-            replicated_v1.replication_mask().clone(),
-        );
-        harness.store.store_destination_table_metadata(table_id, initial_metadata).await.unwrap();
 
         invoke_write_events(
             &harness.destination,
@@ -2419,7 +2312,7 @@ fn assert_json_null_observation(row: &Value, scalar: &Cell, array: &Cell) {
 #[ignore = "requires Snowflake credentials; bounded JSON-null regression"]
 async fn json_null_preservation_and_legacy_defaults() {
     let harness = TestHarness::new();
-    let src_table = format!("ETL_JSON_NULL_{}", uuid::Uuid::new_v4().simple()).to_uppercase();
+    let src_table = format!("ETL_JSON_NULL_{}", Uuid::new_v4().simple()).to_uppercase();
     let sf_table = snowflake_table_name("public", &src_table);
     let table_schema = TableSchema::new(
         TableId::new(19001),

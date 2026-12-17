@@ -4,8 +4,8 @@ use etl::{data::TableRow, error::EtlResult};
 use etl_config::shared::ClickHouseEngine;
 
 use crate::clickhouse::{
-    core::clickhouse_copy_row,
-    encoding::{ColumnEncoding, encode_row},
+    core::copy_cdc_columns,
+    encoding::{ClickHouseRow, ColumnEncoding, encode_row, ensure_finite_temporals},
 };
 
 /// Encodes copied rows into RowBinary and appends the bytes to `output`.
@@ -25,8 +25,10 @@ pub fn encode_copy_rows(
     let mut row_buf = Vec::new();
     let mut scratch = String::new();
 
+    let cdc = copy_cdc_columns(engine);
     for table_row in table_rows {
-        let row = clickhouse_copy_row(table_row, engine)?;
+        ensure_finite_temporals(table_row.values())?;
+        let row = ClickHouseRow { cells: table_row.into_values(), cdc };
         row_buf.clear();
         encode_row(&row, &column_encodings, &mut scratch, &mut row_buf)?;
         output.extend_from_slice(&row_buf);

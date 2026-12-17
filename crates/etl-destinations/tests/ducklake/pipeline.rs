@@ -14,6 +14,7 @@ use etl::pipeline::PipelineId;
 use etl::{
     config::BatchConfig,
     event::EventType,
+    schema::Type,
     store::{StateStore, TableRetryPolicy, TableState, TableStateType},
     test_utils::{
         database::{spawn_source_database, test_table_name},
@@ -23,7 +24,7 @@ use etl::{
         },
         store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
-        test_schema::{TableSelection, insert_mock_data, setup_test_database_schema},
+        test_schema::{TableSelection, setup_test_database_schema},
     },
 };
 use etl_config::shared::DuckLakeCopyBufferConfig;
@@ -38,8 +39,14 @@ use rust_decimal::Decimal;
 use tokio::time::timeout;
 use url::Url;
 
-use crate::support::ducklake::{
-    checkpoint_lake, create_test_lake, open_lake_conn, qualified_lake_table_name,
+use crate::support::{
+    ducklake::{checkpoint_lake, create_test_lake, open_lake_conn, qualified_lake_table_name},
+    pipeline::{notify_on_relation_and_insert, start_synced_pipeline, users_and_orders},
+    schema::{
+        add_email_and_score,
+        name_reuse::{self, NameReuseRow},
+        replicate_type_change,
+    },
 };
 
 /// Row size that exceeds the test's preferred 8 MiB batch limit.
@@ -130,15 +137,6 @@ struct SchemaAddRow {
     age: i32,
     email: Option<String>,
     score: Option<i32>,
-}
-
-/// Expected row shape after a rename cycle and same-name replacement.
-#[derive(Debug, Eq, PartialEq)]
-struct SchemaMultiRow {
-    id: i64,
-    status: String,
-    name: Option<String>,
-    age: Option<String>,
 }
 
 /// Expected row shape after schema evolution followed by mutations.
@@ -309,10 +307,7 @@ fn query_publication_add_rows(
 }
 
 /// Queries rows after a rename cycle and same-name replacement.
-fn query_schema_multi_rows(
-    conn: &Connection,
-    table_name: &DuckLakeTableName,
-) -> Vec<SchemaMultiRow> {
+fn query_name_reuse_rows(conn: &Connection, table_name: &DuckLakeTableName) -> Vec<NameReuseRow> {
     let sql = format!(
         "select id, status, name, age from {} order by id",
         qualified_lake_table_name(table_name)
@@ -322,12 +317,12 @@ fn query_schema_multi_rows(
     let mut result = Vec::new();
 
     while let Some(row) = rows.next().map_err(RedactedDuckDbError::from).unwrap() {
-        result.push(SchemaMultiRow {
-            id: row.get(0).unwrap(),
-            status: row.get(1).unwrap(),
-            name: row.get(2).unwrap(),
-            age: row.get(3).unwrap(),
-        });
+        result.push(NameReuseRow::new(
+            row.get(0).unwrap(),
+            row.get(1).unwrap(),
+            row.get(2).unwrap(),
+            row.get(3).unwrap(),
+        ));
     }
 
     result
@@ -522,36 +517,21 @@ async fn table_copy_and_streaming_with_restart() {
     let orders_table_name =
         table_name_to_ducklake_table_name(&database_schema.orders_schema().name).unwrap();
 
-    insert_mock_data(
-        &mut database,
-        &database_schema.users_schema().name,
-        &database_schema.orders_schema().name,
-        1..=2,
-        false,
-    )
-    .await;
+    users_and_orders::insert(&mut database, &database_schema, 1..=2).await;
 
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
 
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-    );
-
-    let users_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
-    let orders_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.orders_schema().id).await;
-
-    pipeline.start().await.unwrap();
-
-    users_sync_complete_notify.notified().await;
-    orders_sync_complete_notify.notified().await;
+        &[database_schema.users_schema().id, database_schema.orders_schema().id],
+    )
+    .await;
 
     pipeline.shutdown_and_wait().await.unwrap();
     drop(destination);
@@ -581,21 +561,10 @@ async fn table_copy_and_streaming_with_restart() {
 
     pipeline.start().await.unwrap();
 
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Insert, database_schema.users_schema().id, 2),
-            EventCondition::TableCount(EventType::Insert, database_schema.orders_schema().id, 2),
-        ])
-        .await;
+    let events_notify =
+        users_and_orders::notify_on_inserts(&destination, &database_schema, 2).await;
 
-    insert_mock_data(
-        &mut database,
-        &database_schema.users_schema().name,
-        &database_schema.orders_schema().name,
-        3..=4,
-        false,
-    )
-    .await;
+    users_and_orders::insert(&mut database, &database_schema, 3..=4).await;
 
     events_notify.notified().await;
 
@@ -729,19 +698,15 @@ async fn table_copy_reset_drops_destination_table_before_recopy() {
 
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-    );
-
-    let users_sync_complete_notify = store.notify_on_table_sync_complete(users_schema.id).await;
-
-    pipeline.start().await.unwrap();
-
-    users_sync_complete_notify.notified().await;
+        &[users_schema.id],
+    )
+    .await;
 
     pipeline.shutdown_and_wait().await.unwrap();
 
@@ -768,19 +733,15 @@ async fn table_copy_reset_drops_destination_table_before_recopy() {
 
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-    );
-
-    let users_sync_complete_notify = store.notify_on_table_sync_complete(users_schema.id).await;
-
-    pipeline.start().await.unwrap();
-
-    users_sync_complete_notify.notified().await;
+        &[users_schema.id],
+    )
+    .await;
 
     pipeline.shutdown_and_wait().await.unwrap();
 
@@ -807,52 +768,26 @@ async fn table_copy_and_streaming_without_restart() {
     let orders_table_name =
         table_name_to_ducklake_table_name(&database_schema.orders_schema().name).unwrap();
 
-    insert_mock_data(
-        &mut database,
-        &database_schema.users_schema().name,
-        &database_schema.orders_schema().name,
-        1..=2,
-        false,
-    )
-    .await;
+    users_and_orders::insert(&mut database, &database_schema, 1..=2).await;
 
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
 
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-    );
-
-    let users_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
-    let orders_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.orders_schema().id).await;
-
-    pipeline.start().await.unwrap();
-
-    users_sync_complete_notify.notified().await;
-    orders_sync_complete_notify.notified().await;
-
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Insert, database_schema.users_schema().id, 2),
-            EventCondition::TableCount(EventType::Insert, database_schema.orders_schema().id, 2),
-        ])
-        .await;
-
-    insert_mock_data(
-        &mut database,
-        &database_schema.users_schema().name,
-        &database_schema.orders_schema().name,
-        3..=4,
-        false,
+        &[database_schema.users_schema().id, database_schema.orders_schema().id],
     )
     .await;
+
+    let events_notify =
+        users_and_orders::notify_on_inserts(&destination, &database_schema, 2).await;
+
+    users_and_orders::insert(&mut database, &database_schema, 3..=4).await;
 
     events_notify.notified().await;
 
@@ -896,20 +831,16 @@ async fn table_insert_update_delete() {
 
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
-    let users_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
-
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    users_sync_complete_notify.notified().await;
+        &[database_schema.users_schema().id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(
@@ -929,6 +860,7 @@ async fn table_insert_update_delete() {
         .unwrap();
 
     events_notify.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
     drop(destination);
     checkpoint_lake(&catalog_url, &data_url);
@@ -966,6 +898,7 @@ async fn table_insert_update_delete() {
         .unwrap();
 
     events_notify.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
     drop(destination);
     checkpoint_lake(&catalog_url, &data_url);
@@ -999,6 +932,7 @@ async fn table_insert_update_delete() {
         .unwrap();
 
     events_notify.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
     drop(destination);
     checkpoint_lake(&catalog_url, &data_url);
@@ -1026,39 +960,20 @@ async fn cdc_streaming_with_truncate() {
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
         database_schema.publication_name(),
         store.clone(),
         destination.clone(),
-    );
-
-    let users_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.users_schema().id).await;
-    let orders_sync_complete_notify =
-        store.notify_on_table_sync_complete(database_schema.orders_schema().id).await;
-
-    pipeline.start().await.unwrap();
-
-    users_sync_complete_notify.notified().await;
-    orders_sync_complete_notify.notified().await;
-
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Insert, database_schema.users_schema().id, 2),
-            EventCondition::TableCount(EventType::Insert, database_schema.orders_schema().id, 2),
-        ])
-        .await;
-
-    insert_mock_data(
-        &mut database,
-        &database_schema.users_schema().name,
-        &database_schema.orders_schema().name,
-        1..=2,
-        false,
+        &[database_schema.users_schema().id, database_schema.orders_schema().id],
     )
     .await;
+
+    let events_notify =
+        users_and_orders::notify_on_inserts(&destination, &database_schema, 2).await;
+
+    users_and_orders::insert(&mut database, &database_schema, 1..=2).await;
 
     events_notify.notified().await;
 
@@ -1074,21 +989,10 @@ async fn cdc_streaming_with_truncate() {
 
     events_notify.notified().await;
 
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Insert, database_schema.users_schema().id, 4),
-            EventCondition::TableCount(EventType::Insert, database_schema.orders_schema().id, 4),
-        ])
-        .await;
+    let events_notify =
+        users_and_orders::notify_on_inserts(&destination, &database_schema, 4).await;
 
-    insert_mock_data(
-        &mut database,
-        &database_schema.users_schema().name,
-        &database_schema.orders_schema().name,
-        3..=4,
-        false,
-    )
-    .await;
+    users_and_orders::insert(&mut database, &database_schema, 3..=4).await;
 
     events_notify.notified().await;
 
@@ -1138,51 +1042,26 @@ async fn schema_change_add_column() {
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let initial_metadata = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
     assert!(initial_metadata.is_applied());
     let initial_snapshot_id = initial_metadata.snapshot_id();
 
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
+    let events_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
-    database
-        .alter_table(
-            table_name.clone(),
-            &[
-                TableModification::AddColumn { name: "email", data_type: "text" },
-                TableModification::AddColumn {
-                    name: "score",
-                    data_type: "integer not null default 0",
-                },
-            ],
-        )
-        .await
-        .unwrap();
-    database
-        .run_sql(&format!(
-            "insert into {} (name, age, email, score) values ('Bob', 30, 'bob@example.com', 7)",
-            table_name.as_quoted_identifier()
-        ))
-        .await
-        .unwrap();
+    add_email_and_score(&database, &table_name).await;
 
     events_notify.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
     drop(destination);
     checkpoint_lake(&catalog_url, &data_url);
@@ -1224,18 +1103,15 @@ async fn ddl_defaults_preserve_existing_rows_and_future_defaults() {
     let lake = create_test_lake("ordered_ddl_defaults").await;
     let store = TestStore::new();
     let destination = build_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         random_pipeline_id().as_str(),
-        publication.to_owned(),
+        publication,
         store.clone(),
         destination.clone(),
-    );
-    let synced = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-
-    synced.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let applied = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
@@ -1325,24 +1201,18 @@ async fn case_only_rename_keeps_canonical_ducklake_column() {
     let ducklake_table_name = table_name_to_ducklake_table_name(&table_name).unwrap();
     let store = TestStore::new();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         random_pipeline_id(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
+        &[table_id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+    let events_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
     database
         .run_sql(&format!(
             "alter table {} rename column {} to {}",
@@ -1362,6 +1232,7 @@ async fn case_only_rename_keeps_canonical_ducklake_column() {
         .unwrap();
 
     events_notify.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
     drop(destination);
     checkpoint_lake(&catalog_url, &data_url);
@@ -1417,24 +1288,17 @@ async fn publication_mask_adds_existing_defaulted_column_without_backfill() {
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
+        &[table_id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
-
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
+    let events_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
     database
         .run_sql(&format!(
@@ -1453,6 +1317,7 @@ async fn publication_mask_adds_existing_defaulted_column_without_backfill() {
         .unwrap();
 
     events_notify.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
     drop(destination);
     checkpoint_lake(&catalog_url, &data_url);
@@ -1495,28 +1360,21 @@ async fn schema_change_is_visible_to_already_open_connection() {
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     checkpoint_lake(&catalog_url, &data_url);
     let conn = open_lake_conn(&catalog_url, &data_url);
     assert_eq!(query_table_columns(&conn, &ducklake_table_name), vec!["id", "name", "age"]);
 
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
+    let events_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
     database
         .alter_table(
@@ -1534,6 +1392,7 @@ async fn schema_change_is_visible_to_already_open_connection() {
         .unwrap();
 
     events_notify.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
     drop(destination);
     checkpoint_lake(&catalog_url, &data_url);
@@ -1545,28 +1404,45 @@ async fn schema_change_is_visible_to_already_open_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn integer_type_change_preserves_copy_and_streams_bigint() {
+    init_test_tracing();
+    let lake = create_test_lake("integer_type_change").await;
+    let table = test_table_name("integer_type_change");
+    let store = TestStore::new();
+    let destination = build_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+
+    replicate_type_change(destination, store, &random_pipeline_id(), &table, "integer", Type::INT8)
+        .await;
+
+    checkpoint_lake(&lake.catalog_url, &lake.data_url);
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    let name = table_name_to_ducklake_table_name(&table).unwrap();
+    let sql = format!("select id, amount from {} order by id", qualified_lake_table_name(&name));
+    let rows = conn
+        .prepare(&sql)
+        .map_err(RedactedDuckDbError::from)
+        .unwrap()
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+        .map_err(RedactedDuckDbError::from)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(RedactedDuckDbError::from)
+        .unwrap();
+
+    assert_eq!(rows, [(1, 1), (2, 5_000_000_000)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn schema_change_ordered_name_reuse() {
     init_test_tracing();
 
     let database = spawn_source_database().await;
     let table_name = test_table_name("ducklake_schema_multi");
-    let table_id = database
-        .create_table(
-            table_name.clone(),
-            true,
-            &[("name", "text not null"), ("age", "integer not null"), ("status", "text")],
-        )
-        .await
-        .unwrap();
+    let table_id =
+        database.create_table(table_name.clone(), true, name_reuse::COLUMNS).await.unwrap();
     let publication_name = "test_pub_ducklake_schema_multi";
     database.create_publication(publication_name, std::slice::from_ref(&table_name)).await.unwrap();
-    database
-        .run_sql(&format!(
-            "insert into {} (name, age, status) values ('Alice', 25, 'active')",
-            table_name.as_quoted_identifier()
-        ))
-        .await
-        .unwrap();
+    name_reuse::insert_before(&database, &table_name).await;
 
     let lake = create_test_lake("schema_change_ordered_name_reuse").await;
     let catalog_url = lake.catalog_url.clone();
@@ -1575,71 +1451,22 @@ async fn schema_change_ordered_name_reuse() {
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
+        &[table_id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+    let events_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
-
-    database
-        .alter_table(
-            table_name.clone(),
-            &[TableModification::RenameColumn {
-                old_name: "name",
-                new_name: "supabase_etl_source_swap",
-            }],
-        )
-        .await
-        .unwrap();
-    database
-        .alter_table(
-            table_name.clone(),
-            &[TableModification::RenameColumn { old_name: "status", new_name: "name" }],
-        )
-        .await
-        .unwrap();
-    database
-        .alter_table(
-            table_name.clone(),
-            &[TableModification::RenameColumn {
-                old_name: "supabase_etl_source_swap",
-                new_name: "status",
-            }],
-        )
-        .await
-        .unwrap();
-    database
-        .alter_table(
-            table_name.clone(),
-            &[
-                TableModification::DropColumn { name: "age" },
-                TableModification::AddColumn { name: "age", data_type: "text" },
-            ],
-        )
-        .await
-        .unwrap();
-    database
-        .run_sql(&format!(
-            "insert into {} (status, name, age) values ('Bob', 'pending', 'thirty')",
-            table_name.as_quoted_identifier()
-        ))
-        .await
-        .unwrap();
+    name_reuse::swap_names_and_replace_age(&database, &table_name).await;
 
     events_notify.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
     drop(destination);
     checkpoint_lake(&catalog_url, &data_url);
@@ -1649,23 +1476,7 @@ async fn schema_change_ordered_name_reuse() {
         query_table_columns(&conn, &ducklake_table_name),
         vec!["id", "status", "name", "age"]
     );
-    assert_eq!(
-        query_schema_multi_rows(&conn, &ducklake_table_name),
-        vec![
-            SchemaMultiRow {
-                id: 1,
-                status: "Alice".to_owned(),
-                name: Some("active".to_owned()),
-                age: None,
-            },
-            SchemaMultiRow {
-                id: 2,
-                status: "Bob".to_owned(),
-                name: Some("pending".to_owned()),
-                age: Some("thirty".to_owned()),
-            },
-        ]
-    );
+    assert_eq!(query_name_reuse_rows(&conn, &ducklake_table_name), name_reuse::expected_rows());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1699,17 +1510,15 @@ async fn schema_change_then_update_and_delete() {
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![
@@ -1758,6 +1567,7 @@ async fn schema_change_then_update_and_delete() {
         .unwrap();
 
     events_notify.notified().await;
+
     pipeline.shutdown_and_wait().await.unwrap();
     drop(destination);
     checkpoint_lake(&catalog_url, &data_url);
@@ -1798,24 +1608,18 @@ async fn schema_change_handles_generated_column_rotation() {
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
+        &[table_id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+    let events_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
     database
         .alter_table(
             table_name.clone(),
@@ -1936,24 +1740,18 @@ async fn schema_change_handles_generated_column_types() {
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = build_destination(&catalog_url, &data_url, store.clone()).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
+        &[table_id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+    let events_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
     database
         .alter_table(
             table_name.clone(),

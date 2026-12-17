@@ -18,7 +18,12 @@ default = ["bigquery", "clickhouse", "ducklake", "snowflake"]
 any-destination = []
 bigquery = ["any-destination", "etl-destinations/bigquery"]
 clickhouse = ["any-destination", "etl-destinations/clickhouse"]
-ducklake = ["any-destination", "etl-destinations/ducklake", "etl-maintenance/ducklake"]
+ducklake = [
+    "any-destination",
+    "dep:k8s-openapi",
+    "etl-destinations/ducklake",
+    "etl-maintenance/ducklake",
+]
 snowflake = ["any-destination", "etl-destinations/snowflake"]
 egress = ["etl/egress"]
 
@@ -30,7 +35,7 @@ etl-config = { workspace = true }
 etl-destinations = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
 etl-maintenance = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
 etl-telemetry = { workspace = true }
-k8s-openapi = { workspace = true, features = ["latest"] }
+k8s-openapi = { workspace = true, features = ["latest"], optional = true }
 metrics = { workspace = true }
 rand = { workspace = true, features = ["thread_rng"] }
 reqwest = { workspace = true, features = ["rustls-tls", "rustls-tls-native-roots", "json"] }
@@ -52,6 +57,7 @@ tikv-jemallocator = { workspace = true }
 
 [dev-dependencies]
 etl = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

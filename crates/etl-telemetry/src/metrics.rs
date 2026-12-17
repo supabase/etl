@@ -24,6 +24,10 @@ const METRICS_PORT: u16 = 9000;
 /// Interval for maintaining the recorder's metric storage.
 const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Drain per-row observations more frequently in the standalone replicator.
+/// Web services using [`init_metrics_handle`] keep the slower cadence.
+const REPLICATOR_UPKEEP_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Errors while initializing the standalone metrics endpoint.
 #[derive(Debug, Error)]
 pub enum MetricsError {
@@ -35,18 +39,8 @@ pub enum MetricsError {
     Build(#[from] BuildError),
 }
 
-// Global cache for the Prometheus handle used by [`init_metrics_handle`].
-//
-// A [`Mutex`] is used instead of [`Once`], [`OnceCell`], or [`OnceLock`]
-// because the initialization code is fallible. Ideally, we would use
-// `OnceLock::get_or_try_init`, which allows fallible initialization, but it is
-// currently unstable.
-//
-// The reason we must initialize only once is that
-// [`PrometheusBuilder::install_recorder`] installs a global metrics recorder,
-// and any later calls to it fail. While [`init_metrics`] is not called multiple
-// times during normal operations, it is called multiple times during tests, so
-// this caching mechanism is essential.
+// Recorder installation is process-wide and fallible. Serialize attempts
+// and reuse the first successful handle across tests.
 static PROMETHEUS_HANDLE: Mutex<Option<PrometheusHandle>> = Mutex::new(None);
 /// Global handle for the Prometheus upkeep task.
 static PROMETHEUS_UPKEEP_TASK: Mutex<Option<AbortOnDropHandle<()>>> = Mutex::new(None);
@@ -158,7 +152,7 @@ pub fn init_metrics(
             tokio::select! {
                 result = &mut server => return result,
 
-                _ = tokio::time::sleep(UPKEEP_INTERVAL) => {
+                _ = tokio::time::sleep(REPLICATOR_UPKEEP_INTERVAL) => {
                     trace!("running metrics upkeep");
 
                     handle.run_upkeep();

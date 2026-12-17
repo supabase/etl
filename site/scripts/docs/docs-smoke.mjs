@@ -18,7 +18,7 @@ const canonicalOrigin = process.env.SITE_ORIGIN ?? 'https://supabase.github.io';
 const canonicalBasePath = process.env.SITE_BASE_PATH ?? '/etl';
 const canonicalBaseUrl = `${canonicalOrigin}${canonicalBasePath}`;
 const projectStatus =
-  'Supabase ETL is under active development. We are holding the first versioned release while breaking changes to APIs and setup are still frequent.';
+  'Supabase ETL is under active development. We’re refining the API and setup before the first versioned release.';
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -143,20 +143,8 @@ async function checkSeoEndpoints() {
     checkEndpoint('/manifest.webmanifest', 'application/manifest+json'),
     checkEndpoint('/assets/etl-favicon.svg', 'image/svg+xml'),
   ]);
-  const markdownPaths = [
-    '/index.md',
-    '/guides/first-pipeline.md',
-    '/guides/standalone-replicator.md',
-    '/guides/configure-postgres.md',
-    '/guides/custom-implementations.md',
-    '/explanation/concepts.md',
-    '/explanation/architecture.md',
-    '/explanation/schema-changes.md',
-    '/reference/destinations.md',
-    '/reference/benchmarks.md',
-    '/explanation/events.md',
-    '/explanation/traits.md',
-  ];
+  const agentData = await agentManifest.json();
+  const markdownPaths = agentData.pages.map((page) => page.markdown_url.slice(canonicalBaseUrl.length));
   const markdownTexts = await Promise.all(
     markdownPaths.map(async (path) => (await checkEndpoint(path, 'text/markdown')).text()),
   );
@@ -175,7 +163,7 @@ async function checkSeoEndpoints() {
   const llmsText = await llms.text();
   assert(llmsText.includes('Supabase ETL'), 'llms.txt is missing the product name.');
   assert(
-    llmsText.includes('high-performance Postgres replication engine written in Rust'),
+    llmsText.includes('open-source Postgres replication engine written in Rust'),
     'llms.txt does not use the canonical product positioning.',
   );
   assert(llmsText.includes('/etl/guides/first-pipeline.md'), 'llms.txt is missing stable Markdown URLs.');
@@ -194,10 +182,9 @@ async function checkSeoEndpoints() {
     'Web manifest does not use the ETL logo.',
   );
 
-  const agentData = await agentManifest.json();
   assert(agentData.schema_version === '1.0', 'Agent manifest schema is missing.');
   assert(
-    agentData.description.includes('high-performance Postgres replication engine written in Rust'),
+    agentData.description.includes('open-source Postgres replication engine written in Rust'),
     'Agent manifest does not use the canonical product positioning.',
   );
   assert(
@@ -220,9 +207,15 @@ async function checkSeoEndpoints() {
     ),
     'Destinations is not grouped under Reference for agents.',
   );
+  const urls = new Set(Array.from(sitemapText.matchAll(/<loc>(.*?)<\/loc>/g), (match) => match[1]));
   assert(
-    agentData.pages.length === markdownPaths.length,
-    'Agent manifest does not include every documentation page.',
+    agentData.pages.length === urls.size && agentData.pages.every((page) => urls.delete(page.html_url)),
+    'The agent manifest and sitemap should list the same pages exactly once.',
+  );
+  const fullText = await (await checkEndpoint('/llms-full.txt', 'text/plain')).text();
+  assert(
+    markdownTexts.every((text) => fullText.includes(text.trim())),
+    'The combined Markdown export is missing a documentation page.',
   );
   assert(
     agentData.terminology.replication_phases[1] === 'ongoing replication',
@@ -248,7 +241,7 @@ async function checkSeoEndpoints() {
 
   const homeText = markdownTexts[0];
   assert(
-    homeText.includes('high-performance Postgres replication engine written in Rust'),
+    homeText.includes('open-source Postgres replication engine written in Rust'),
     'Homepage Markdown does not use the canonical product positioning.',
   );
   assert(homeText.includes('## Documentation map'), 'Homepage Markdown lacks its documentation map.');
@@ -257,7 +250,7 @@ async function checkSeoEndpoints() {
     'Homepage Markdown does not explain the two-phase replication terminology.',
   );
   assert(!homeText.includes('<div'), 'Homepage Markdown contains presentation-only HTML.');
-  assert(!homeText.includes('PipelinesMark'), 'Homepage Markdown contains a UI component name.');
+  assert(homeText.includes('https://github.com/supabase/etl#quickstart'), 'Missing local quickstart.');
   const canonicalHtmlUrls = markdownPaths.map((path) =>
     `${canonicalBaseUrl}${path === '/index.md' ? '/' : path.replace(/\.md$/, '/')}`,
   );
@@ -300,15 +293,9 @@ async function checkSeoEndpoints() {
       ),
     'The untitled benchmark callout is not preserved as a Markdown blockquote.',
   );
-  const destinationsText = markdownTexts[markdownPaths.indexOf('/reference/destinations.md')];
   assert(
-    destinationsText.match(/\*\*Status: Public alpha\*\*/g)?.length === 4 &&
-      !destinationsText.includes('Private alpha') &&
-      !destinationsText.includes('**Status: Stable**') &&
-      !destinationsText.includes('**Status: In progress**') &&
-      !destinationsText.includes('**Status: Deprecated**') &&
-      !destinationsText.includes('<DestinationStatus'),
-    'The Destinations Markdown does not expose consistent plain-text statuses.',
+    markdownTexts.every((text) => !/\b(?:alpha|beta)\b/i.test(withoutFencedCode(text))),
+    'Open-source documentation contains a product release label.',
   );
   assert(
     markdownTexts
@@ -354,6 +341,11 @@ async function checkDesktop(page) {
   await page.setViewportSize({ width: 2048, height: 1152 });
   await page.goto(`${baseUrl}/`, { waitUntil: 'networkidle' });
   await assertNoHorizontalOverflow(page);
+  const quickstart = page.getByRole('link', { name: 'Try ClickHouse locally' });
+  assert(
+    (await quickstart.getAttribute('href')) === 'https://github.com/supabase/etl#quickstart',
+    'The homepage should link directly to the local ClickHouse example.',
+  );
   const wideHeroAlignment = await page.evaluate(() => {
     const title = document.querySelector('.etl-landing h1');
     const summary = document.querySelector('.etl-landing-summary');
@@ -588,29 +580,6 @@ async function checkDesktop(page) {
     .locator('#nd-sidebar a[aria-label="GitHub"]')
     .evaluate((link) => getComputedStyle(link, '::after').content.replaceAll('"', ''));
   assert(repositoryLabel === 'Supabase ETL', 'The repository footer link is not labeled Supabase ETL.');
-  const pipelinesLink = page.locator('#nd-sidebar .etl-sidebar-pipelines');
-  assert(
-    (await pipelinesLink.innerText()).includes('Using Supabase?\nTry Supabase Pipelines'),
-    'The Supabase-focused Pipelines footer link is missing.',
-  );
-  const pipelinesPosition = await pipelinesLink.evaluate((link) => {
-    const sidebar = document.querySelector('#nd-sidebar');
-    const github = sidebar?.querySelector('a[aria-label="GitHub"]');
-    if (!(sidebar instanceof HTMLElement) || !(github instanceof HTMLElement)) return null;
-    const sidebarRect = sidebar.getBoundingClientRect();
-    const linkRect = link.getBoundingClientRect();
-    const githubRect = github.getBoundingClientRect();
-    return {
-      distanceFromBottom: sidebarRect.bottom - linkRect.bottom,
-      aboveGitHub: linkRect.bottom < githubRect.top,
-    };
-  });
-  assert(
-    pipelinesPosition !== null &&
-      pipelinesPosition.distanceFromBottom <= 90 &&
-      pipelinesPosition.aboveGitHub,
-    'Supabase Pipelines is not positioned above GitHub in the sidebar footer.',
-  );
   const sidebarText = await page.locator('#nd-sidebar').innerText();
   for (const label of [
     'Get started',
@@ -757,24 +726,11 @@ async function checkDesktop(page) {
 
   await page.goto(`${baseUrl}/reference/destinations/`, { waitUntil: 'networkidle' });
   await assertNoHorizontalOverflow(page);
+  const destinations = page.locator('#nd-page');
   assert(
-    (await page.locator('.etl-destination-status').count()) === 4 &&
-      (await page.locator('.etl-destination-status[data-status="public-alpha"] svg').count()) === 4 &&
-      (await page.locator('.etl-destination-status[data-status="deprecated"]').count()) === 0,
-    'Destination release-status badges are missing their status icons.',
-  );
-  const destinationsCopy = await page.locator('#nd-page').innerText();
-  assert(
-    !destinationsCopy.includes('Private alpha') &&
-      (await page.locator('.etl-destination-status[data-status="public-alpha"]').allTextContents())
-        .every((status) => status === 'Public alpha'),
-    'The Destinations reference does not expose consistent public-alpha labels.',
-  );
-  assert(
-    destinationsCopy.includes('ClickHouse is the easiest destination to start with locally') &&
-      destinationsCopy.includes('cargo x setup replicator') &&
-      destinationsCopy.includes('BigQuery is the most mature cloud destination.'),
-    'The Destinations reference does not identify ClickHouse as the local default.',
+    (await destinations.locator('a[href="https://github.com/supabase/etl#quickstart"]').count()) > 0 &&
+      (await destinations.locator('table').first().locator('tbody tr').count()) === 4,
+    'The destination comparison needs all four destinations and the local quickstart.',
   );
   await page.route(`${baseUrl}/reference/destinations.md`, (route) =>
     route.fulfill({ status: 404, contentType: 'text/html', body: '<!doctype html><title>Missing</title>' }),
@@ -863,47 +819,20 @@ async function checkMobile(page) {
   await assertNoHorizontalOverflow(page);
 
   await page.getByRole('button', { name: 'Open Sidebar' }).click();
-  const mobilePipelinesLink = page.locator('#nd-sidebar-mobile .etl-sidebar-pipelines');
-  await mobilePipelinesLink.waitFor({ state: 'visible' });
-  await page.waitForTimeout(350);
-  assert(
-    (await mobilePipelinesLink.innerText()).includes('Using Supabase?\nTry Supabase Pipelines'),
-    'The mobile sidebar is missing the Pipelines footer link.',
-  );
-  const mobilePipelinesStyle = await mobilePipelinesLink.evaluate((link) => {
-    const footer = link.parentElement;
-    const rect = link.getBoundingClientRect();
-    const sidebar = document.querySelector('#nd-sidebar-mobile');
-    const activeLink = sidebar?.querySelector('a[data-active="true"]');
-    const sidebarRect = sidebar?.getBoundingClientRect();
-    const activeLinkRect = activeLink?.getBoundingClientRect();
-
-    return {
-      footerBorderTop: footer ? getComputedStyle(footer).borderTopWidth : null,
-      fitsViewport: rect.left >= 0 && rect.right <= window.innerWidth,
-      sidebarRect: sidebarRect
-        ? { left: sidebarRect.left, right: sidebarRect.right, width: sidebarRect.width }
-        : null,
-      activeLinkRect: activeLinkRect
-        ? { left: activeLinkRect.left, right: activeLinkRect.right, width: activeLinkRect.width }
-        : null,
-      contentAligned:
-        sidebarRect && activeLinkRect
-          ? activeLinkRect.left - sidebarRect.left <= 24 &&
-            sidebarRect.right - activeLinkRect.right <= 24 &&
-            rect.left - sidebarRect.left <= 24 &&
-            sidebarRect.right - rect.right <= 24
-          : false,
-    };
+  const sidebar = page.locator('#nd-sidebar-mobile');
+  const currentPage = sidebar.locator('a[data-active="true"]');
+  await currentPage.waitFor({ state: 'visible' });
+  await currentPage.scrollIntoViewIfNeeded();
+  const aligned = await sidebar.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    const active = element.querySelector('a[data-active="true"]').getBoundingClientRect();
+    return (
+      rect.left >= 0 && rect.right <= window.innerWidth &&
+      active.left - rect.left <= 24 && rect.right - active.right <= 24
+    );
   });
-  assert(
-    mobilePipelinesStyle.footerBorderTop === '0px' &&
-      mobilePipelinesStyle.fitsViewport &&
-      mobilePipelinesStyle.contentAligned,
-    `The mobile sidebar alignment, Pipelines divider, or sizing is incorrect: ${JSON.stringify(mobilePipelinesStyle)}.`,
-  );
-  await page
-    .locator('#nd-sidebar-mobile')
+  assert(aligned, 'The mobile sidebar or its active link is misaligned.');
+  await sidebar
     .getByRole('link', { name: 'Architecture', exact: true })
     .click();
   await page.waitForURL(`${baseUrl}/explanation/architecture/`);

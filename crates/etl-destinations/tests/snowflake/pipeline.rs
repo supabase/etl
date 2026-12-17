@@ -1,29 +1,37 @@
 //! PostgreSQL-to-Snowflake pipeline tests for schema changes and durability.
 
-use std::sync::Arc;
+use std::slice::from_ref;
 
 use etl::{
     event::{Event, EventType},
     failpoints::{APPLY_LOOP_EXPIRE_DURABILITY_FP, etl_fail_point_active_for_parameter},
+    schema::Type,
     test_utils::{
         database::{spawn_source_database, test_table_name},
         event::EventCondition,
-        pipeline::{PipelineBuilder, create_pipeline, random_pipeline_id},
-        store::TestStore,
+        pipeline::{PipelineBuilder, random_pipeline_id},
         test_destination_wrapper::TestDestinationWrapper,
     },
 };
 use etl_destinations::snowflake::{
-    AuthManager, Client, Destination, HttpExchanger, OffsetToken, SqlClient,
-    test_utils::{load_test_config, query_rows},
+    AuthManager, HttpExchanger, OffsetToken, SqlClient, test_utils::query_rows,
 };
 use etl_postgres::tokio::test_utils::TableModification;
 use fail::FailScenario;
-use tokio::time::Duration;
+use serde_json::{Value, json};
+use tokio::time::{Duration, timeout};
+use uuid::Uuid;
 
-use crate::snowflake::common::{
-    build_auth, poll_destination_offset, quote, snowflake_table_name,
-    wait_for_replication_checkpoint, with_table_cleanup,
+use super::TestHarness;
+use crate::{
+    snowflake::common::{
+        poll_destination_offset, quote, snowflake_table_name, wait_for_replication_checkpoint,
+        with_table_cleanup,
+    },
+    support::{
+        pipeline::{notify_on_relation_and_insert, start_synced_pipeline},
+        schema::replicate_type_change,
+    },
 };
 
 const DESTINATION_OFFSET_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -34,7 +42,7 @@ async fn query_default_rows(
     database: &str,
     schema: &str,
     table: &str,
-) -> Vec<Vec<serde_json::Value>> {
+) -> Vec<Vec<Value>> {
     let fqn = format!("\"{database}\".\"{schema}\".\"{table}\"");
     query_rows(
         sql,
@@ -49,10 +57,36 @@ async fn query_default_rows(
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires Snowflake credentials"]
+async fn integer_type_change_preserves_copy_and_streams_bigint() {
+    let table = test_table_name(&format!("integer_change_{}", Uuid::new_v4().simple()));
+    let name = snowflake_table_name(&table.schema, &table.name);
+    let pipeline_id = random_pipeline_id();
+    let TestHarness { destination, sql, config, store } =
+        TestHarness::with_pipeline_id(pipeline_id.as_str().into());
+    let destination = TestDestinationWrapper::wrap(destination);
+
+    with_table_cleanup(&sql, &[&name], || async {
+        replicate_type_change(destination, store, &pipeline_id, &table, "integer", Type::INT8)
+            .await;
+
+        let query = format!(
+            r#"select "id", "amount" from {}.{}.{} order by "id""#,
+            quote(config.database()),
+            quote(config.schema()),
+            quote(&name),
+        );
+        let rows = query_rows(&sql, &query).await.unwrap();
+
+        assert_eq!(rows, vec![vec![json!("1"), json!("1")], vec![json!("2"), json!("5000000000")]]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires Snowflake credentials"]
 async fn schema_change_batched_operations() {
     let database = spawn_source_database().await;
-    let table_name =
-        test_table_name(&format!("snowflake_defaults_{}", uuid::Uuid::new_v4().simple()));
+    let table_name = test_table_name(&format!("snowflake_defaults_{}", Uuid::new_v4().simple()));
     let table_id = database
         .create_table(
             table_name.clone(),
@@ -63,7 +97,7 @@ async fn schema_change_batched_operations() {
         .unwrap();
 
     let publication_name = "test_pub_snowflake_defaults";
-    database.create_publication(publication_name, std::slice::from_ref(&table_name)).await.unwrap();
+    database.create_publication(publication_name, from_ref(&table_name)).await.unwrap();
     database
         .run_sql(&format!(
             "insert into {} (name, replaced) values ('Alice', 25)",
@@ -72,33 +106,23 @@ async fn schema_change_batched_operations() {
         .await
         .unwrap();
 
-    let config = load_test_config().clone_without_credentials();
-    let auth = build_auth();
-    let sql = SqlClient::new(
-        config.clone_without_credentials(),
-        Arc::clone(&auth),
-        reqwest::Client::new(),
-    );
+    let pipeline_id = random_pipeline_id();
+    let TestHarness { destination, sql, config, store } =
+        TestHarness::with_pipeline_id(pipeline_id.as_str().into());
     let snowflake_table = snowflake_table_name(&table_name.schema, &table_name.name);
 
     with_table_cleanup(&sql, &[&snowflake_table], || async {
-        let store = TestStore::new();
-        let pipeline_id = random_pipeline_id();
-        let client = Client::new(Arc::clone(&auth), pipeline_id.as_str().into());
-        let raw_destination = Destination::new(client, store.clone());
-        let destination_for_polling = raw_destination.clone();
-        let destination = TestDestinationWrapper::wrap(raw_destination);
-        let mut pipeline = create_pipeline(
+        let destination_for_polling = destination.clone();
+        let destination = TestDestinationWrapper::wrap(destination);
+        let pipeline = start_synced_pipeline(
             &database.config,
             pipeline_id.as_str(),
-            publication_name.to_owned(),
+            publication_name,
             store.clone(),
             destination.clone(),
-        );
-        let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-        pipeline.start().await.unwrap();
-        table_sync_complete_notify.notified().await;
+            &[table_id],
+        )
+        .await;
 
         let copy_offset = OffsetToken::new(0_u64.into(), 1);
         let committed = poll_destination_offset(
@@ -112,12 +136,7 @@ async fn schema_change_batched_operations() {
         // The initial copy must be durable before schema evolution starts.
         assert_eq!(committed, Some(copy_offset));
 
-        let events_notify = destination
-            .wait_for_events(vec![
-                EventCondition::TableCount(EventType::Relation, table_id, 1),
-                EventCondition::TableCount(EventType::Insert, table_id, 1),
-            ])
-            .await;
+        let events_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
         database
             .alter_table(
@@ -174,20 +193,8 @@ async fn schema_change_batched_operations() {
         assert_eq!(committed, Some(expected_offset));
 
         let expected = vec![
-            vec![
-                serde_json::json!("1"),
-                serde_json::Value::Null,
-                serde_json::json!("new"),
-                serde_json::json!("15"),
-                serde_json::json!("true"),
-            ],
-            vec![
-                serde_json::json!("2"),
-                serde_json::json!("new-replaced"),
-                serde_json::json!("new"),
-                serde_json::json!("15"),
-                serde_json::json!("true"),
-            ],
+            vec![json!("1"), Value::Null, json!("new"), json!("15"), json!("true")],
+            vec![json!("2"), json!("new-replaced"), json!("new"), json!("15"), json!("true")],
         ];
         let rows =
             query_default_rows(&sql, config.database(), config.schema(), &snowflake_table).await;
@@ -203,29 +210,21 @@ async fn schema_change_batched_operations() {
 async fn durability_deadline_advances_live_snowflake_checkpoint() {
     let _scenario = FailScenario::setup();
     let database = spawn_source_database().await;
-    let table_name = test_table_name(&format!("deadline_{}", uuid::Uuid::new_v4().simple()));
+    let table_name = test_table_name(&format!("deadline_{}", Uuid::new_v4().simple()));
     let table_id = database
         .create_table(table_name.clone(), true, &[("value", "int4 not null")])
         .await
         .unwrap();
     let publication = "deadline_publication";
-    database.create_publication(publication, std::slice::from_ref(&table_name)).await.unwrap();
-    let config = load_test_config().clone_without_credentials();
-    let auth = build_auth();
-    let sql = SqlClient::new(
-        config.clone_without_credentials(),
-        Arc::clone(&auth),
-        reqwest::Client::new(),
-    );
+    database.create_publication(publication, from_ref(&table_name)).await.unwrap();
+    let pipeline_id = random_pipeline_id();
+    let TestHarness { destination, sql, config, store } =
+        TestHarness::with_pipeline_id(pipeline_id.as_str().into());
     let snowflake_table = snowflake_table_name(&table_name.schema, &table_name.name);
 
     with_table_cleanup(&sql, &[&snowflake_table], || async {
-        let store = TestStore::new();
-        let pipeline_id = random_pipeline_id();
-        let raw_destination =
-            Destination::new(Client::new(auth, pipeline_id.as_str().into()), store.clone());
-        let destination_for_polling = raw_destination.clone();
-        let destination = TestDestinationWrapper::wrap(raw_destination);
+        let destination_for_polling = destination.clone();
+        let destination = TestDestinationWrapper::wrap(destination);
         let mut pipeline = PipelineBuilder::new(
             database.config.clone(),
             pipeline_id.as_str(),
@@ -241,7 +240,7 @@ async fn durability_deadline_advances_live_snowflake_checkpoint() {
 
         synced.notified().await;
         database.run_sql("analyze").await.unwrap();
-        let outcome = tokio::time::timeout(Duration::from_secs(120), async {
+        let outcome = timeout(Duration::from_secs(120), async {
             // The first insert warms the relation/schema path. The second is
             // pure DML and leaves the small Snowflake window accepted.
             for value in [1_i32, 2] {
@@ -307,7 +306,7 @@ async fn durability_deadline_advances_live_snowflake_checkpoint() {
         )
         .await
         .unwrap();
-        assert_eq!(rows, vec![vec![serde_json::json!("2")]]);
+        assert_eq!(rows, vec![vec![json!("2")]]);
     })
     .await;
     assert!(!sql.table_exists(&snowflake_table).await.unwrap());

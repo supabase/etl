@@ -9,9 +9,8 @@
 //! from its PostgreSQL `RELATION` metadata. This lets publication column-list
 //! changes use the same logical schema-planning path as table DDL.
 //!
-//! Schema-change handling is in public beta. Catalog-helper visibility,
-//! concurrent DDL under an older transaction snapshot, and relation-mask
-//! ambiguity remain [documented limitations](https://supabase.github.io/etl/explanation/schema-changes/#current-limitations).
+//! Catalog-helper visibility, concurrent DDL under an older transaction
+//! snapshot, and relation-mask ambiguity remain [documented limitations](https://supabase.github.io/etl/explanation/schema-changes/#current-limitations).
 
 use std::{
     cmp::Ordering,
@@ -440,9 +439,13 @@ impl ColumnNameMapping {
 
     /// Clones a source column with its name mapped for the destination.
     pub fn map_column_schema(self, column_schema: &ColumnSchema) -> ColumnSchema {
-        let mut destination_column_schema = column_schema.clone();
-        destination_column_schema.name = self.map_name(&column_schema.name);
-        destination_column_schema
+        let mut mapped = column_schema.clone();
+        match self {
+            Self::Identity => {}
+            Self::AsciiLowercase => mapped.name.make_ascii_lowercase(),
+            Self::UnicodeLowercase => mapped.name = self.map_name(&column_schema.name),
+        }
+        mapped
     }
 }
 
@@ -1192,8 +1195,8 @@ impl ColumnAlteration {
 /// One ordered operation in a destination schema transition.
 ///
 /// Destinations preserve this order and decide whether each alteration is
-/// supported. Built-in destinations that execute schema plans currently warn
-/// and skip unsupported type alterations.
+/// supported. Built-in destinations reject unsupported type changes before
+/// executing any operation in the plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SchemaOperation {
     /// Drop a column that is absent from the after endpoint schema.
@@ -1224,9 +1227,8 @@ pub enum SchemaOperation {
 /// It does not apply destination identifier semantics or contain generated
 /// temporary renames. Use [`ReplicatedTableSchema::plan_schema_change`] to
 /// validate destination name compatibility and produce an executable
-/// [`SchemaPlan`]. Type and type-modifier changes are planned explicitly even
-/// though built-in destinations that execute schema plans currently warn and
-/// skip their execution.
+/// [`SchemaPlan`]. Type and type-modifier changes are explicit so destinations
+/// can check compatibility even when no physical DDL is needed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaDiff {
     /// Columns that need to be added to the destination.
@@ -2905,6 +2907,27 @@ mod tests {
             &after_schema,
             ColumnNameMapping::UnicodeLowercase,
         );
+    }
+
+    #[test]
+    fn map_column_schema_matches_cloning_and_mapping_only_the_name() {
+        for name in ["Display_Name", "AÉz", "İ", "ΟΣ", "ΟΣΑ"] {
+            let column = ColumnSchema::new(name.to_owned(), Type::TEXT, -1, 3, false)
+                .with_primary_key(1)
+                .with_default_expression("'new'::text".to_owned())
+                .with_missing_value_expression(Some("'old'::text".to_owned()));
+
+            for mapping in [
+                ColumnNameMapping::Identity,
+                ColumnNameMapping::AsciiLowercase,
+                ColumnNameMapping::UnicodeLowercase,
+            ] {
+                let mut expected = column.clone();
+                expected.name = mapping.map_name(&column.name);
+
+                assert_eq!(mapping.map_column_schema(&column), expected, "{mapping:?}: {name}");
+            }
+        }
     }
 
     #[test]

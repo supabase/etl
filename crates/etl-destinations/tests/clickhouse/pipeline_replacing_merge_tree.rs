@@ -22,6 +22,7 @@ use etl_telemetry::tracing::init_test_tracing;
 use crate::support::{
     clickhouse::{current_state_query, optimize_final_cleanup_sql, table_engine_query},
     crypto::install_crypto_provider,
+    pipeline::start_synced_pipeline,
 };
 
 #[derive(clickhouse::Row, serde::Deserialize, Debug)]
@@ -134,18 +135,15 @@ async fn replacing_merge_tree_same_lsn_tx_insert_then_update_keeps_update() {
             .await,
     );
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![
@@ -234,18 +232,15 @@ async fn replacing_merge_tree_same_lsn_tx_delete_then_insert_keeps_insert() {
             .await,
     );
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![
@@ -322,18 +317,15 @@ async fn replacing_merge_tree_current_view_exposes_user_columns_and_current_stat
             .await,
     );
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 1)])
@@ -416,18 +408,16 @@ async fn composite_pk_pk_order_by_matches_pk_ordinal() {
         .build_destination_with_engine(store.clone(), ClickHouseEngine::ReplacingMergeTree)
         .await;
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination,
-    );
+        &[table_id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
     #[derive(clickhouse::Row, serde::Deserialize)]
@@ -494,18 +484,15 @@ async fn replacing_merge_tree_streamed_update_wins_over_initial_copy_row() {
             .await,
     );
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 1)])
@@ -580,18 +567,15 @@ async fn replacing_merge_tree_optimize_cleanup_physically_removes_tombstoned_row
             .await,
     );
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Delete, table_id, 1)])
@@ -668,16 +652,16 @@ async fn unowned_table_runs(first: ClickHouseEngine, second: ClickHouseEngine) {
         let store = TestStore::new();
         let pipeline_id = random_pipeline_id();
         let destination = clickhouse_db.build_destination_with_engine(store.clone(), first).await;
-        let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-        let mut pipeline = create_pipeline(
+        let pipeline = start_synced_pipeline(
             &database.config,
             pipeline_id.as_str(),
-            publication_name.to_owned(),
+            publication_name,
             store,
             destination,
-        );
-        pipeline.start().await.unwrap();
-        table_sync_complete_notify.notified().await;
+            &[table_id],
+        )
+        .await;
+
         pipeline.shutdown_and_wait().await.unwrap();
     }
 

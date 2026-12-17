@@ -4,9 +4,8 @@ description: Set up Postgres with the permissions and settings required by Supab
 icon: Database
 ---
 
-Use this guide to configure a Postgres source for self-hosted or embedded ETL.
-For the managed service, see the
-[Supabase Pipelines documentation](https://supabase.com/docs/guides/database/replication/pipelines).
+This guide covers the standalone replicator and the Rust library. For a
+pipeline managed by Supabase, see the [Supabase Pipelines setup guide](https://supabase.com/docs/guides/database/replication/pipelines).
 
 ## Prerequisites
 
@@ -27,23 +26,22 @@ Restart Postgres after changing this setting. Confirm with `SHOW wal_level;`.
 
 ## Replication User
 
-ETL needs a login role with the `REPLICATION` privilege. A superuser works for
-local development. For production, create a dedicated role:
+ETL needs a login role with the `REPLICATION` privilege. A superuser works
+for local development. For production, create a dedicated role. Run these
+grants in the source database as the owner of the published tables or an
+administrator. Replace the database and table names with your own.
 
 ```sql
-CREATE ROLE etl_user WITH LOGIN REPLICATION PASSWORD 'placeholder-password';
-GRANT CONNECT ON DATABASE example_database TO etl_user;
-GRANT USAGE ON SCHEMA public TO etl_user;
-GRANT SELECT ON ALL TABLES IN SCHEMA public TO etl_user;
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO etl_user;
+create role etl_user with login replication;
+grant connect on database example_database to etl_user;
+grant usage on schema public to etl_user;
+grant select on table public.users, public.orders to etl_user;
 ```
 
-The role must be able to `SELECT` every published table so ETL can copy existing
-rows. Create the publication as a table owner or superuser; the replication
-role does not have to own the tables. Run the schema and table grants in the
-database being replicated. `ALTER DEFAULT PRIVILEGES` applies to future
-objects created by the role executing it; repeat it with `FOR ROLE` for each
-role that creates published tables.
+If the role uses password authentication, run `\password etl_user` in
+`psql` to set it interactively. Create the publication as the table owner
+or a superuser. Grant the replication role schema access and `SELECT` on
+each table you add so ETL can copy its rows.
 
 By default, `Pipeline::start()` also installs ETL source helpers and a
 `ddl_command_end` event trigger. Creating that event trigger requires
@@ -66,8 +64,14 @@ GRANT EXECUTE ON FUNCTION etl.describe_table_schema(oid),
 Repeat these grants after upgrades that add helpers; upgrades grant new helpers
 only to the event trigger function's owner. The legacy `describe_table_schema`
 grant supports older binaries.
-Keep the `etl` schema and its owner trusted; the replication role needs USAGE,
-not CREATE, on that schema.
+Keep the `etl` schema and its owner trusted. The replication role only
+needs `USAGE` on the schema to call the helpers.
+
+If you use `PostgresStore`, its connection must also be able to run store
+migrations and write state. With the standalone replicator, set
+`pipeline.store_pg_connection` to a separate writable connection when the
+source role lacks those privileges. In embedded ETL, pass the writable
+connection to `PostgresStore::new`.
 
 Capture failures never block DDL: the event trigger warns and the DDL commits
 without a schema snapshot. To stop capture, the owner or a superuser runs
@@ -79,12 +83,18 @@ it disabled. DDL without a snapshot can require resynchronizing affected tables.
 A replication slot records a consumer's progress and retains the WAL it still
 needs. This lets ETL catch up after a temporary disconnect.
 
-**ETL creates its logical slots automatically.** Do not pre-create a slot for
-the pipeline. The apply worker uses `supabase_etl_apply_{pipeline_id}`; table
-sync workers create `supabase_etl_table_sync_{pipeline_id}_{table_id}` slots
-for initial sync and drop them after catch-up completes. By default, both use
-permanent PostgreSQL slots. Table-sync slots can remain after a failed or
-interrupted sync.
+ETL creates its logical slots automatically. Both kinds are permanent by
+default. The apply worker uses `supabase_etl_apply_{pipeline_id}`. Each table
+sync worker uses `supabase_etl_table_sync_{pipeline_id}_{table_id}`, where
+`table_id` is the source relation OID.
+
+After the destination confirms the catch-up writes are durable, the table
+sync worker persists [`SyncDone`](/explanation/architecture/#table-states)
+before attempting to drop its slot. The apply worker can advance the table
+to `Ready` independently of that cleanup. If cleanup fails or the worker
+exits first, an inactive slot can still retain WAL. Check
+[`restart_lsn` on every slot](#monitoring-wal-usage) before attributing
+disk growth to the apply worker.
 
 After a host or network failure, PostgreSQL keeps the previous session's slot
 active until it detects the lost connection. ETL retries while that slot is
@@ -128,7 +138,7 @@ FROM pg_replication_slots;
 
 ```sql
 -- Drop a leftover ETL slot only after the pipeline has stopped
-SELECT pg_drop_replication_slot('supabase_etl_apply_1');
+select pg_drop_replication_slot('supabase_etl_apply_example_pipeline');
 ```
 
 <Callout className="etl-callout" type="warn" title="Warning">
@@ -139,72 +149,37 @@ SELECT pg_drop_replication_slot('supabase_etl_apply_1');
 
 ## Max Replication Slots
 
-Controls how many replication slots Postgres can maintain.
-
-```ini title="postgresql.conf"
-# Default: 10
-max_replication_slots = 20
-```
-
-Each pipeline uses one apply-worker slot and additional slots for table sync
-workers. Budget at least `max_table_sync_workers + 1` slots per pipeline for
-normal operation, plus capacity for other replication clients and slots left
-by interrupted or errored syncs. `max_table_sync_workers` limits concurrent
-workers, not every slot that may remain in PostgreSQL.
-
-Increase this setting when:
-
-- Running multiple ETL pipelines against the same database
-- Development/testing environments with frequent slot creation
+Budget at least `max_table_sync_workers + 1` slots per pipeline. Allow
+extra slots for other clients and unfinished syncs. The worker limit caps
+concurrent copies, but interrupted copies can leave slots behind.
 
 ## Max WAL Senders
 
-Controls concurrent streaming connections. Each active replication slot uses
-one WAL sender.
+Each active slot uses one WAL sender. Set `max_wal_senders` at least as
+high as `max_replication_slots`. For example, on a server with room for
+20 replication connections, use the following settings and restart Postgres.
 
 ```ini title="postgresql.conf"
-# Default: 10
+max_replication_slots = 20
 max_wal_senders = 20
 ```
 
-Set this to at least `max_replication_slots` to ensure all slots can connect.
-
 ## WAL Keep Size
 
-Sets a minimum amount of recent WAL to retain for physical standbys. Logical
-replication slots retain the WAL they need independently; `wal_keep_size` is
-neither a slot-retention limit nor a guarantee against slot invalidation.
-
-```ini title="postgresql.conf"
-wal_keep_size = 1GB
-```
+`wal_keep_size` sets a minimum for physical standbys. Logical slots retain
+WAL independently. Use `max_slot_wal_keep_size` to bound slot retention.
 
 ## WAL Buildup and Disk Usage
 
-Postgres WAL is the durable backlog for changes ETL still needs to replay.
-A replication slot retains WAL from its `restart_lsn`, which can lag behind
-acknowledged progress. Long copies, slow consumers, and errors can increase
-disk usage on the source. [PostgreSQL slot fields](https://www.postgresql.org/docs/19/view-pg-replication-slots.html)
-
 ### Common Causes of WAL Buildup
 
-- **Errored tables:** ETL retains their slots to preserve consistency. Fix the
-  error or remove tables you no longer replicate.
-- **Slow destinations:** High latency, large transactions, or outages can make
-  ingestion fall behind source writes.
-- **Long initial copies:** Each active table copy retains WAL needed by its
-  table-sync slot, potentially starting before the consistent snapshot point.
-  Its table-sync slot starts consuming changes after the source copy finishes.
-  Progress on the separate apply-worker slot does not release WAL still needed
-  by a table-sync slot.
+Slow destinations, failed tables, and long copies can hold a slot's
+`restart_lsn` behind acknowledged progress. A table-sync slot retains WAL
+until its copy can catch up. Advancing the apply slot cannot release it.
 
-Retention covers PostgreSQL WAL files, including activity outside the copied
-table or publication. Size the budget using the server's WAL generation rate
-and the longest expected copy and catch-up duration. For example, a sustained
-20 MB/s over a two-day copy generates about 3.46 TB of WAL, before catch-up and
-additional headroom. This is an illustrative calculation, not a workload
-estimate. Multiple slots can retain overlapping WAL; do not add their lag
-values together to estimate physical disk usage.
+Budget for **all WAL generated on the server** during copy, catch-up, and
+retries. At 20 MB/s, a two-day copy alone generates about 3.46 TB. Slots
+can retain overlapping WAL, so adding their lags overstates disk use.
 
 <Callout className="etl-callout" type="warn" title="Postgres can invalidate a slot during initial sync">
   A long copy on a busy server can exceed `max_slot_wal_keep_size` before
@@ -220,136 +195,48 @@ values together to estimate physical disk usage.
 max_slot_wal_keep_size = 10GB
 ```
 
-Increasing the setting cannot restore WAL that has already been removed.
-A lost table-sync slot requires resetting the affected table's state and
-restarting its initial sync. Invalidation detected during copying produces a
-manually retryable table error; restarting the pipeline alone does not reset
-that error. A new copy replaces the partial destination table and uses a fresh
-snapshot and slot, so it needs enough retention to complete again.
+Increasing retention cannot restore lost WAL. Recovery depends on the slot.
 
-An invalidated apply slot interrupts ongoing replication. By default, ETL
-fails startup until an operator intervenes. Set `invalidated_slot_behavior` to
-`recreate` to have ETL delete and recreate the slot, reset table states, and
-resynchronize eligible tables from scratch. Automatic recreation can repeat a
-large initial copy, so choose it deliberately and monitor destination capacity.
+| Lost slot | Recovery |
+| --- | --- |
+| Table sync | Fix the capacity problem, reset the affected table, and copy it again from a fresh snapshot. Restart alone leaves an errored table skipped. |
+| Apply | Startup fails by default. `invalidated_slot_behavior: recreate` replaces the slot and resets all tables. Budget for another initial copy. |
 
-We are evaluating ways to reduce WAL retention during large initial copies.
-Size the current retention budget for the copy and catch-up together.
-
-Permanent slots persist across disconnections and pipeline stops. Stopping ETL
-releases copy transactions and their locks after teardown, but does not release
-the WAL needed by retained slots. Continue monitoring storage and slot status during
-maintenance. By default, table-sync slots are persistent PostgreSQL slots,
-even though ETL removes them after successful synchronization. With temporary
-persistence, both apply and table-sync slots end with their sessions.
+Stopping ETL releases copy snapshots after teardown. Permanent slots
+continue to retain WAL while the pipeline is stopped.
 
 ### Planning Long Initial Copies
 
-Before copying a large table:
+A copy holds an `ACCESS SHARE` lock and a snapshot across parallel chunks.
+On the primary, plan for three distinct effects.
 
-1. Estimate copy duration at the throughput the source and destination can
-   sustain. Budget WAL for that duration, catch-up, and possible retries using
-   the whole server's WAL generation rate. Leave separate disk headroom for
-   ordinary database growth and retained old row versions.
-2. Schedule table DDL and truncation outside the copy. Keep publication and
-   shared-object changes within the [schema-change operating rules](/explanation/schema-changes/#operating-within-the-current-limits).
-3. Set `max_table_sync_workers` and `max_copy_connections_per_table` to fit
-   source, network, and destination capacity. Increase them only when the
-   bottleneck has spare capacity.
-4. Monitor every active table copy and slot, available disk, application
-   latency, and destination throughput. Set alerts early enough to respond
-   before disk space or WAL retention runs out.
-
-ETL holds `ACCESS SHARE`, the same table-level lock used by an ordinary
-`SELECT`, throughout each copy unit. It also keeps an MVCC snapshot open for
-the parallel workers. A copy lasting hours or days therefore has the operating
-characteristics of a long-running read transaction. The lock is per relation,
-not per row; large partition trees increase lock bookkeeping, while the
-physical copy competes with application queries for CPU, I/O, cache, and
-network bandwidth.
-
-For copies from a primary:
-
-| Operation or resource | Effect while a copy is running |
+| Effect | What to do |
 | --- | --- |
-| Ordinary reads, inserts, updates, and deletes | Compatible with the copy's read locks, but can slow down from resource contention or queued DDL |
-| DDL requiring `ACCESS EXCLUSIVE`, such as many `ALTER TABLE` operations and `TRUNCATE` | Waits for the copy locks; later application queries can queue behind the waiting DDL |
-| Ordinary vacuum and autovacuum | Their main work uses compatible locks, but the snapshot prevents cleanup of row versions it might need, including on other tables in the database. Vacuum cannot truncate the locked table's file because that step needs `ACCESS EXCLUSIVE` |
-| `CREATE INDEX CONCURRENTLY` | Uses a compatible table lock, but completion can wait for old snapshots, including a copy snapshot on another table in the same database |
-| WAL and obsolete row versions | Can accumulate for the lifetime of the copy; these retention costs come from slots and snapshots, independently of the explicit read locks |
-
-A standby copy instead competes with WAL replay: primary DDL still proceeds,
-and replay can cancel conflicting copy queries or sessions. `hot_standby_feedback`
-can reduce cleanup conflicts while increasing primary bloat; it does not prevent
-DDL conflicts. See [Read replicas](#read-replicas) and PostgreSQL's
-[standby conflict rules](https://www.postgresql.org/docs/18/hot-standby.html#HOT-STANDBY-CONFLICT).
-
-Vacuum can make reclaimed space reusable after the snapshot ends without
-necessarily shrinking the physical table file. Snapshot age also matters for transaction
-ID wraparound prevention; monitor `age(backend_xmin)` in `pg_stat_activity`
-and the ages of slot `xmin` and `catalog_xmin`, as well as disk usage.
-`max_slot_wal_keep_size` does not bound old-row retention or table bloat. See
-PostgreSQL's [vacuum guidance](https://www.postgresql.org/docs/current/routine-vacuuming.html)
-and [concurrent index behavior](https://www.postgresql.org/docs/current/sql-createindex.html#SQL-CREATEINDEX-CONCURRENTLY).
+| Ordinary queries can compete with copy workers for CPU, I/O, and network capacity. | Monitor application latency and destination throughput. Catch-up must process changes faster than new ones arrive. |
+| `ALTER TABLE` or `TRUNCATE` requiring `ACCESS EXCLUSIVE` waits behind the copy. Later application queries can queue behind the DDL. | Schedule [schema changes](/explanation/schema-changes/#operating-within-the-current-limits) outside the copy or set a short `lock_timeout` on the migration session. |
+| A snapshot can delay vacuum cleanup and concurrent index completion, even on other tables in the database. | Watch `age(backend_xmin)` in `pg_stat_activity`, slot `xmin` and `catalog_xmin`, and disk usage. WAL limits do not bound table bloat. |
 
 <Callout className="etl-callout" type="warn" title="Queued DDL can block application traffic">
-  Worker `NOWAIT` checks prevent ETL from joining a conflicting lock queue.
-  Once a worker holds its locks, those checks do not continuously detect new
-  DDL waiters. ETL does not automatically abort a running copy just because
-  application queries are queued behind DDL. The copy connections' 30-second
-  lock timeout bounds each lock acquisition, not lock lifetime or other sessions.
-  Apply-slot creation disables this timeout because it holds no copy locks.
+  ETL's lock timeout limits acquisition. Once workers hold locks, later
+  DDL waiters do not interrupt the copy. Use `pg_blocking_pids()` to find
+  blockers. If safe, cancel and roll back the waiting migration. Stopping
+  ETL instead means repeating the incomplete copy from a fresh snapshot.
 </Callout>
 
-Schedule incompatible DDL outside long copies, or give migration sessions a
-short `lock_timeout` so a blocked migration fails instead of holding up
-application traffic indefinitely. Monitor blocking with `pg_blocking_pids()`
-and `pg_stat_activity`. If a waiting migration is blocking application
-traffic, cancel it and roll back its transaction when safe, then reschedule it.
-If availability requires stopping ETL to release its locks, the incomplete
-table copy must restart from a fresh snapshot; completed chunks are not a
-resumable checkpoint.
-
-Set copy concurrency to fit source and destination capacity. Fewer workers can
-reduce immediate load while extending snapshot and WAL retention. Slow
-destination writes also prolong the source copy's locks and snapshot. Plan
-storage and an operator response for stalled copies; neither a larger WAL
-budget nor faster WAL consumption removes the old snapshot's vacuum effects.
-Monitor each active copy as well as the apply slot: advancing the apply slot
-does not release another connection's copy locks, snapshot, or table-sync WAL.
-See [Initial-copy schema protection](/explanation/schema-changes/#initial-copy-schema-protection)
-for partition scope, retry behavior, and the DDL changes these locks do not
-protect.
-
-If copy progress stalls or retention headroom shrinks, fix destination errors
-or throughput limits, reduce avoidable bulk writes, or add capacity before
-retrying. Catch-up needs enough processing capacity to consume the backlog
-faster than new work arrives. Raising retention only provides more time, and
-only helps while the required WAL still exists and disk space is available.
-Stopping ETL releases its copy snapshots after teardown, but retained slots
-continue holding WAL. Do not treat a stop or repeated restart as a disk-space
-recovery procedure; follow [WAL buildup and disk usage](#wal-buildup-and-disk-usage)
-for slot recovery.
+On a [standby](#read-replicas), primary DDL can proceed and WAL replay
+can cancel the copy. `hot_standby_feedback` reduces vacuum conflicts but
+can increase primary bloat. See [copy lock scope and retries](/explanation/schema-changes/#initial-copy-schema-protection).
 
 ### Tuning Copy Throughput
 
-Two settings control initial-copy parallelism:
+| Setting | Default | Controls |
+| --- | --- | --- |
+| `max_table_sync_workers` | `4` | Tables copied concurrently. Each active table needs a slot. |
+| `max_copy_connections_per_table` | `4` | Parallel copy connections within one table. |
 
-| Setting | Effect |
-| --- | --- |
-| `max_table_sync_workers` (default `4`) | Allows more tables to sync concurrently; does not add parallelism within one table |
-| `max_copy_connections_per_table` (default `4`) | Allows more parallel copy workers within each table, which can speed up a large copy |
-
-Increase concurrency only while the source, network, and destination have
-spare capacity. More workers use more connections and resources; additional
-table-sync workers also need replication slots.
-
-Destination-specific settings can further improve performance. Review the
-available settings for your destination alongside these copy controls.
-
-Change one setting at a time and monitor copy progress and resource usage.
-Plan changes before a large copy where possible: restarting to apply
-configuration can repeat an unfinished copy.
+Increase one setting at a time while the source, network, and destination
+have spare capacity. Lower concurrency reduces load but can extend WAL and
+snapshot retention. Tune before starting a large copy.
 
 ### Monitoring WAL Usage
 
@@ -385,37 +272,29 @@ available:
 
 ### Recommendations
 
-- Bound retention with `max_slot_wal_keep_size` based on available disk.
-- Alert on `confirmed_flush_lag_bytes`, `retained_wal_bytes`, `safe_wal_size`,
-  and `wal_status`.
-- Interpret `safe_wal_size` together with `wal_status` and
-  `max_slot_wal_keep_size`: `NULL` can mean a lost slot or unlimited retention,
-  while a nonpositive value means no remaining headroom. This is WAL headroom,
-  not free disk space or a guaranteed time window. See
-  [PostgreSQL's slot monitoring reference](https://www.postgresql.org/docs/18/view-pg-replication-slots.html).
-- Resolve errored tables promptly and size `max_table_sync_workers` to balance
-  copy speed with resource use.
+Alert on `confirmed_flush_lag_bytes`, `retained_wal_bytes`, `wal_status`,
+and `safe_wal_size`. A nonpositive `safe_wal_size` means no WAL headroom.
+`NULL` can mean unlimited retention or a lost slot. Monitor free disk
+separately. See [Postgres slot monitoring](https://www.postgresql.org/docs/18/view-pg-replication-slots.html).
 
 ## Read Replicas
 
-ETL can use a physical read replica as a source on PostgreSQL 16 or newer.
-See [logical slots on hot standby](https://www.postgresql.org/docs/19/logicaldecoding-explanation.html#LOGICALDECODING-REPLICATION-SLOTS).
+PostgreSQL 16+ supports [logical slots on a physical standby](https://www.postgresql.org/docs/19/logicaldecoding-explanation.html#LOGICALDECODING-REPLICATION-SLOTS).
+Set `pg_connection` to the replica and let ETL create its slots there.
+Give `PostgresStore` a writable connection. For the standalone replicator,
+use `store_pg_connection`.
 
-When using a read replica:
-
-- Configure `pg_connection` to point at the replica. ETL uses this connection for logical replication, table copy, schema reads, publications, slots, keepalives, and status updates.
-- Configure `store_pg_connection` when using `PostgresStore` and `pg_connection` points at a read-only replica. The store connection must be writable because it runs store migrations and persists pipeline state.
-- Apply ETL source migrations on the primary before starting the pipeline. Standby connections are read-only, so ETL skips source migration execution when the configured source is in recovery.
-- Let ETL create its logical replication slots on the read replica. Do not pre-create ETL logical slots on the primary for this mode.
-
-Publication, table, and ETL source-migration changes are ordinary WAL records. When you create them on the primary, the read replica can only see them after replay reaches that WAL position. Do not wait a fixed number of seconds; wait for a concrete replay LSN:
+Create tables and publications and apply source migrations on the primary.
+ETL skips source migrations on a standby. Before starting the pipeline,
+wait for the replica to replay those changes.
 
 ```sql
 -- Run on the primary after the setup transaction has committed.
 SELECT pg_current_wal_insert_lsn();
 ```
 
-Then wait on the read replica until replay reaches that LSN. If you just created a new database on the primary, connect to an existing maintenance database such as `postgres` for this check; the new database might not exist on the replica until replay catches up.
+Substitute that LSN below. For a newly created database, check replay from
+an existing database such as `postgres`. Wait until `ready` is true.
 
 ```sql
 -- Run on the read replica before starting ETL.
@@ -430,23 +309,12 @@ command. Run it before opening a transaction for setup queries.
 WAIT FOR LSN '0/16B6C50' WITH (TIMEOUT '15s');
 ```
 
-For extra confidence, also check that the expected publication is visible on the replica:
+Automate this check in the setup process. ETL cannot discover the primary's
+setup LSN from a standby connection alone.
 
-```sql
-SELECT 1 FROM pg_publication WHERE pubname = 'my_publication';
-```
-
-If ETL only receives the replica `pg_connection`, it cannot derive the primary's setup LSN itself. The orchestrator that creates or updates the source-side schema and publication should perform this LSN barrier before starting the pipeline, or should retry pipeline startup until the replica catches up. Once the logical slot exists on the replica, ongoing primary writes can lag normally; ETL will decode them as the replica replays WAL and the slot keeps the replica-side restart position.
-
-The primary must generate logical WAL, and each server needs enough sender and slot capacity for the role it plays. On the primary, count the physical slots used by read replicas. On the read replica, count the logical slots ETL creates for its apply worker and table sync workers:
-
-```ini title="postgresql.conf"
-wal_level = logical
-max_replication_slots = 20
-max_wal_senders = 20
-```
-
-For the physical replication link between the primary and the read replica, use a [physical replication slot](https://www.postgresql.org/docs/16/warm-standby.html#STREAMING-REPLICATION-SLOTS) and enable standby feedback:
+Set `wal_level = logical` on the primary. Budget for physical slots on the
+primary and ETL's logical slots on the replica. Use a [physical slot](https://www.postgresql.org/docs/16/warm-standby.html#STREAMING-REPLICATION-SLOTS)
+and enable standby feedback.
 
 ```ini title="postgresql.conf (standby)"
 primary_conninfo = 'host=primary.example.com port=5432 dbname=postgres user=replicator password=placeholder-password'
@@ -456,37 +324,24 @@ hot_standby_feedback = on
 wal_receiver_status_interval = '1s'
 ```
 
-`hot_standby_feedback` helps prevent required catalog rows from being vacuumed away on the primary while standby logical slots need them. A physical slot between the primary and the standby keeps that protection across standby reconnects and restarts.
+Feedback helps retain required catalog rows on the primary. A physical
+slot maintains protection across reconnects. Raising
+`max_standby_streaming_delay` can reduce copy cancellations at the cost of
+longer replay lag.
 
-If initial copies can run for longer than your standby conflict delay, tune `max_standby_streaming_delay` for that replica. A larger value reduces copy cancellations at the cost of allowing more replay lag while conflicting standby queries finish.
-
-Logical slot creation on a standby needs information about transactions running on the primary. If the primary is idle, creating a logical slot on the standby can wait until the primary emits that snapshot information. To speed this up during setup or tests, run this on the primary:
+If slot creation stalls while the primary is idle, run this on the primary
+to emit the transaction snapshot the standby needs.
 
 ```sql
 SELECT pg_log_standby_snapshot();
 ```
 
-This is only a setup-time nudge for slot creation. ETL uses the regular
-PostgreSQL logical replication protocol for keepalives and status updates after
-ongoing replication starts.
-
-PostgreSQL 17+ also supports synchronizing logical slots from a primary to its
-standbys for failover. This is separate from reading directly from a current
-read replica. Configure it as described in [Failover Slots](#failover-slots)
-when ETL must continue through a primary promotion.
-
 ## Failover Slots
 
-PostgreSQL 17 or newer can synchronize a primary's logical replication slots
-to physical standbys. After a synchronized standby is promoted, ETL can resume
-from the same apply-worker slot instead of creating a new WAL lineage and
-resynchronizing tables. See the PostgreSQL documentation on [replication slot
-synchronization](https://www.postgresql.org/docs/17/logicaldecoding-explanation.html#LOGICALDECODING-REPLICATION-SLOTS-SYNCHRONIZATION).
-
-Failover support is disabled by default. Enable it only when the source and
-every intended failover target run PostgreSQL 17 or newer.
-
-Enable the feature in the replicator configuration:
+For ETL reading from a **primary**, [synchronize logical slots](https://www.postgresql.org/docs/17/logicaldecoding-explanation.html#LOGICALDECODING-REPLICATION-SLOTS-SYNCHRONIZATION)
+so a promoted standby can reuse them. This requires permanent slots and
+PostgreSQL 17 or newer on the primary and every failover target. Enable
+the following option in the replicator.
 
 ```yaml title="base.yaml"
 pipeline:
@@ -494,16 +349,12 @@ pipeline:
     failover: true
 ```
 
-ETL then creates its apply-worker and short-lived table-sync logical slots with
-the PostgreSQL `FAILOVER` option. If the apply-worker slot already exists from
-an earlier run, startup checks `pg_replication_slots.failover` and enables the
-option only when repair is needed. Disabling the setting affects newly created
-slots but does not downgrade an existing failover-enabled apply slot.
+ETL marks new slots eligible for synchronization and enables failover on
+an existing apply slot at startup. Turning the option off leaves existing
+slots unchanged.
 
-The ETL setting only makes slots eligible for synchronization. PostgreSQL must
-also be configured to copy and retain them. Use PostgreSQL 17 or newer on the
-primary and every failover target, create a physical replication slot for each
-standby, and configure the corresponding standby with a valid database name:
+Configure Postgres to synchronize them. Create a physical slot per standby
+and specify a valid database in its connection string.
 
 ```ini title="postgresql.conf (standby)"
 primary_conninfo = 'host=primary.example.com port=5432 dbname=postgres user=replicator password=placeholder-password'
@@ -546,119 +397,110 @@ so destinations must remain idempotent.
 
 ## Publications
 
-Publications define **which tables and operations** to replicate.
+A publication selects the tables to copy and the changes to stream. Create it
+in the source database and set `pipeline.publication_name` to its name.
 
 ### Creating Publications
 
-```sql
--- Create publication for specific tables
-CREATE PUBLICATION my_publication FOR TABLE users, orders;
-
--- Create publication for all tables (use with caution)
-CREATE PUBLICATION all_tables FOR ALL TABLES;
-
--- Create publication for all tables in selected schemas
-CREATE PUBLICATION schema_tables FOR TABLES IN SCHEMA public, analytics;
-
--- Include only specific operations
-CREATE PUBLICATION inserts_only FOR TABLE users WITH (publish = 'insert');
-```
-
-`FOR ALL TABLES` and PostgreSQL 19's `FOR ALL TABLES EXCEPT` apply across
-the database. They can include ETL migration metadata and, if the state
-store shares the source database, pipeline state tables. Use an explicit
-table list or `FOR TABLES IN SCHEMA ...` to publish only application tables.
-
-#### Partitioned Tables
-
-ETL supports PostgreSQL partition publications with either
-`publish_via_partition_root = true` or `publish_via_partition_root = false`.
-At startup, ETL loads the effective relation OIDs through
-`pg_get_publication_tables()`, so it tracks the same relation identities and
-schemas PostgreSQL uses for logical replication messages.
-
-| Publication shape | `publish_via_partition_root` | PostgreSQL publishes as | ETL tracks |
-| --- | --- | --- | --- |
-| `FOR TABLE orders` where `orders` is the top partitioned table | `true` | `orders` | `orders` |
-| `FOR TABLE orders` where `orders` is the top partitioned table | `false` | Leaf partitions under `orders` | The leaf partitions |
-| `FOR TABLE orders_2026` where `orders_2026` is a partitioned subtree | `true` | `orders_2026` | `orders_2026` |
-| `FOR TABLE orders_2026` where `orders_2026` is a partitioned subtree | `false` | Leaf partitions under `orders_2026` | The leaf partitions under `orders_2026` |
-| `FOR TABLE orders_2026_01` where `orders_2026_01` is a leaf partition | Either | `orders_2026_01` | `orders_2026_01` |
-| `FOR ALL TABLES` for the whole database, or `FOR TABLES IN SCHEMA ...` for selected schemas. Do not include ETL-owned tables. | `true` | Partition roots plus regular tables | Partition roots plus regular tables |
-| `FOR ALL TABLES` for the whole database, or `FOR TABLES IN SCHEMA ...` for selected schemas. Do not include ETL-owned tables. | `false` | Leaf partitions plus regular tables | Leaf partitions plus regular tables |
-
-For example, with this hierarchy:
-
-```text
-orders
-  ├── orders_2025
-  │   ├── orders_2025_01
-  │   └── orders_2025_02
-  └── orders_2026
-      ├── orders_2026_01
-      └── orders_2026_02
-```
-
-`FOR TABLE orders_2026 WITH (publish_via_partition_root = true)` replicates the
-2026 subtree as `orders_2026`. `FOR TABLE orders_2026 WITH
-(publish_via_partition_root = false)` replicates `orders_2026_01` and
-`orders_2026_02` as separate leaf tables.
-
-On PostgreSQL 15+, row filters on partition publications are applied during
-both the initial sync and ongoing replication. ETL uses the row filter attached to the effective
-publication table entry: the published root or subtree when
-`publish_via_partition_root = true`, and the published leaf relation when
-`publish_via_partition_root = false`.
-
-**Limitation:** With `publish_via_partition_root = true`, `TRUNCATE` operations on individual partitions are not replicated. Execute truncates on the published partition table instead. For a top-level publication, that is the top root; for a subtree publication, that is the published subtree root.
+Start with an explicit list of tables. This keeps new tables out of the
+pipeline until you choose to add them.
 
 ```sql
--- This will NOT be replicated
-TRUNCATE TABLE orders_2026_01;
-
--- This WILL be replicated
-TRUNCATE TABLE orders_2026;
+create publication my_publication for table public.users, public.orders;
 ```
+
+On PostgreSQL 15 or later, `FOR TABLES IN SCHEMA public, analytics` also
+includes future tables in those schemas. ETL discovers membership changes
+[at startup](#managing-publications). To stream only inserts, add
+`WITH (publish = 'insert')` to the statement. This still copies existing rows
+during initial sync.
+
+`table_sync_copy` selects which tables get an initial copy. For example,
+`type: skip_all_tables` skips the initial copy for every table. All published tables
+still stream subsequent changes. To exclude a table entirely, leave it out of the
+publication.
+
+### Exclude ETL state from the publication [#protected-schemas]
+
+Keep the `etl` schema out of the publication. When `PostgresStore` writes
+checkpoints to the source database, publishing those writes can feed the
+pipeline's own progress updates back into its replication stream.
+Skipping the initial copy still streams those updates.
+
+Check both current membership and rules that can add tables later.
+`pg_publication_tables` lists current tables only. A publication defined
+with `FOR TABLES IN SCHEMA etl` can include future tables even when the
+schema is empty. Database-wide publications, including PostgreSQL 19's
+`FOR ALL TABLES EXCEPT`, can also pick up new state tables.
+
+On PostgreSQL 15 or later, run this query in the source database before
+starting ETL and after changing the publication:
+
+```sql
+select p.puballtables as all_tables,
+       exists (
+           select 1 from pg_publication_namespace pn
+           join pg_namespace n on n.oid = pn.pnnspid
+           where pn.pnpubid = p.oid and n.nspname = 'etl'
+       ) as publishes_etl_schema,
+       exists (
+           select 1 from pg_publication_tables t
+           where t.pubname = p.pubname and t.schemaname = 'etl'
+       ) as has_etl_tables
+from pg_publication p
+where p.pubname = 'my_publication';
+```
+
+Expect one row with all three values `false`. An empty result means the
+publication does not exist in this database. On PostgreSQL 14, omit the
+`publishes_etl_schema` expression because schema publications aren't
+available. If any value is `true`, use an [explicit list of application
+tables](#creating-publications) and [verify membership](#complete-configuration-example).
+
+### Partitioned Tables
+
+At startup, ETL follows the table identities returned by
+`pg_get_publication_tables()`. For a partitioned table or subtree such as
+`orders_2026`, choose the layout with `publish_via_partition_root`.
+
+| Setting | Destination tables | Row filters on PostgreSQL 15+ |
+| --- | --- | --- |
+| `true` | One table for the published root, such as `orders_2026` | Root filter |
+| `false` | One per leaf, such as `orders_2026_01` and `orders_2026_02` | Each leaf's filter |
+
+The same rule applies to schema publications. A directly published leaf
+keeps its identity under either setting. Filters apply to both copy and
+streaming.
+
+With `true`, truncating a single leaf **does not replicate the truncate**.
+A truncate on the published root affects the entire subtree. Also check
+[replica identity on the root](/explanation/concepts/#replica-identity)
+before publishing updates or deletes.
 
 ### Managing Publications
 
-Create the intended publication shape before starting a pipeline whenever
-possible. For a running pipeline, ETL currently supports changing the column
-list of a table it already tracks. Other `ALTER PUBLICATION` changes are not
-live publication-reconciliation operations.
+ETL can pick up changes to the column list of a tracked table while running.
+For other changes, stop the pipeline first.
 
-In particular, adding or removing tables, adding or removing schemas, and
-changing `publish_via_partition_root` can change the effective relation OIDs.
-ETL discovers those new and removed identities during pipeline startup, not
-from schema messages emitted by the DDL trigger. Restarting reconciles ETL's
-table state, but it does not rename, merge, or remove destination tables created
-under the previous relation identities. A root-to-leaf or leaf-to-root change
-may therefore require a table resynchronization or a new pipeline.
+1. Review the current publication and stop the pipeline before changing its
+   tables, schemas, row filters, operations, or `publish_via_partition_root`.
+2. Apply the change and check the effective tables in `pg_publication_tables`.
+3. Restart to discover added and removed relation IDs. Check whether existing
+   rows need a fresh copy. A change to a filter does not backfill old rows.
 
-<Callout className="etl-callout" type="warn" title="Warning">
-  Do not change publication membership, row filters, publication operation
-  settings, or `publish_via_partition_root` while a pipeline is running. These
-  changes are outside the supported live-update contract. ETL may skip events
-  for newly effective relation OIDs, and partition-identity changes can leave
-  stale destination tables or cause missing or duplicated data. Behavior in
-  this state is unsupported and must not be relied upon.
-</Callout>
+A switch between partition roots and leaves can change relation IDs. ETL
+does not rename, merge, or remove old destination tables during reconciliation.
+You may need to resync affected tables or create a new pipeline. Changing
+membership while running can leave missing, duplicated, or stale data.
 
 ```sql
--- View existing publications
-SELECT * FROM pg_publication;
+-- Add a table while the pipeline is stopped.
+alter publication my_publication add table public.products;
 
--- See which tables are in a publication
-SELECT * FROM pg_publication_tables WHERE pubname = 'my_publication';
-
--- Add tables to existing publication
-ALTER PUBLICATION my_publication ADD TABLE products;
-
--- Remove tables from publication
-ALTER PUBLICATION my_publication DROP TABLE products;
-
--- Drop publication
-DROP PUBLICATION my_publication;
+select schemaname, tablename
+from pg_publication_tables
+where pubname = 'my_publication'
+order by schemaname, tablename;
 ```
 
 ## Version Compatibility
@@ -678,40 +520,33 @@ values stored in identity and serial columns. PostgreSQL 19's separate
 sequence synchronization uses native PostgreSQL subscriptions.
 [PostgreSQL sequence synchronization](https://www.postgresql.org/docs/19/logical-replication-sequences.html)
 
-## Complete Configuration Example
+## Verify the source [#complete-configuration-example]
 
-Minimal `postgresql.conf` setup:
+Connect to the source as the replication user. Replace `my_publication`
+with the publication you plan to use. For the local quickstart, use `seed_pub`.
 
-```ini title="postgresql.conf"
-# Enable logical replication
-wal_level = logical
+```sql
+show wal_level;
+show max_replication_slots;
+show max_wal_senders;
 
-# Replication capacity
-max_replication_slots = 20
-max_wal_senders = 20
+select rolreplication or rolsuper as can_replicate
+from pg_roles
+where rolname = current_user;
 
-# WAL retention
-wal_keep_size = 1GB
-
-# Limit WAL retention per slot (optional but recommended)
-max_slot_wal_keep_size = 10GB
+select schemaname, tablename,
+       has_schema_privilege(schemaname, 'USAGE') as can_use_schema,
+       has_table_privilege(format('%I.%I', schemaname, tablename), 'SELECT') as can_copy
+from pg_publication_tables
+where pubname = 'my_publication'
+order by schemaname, tablename;
 ```
 
-After editing the configuration:
-
-1. Restart Postgres
-2. Create the replication role and grant `SELECT` on the published tables
-3. Create your publication:
-   ```sql
-   CREATE PUBLICATION etl_publication FOR TABLE your_table;
-   ```
-4. Verify the setup:
-   ```sql
-   SHOW wal_level;
-   SHOW max_replication_slots;
-   SELECT rolname, rolreplication FROM pg_roles WHERE rolname = 'etl_user';
-   SELECT * FROM pg_publication WHERE pubname = 'etl_publication';
-   ```
+Check that `wal_level` is `logical` and that the server has enough
+[slots](#max-replication-slots) and [WAL senders](#max-wal-senders).
+Expect `true` for the privilege checks and one row per published table.
+If the list is empty, check the database, publication name, and membership.
+Resolve missing grants and [exclude `etl`](#protected-schemas) before starting.
 
 ## Next Steps
 

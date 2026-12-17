@@ -2,7 +2,7 @@ import { AgentActions } from '@/components/agent-actions';
 import { HomeNav } from '@/components/home-nav';
 import { ReplicationFlow } from '@/components/replication-flow';
 import { absoluteUrl, siteConfig, withBasePath } from '@/lib/site';
-import { ArrowRight, CodeXml } from 'lucide-react';
+import { ArrowRight, Terminal } from 'lucide-react';
 import type { Metadata } from 'next';
 import Link from 'next/link';
 
@@ -103,15 +103,15 @@ export default function HomePage() {
 
             <div className="etl-landing-actions">
               <Link className="etl-primary-action" href="/guides/first-pipeline/">
-                Build your first pipeline <ArrowRight aria-hidden="true" strokeWidth={1.5} />
+                Build a pipeline <ArrowRight aria-hidden="true" strokeWidth={1.5} />
               </Link>
               <a
                 className="etl-secondary-action"
-                href={siteConfig.repository}
+                href={`${siteConfig.repository}#quickstart`}
                 target="_blank"
                 rel="noreferrer"
               >
-                <CodeXml aria-hidden="true" strokeWidth={1.5} /> View on GitHub
+                <Terminal aria-hidden="true" strokeWidth={1.5} /> Try ClickHouse locally
               </a>
             </div>
 
@@ -125,7 +125,7 @@ export default function HomePage() {
           <p>Copyright © {new Date().getFullYear()} Supabase Inc.</p>
           <nav aria-label="Footer navigation">
             <Link href="/guides/first-pipeline/">Docs</Link>
-            <a href={siteConfig.supabaseDocs}>Supabase Pipelines</a>
+            <a href={siteConfig.supabaseDocs}>Supabase Pipelines (managed)</a>
             <a href={siteConfig.repository}>GitHub</a>
             <a href={withBasePath('/llms.txt')}>llms.txt</a>
           </nav>
