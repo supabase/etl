@@ -89,7 +89,7 @@ etl-postgres = { path = "crates/etl-postgres", default-features = false }
 etl-telemetry = { path = "crates/etl-telemetry", default-features = false }
 fail = { version = "0.5.1", default-features = false }
 futures = { version = "0.3.31", default-features = false }
-gcp-bigquery-client = { git = "https://github.com/supabase/gcp-bigquery-client", rev = "b9b92d1377950af375b3da3be2fa28103e7ddbdd", default-features = false }
+gcp-bigquery-client = { git = "https://github.com/supabase/gcp-bigquery-client", rev = "fe8ae75ec9d7c6530c71d5866e0ff612c8e18cb9", default-features = false }
 hyper-rustls = { version = "0.27.9", default-features = false }
 hyper-util = { version = "0.1.20", default-features = false }
 jiff = { version = "0.2.24", default-features = false, features = ["std"] }

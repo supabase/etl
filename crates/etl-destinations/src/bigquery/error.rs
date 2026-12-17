@@ -22,22 +22,27 @@ enum RestRetry {
     NewJob,
 }
 
-/// Only explicit job failures permit replay with a fresh request ID. Keep
-/// scanning nested reasons for the existing job and transport signals. For
-/// the more specific cases below, require the documented HTTP status and
-/// primary reason so a secondary diagnostic cannot trigger a new job.
+/// Only a documented job failure in the primary reason permits replay with
+/// a fresh request ID. A secondary diagnostic cannot confirm job outcome or
+/// override cancellation. Preserve request retries for transport failures.
 /// See <https://docs.cloud.google.com/bigquery/docs/errors>.
 fn rest_retry(error: &ResponseError) -> Option<RestRetry> {
     let code = error.error.code;
-    let mut retry = (code >= 500 || code == 429).then_some(RestRetry::SameRequest);
+    let mut retry = matches!(code, 429 | 500..=599).then_some(RestRetry::SameRequest);
 
     for (index, entry) in error.error.errors.iter().enumerate() {
         let Some(reason) = entry.get("reason").map(String::as_str) else { continue };
         match (index, code, reason) {
-            (_, _, "jobBackendError" | "jobInternalError" | "jobRateLimitExceeded")
-            | (0, 400, "streamingDataUnavailable" | "vortexDataUnavailable") => {
-                return Some(RestRetry::NewJob);
-            }
+            (0, _, "stopped") | (_, 499, _) => return None,
+            (
+                0,
+                400,
+                "jobBackendError"
+                | "jobInternalError"
+                | "jobRateLimitExceeded"
+                | "streamingDataUnavailable"
+                | "vortexDataUnavailable",
+            ) => return Some(RestRetry::NewJob),
             (_, _, "backendError" | "internalError" | "badGateway" | "rateLimitExceeded")
             | (0, 400, "storageUnusable")
             | (0, 403, "apiLimitExceeded")
@@ -396,7 +401,6 @@ pub(super) fn storage_detail(error: &BQError) -> String {
 /// Classify before dropping provider data.
 fn classify(err: &BQError) -> (ErrorKind, &'static str) {
     match err {
-        // Authentication related errors
         BQError::InvalidServiceAccountKey(_) => {
             (ErrorKind::DestinationAuthenticationError, "Invalid BigQuery service account key")
         }
@@ -426,7 +430,6 @@ fn classify(err: &BQError) -> (ErrorKind, &'static str) {
             (ErrorKind::DestinationAuthenticationError, "BigQuery authentication token missing")
         }
 
-        // Network and transport errors
         BQError::InvalidResponse { .. } => {
             (ErrorKind::DestinationIoError, "BigQuery returned an incomplete HTTP error response")
         }
@@ -444,7 +447,6 @@ fn classify(err: &BQError) -> (ErrorKind, &'static str) {
             (ErrorKind::PermissionDenied, "BigQuery access denied")
         }
 
-        // Query and data errors
         BQError::ResponseError { error } => {
             let description = match error.error.code {
                 _ if has_response_reason(error, "quotaExceeded") => "BigQuery quota exceeded",
@@ -475,12 +477,10 @@ fn classify(err: &BQError) -> (ErrorKind, &'static str) {
             (ErrorKind::ConversionError, "BigQuery column type mismatch")
         }
 
-        // Serialization errors
         BQError::SerializationError(_) => {
             (ErrorKind::SerializationError, "BigQuery JSON serialization error")
         }
 
-        // gRPC errors
         BQError::TonicInvalidMetadataValueError(_) => {
             (ErrorKind::InvalidData, "BigQuery invalid metadata value")
         }
@@ -538,7 +538,6 @@ fn classify(err: &BQError) -> (ErrorKind, &'static str) {
             Code::Ok => (ErrorKind::DestinationError, "BigQuery unexpected ok status"),
         },
 
-        // Concurrency and task errors
         BQError::SemaphorePermitError(_) => {
             (ErrorKind::DestinationError, "BigQuery semaphore permit error")
         }
@@ -677,7 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn response_reasons_are_bounded_but_all_reasons_drive_retry_decisions() {
+    fn long_reason_lists_are_bounded_and_do_not_authorize_replay() {
         let error = provider_error(
             rest(
                 400,
@@ -690,13 +689,18 @@ mod tests {
         let detail = error.detail().unwrap();
         assert!(detail.contains("http_status=400, reason=invalid,timeout,duplicate."));
         assert!(!detail.contains("jobInternalError"));
-        assert!(requires_new_job(&error));
-        assert_eq!(error.retryability(), Retryability::Retryable);
+        assert!(!requires_new_job(&error));
+        assert_eq!(error.retryability(), Retryability::Permanent);
     }
 
     #[test]
-    fn secondary_streaming_and_quota_reasons_do_not_override_the_primary_failure() {
+    fn secondary_reasons_cannot_replace_jobs_or_override_cancellation() {
         for (code, reasons, retryability) in [
+            (499, ["stopped", "backendError"], Retryability::Permanent),
+            (499, ["stopped", "jobInternalError"], Retryability::Permanent),
+            (403, ["accessDenied", "jobRateLimitExceeded"], Retryability::Permanent),
+            (400, ["invalidQuery", "jobInternalError"], Retryability::Permanent),
+            (503, ["backendError", "jobBackendError"], Retryability::Retryable),
             (400, ["invalidQuery", "vortexDataUnavailable"], Retryability::Permanent),
             (403, ["accessDenied", "apiLimitExceeded"], Retryability::Permanent),
             (409, ["duplicate", "abortd"], Retryability::Permanent),

@@ -532,20 +532,12 @@ fn append_error_to_etl_error(
 /// Returns true for Storage Write `NOT_FOUND` responses that need table
 /// existence confirmation before retrying.
 fn is_storage_write_not_found(error: &BQError) -> bool {
-    let BQError::TonicStatusError(status) = error else {
-        return false;
-    };
-
-    status.code() == Code::NotFound
+    matches!(error, BQError::TonicStatusError(status) if status.code() == Code::NotFound)
 }
 
 /// Returns retry detail for Storage Write schema update propagation errors.
 fn retryable_storage_write_schema_update_detail(error: &BQError) -> Option<String> {
-    if is_retryable_schema_propagation_error(error) {
-        return Some(storage_detail(error));
-    }
-
-    None
+    is_retryable_schema_propagation_error(error).then(|| storage_detail(error))
 }
 
 /// Returns retry detail when a Storage Write append failed with a locally
@@ -1197,7 +1189,7 @@ impl BigQueryClient {
                     });
                 }
 
-                return Err(provider_error(error, "operation=append batch"));
+                return Err(provider_error(error, "operation=append_batch"));
             }
         };
 
@@ -2070,6 +2062,7 @@ mod tests {
         });
 
         assert_eq!(result.request_errors.len(), 1);
+        assert!(is_retryable_schema_propagation_error(&result.request_errors[0]));
     }
 
     #[test]
@@ -2120,10 +2113,17 @@ mod tests {
 
     #[test]
     fn generic_not_found_requires_table_exists_probe() {
-        let error = BQError::from(tonic::Status::not_found("Requested entity was not found"));
+        let result = process_append_result(AppendResult {
+            request_index: 0,
+            responses: vec![Err(tonic::Status::not_found("Requested entity was not found"))],
+            total_bytes_sent: 128,
+            successful_bytes_sent: 0,
+        });
 
-        assert!(is_storage_write_not_found(&error));
-        assert!(retryable_storage_write_schema_update_detail(&error).is_none());
+        assert_eq!(result.request_errors.len(), 1);
+        let error = &result.request_errors[0];
+        assert!(is_storage_write_not_found(error));
+        assert!(retryable_storage_write_schema_update_detail(error).is_none());
     }
 
     /// Keeps equal jitter within bounds for zero, fractional, and capped
@@ -2149,21 +2149,6 @@ mod tests {
                 assert!(jittered_delay <= delay);
             }
         }
-    }
-
-    #[test]
-    fn process_append_result_does_not_retry_generic_not_found() {
-        let result = process_append_result(AppendResult {
-            request_index: 0,
-            responses: vec![Err(tonic::Status::not_found(
-                "Table 123:dataset.test_users_0 was not found.",
-            ))],
-            total_bytes_sent: 128,
-            successful_bytes_sent: 0,
-        });
-
-        assert_eq!(result.request_errors.len(), 1);
-        assert!(is_storage_write_not_found(&result.request_errors[0]));
     }
 
     #[test]

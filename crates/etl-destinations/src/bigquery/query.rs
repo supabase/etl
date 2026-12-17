@@ -121,8 +121,7 @@ where
     .await
 }
 
-/// Keep job correlation identifiers while excluding malformed values, URLs
-/// and unbounded provider text from timeout diagnostics.
+/// Exclude URLs and unbounded provider text from job diagnostics.
 fn diagnostic_id(id: Option<&str>) -> &str {
     id.filter(|value| {
         !value.is_empty()
@@ -132,6 +131,13 @@ fn diagnostic_id(id: Option<&str>) -> &str {
     .unwrap_or("unknown")
 }
 
+fn job_identity(request_id: &str, reference: Option<&JobReference>) -> String {
+    let request_id = diagnostic_id(Some(request_id));
+    let job_id = diagnostic_id(reference.and_then(|reference| reference.job_id.as_deref()));
+    let location = diagnostic_id(reference.and_then(|reference| reference.location.as_deref()));
+    format!("request_id={request_id}, job_id={job_id}, location={location}")
+}
+
 /// A local deadline does not cancel remote DDL. Keep the job identity and
 /// avoid automatic replay of an operation that could still be running.
 fn query_timeout_error(
@@ -139,16 +145,13 @@ fn query_timeout_error(
     request_id: &str,
     reference: Option<&JobReference>,
 ) -> EtlError {
-    let request_id = diagnostic_id(Some(request_id));
-    let job_id = diagnostic_id(reference.and_then(|reference| reference.job_id.as_deref()));
-    let location = diagnostic_id(reference.and_then(|reference| reference.location.as_deref()));
+    let identity = job_identity(request_id, reference);
     etl_error!(
         ErrorKind::DestinationQueryFailed,
         "BigQuery query completion timed out",
         format!(
-            "{context}, request_id={request_id}, job_id={job_id}, location={location}. Completion \
-             was not confirmed within {} seconds. The remote job may still be running. Verify its \
-             outcome before manually retrying.",
+            "{context}, {identity}. Completion was not confirmed within {} seconds. The remote \
+             job may still be running. Verify its outcome before manually retrying.",
             QUERY_TIMEOUT.as_secs()
         )
     )
@@ -244,7 +247,9 @@ async fn execute_query_attempt(
     )
     .await
     .map_err(|_| query_timeout_error(context, request_id, None))?
-    .map_err(|error| provider_error(error, context))?;
+    .map_err(|error| {
+        provider_error(error, &format!("{context}, request_id={}", diagnostic_id(Some(request_id))))
+    })?;
 
     // Dry runs validate without creating an executable job to poll.
     if request.dry_run == Some(true) {
@@ -275,7 +280,10 @@ async fn execute_query_attempt(
         })
         .await
         .map(QueryResponse::from)
-        .map_err(|error| provider_error(error, &format!("{context}, phase=get_results")))
+        .map_err(|error| {
+            let identity = job_identity(request_id, Some(&reference));
+            provider_error(error, &format!("{context}, phase=get_results, {identity}"))
+        })
     })
     .await
 }
@@ -587,9 +595,8 @@ mod tests {
         assert_eq!(server.await.unwrap().len(), 4);
     }
 
-    /// Verifies the composed executor preserves request identity across
-    /// transient errors, replaces failed jobs, and retries the same result
-    /// page.
+    /// A successful response may include warnings. Only a failed job
+    /// permits replacement, including when a result page needs a retry.
     #[tokio::test]
     async fn query_http_retries_preserve_job_and_page_boundaries() {
         let pending = |job_id| {
@@ -608,6 +615,7 @@ mod tests {
                 200,
                 json!({
                     "jobComplete": true,
+                    "errors": [{"reason": "jobInternalError"}],
                     "schema": {"fields": [{"name": "value", "type": "INTEGER"}]},
                     "rows": [{"f": [{"v": "1"}]}], "pageToken": "next-page"
                 }),
@@ -647,6 +655,48 @@ mod tests {
             assert_eq!(rows.get_i64(0).unwrap(), Some(expected));
         }
         assert!(!rows.next_row());
+    }
+
+    /// A stopped job must stay stopped even when its diagnostics include a
+    /// transient cause. Keep its identity for manual investigation.
+    #[tokio::test]
+    async fn stopped_job_preserves_identity_without_resubmitting() {
+        let (client, server) = query_http_fixture(vec![
+            (
+                200,
+                json!({
+                    "jobComplete": false,
+                    "jobReference": {"jobId": "cancelled_job", "location": "asia-southeast1"}
+                }),
+            ),
+            (
+                499,
+                json!({"error": {
+                    "code": 499,
+                    "message": "untrusted",
+                    "errors": [{"reason": "stopped"}, {"reason": "jobBackendError"}]
+                }}),
+            ),
+        ])
+        .await;
+        let mut request = QueryRequest::new("select 1");
+        request.request_id = Some("original".to_owned());
+
+        let result =
+            timeout(Duration::from_secs(5), execute_query(&client, "test-project", request))
+                .await
+                .unwrap()
+                .unwrap_err();
+
+        assert_eq!(result.retryability(), Retryability::Permanent);
+        let detail = result.detail().unwrap();
+        for field in
+            ["request_id=original", "job_id=cancelled_job", "location=asia-southeast1", "stopped"]
+        {
+            assert!(detail.contains(field));
+        }
+        assert!(!detail.contains("untrusted"));
+        assert_eq!(server.await.unwrap().len(), 2);
     }
 
     /// Invalid requests and rejected queries stop without replay; dry runs
@@ -865,14 +915,12 @@ mod tests {
     }
 
     #[test]
-    fn timeout_identifiers_exclude_malformed_values() {
+    fn job_diagnostics_exclude_malformed_identifiers() {
         for value in ["", "https://example.invalid", "job\nname", "雪", &"a".repeat(1025)] {
             assert_eq!(super::diagnostic_id(Some(value)), "unknown");
         }
     }
 
-    /// Fast throttling must reach the same manual recovery path as a stalled
-    /// poll.
     #[tokio::test(start_paused = true)]
     async fn repeated_poll_throttling_keeps_the_job_until_the_deadline() {
         let response = QueryResponse {
@@ -974,6 +1022,9 @@ mod tests {
             ("streamingDataUnavailable", 503, Retryability::Retryable, false),
             ("vortexDataUnavailable", 403, Retryability::Permanent, false),
             ("duplicate", 409, Retryability::Permanent, false),
+            ("stopped", 499, Retryability::Permanent, false),
+            ("jobBackendError", 503, Retryability::Retryable, false),
+            ("jobRateLimitExceeded", 403, Retryability::Permanent, false),
             ("tableUnavailable", 400, Retryability::Permanent, false),
             ("backendError", 500, Retryability::Retryable, false),
             ("internalError", 500, Retryability::Retryable, false),
