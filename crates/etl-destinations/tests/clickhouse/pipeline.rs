@@ -9,7 +9,7 @@ use etl::{
     error::ErrorKind,
     event::{Event, EventType, RelationEvent},
     failpoints::APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP,
-    schema::ReplicatedTableSchema,
+    schema::{ReplicatedTableSchema, Type},
     store::{
         CachedStore, PostgresStore, SchemaStore, StateStore, TableRetryPolicy, TableState,
         TableStateType, WorkerType,
@@ -34,6 +34,12 @@ use fail::FailScenario;
 use crate::support::{
     clickhouse::{AllTypesRow, BoundaryValuesRow, DateBoundariesRow, current_state_query},
     crypto::install_crypto_provider,
+    pipeline::{notify_on_relation_and_insert, start_synced_pipeline},
+    schema::{
+        add_columns_with_defaults, add_email_and_score,
+        name_reuse::{self, NameReuseRow},
+        replicate_type_change,
+    },
 };
 
 /// Deadline for a table to reach an expected durable state.
@@ -229,18 +235,16 @@ async fn all_types_table_copy_inner(engine: ClickHouseEngine) {
     let pipeline_id = random_pipeline_id();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination,
-    );
+        &[table_id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
     let query = current_state_query(engine, ALL_TYPES_TABLE, ALL_TYPES_PROJECTION, &["id"], "id");
@@ -332,18 +336,15 @@ async fn updates_are_streamed_to_clickhouse_inner(engine: ClickHouseEngine) {
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
     );
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 2)])
@@ -430,16 +431,15 @@ async fn composite_key_changes_inner(engine: ClickHouseEngine, full_identity: bo
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
     );
-    let copied = store.notify_on_table_sync_complete(table_id).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         random_pipeline_id(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-    pipeline.start().await.unwrap();
-    copied.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let updated = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 4)])
@@ -607,16 +607,15 @@ async fn primary_key_made_deferrable_is_rejected_inner(engine: ClickHouseEngine)
     let clickhouse_db = setup_clickhouse_database().await;
     let store = TestStore::new();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
-    let copied = store.notify_on_table_sync_complete(table_id).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         random_pipeline_id(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination,
-    );
-    pipeline.start().await.unwrap();
-    copied.notified().await;
+        &[table_id],
+    )
+    .await;
 
     // Switch to `REPLICA IDENTITY FULL` so PostgreSQL accepts the deferrable
     // key.
@@ -654,6 +653,39 @@ async fn primary_key_made_deferrable_is_rejected_replacing_merge_tree() {
     primary_key_made_deferrable_is_rejected_inner(ClickHouseEngine::ReplacingMergeTree).await;
 }
 
+/// Integer widening needs a resync on ClickHouse. Removing a varchar limit
+/// exercises the successful path through the same PostgreSQL DDL fixture.
+#[tokio::test(flavor = "multi_thread")]
+async fn varchar_type_change_preserves_copy_and_streams_text() {
+    init_test_tracing();
+    install_crypto_provider();
+
+    let database = setup_clickhouse_database().await;
+    let table = test_table_name("varchar_type_change");
+    let store = TestStore::new();
+    let destination = database
+        .build_destination_with_engine(store.clone(), ClickHouseEngine::ReplacingMergeTree)
+        .await;
+
+    replicate_type_change(
+        TestDestinationWrapper::wrap(destination),
+        store,
+        &random_pipeline_id(),
+        &table,
+        "varchar(4)",
+        Type::TEXT,
+    )
+    .await;
+
+    let rows = database
+        .query::<(i64, Option<String>)>(
+            "select id, amount from test_varchar__type__change__current order by id",
+        )
+        .await;
+
+    assert_eq!(rows, [(1, Some("1".into())), (2, Some("5000000000".into()))]);
+}
+
 /// A type change that ClickHouse rejects stops the pipeline until the table
 /// is resynchronized. The resync copies the table under the new type without
 /// replaying the rejected schema change, and later rows keep replicating.
@@ -683,18 +715,15 @@ async fn rejected_type_change_recovers_after_resync_inner(engine: ClickHouseEngi
     let store = TestStore::new();
     let pipeline_id = random_pipeline_id();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
-    let copied = store.notify_on_table_sync_complete(table_id).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination,
-    );
-
-    pipeline.start().await.unwrap();
-
-    copied.notified().await;
+        &[table_id],
+    )
+    .await;
 
     // Widening `integer` to `bigint` changes the mapped ClickHouse type.
     database
@@ -833,16 +862,15 @@ async fn nan_key_changes_inner(engine: ClickHouseEngine, array_keys: bool) {
     let destination = TestDestinationWrapper::wrap(
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
     );
-    let copied = store.notify_on_table_sync_complete(table_id).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         random_pipeline_id(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-    pipeline.start().await.unwrap();
-    copied.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let updated = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Update, table_id, 5)])
@@ -958,17 +986,15 @@ async fn in_flight_write_keeps_streaming_and_shuts_down_cleanly_merge_tree() {
             .build_destination_with_engine(store.clone(), ClickHouseEngine::MergeTree)
             .await,
     );
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         random_pipeline_id(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let (reached, release) = arm_pause_before_insert_statement_for_tests(0);
 
@@ -1213,18 +1239,16 @@ async fn boundary_values_table_copy_inner(engine: ClickHouseEngine) {
     let pipeline_id = random_pipeline_id();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination,
-    );
+        &[table_id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
     let query = current_state_query(
@@ -1325,18 +1349,16 @@ async fn pre_1970_and_far_future_dates_round_trip_inner(engine: ClickHouseEngine
     let pipeline_id = random_pipeline_id();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination,
-    );
+        &[table_id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
     let query = current_state_query(engine, "test_date__boundaries", "id, date_col", &["id"], "id");
@@ -1410,18 +1432,15 @@ async fn deletes_are_streamed_to_clickhouse_inner(engine: ClickHouseEngine) {
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
     );
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Delete, table_id, 1)])
@@ -1627,19 +1646,15 @@ async fn table_copy_reset_drops_destination_table_before_recopy_inner(engine: Cl
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
     );
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination,
-    );
-
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     pipeline.shutdown_and_wait().await.unwrap();
 
@@ -1666,19 +1681,15 @@ async fn table_copy_reset_drops_destination_table_before_recopy_inner(engine: Cl
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
     );
 
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     pipeline.shutdown_and_wait().await.unwrap();
 
@@ -1731,18 +1742,15 @@ async fn truncate_clears_table_and_accepts_new_inserts_inner(engine: ClickHouseE
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
     );
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let truncate_query =
         || current_state_query(engine, TRUNCATE_FLOW_TABLE, ID_VALUE_PROJECTION, &["id"], "id");
@@ -1835,18 +1843,16 @@ async fn intermediate_flush_preserves_all_rows_inner(engine: ClickHouseEngine) {
         )
         .await;
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination,
-    );
+        &[table_id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
     let query =
@@ -2066,18 +2072,15 @@ async fn delete_with_default_replica_identity_inner(engine: ClickHouseEngine) {
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
     );
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let events_notify = destination
         .wait_for_events(vec![
@@ -2175,18 +2178,16 @@ async fn exclusive_large_batch_table_copy_inner(engine: ClickHouseEngine) {
     let pipeline_id = random_pipeline_id();
     let destination = clickhouse_db.build_destination_with_engine(store.clone(), engine).await;
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store,
         destination,
-    );
+        &[table_id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
     pipeline.shutdown_and_wait().await.unwrap();
 
     let query =
@@ -2271,18 +2272,15 @@ async fn schema_change_add_column_inner(engine: ClickHouseEngine) {
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
     );
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let initial_columns = clickhouse_db.column_names(clickhouse_table_name).await;
     assert_eq!(initial_columns, vec!["id", "name", "age"]);
@@ -2291,35 +2289,13 @@ async fn schema_change_add_column_inner(engine: ClickHouseEngine) {
     assert!(initial_metadata.is_applied());
     let initial_snapshot_id = initial_metadata.snapshot_id();
 
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
-    database
-        .alter_table(
-            table_name.clone(),
-            &[
-                TableModification::AddColumn { name: "email", data_type: "text" },
-                TableModification::AddColumn {
-                    name: "score",
-                    data_type: "integer not null default 0",
-                },
-            ],
-        )
-        .await
-        .unwrap();
+    let events_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
-    database
-        .run_sql(&format!(
-            "INSERT INTO {} (name, age, email, score) VALUES ('Bob', 30, 'bob@example.com', 7)",
-            table_name.as_quoted_identifier(),
-        ))
-        .await
-        .unwrap();
+    add_email_and_score(&database, &table_name).await;
 
     events_notify.notified().await;
+
+    pipeline.shutdown_and_wait().await.unwrap();
 
     let query = current_state_query(
         engine,
@@ -2413,49 +2389,19 @@ async fn schema_change_add_column_defaults_merge_tree() {
             .await,
     );
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
+        &[table_id],
+    )
+    .await;
 
-    pipeline.start().await.unwrap();
+    let events_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
-    table_sync_complete_notify.notified().await;
-
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
-
-    database
-        .alter_table(
-            table_name.clone(),
-            &[
-                TableModification::AddColumn {
-                    name: "status",
-                    data_type: "text default 'new'::text",
-                },
-                TableModification::AddColumn { name: "score", data_type: "integer default 15" },
-                TableModification::AddColumn { name: "active", data_type: "boolean default true" },
-            ],
-        )
-        .await
-        .unwrap();
-
-    database
-        .run_sql(&format!(
-            "insert into {} (name) values ('Bob')",
-            table_name.as_quoted_identifier()
-        ))
-        .await
-        .unwrap();
+    add_columns_with_defaults(&database, &table_name).await;
 
     events_notify.notified().await;
 
@@ -2491,15 +2437,6 @@ async fn schema_change_add_column_defaults_merge_tree() {
     );
 }
 
-/// Row returned after a rename cycle and same-name column replacement.
-#[derive(clickhouse::Row, serde::Deserialize, Debug, PartialEq, Eq)]
-struct CombinedSchemaChangeRow {
-    id: i64,
-    status: String,
-    name: Option<String>,
-    age: Option<String>,
-}
-
 /// Exercises the ordered planner adapter for both ClickHouse engines.
 #[tokio::test(flavor = "multi_thread")]
 async fn schema_change_ordered_name_reuse_merge_tree() {
@@ -2520,25 +2457,13 @@ async fn schema_change_ordered_name_reuse_inner(engine: ClickHouseEngine) {
     let database = spawn_source_database().await;
     let table_name = test_table_name("schema_multi");
 
-    let table_id = database
-        .create_table(
-            table_name.clone(),
-            true,
-            &[("name", "text not null"), ("age", "integer not null"), ("status", "text")],
-        )
-        .await
-        .unwrap();
+    let table_id =
+        database.create_table(table_name.clone(), true, name_reuse::COLUMNS).await.unwrap();
 
     let publication_name = "test_pub_ch_schema_multi";
     database.create_publication(publication_name, std::slice::from_ref(&table_name)).await.unwrap();
 
-    database
-        .run_sql(&format!(
-            "insert into {} (name, age, status) values ('Alice', 25, 'active')",
-            table_name.as_quoted_identifier(),
-        ))
-        .await
-        .unwrap();
+    name_reuse::insert_before(&database, &table_name).await;
 
     let clickhouse_db = setup_clickhouse_database().await;
     let store = TestStore::new();
@@ -2547,18 +2472,15 @@ async fn schema_change_ordered_name_reuse_inner(engine: ClickHouseEngine) {
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
     );
 
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete_notify.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let initial_columns = clickhouse_db.column_names(clickhouse_table_name).await;
     assert_eq!(initial_columns, vec!["id", "name", "age", "status"]);
@@ -2567,60 +2489,9 @@ async fn schema_change_ordered_name_reuse_inner(engine: ClickHouseEngine) {
     assert!(initial_metadata.is_applied());
     let initial_snapshot_id = initial_metadata.snapshot_id();
 
-    let events_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
-    database
-        .alter_table(
-            table_name.clone(),
-            &[TableModification::RenameColumn {
-                old_name: "name",
-                new_name: "supabase_etl_source_swap",
-            }],
-        )
-        .await
-        .unwrap();
+    let events_notify = notify_on_relation_and_insert(&destination, table_id).await;
 
-    database
-        .alter_table(
-            table_name.clone(),
-            &[TableModification::RenameColumn { old_name: "status", new_name: "name" }],
-        )
-        .await
-        .unwrap();
-
-    database
-        .alter_table(
-            table_name.clone(),
-            &[TableModification::RenameColumn {
-                old_name: "supabase_etl_source_swap",
-                new_name: "status",
-            }],
-        )
-        .await
-        .unwrap();
-
-    database
-        .alter_table(
-            table_name.clone(),
-            &[
-                TableModification::DropColumn { name: "age" },
-                TableModification::AddColumn { name: "age", data_type: "text" },
-            ],
-        )
-        .await
-        .unwrap();
-
-    database
-        .run_sql(&format!(
-            "insert into {} (status, name, age) values ('Bob', 'pending', 'thirty')",
-            table_name.as_quoted_identifier(),
-        ))
-        .await
-        .unwrap();
+    name_reuse::swap_names_and_replace_age(&database, &table_name).await;
 
     events_notify.notified().await;
 
@@ -2628,9 +2499,9 @@ async fn schema_change_ordered_name_reuse_inner(engine: ClickHouseEngine) {
 
     let query =
         current_state_query(engine, clickhouse_table_name, "id, status, name, age", &["id"], "id");
-    let rows: Vec<CombinedSchemaChangeRow> = clickhouse_db.query(&query).await;
+    let rows: Vec<NameReuseRow> = clickhouse_db.query(&query).await;
     let current_view_rows = if matches!(engine, ClickHouseEngine::ReplacingMergeTree) {
-        let rows: Vec<CombinedSchemaChangeRow> = clickhouse_db
+        let rows: Vec<NameReuseRow> = clickhouse_db
             .query("select id, status, name, age from \"test_schema__multi__current\" order by id")
             .await;
         Some(rows)
@@ -2646,23 +2517,7 @@ async fn schema_change_ordered_name_reuse_inner(engine: ClickHouseEngine) {
     // Applying the relation must advance the durable destination schema.
     assert!(final_metadata.snapshot_id() > initial_snapshot_id);
 
-    assert_eq!(
-        rows,
-        vec![
-            CombinedSchemaChangeRow {
-                id: 1,
-                status: "Alice".to_owned(),
-                name: Some("active".to_owned()),
-                age: None,
-            },
-            CombinedSchemaChangeRow {
-                id: 2,
-                status: "Bob".to_owned(),
-                name: Some("pending".to_owned()),
-                age: Some("thirty".to_owned()),
-            },
-        ]
-    );
+    assert_eq!(rows, name_reuse::expected_rows());
 
     if let Some(view_rows) = current_view_rows {
         // The current view must expose the same evolved rows as the base query.
@@ -2722,18 +2577,15 @@ async fn stale_relation_replay_rejected_inner(engine: ClickHouseEngine) {
         clickhouse_db.build_destination_with_engine(store.clone(), engine).await,
     );
 
-    let table_sync_complete = store.notify_on_table_sync_complete(table_id).await;
-
-    let mut pipeline = create_pipeline(
+    let pipeline = start_synced_pipeline(
         &database.config,
         pipeline_id.as_str(),
-        publication_name.to_owned(),
+        publication_name,
         store.clone(),
         destination.clone(),
-    );
-
-    pipeline.start().await.unwrap();
-    table_sync_complete.notified().await;
+        &[table_id],
+    )
+    .await;
 
     let initial_metadata = store.get_destination_table_metadata(table_id).await.unwrap().unwrap();
     assert!(initial_metadata.is_applied());
@@ -2745,12 +2597,8 @@ async fn stale_relation_replay_rejected_inner(engine: ClickHouseEngine) {
         initial_metadata.replication_mask().clone(),
     );
 
-    let event_notify = destination
-        .wait_for_events(vec![
-            EventCondition::TableCount(EventType::Relation, table_id, 1),
-            EventCondition::TableCount(EventType::Insert, table_id, 1),
-        ])
-        .await;
+    let event_notify = notify_on_relation_and_insert(&destination, table_id).await;
+
     database
         .alter_table(
             table_name.clone(),

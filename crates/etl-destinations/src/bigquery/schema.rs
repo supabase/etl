@@ -1,16 +1,22 @@
 use etl::{
     error::EtlResult,
     schema::{
-        ColumnSchema, DefaultExpression, ReplicatedTableSchema, Type, is_array_type,
-        parse_default_expression, unquote_postgres_string_literal,
+        ColumnSchema, DefaultExpression, ReplicatedTableSchema, SchemaPlan, TableName, Type,
+        is_array_type, numeric_modifiers, parse_default_expression,
+        unquote_postgres_string_literal,
     },
 };
 use gcp_bigquery_client::storage::{ColumnMode, ColumnType, FieldDescriptor, TableDescriptor};
 use tracing::warn;
 
-use crate::bigquery::{
-    BIGQUERY_COLUMN_NAME_MAPPING,
-    sql::{quote_identifier, quote_string_literal},
+use crate::{
+    bigquery::{
+        BIGQUERY_COLUMN_NAME_MAPPING,
+        sql::{quote_identifier, quote_string_literal},
+    },
+    type_change::{
+        ensure_supported_type_changes, is_compatible_source_type_change, widens_decimal,
+    },
 };
 
 /// Special column name for Change Data Capture operations in BigQuery.
@@ -18,6 +24,31 @@ const BIGQUERY_CDC_SPECIAL_COLUMN: &str = "_CHANGE_TYPE";
 
 /// Special column name for Change Data Capture sequence ordering in BigQuery.
 const BIGQUERY_CDC_SEQUENCE_COLUMN: &str = "_CHANGE_SEQUENCE_NUMBER";
+
+/// BigQuery keeps the existing column and must accept the new wire values.
+fn supports_type_change(before: &ColumnSchema, after: &ColumnSchema) -> bool {
+    // BIGNUMERIC stores a number even when the writer sends text.
+    if before.typ == after.typ && matches!(before.typ, Type::NUMERIC | Type::NUMERIC_ARRAY) {
+        return after.modifier == -1
+            || matches!(
+                (numeric_modifiers(before.modifier), numeric_modifiers(after.modifier)),
+                (Some(old), Some(new)) if widens_decimal(old, new)
+            );
+    }
+
+    is_compatible_source_type_change(before, after)
+        && postgres_to_bigquery_type(&before.typ) == postgres_to_bigquery_type(&after.typ)
+}
+
+/// Rejects unsupported changes before either metadata or DDL can advance.
+pub(super) fn validate_type_changes(table_name: &TableName, plan: &SchemaPlan) -> EtlResult<()> {
+    ensure_supported_type_changes(
+        table_name,
+        plan,
+        "BigQuery cannot apply a source column type change",
+        supports_type_change,
+    )
+}
 
 /// Returns the BigQuery default for a complete source column, if supported.
 ///

@@ -1,10 +1,7 @@
 use std::{
     future::Future,
-    iter::Peekable,
-    mem,
     sync::Arc,
     time::{Duration, Instant},
-    vec,
 };
 
 use bytes::Bytes;
@@ -977,19 +974,18 @@ impl ClickHouseClient {
     pub(crate) async fn insert_rows(
         &self,
         table_name: &str,
-        rows: Vec<ClickHouseRow>,
+        mut rows: impl ExactSizeIterator<Item = ClickHouseRow>,
         layout: &RowBinaryLayout,
         max_bytes_per_insert: u64,
         copy_batch_id: Option<TableCopyBatchId>,
         replication_path: &'static str,
     ) -> Result<(), InsertRowsError> {
         let sql = build_insert_rows_sql(table_name, layout);
-        let mut rows = rows.into_iter().peekable();
         // Formatted text of the current cell, reused for every row.
         let mut scratch = String::new();
         let mut statements = 0u64;
 
-        while rows.peek().is_some() {
+        while rows.len() > 0 {
             #[cfg(feature = "test-utils")]
             pause_before_insert_statement_for_tests(statements).await;
 
@@ -1062,7 +1058,7 @@ impl ClickHouseClient {
     async fn write_insert_statement(
         &self,
         mut insert: InsertFormatted,
-        rows: &mut Peekable<vec::IntoIter<ClickHouseRow>>,
+        rows: &mut impl ExactSizeIterator<Item = ClickHouseRow>,
         layout: &RowBinaryLayout,
         max_bytes_per_insert: u64,
         scratch: &mut String,
@@ -1089,17 +1085,22 @@ impl ClickHouseClient {
             summary.bytes += (chunk.len() - row_start) as u64;
             summary.rows += 1;
 
-            if chunk.len() >= INSERT_CHUNK_CAPACITY {
-                let full = mem::replace(&mut chunk, Vec::with_capacity(INSERT_CHUNK_CAPACITY));
+            // Release decoded cells before waiting on a potentially slow send.
+            drop(row);
+            if chunk.len() >= INSERT_CHUNK_CAPACITY
+                && summary.bytes < max_bytes_per_insert
+                && rows.len() > 0
+            {
                 insert = self
                     .insert_network_step(
                         table_name,
                         replication_path,
                         query_id,
                         deadline,
-                        send_insert_chunk(insert, full),
+                        send_insert_chunk(insert, chunk),
                     )
                     .await?;
+                chunk = Vec::with_capacity(INSERT_CHUNK_CAPACITY);
             }
         }
 
@@ -1312,11 +1313,11 @@ mod tests {
                     },
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
 
         let started = Instant::now();
         let error = client
-            .insert_rows("events", rows, &layout, u64::MAX, None, "cdc")
+            .insert_rows("events", rows.into_iter(), &layout, u64::MAX, None, "cdc")
             .await
             .unwrap_err()
             .error;

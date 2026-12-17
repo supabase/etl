@@ -7,29 +7,6 @@ use etl::{
     schema::{ReplicatedTableSchema, ReplicationMask, SnapshotId, TableId},
 };
 
-/// Warns that a destination is intentionally skipping a column type change.
-#[cfg(any(feature = "ducklake", feature = "snowflake"))]
-pub(crate) fn warn_unsupported_column_type_change(
-    destination_name: &str,
-    destination_table_id: impl std::fmt::Display,
-    alteration: &etl::schema::ColumnAlteration,
-) {
-    let before = alteration.before_column_schema();
-    let after = alteration.after_column_schema();
-    tracing::warn!(
-        destination_name,
-        destination_table_id = %destination_table_id,
-        column_name = %before.name,
-        before_data_type = before.typ.name(),
-        before_type_modifier = before.modifier,
-        after_data_type = after.typ.name(),
-        after_type_modifier = after.modifier,
-        "{destination_name} column type changes are currently unsupported; subsequent schema \
-         changes and row writes may fail or behave unpredictably until type-change support is \
-         implemented"
-    );
-}
-
 /// Validates that a relation can advance an applied destination schema.
 ///
 /// Supported schema and publication-mask changes receive a new [`SnapshotId`].

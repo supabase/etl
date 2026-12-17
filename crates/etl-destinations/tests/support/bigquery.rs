@@ -10,6 +10,8 @@ use etl_destinations::bigquery::test_utils::parse_table_cell;
 use gcp_bigquery_client::model::{table_cell::TableCell, table_row::TableRow};
 use uuid::Uuid;
 
+use crate::support::schema::name_reuse::NameReuseRow;
+
 const BIGQUERY_DATETIME_FORMATS: [&str; 2] = ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"];
 
 fn parse_unix_timestamp(value: &str) -> Option<DateTime<Utc>> {
@@ -145,24 +147,16 @@ impl From<TableRow> for BigQuerySchemaDivergenceRow {
     }
 }
 
-#[derive(Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(crate) struct BigQuerySchemaChangeRow {
-    pub(crate) id: i32,
-    pub(crate) status: String,
-    pub(crate) name: Option<String>,
-    pub(crate) age: Option<String>,
-}
-
-impl From<TableRow> for BigQuerySchemaChangeRow {
+impl From<TableRow> for NameReuseRow {
     fn from(value: TableRow) -> Self {
         let columns = value.columns.unwrap();
 
-        BigQuerySchemaChangeRow {
-            id: parse_table_cell(columns[0].clone()).unwrap(),
-            status: parse_table_cell(columns[1].clone()).unwrap(),
-            name: parse_table_cell(columns[2].clone()),
-            age: parse_table_cell(columns[3].clone()),
-        }
+        Self::new(
+            parse_table_cell(columns[0].clone()).unwrap(),
+            parse_table_cell(columns[1].clone()).unwrap(),
+            parse_table_cell(columns[2].clone()),
+            parse_table_cell(columns[3].clone()),
+        )
     }
 }
 

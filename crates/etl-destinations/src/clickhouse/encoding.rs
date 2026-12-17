@@ -139,9 +139,22 @@ pub(crate) fn rb_varint(mut v: usize, buf: &mut Vec<u8>) {
     }
 }
 
+/// Reserves a variable-width payload with room for trailing CDC fields.
+/// Without slack, a single large value can fill an exact reservation and
+/// appending the trailer immediately doubles it. Both engines use at most
+/// three null markers, a length-prefixed six-byte operation and two u64s.
+fn reserve_payload(buf: &mut Vec<u8>, len: usize) {
+    const TRAILER_HEADROOM: usize = 3 + 1 + 6 + 2 * size_of::<u64>();
+
+    if len > buf.capacity() - buf.len() {
+        buf.reserve(len.saturating_add(TRAILER_HEADROOM));
+    }
+}
+
 /// Encodes a length-prefixed RowBinary string.
 fn rb_string(value: &[u8], buf: &mut Vec<u8>) {
     rb_varint(value.len(), buf);
+    reserve_payload(buf, value.len());
     buf.extend_from_slice(value);
 }
 
@@ -156,7 +169,7 @@ fn rb_display(value: impl fmt::Display, scratch: &mut String, buf: &mut Vec<u8>)
 /// Encodes bytes as a RowBinary string of lowercase hex digits.
 fn rb_hex(bytes: &[u8], buf: &mut Vec<u8>) {
     rb_varint(bytes.len() * 2, buf);
-    buf.reserve(bytes.len() * 2);
+    reserve_payload(buf, bytes.len() * 2);
     for &byte in bytes {
         buf.push(HEX_DIGITS[usize::from(byte >> 4)]);
         buf.push(HEX_DIGITS[usize::from(byte & 0x0f)]);
@@ -593,6 +606,22 @@ mod tests {
         let mut expected = vec![0x00, 0x01, 0x07, 0x00, 0x00, 0x00];
         expected.extend(merge_tree_cdc_bytes());
         assert_eq!(buf, expected);
+    }
+
+    /// The trailer fits without doubling the allocation after a large final
+    /// cell.
+    #[test]
+    fn large_variable_width_cells_leave_room_for_the_trailer() {
+        for cell in [Cell::String("x".repeat(8192)), Cell::Bytes(vec![0xaa; 4096])] {
+            let mut buf = Vec::with_capacity(256);
+            encode_cell(&cell, ColumnEncoding::Nullable, &mut String::new(), &mut buf).unwrap();
+            let capacity = buf.capacity();
+
+            encode_cdc_columns(MERGE_TREE_CDC, &[ColumnEncoding::Nullable; 3], &mut buf);
+
+            assert_eq!(buf.capacity(), capacity);
+            assert!(capacity < 2 * 8192);
+        }
     }
 
     /// The CDC columns follow the user cells, each with its column's encoding.

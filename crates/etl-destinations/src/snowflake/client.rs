@@ -18,29 +18,25 @@ use tokio::{
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::{
-    recovery::warn_unsupported_column_type_change,
-    snowflake::{
-        Config, Error, Result, SNOWFLAKE_COLUMN_NAME_MAPPING, SnowpipeError,
-        auth::{AuthManager, HttpExchanger, TokenProvider},
-        config::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT},
-        identity::{LegacyCompatiblePipelineId, legacy_compatible_pipeline_id},
-        metrics::{
-            ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_FAILURES_TOTAL,
-            ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_SECONDS, ETL_SNOWFLAKE_STREAMING_PENDING_BYTES,
-            ETL_SNOWFLAKE_STREAMING_PENDING_CHANNELS, ETL_SNOWFLAKE_STREAMING_PENDING_ROW_BATCHES,
-        },
-        private_key::KeyUse,
-        schema,
-        sql::{quote_identifier, quote_string_literal},
-        sql_client::SqlClient,
-        streaming::{
-            AcceptedRowBatch, ChannelHandle, DEFAULT_COMMIT_POLL_INTERVAL,
-            DEFAULT_COMMIT_WAIT_TIMEOUT, OffsetToken, PendingDurabilityTarget, RestStreamClient,
-            RowBatch, StreamClient,
-        },
-        view::CompanionView,
+use crate::snowflake::{
+    Config, Error, Result, SNOWFLAKE_COLUMN_NAME_MAPPING, SnowpipeError,
+    auth::{AuthManager, HttpExchanger, TokenProvider},
+    config::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT},
+    identity::{LegacyCompatiblePipelineId, legacy_compatible_pipeline_id},
+    metrics::{
+        ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_FAILURES_TOTAL,
+        ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_SECONDS, ETL_SNOWFLAKE_STREAMING_PENDING_BYTES,
+        ETL_SNOWFLAKE_STREAMING_PENDING_CHANNELS, ETL_SNOWFLAKE_STREAMING_PENDING_ROW_BATCHES,
     },
+    private_key::KeyUse,
+    schema,
+    sql::{quote_identifier, quote_string_literal},
+    sql_client::SqlClient,
+    streaming::{
+        AcceptedRowBatch, ChannelHandle, DEFAULT_COMMIT_POLL_INTERVAL, DEFAULT_COMMIT_WAIT_TIMEOUT,
+        OffsetToken, PendingDurabilityTarget, RestStreamClient, RowBatch, StreamClient,
+    },
+    view::CompanionView,
 };
 
 /// Cached, successfully opened channels shared by client clones.
@@ -577,12 +573,15 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
             .await
     }
 
-    /// Checks existing columns becoming scalar JSON before transition effects.
-    pub(super) async fn validate_json_type_changes(
+    /// Validates the plan before table setup, view changes, or DDL.
+    pub(super) async fn validate_type_changes(
         &self,
         table_name: &str,
         plan: &SchemaPlan,
     ) -> Result<()> {
+        schema::validate_type_changes(table_name, plan)?;
+
+        // Streaming requires VARIANT for scalar JSON columns.
         // The endpoint diff retains pre-DDL names, unlike ordered alterations
         // whose names already reflect earlier renames in the same plan.
         let column_names: Vec<_> = plan
@@ -604,9 +603,19 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
         self.sql_client.validate_json_columns(table_name, &column_names).await
     }
 
-    /// Translates a validated schema plan into Snowflake DDL in the supplied
-    /// order.
+    /// Validates type changes before executing the plan in the supplied order.
     pub async fn apply_schema_plan(&self, table_name: &str, plan: &SchemaPlan) -> Result<()> {
+        self.validate_type_changes(table_name, plan).await?;
+
+        self.apply_validated_schema_plan(table_name, plan).await
+    }
+
+    /// Executes a plan whose type changes were validated before schema effects.
+    pub(super) async fn apply_validated_schema_plan(
+        &self,
+        table_name: &str,
+        plan: &SchemaPlan,
+    ) -> Result<()> {
         if plan.is_empty() {
             return Ok(());
         }
@@ -662,13 +671,8 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
                                 .rename_column(table_name, &before.name, &after.name)
                                 .await?;
                         }
-                        ColumnAlterationKind::Type => {
-                            warn_unsupported_column_type_change(
-                                "snowflake",
-                                table_name,
-                                alteration,
-                            );
-                        }
+                        // Compatible changes already use the target storage.
+                        ColumnAlterationKind::Type => {}
                         ColumnAlterationKind::Nullability => {
                             if after.nullable {
                                 debug!(

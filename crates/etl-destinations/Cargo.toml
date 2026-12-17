@@ -38,7 +38,6 @@ ducklake = [
     "dep:serde",
     "dep:serde_json",
     "dep:sqlx",
-    "dep:tokio-postgres",
     "dep:tokio-stream",
     "dep:tracing",
     "dep:tokio",
@@ -134,7 +133,7 @@ sha2 = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true, features = ["runtime-tokio", "postgres"] }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt", "sync", "time"] }
-tokio-postgres = { workspace = true, optional = true }
+tokio-postgres = { workspace = true }
 tokio-stream = { workspace = true, optional = true, features = ["time"] }
 tokio-util = { workspace = true }
 tonic = { workspace = true, optional = true }
@@ -163,7 +162,6 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
-tokio-postgres = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
 [[test]]
