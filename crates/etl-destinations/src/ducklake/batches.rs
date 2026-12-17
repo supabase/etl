@@ -54,7 +54,8 @@ use crate::{
             row_requires_sql_literals, table_row_to_sql_literal_ref,
         },
         metrics::{
-            BATCH_KIND_LABEL, DELETE_ORIGIN_LABEL, ETL_DUCKLAKE_BATCH_COMMIT_DURATION_SECONDS,
+            BATCH_KIND_LABEL, BATCH_PHASE_LABEL, DELETE_ORIGIN_LABEL,
+            ETL_DUCKLAKE_BATCH_COMMIT_DURATION_SECONDS, ETL_DUCKLAKE_BATCH_PHASE_DURATION_SECONDS,
             ETL_DUCKLAKE_BATCH_PREPARED_MUTATIONS, ETL_DUCKLAKE_DELETE_PREDICATES,
             ETL_DUCKLAKE_FAILED_BATCHES_TOTAL, ETL_DUCKLAKE_REPLAYED_BATCHES_TOTAL,
             ETL_DUCKLAKE_RETRIES_TOTAL, ETL_DUCKLAKE_UPSERT_ROWS, PREPARED_ROWS_KIND_LABEL,
@@ -2459,6 +2460,39 @@ fn apply_table_batch(
     result
 }
 
+/// Cumulative phase durations for one atomic batch attempt.
+#[derive(Default)]
+struct BatchPhaseDurations {
+    delete: Duration,
+    insert: Duration,
+    update: Duration,
+    watermark: Duration,
+    commit: Duration,
+}
+
+impl BatchPhaseDurations {
+    /// Records one observation per phase so their means share the same batch
+    /// count.
+    fn record(&self, batch: &PreparedDuckLakeTableBatch) {
+        let sub_batch_kind = batch_log_kind(batch);
+        for (phase, duration) in [
+            ("delete", self.delete),
+            ("insert", self.insert),
+            ("update", self.update),
+            ("watermark", self.watermark),
+            ("commit", self.commit),
+        ] {
+            histogram!(
+                ETL_DUCKLAKE_BATCH_PHASE_DURATION_SECONDS,
+                BATCH_KIND_LABEL => batch.batch_kind.as_str(),
+                SUB_BATCH_KIND_LABEL => sub_batch_kind,
+                BATCH_PHASE_LABEL => phase,
+            )
+            .record(duration.as_secs_f64());
+        }
+    }
+}
+
 /// Executes the transaction and its replay watermark on the same connection.
 fn apply_table_batch_inner(
     conn: &duckdb::Connection,
@@ -2466,6 +2500,7 @@ fn apply_table_batch_inner(
     operation_context: &DuckLakeBlockingOperationContext,
 ) -> EtlResult<()> {
     let batch_started = Instant::now();
+    let mut phases = BatchPhaseDurations::default();
 
     conn.execute_batch("BEGIN TRANSACTION").map_err(|error| {
         let error = RedactedDuckDbError::from(error);
@@ -2489,6 +2524,7 @@ fn apply_table_batch_inner(
         match &batch.action {
             PreparedDuckLakeTableBatchAction::Mutation(prepared_mutations) => {
                 for prepared_mutation in prepared_mutations {
+                    let mutation_started = Instant::now();
                     apply_table_mutation(
                         conn,
                         batch,
@@ -2496,6 +2532,12 @@ fn apply_table_batch_inner(
                         &mut reusable_staging_table,
                         operation_context,
                     )?;
+                    let elapsed = mutation_started.elapsed();
+                    match prepared_mutation {
+                        PreparedTableMutation::Delete { .. } => phases.delete += elapsed,
+                        PreparedTableMutation::Upsert(_) => phases.insert += elapsed,
+                        PreparedTableMutation::Update { .. } => phases.update += elapsed,
+                    }
                 }
             }
             PreparedDuckLakeTableBatchAction::BulkDelete(delete) => {
@@ -2505,6 +2547,7 @@ fn apply_table_batch_inner(
                     DELETE_ORIGIN_LABEL => "delete",
                 )
                 .record(delete.keys.len() as f64);
+                let delete_started = Instant::now();
                 delete.apply(conn, &batch.table_name).map_err(|error| {
                     classified_error(
                         ErrorKind::DestinationQueryFailed,
@@ -2512,6 +2555,7 @@ fn apply_table_batch_inner(
                         DuckDbSensitiveQueryError::new(&error),
                     )
                 })?;
+                phases.delete += delete_started.elapsed();
             }
             PreparedDuckLakeTableBatchAction::Truncate => {
                 apply_truncate_batch_action(conn, &batch.table_name)?;
@@ -2519,7 +2563,9 @@ fn apply_table_batch_inner(
         }
 
         if batch.uses_streaming_progress() {
+            let watermark_started = Instant::now();
             update_table_streaming_progress(conn, batch)?;
+            phases.watermark = watermark_started.elapsed();
         } else {
             insert_applied_batch_marker(conn, batch)?;
         }
@@ -2528,12 +2574,14 @@ fn apply_table_batch_inner(
 
     match result {
         Ok(()) => {
+            let commit_started = Instant::now();
             conn.execute_batch("COMMIT").map_err(|error| {
                 let error = RedactedDuckDbError::from(error);
                 tracing::error!(error = %error, "error commit");
                 reusable_staging_table.cleanup(conn);
                 classified_error(ErrorKind::DestinationQueryFailed, "DuckLake COMMIT failed", error)
             })?;
+            phases.commit = commit_started.elapsed();
             reusable_staging_table.cleanup(conn);
             histogram!(
                 ETL_DUCKLAKE_BATCH_COMMIT_DURATION_SECONDS,
@@ -2547,6 +2595,9 @@ fn apply_table_batch_inner(
                 SUB_BATCH_KIND_LABEL => batch_log_kind(batch),
             )
             .record(prepared_mutation_count(batch) as f64);
+            if batch.uses_streaming_progress() {
+                phases.record(batch);
+            }
             trace!(
                 table = %batch.table_name,
                 batch_id = %batch.batch_id,
@@ -2556,6 +2607,11 @@ fn apply_table_batch_inner(
                 sub_batch_kind = batch_log_kind(batch),
                 insert_sub_batch_rows = apply_sub_batch_rows(batch),
                 batch_elapsed_ms = batch_started.elapsed().as_millis() as u64,
+                delete_elapsed_us = phases.delete.as_micros() as u64,
+                insert_elapsed_us = phases.insert.as_micros() as u64,
+                update_elapsed_us = phases.update.as_micros() as u64,
+                watermark_elapsed_us = phases.watermark.as_micros() as u64,
+                commit_elapsed_us = phases.commit.as_micros() as u64,
                 ducklake_operation_id = operation_context.operation_id(),
                 operation_elapsed_ms = operation_context.elapsed_ms(),
                 remaining_timeout_ms = operation_context.remaining_timeout_ms(),
