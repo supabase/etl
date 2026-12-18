@@ -256,37 +256,40 @@ impl TableStateLifecycleStore for CustomStore {
         &self,
         operation: TableStateOperation,
     ) -> EtlResult<()> {
+        let mut tables = self.tables.lock().await;
+        let mut checkpoints = self.checkpoints.lock().await;
+
         match operation {
             TableStateOperation::PrepareForCopy { table_id } => {
-                let mut tables = self.tables.lock().await;
                 if let Some(entry) = tables.get_mut(&table_id) {
                     entry.schemas.clear();
                     entry.destination_metadata = None;
                 }
-                let mut checkpoints = self.checkpoints.lock().await;
                 checkpoints.remove(&WorkerType::TableSync { table_id });
-
-                Ok(())
             }
             TableStateOperation::ResetForResync => {
-                let mut tables = self.tables.lock().await;
+                // Detached tables stay inactive until they rejoin the publication.
                 for entry in tables.values_mut() {
-                    entry.state = Some(TableState::Init);
+                    if entry.state.is_some() {
+                        entry.state = Some(TableState::Init);
+                    }
                 }
-                let mut checkpoints = self.checkpoints.lock().await;
                 checkpoints.remove(&WorkerType::Apply);
-
-                Ok(())
+            }
+            TableStateOperation::Detach { table_id } => {
+                // Keep the mapping and schemas for a future drop before copying.
+                if let Some(entry) = tables.get_mut(&table_id) {
+                    entry.state = None;
+                }
+                checkpoints.remove(&WorkerType::TableSync { table_id });
             }
             TableStateOperation::Delete { table_id } => {
-                let mut tables = self.tables.lock().await;
                 tables.remove(&table_id);
-                let mut checkpoints = self.checkpoints.lock().await;
                 checkpoints.remove(&WorkerType::TableSync { table_id });
-
-                Ok(())
             }
         }
+
+        Ok(())
     }
 }
 ```

@@ -124,13 +124,16 @@ impl MemoryStoreData {
     pub(crate) fn apply_table_state_operation(&mut self, operation: TableStateOperation) {
         match operation {
             TableStateOperation::PrepareForCopy { table_id }
+            | TableStateOperation::Detach { table_id }
             | TableStateOperation::Delete { table_id } => {
-                if matches!(operation, TableStateOperation::Delete { .. }) {
+                if !matches!(operation, TableStateOperation::PrepareForCopy { .. }) {
                     Arc::make_mut(&mut self.table_states).remove(&table_id);
                 }
 
-                self.table_schemas.remove_table(table_id);
-                self.destination_tables_metadata.remove(&table_id);
+                if !matches!(operation, TableStateOperation::Detach { .. }) {
+                    self.table_schemas.remove_table(table_id);
+                    self.destination_tables_metadata.remove(&table_id);
+                }
                 self.replication_checkpoints.remove(&WorkerType::TableSync { table_id });
             }
             TableStateOperation::ResetForResync => {

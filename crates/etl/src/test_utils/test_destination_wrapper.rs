@@ -14,12 +14,12 @@ use crate::{
     data::TableRow,
     destination::{
         ApplyLoopAsyncResultMetadata, Destination, DropTableForCopyResult, PipelineDestination,
-        TableCopyBatchId, UpdateRowRequirement, WriteEventsDurability, WriteEventsResult,
-        WriteTableRowsResult,
+        TableCopyBatchId, UnpublishPolicy, UpdateRowRequirement, WriteEventsDurability,
+        WriteEventsResult, WriteTableRowsResult,
     },
     error::EtlResult,
     event::Event,
-    schema::{ReplicatedTableSchema, TableId},
+    schema::{ReplicatedTableSchema, TableId, TableName},
     task::TaskRegistry,
     test_utils::{
         event::{EventCondition, check_all_event_conditions, check_event_conditions},
@@ -251,6 +251,15 @@ where
 {
     fn name() -> &'static str {
         "wrapper"
+    }
+
+    fn unpublish_policy() -> UnpublishPolicy {
+        D::unpublish_policy()
+    }
+
+    async fn detached_table_for_copy(&self, source: &TableName) -> EtlResult<Option<TableId>> {
+        let destination = self.inner.read().await.wrapped_destination.clone();
+        destination.detached_table_for_copy(source).await
     }
 
     fn update_row_requirement() -> UpdateRowRequirement {

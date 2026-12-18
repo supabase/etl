@@ -8,7 +8,7 @@ use crate::{
     },
     error::EtlResult,
     event::Event,
-    schema::{ReplicatedTableSchema, TableId},
+    schema::{ReplicatedTableSchema, TableId, TableName},
 };
 
 /// Whether a destination can apply updates whose new row omits values.
@@ -23,6 +23,19 @@ pub enum UpdateRowRequirement {
     /// The destination rejects partial update rows, so tables that can emit
     /// them need `REPLICA IDENTITY FULL`.
     RequiresFullRows,
+}
+
+/// Which ETL metadata to keep when a table leaves the publication.
+///
+/// Both policies release replication state and leave destination data intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnpublishPolicy {
+    /// Delete the destination mapping and stored source schemas.
+    Delete,
+    /// Keep an existing mapping and its source schemas for a future re-copy.
+    /// A retained mapping records the destination identifier. It does not
+    /// establish that the physical object is unchanged.
+    RetainMapping,
 }
 
 /// Trait for systems that can receive replicated data from ETL pipelines.
@@ -42,6 +55,24 @@ pub enum UpdateRowRequirement {
 pub trait Destination {
     /// Returns the name of the destination.
     fn name() -> &'static str;
+
+    /// Returns the cleanup policy for tables removed from the publication.
+    fn unpublish_policy() -> UnpublishPolicy {
+        UnpublishPolicy::Delete
+    }
+
+    /// Identifies a detached mapping for a new source OID at the same name.
+    ///
+    /// Return a candidate only when the stored identifier matches the new
+    /// copy target unambiguously. ETL checks that the old relation is gone
+    /// before calling [`Self::drop_table_for_copy`] with its stored schema.
+    /// The default never reuses a mapping across source OIDs.
+    fn detached_table_for_copy(
+        &self,
+        _source: &TableName,
+    ) -> impl Future<Output = EtlResult<Option<TableId>>> + Send {
+        async { Ok(None) }
+    }
 
     /// Returns whether this destination can apply partial update rows.
     ///
@@ -70,10 +101,11 @@ pub trait Destination {
     ///
     /// ETL calls this hook during pipeline startup, after destination table
     /// metadata, table schemas, and table states have been loaded and tables
-    /// removed from the publication have been purged from ETL-owned state. It
+    /// removed from the publication have released their replication state. It
     /// runs before workers begin submitting table-specific writes. Destinations
     /// can use it to reconcile durable destination state with their physical
-    /// objects after a process restart. The default implementation is a no-op.
+    /// objects after a process restart. Destinations retaining mappings must
+    /// exclude unpublished tables from recovery. The default is a no-op.
     fn startup(&self) -> impl Future<Output = EtlResult<()>> + Send {
         async { Ok(()) }
     }

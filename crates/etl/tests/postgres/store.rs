@@ -1800,6 +1800,56 @@ async fn delete_table_state_deletes_state_schema_metadata_and_progress_for_table
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn detach_preserves_the_mapping_and_schema_across_restart_until_copy() {
+    let database = spawn_source_database().await;
+    let store = PostgresStore::new("1", database.config.clone()).await.unwrap();
+    let schema = create_sample_table_schema();
+    let table_id = schema.id;
+    let sync = WorkerType::TableSync { table_id };
+    let metadata = DestinationTableMetadata::new_applied(
+        "destination".to_owned(),
+        schema.snapshot_id,
+        ReplicationMask::from_bytes(vec![1, 1, 1]),
+    );
+    store.store_table_schema(schema.clone()).await.unwrap();
+    store.store_destination_table_metadata(table_id, metadata.clone()).await.unwrap();
+    store.update_table_state(table_id, TableState::DataSync).await.unwrap();
+    store.update_table_state(table_id, TableState::Ready).await.unwrap();
+    store.upsert_replication_checkpoint(sync, PgLsn::from(100_u64)).await.unwrap();
+    store.upsert_replication_checkpoint(WorkerType::Apply, PgLsn::from(200_u64)).await.unwrap();
+
+    store.apply_table_state_operation(TableStateOperation::Detach { table_id }).await.unwrap();
+
+    let restarted = PostgresStore::new("1", database.config.clone()).await.unwrap();
+    for current in [&store, &restarted] {
+        assert!(current.get_table_state(table_id).await.unwrap().is_none());
+        assert!(current.get_replication_checkpoint(sync).await.unwrap().is_none());
+        assert_eq!(
+            current.get_replication_checkpoint(WorkerType::Apply).await.unwrap(),
+            Some(PgLsn::from(200_u64))
+        );
+        assert_eq!(
+            current
+                .get_table_schema(&table_id, schema.snapshot_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .snapshot_id,
+            schema.snapshot_id
+        );
+        assert_eq!(
+            current.get_destination_table_metadata(table_id).await.unwrap(),
+            Some(metadata.clone())
+        );
+    }
+
+    restarted.update_table_state(table_id, TableState::Init).await.unwrap();
+    restarted.prepare_table_state_for_copy(table_id).await.unwrap();
+    assert!(restarted.get_destination_table_metadata(table_id).await.unwrap().is_none());
+    assert!(restarted.get_table_schema(&table_id, SnapshotId::max()).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn prepare_table_state_for_copy_preserves_state_and_deletes_copy_data() {
     init_test_tracing();
 

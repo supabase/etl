@@ -16,8 +16,8 @@ use etl::{
     data::{OldTableRow, PartialTableRow, TableRow, UpdatedTableRow},
     destination::{
         Destination, DestinationTableMetadata, DestinationTableSchema, DestinationWriteStatus,
-        DropTableForCopyResult, TableCopyBatchId, WriteEventsDurability, WriteEventsResult,
-        WriteTableRowsResult,
+        DropTableForCopyResult, TableCopyBatchId, UnpublishPolicy, WriteEventsDurability,
+        WriteEventsResult, WriteTableRowsResult,
     },
     error::{ErrorKind, EtlResult, Retryability},
     etl_error,
@@ -689,6 +689,9 @@ pub struct DuckLakeDestination<S> {
     /// This cache is rebuilt from durable destination metadata after restart.
     /// It never proves physical table existence and never drives table repair.
     applied_tables: Arc<Mutex<HashSet<DuckLakeTableName>>>,
+    /// Detached source OIDs indexed once per startup. Colliding mappings
+    /// leave an ambiguous entry so a new copy cannot choose between them.
+    detached_tables: Arc<Mutex<HashMap<DuckLakeTableName, Option<TableId>>>>,
     /// Cache tracking whether the ETL batch marker table already exists. If
     /// it's set then the table has already been created
     applied_batches_table_created: Arc<AtomicBool>,
@@ -987,6 +990,10 @@ where
         etl_config::shared::DestinationKind::Ducklake.as_str()
     }
 
+    fn unpublish_policy() -> UnpublishPolicy {
+        UnpublishPolicy::RetainMapping
+    }
+
     async fn shutdown(&self) -> EtlResult<()> {
         // The pipeline either drained apply writes or joined cancelled workers
         // after its drain deadline. Stop new native work and interrupt any
@@ -1012,9 +1019,38 @@ where
     }
 
     async fn startup(&self) -> EtlResult<()> {
+        self.index_detached_tables().await?;
         self.prepare_tables_after_restart().await?;
         self.spawn_layout_reconciliation_task().await;
         Ok(())
+    }
+
+    async fn detached_table_for_copy(&self, source: &TableName) -> EtlResult<Option<TableId>> {
+        let target = self.source_table_name(source)?;
+        let key = target.lookup_key();
+        let Some(candidate) = self.detached_tables.lock().get(&key).copied() else {
+            return Ok(None);
+        };
+        let Some(old_id) = candidate else {
+            return Err(etl_error!(
+                ErrorKind::InvalidState,
+                "Multiple mappings refer to the DuckLake copy target"
+            ));
+        };
+
+        // A previous attempt can have retired the mapping since startup.
+        let Some(metadata) = self.store.get_destination_table_metadata(old_id).await? else {
+            return Ok(None);
+        };
+        if !metadata.is_applied() || self.stored_table_name(metadata.table_id())? != target {
+            return Err(etl_error!(
+                ErrorKind::InvalidState,
+                "Detached DuckLake mapping does not identify a completed copy at the requested \
+                 name"
+            ));
+        }
+
+        Ok(Some(old_id))
     }
 
     async fn abort_table_copy(&self, table_id: TableId) {
@@ -2318,6 +2354,7 @@ where
             copy_direct_to_parquet_tables: Arc::default(),
             store,
             applied_tables: Arc::clone(&applied_tables),
+            detached_tables: Arc::default(),
             applied_batches_table_created,
             streaming_progress_table_created,
         };
@@ -2481,6 +2518,9 @@ where
 
             let result = (|| -> EtlResult<()> {
                 let table_name = qualified_lake_table_name(&table_name_for_drop);
+                // FIXME: Verify the physical DuckLake UUID before dropping.
+                // A stored name can point to an external replacement even
+                // when the original Postgres relation is gone.
                 let drop_table_sql = format!("drop table if exists {table_name};");
                 conn.execute_batch(&drop_table_sql).map_err(|e| {
                     classified_error_with_detail(
@@ -3603,6 +3643,17 @@ where
         }
     }
 
+    /// Detached mappings are retained only for drop-before-copy. Startup
+    /// recovery and layout changes must leave those objects alone, including
+    /// during the interval between re-add and the table worker's reset.
+    async fn synchronized_table_ids(&self) -> EtlResult<Vec<TableId>> {
+        let states = self.store.get_table_states().await?;
+        Ok(states
+            .iter()
+            .filter_map(|(&id, state)| state.as_type().has_completed_table_sync().then_some(id))
+            .collect())
+    }
+
     /// Recovers pending operations and rebuilds applied-table process state.
     ///
     /// [`DestinationTableSchema::Applied`] is authoritative: startup trusts the
@@ -3611,8 +3662,7 @@ where
     /// are retried on later writes or hourly passes without failing startup or
     /// otherwise valid writes.
     async fn prepare_tables_after_restart(&self) -> EtlResult<()> {
-        let table_schemas = self.store.get_table_schemas().await?;
-        let table_ids: HashSet<_> = table_schemas.iter().map(|schema| schema.id).collect();
+        let table_ids = self.synchronized_table_ids().await?;
 
         if table_ids.is_empty() {
             return Ok(());
@@ -3713,8 +3763,7 @@ where
     /// Rechecks existing managed tables without creating, resetting, or
     /// recovering them. A bad table never prevents the remaining checks.
     async fn reconcile_applied_table_layouts(&self) -> EtlResult<()> {
-        let schemas = self.store.get_table_schemas().await?;
-        let table_ids: HashSet<_> = schemas.iter().map(|schema| schema.id).collect();
+        let table_ids = self.synchronized_table_ids().await?;
         for table_id in table_ids {
             if let Err(error) = self.reconcile_applied_table_layout(table_id).await {
                 warn!(
@@ -4097,6 +4146,40 @@ where
         Ok(())
     }
 
+    /// Rejects an occupied name before recording a new mapping.
+    async fn ensure_unmapped_table_is_absent(&self, name: &DuckLakeTableName) -> EtlResult<()> {
+        let catalog = quote_postgres_identifier(self.metadata_schema.as_ref());
+        let namespace_filter = table_namespace_filter(self.metadata_schema.as_ref());
+        let sql = format!(
+            r#"select exists (select 1 from {catalog}.ducklake_table t
+               join {catalog}.ducklake_schema s on s.schema_id = t.schema_id
+               where lower(s.schema_name collate "C") = lower($1 collate "C")
+                 and lower(t.table_name collate "C") = lower($2 collate "C")
+                 and s.end_snapshot is null and t.end_snapshot is null and {namespace_filter})"#
+        );
+        let exists: bool = sqlx::query_scalar(AssertSqlSafe(sql))
+            .bind(name.schema())
+            .bind(name.table())
+            .bind(name.namespace())
+            .fetch_one(&self.direct_pg_pool)
+            .await
+            .map_err(|source| {
+                classified_error(
+                    ErrorKind::DestinationQueryFailed,
+                    "DuckLake table lookup failed",
+                    source,
+                )
+            })?;
+        if exists {
+            return Err(etl_error!(
+                ErrorKind::InvalidState,
+                "DuckLake table already exists without a destination mapping",
+                format!("Move table {name} aside before retrying the copy.")
+            ));
+        }
+        Ok(())
+    }
+
     /// Creates a DuckLake table and brackets the DDL with destination metadata
     /// state transitions.
     async fn create_table_with_metadata(
@@ -4106,6 +4189,8 @@ where
         replicated_table_schema: &ReplicatedTableSchema,
     ) -> EtlResult<()> {
         validate_ducklake_table_shape(replicated_table_schema)?;
+        self.ensure_unmapped_table_is_absent(table_name).await?;
+
         let metadata = DestinationTableMetadata::new_creating(
             table_name.to_metadata_id()?,
             replicated_table_schema.inner().snapshot_id,
@@ -4298,6 +4383,42 @@ where
         self.applied_tables.lock().insert(table_name.clone());
 
         Ok(metadata)
+    }
+
+    /// Index stored identifiers once, including active owners when detecting
+    /// collisions. A source may have multiple retained schema snapshots.
+    async fn index_detached_tables(&self) -> EtlResult<()> {
+        let states = self.store.get_table_states().await?;
+        let ids = self
+            .store
+            .get_table_schemas()
+            .await?
+            .into_iter()
+            .map(|schema| schema.id)
+            .collect::<HashSet<_>>();
+        if ids.iter().all(|id| states.contains_key(id)) {
+            self.detached_tables.lock().clear();
+            return Ok(());
+        }
+
+        let mut targets = HashMap::new();
+        for id in ids {
+            let Some(metadata) = self.store.get_destination_table_metadata(id).await? else {
+                continue;
+            };
+
+            // Unreadable identifiers cannot authorize a drop. First copies
+            // still check for an occupied name in the catalog.
+            let Ok(name) = DuckLakeTableName::from_metadata_id(metadata.table_id()) else {
+                continue;
+            };
+
+            targets.entry(name.lookup_key()).and_modify(|owner| *owner = None).or_insert(Some(id));
+        }
+
+        targets.retain(|_, owner| owner.is_none_or(|id| !states.contains_key(&id)));
+        *self.detached_tables.lock() = targets;
+        Ok(())
     }
 
     /// Builds a physical path only when no durable destination identity exists.
