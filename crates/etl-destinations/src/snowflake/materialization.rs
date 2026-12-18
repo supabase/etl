@@ -1,10 +1,10 @@
 use etl::schema::ReplicatedTableSchema;
 
 use crate::snowflake::{
-    Error, Result, SNOWFLAKE_COLUMN_NAME_MAPPING,
+    Result, SNOWFLAKE_COLUMN_NAME_MAPPING,
     schema::{
         CDC_MISSING_COLUMNS_COLUMN, CDC_OPERATION_COLUMN, CDC_SEQUENCE_COLUMN, type_name,
-        validate_primary_key_identity,
+        validate_materialization_eligibility,
     },
     sql::{quote_identifier, quote_string_literal},
 };
@@ -57,13 +57,7 @@ pub(super) fn view_query(table: &str, schema: &ReplicatedTableSchema) -> Result<
 
 /// Builds the shared query over an already quoted table reference.
 fn query(table: &str, schema: &ReplicatedTableSchema) -> Result<String> {
-    validate_primary_key_identity(schema)?;
-    if schema.column_schemas().any(|column| column.name.starts_with("_cdc_")) {
-        return Err(Error::Config(
-            "Source column names beginning with _cdc_ are reserved by the materialization query"
-                .to_owned(),
-        ));
-    }
+    validate_materialization_eligibility(schema)?;
     let columns =
         schema.destination_column_schemas(SNOWFLAKE_COLUMN_NAME_MAPPING).collect::<Vec<_>>();
     let keys = columns
