@@ -8,7 +8,7 @@ use crate::{
     },
     error::EtlResult,
     event::Event,
-    schema::{ReplicatedTableSchema, TableId},
+    schema::{ReplicatedTableSchema, TableId, TableName},
 };
 
 /// Whether a destination can apply updates whose new row omits values.
@@ -33,7 +33,8 @@ pub enum UnpublishPolicy {
     /// Delete the destination mapping and stored source schemas.
     Delete,
     /// Keep an existing mapping and its source schemas for a future re-copy.
-    /// The destination must verify ownership before dropping the old table.
+    /// A retained mapping records the destination identifier. It does not
+    /// establish that the physical object is unchanged.
     RetainMapping,
 }
 
@@ -58,6 +59,19 @@ pub trait Destination {
     /// Returns the cleanup policy for tables removed from the publication.
     fn unpublish_policy() -> UnpublishPolicy {
         UnpublishPolicy::Delete
+    }
+
+    /// Identifies a detached mapping for a new source OID at the same name.
+    ///
+    /// Return a candidate only when the stored identifier matches the new
+    /// copy target unambiguously. ETL checks that the old relation is gone
+    /// before calling [`Self::drop_table_for_copy`] with its stored schema.
+    /// The default never reuses a mapping across source OIDs.
+    fn detached_table_for_copy(
+        &self,
+        _source: &TableName,
+    ) -> impl Future<Output = EtlResult<Option<TableId>>> + Send {
+        async { Ok(None) }
     }
 
     /// Returns whether this destination can apply partial update rows.

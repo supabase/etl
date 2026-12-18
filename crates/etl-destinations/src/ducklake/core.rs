@@ -689,6 +689,9 @@ pub struct DuckLakeDestination<S> {
     /// This cache is rebuilt from durable destination metadata after restart.
     /// It never proves physical table existence and never drives table repair.
     applied_tables: Arc<Mutex<HashSet<DuckLakeTableName>>>,
+    /// Detached source OIDs indexed once per startup. Colliding mappings
+    /// leave an ambiguous entry so a new copy cannot choose between them.
+    detached_tables: Arc<Mutex<HashMap<DuckLakeTableName, Option<TableId>>>>,
     /// Cache tracking whether the ETL batch marker table already exists. If
     /// it's set then the table has already been created
     applied_batches_table_created: Arc<AtomicBool>,
@@ -1016,9 +1019,38 @@ where
     }
 
     async fn startup(&self) -> EtlResult<()> {
+        self.index_detached_tables().await?;
         self.prepare_tables_after_restart().await?;
         self.spawn_layout_reconciliation_task().await;
         Ok(())
+    }
+
+    async fn detached_table_for_copy(&self, source: &TableName) -> EtlResult<Option<TableId>> {
+        let target = self.source_table_name(source)?;
+        let key = target.lookup_key();
+        let Some(candidate) = self.detached_tables.lock().get(&key).copied() else {
+            return Ok(None);
+        };
+        let Some(old_id) = candidate else {
+            return Err(etl_error!(
+                ErrorKind::InvalidState,
+                "Multiple mappings refer to the DuckLake copy target"
+            ));
+        };
+
+        // A previous attempt can have retired the mapping since startup.
+        let Some(metadata) = self.store.get_destination_table_metadata(old_id).await? else {
+            return Ok(None);
+        };
+        if !metadata.is_applied() || self.stored_table_name(metadata.table_id())? != target {
+            return Err(etl_error!(
+                ErrorKind::InvalidState,
+                "Detached DuckLake mapping does not identify a completed copy at the requested \
+                 name"
+            ));
+        }
+
+        Ok(Some(old_id))
     }
 
     async fn abort_table_copy(&self, table_id: TableId) {
@@ -2322,6 +2354,7 @@ where
             copy_direct_to_parquet_tables: Arc::default(),
             store,
             applied_tables: Arc::clone(&applied_tables),
+            detached_tables: Arc::default(),
             applied_batches_table_created,
             streaming_progress_table_created,
         };
@@ -2485,9 +2518,9 @@ where
 
             let result = (|| -> EtlResult<()> {
                 let table_name = qualified_lake_table_name(&table_name_for_drop);
-                // A resync drops the table at the stored name. If someone
-                // replaces it outside ETL, this can drop the replacement.
-                // Checking physical identity is deferred.
+                // FIXME: Verify the physical DuckLake UUID before dropping.
+                // A stored name can point to an external replacement even
+                // when the original Postgres relation is gone.
                 let drop_table_sql = format!("drop table if exists {table_name};");
                 conn.execute_batch(&drop_table_sql).map_err(|e| {
                     classified_error_with_detail(
@@ -4350,6 +4383,42 @@ where
         self.applied_tables.lock().insert(table_name.clone());
 
         Ok(metadata)
+    }
+
+    /// Index stored identifiers once, including active owners when detecting
+    /// collisions. A source may have multiple retained schema snapshots.
+    async fn index_detached_tables(&self) -> EtlResult<()> {
+        let states = self.store.get_table_states().await?;
+        let ids = self
+            .store
+            .get_table_schemas()
+            .await?
+            .into_iter()
+            .map(|schema| schema.id)
+            .collect::<HashSet<_>>();
+        if ids.iter().all(|id| states.contains_key(id)) {
+            self.detached_tables.lock().clear();
+            return Ok(());
+        }
+
+        let mut targets = HashMap::new();
+        for id in ids {
+            let Some(metadata) = self.store.get_destination_table_metadata(id).await? else {
+                continue;
+            };
+
+            // Unreadable identifiers cannot authorize a drop. First copies
+            // still check for an occupied name in the catalog.
+            let Ok(name) = DuckLakeTableName::from_metadata_id(metadata.table_id()) else {
+                continue;
+            };
+
+            targets.entry(name.lookup_key()).and_modify(|owner| *owner = None).or_insert(Some(id));
+        }
+
+        targets.retain(|_, owner| owner.is_none_or(|id| !states.contains_key(&id)));
+        *self.detached_tables.lock() = targets;
+        Ok(())
     }
 
     /// Builds a physical path only when no durable destination identity exists.

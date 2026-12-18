@@ -32,7 +32,7 @@ use crate::{
     error::{ErrorKind, EtlResult},
     etl_error,
     pipeline::PipelineId,
-    postgres::client::PgReplicationClient,
+    postgres::client::{PgReplicationClient, PgReplicationTransaction},
     replication::{
         ReplicationLagMonitor,
         state::{TableState, TableStateType},
@@ -96,6 +96,71 @@ where
         ReplicatedTableSchema::from_mask(table_schema, current_metadata.replication_mask().clone());
 
     Ok(Some((current_metadata, existing_replicated_table_schema)))
+}
+
+/// Waits for the destination to finish dropping the old copy before the
+/// caller removes the mapping needed to retry it.
+async fn drop_previous_copy<D: PipelineDestination>(
+    destination: &D,
+    metadata: &DestinationTableMetadata,
+    schema: &ReplicatedTableSchema,
+    shutdown_token: &CancellationToken,
+) -> EtlResult<ShutdownResult<(), ()>> {
+    warn!(
+        table_id = schema.id().0,
+        destination_table_id = %metadata.table_id(),
+        snapshot_id = %metadata.snapshot_id(),
+        "dropping pre-existing destination table before table copy"
+    );
+
+    let (result, pending) = DropTableForCopyResult::new(());
+    destination.drop_table_for_copy(schema, result).await?;
+    let ShutdownResult::Ok(completed) = with_shutdown!(pending, shutdown_token) else {
+        return Ok(ShutdownResult::Shutdown(()));
+    };
+    completed.into_result()?;
+
+    Ok(ShutdownResult::Ok(()))
+}
+
+/// Retires a previous incarnation only after the new relation is locked
+/// and its publication membership is known in the copy snapshot.
+async fn retire_detached_table<S: PipelineStore, D: PipelineDestination>(
+    store: &S,
+    destination: &D,
+    transaction: &PgReplicationTransaction<'_>,
+    schema: &ReplicatedTableSchema,
+    shutdown_token: &CancellationToken,
+) -> EtlResult<ShutdownResult<(), ()>> {
+    let Some(old_id) = destination.detached_table_for_copy(schema.name()).await? else {
+        return Ok(ShutdownResult::Ok(()));
+    };
+    let Some((metadata, previous)) = get_existing_replicated_table_schema(store, old_id).await?
+    else {
+        bail!(ErrorKind::InvalidState, "Detached table has no destination mapping");
+    };
+    if old_id == schema.id()
+        || previous.inner().snapshot_id != metadata.snapshot_id()
+        || previous.name() != schema.name()
+        || store.get_table_state(old_id).await?.is_some()
+        || transaction.relation_exists(old_id).await?
+    {
+        bail!(
+            ErrorKind::InvalidState,
+            "Cannot retire a destination mapping for a live or mismatched source table",
+            format!("Previous table ID {old_id}, new table ID {}", schema.id())
+        );
+    }
+
+    if drop_previous_copy(destination, &metadata, &previous, shutdown_token)
+        .await?
+        .should_shutdown()
+    {
+        return Ok(ShutdownResult::Shutdown(()));
+    }
+    store.delete_table_state(old_id).await?;
+
+    Ok(ShutdownResult::Ok(()))
 }
 
 /// Warns when `D` rejects partial update rows and the table can emit them.
@@ -168,26 +233,13 @@ where
 
             // A fresh snapshot omits rows deleted since the previous attempt.
             // Leaving the partial copy in place would resurrect those rows.
-            if let Some((current_metadata, current_replication_table_schema)) =
-                get_existing_replicated_table_schema(&store, table_id).await?
+            let existing = get_existing_replicated_table_schema(&store, table_id).await?;
+            if let Some((metadata, schema)) = &existing
+                && drop_previous_copy(&destination, metadata, schema, &shutdown_token)
+                    .await?
+                    .should_shutdown()
             {
-                warn!(
-                    table_id = table_id.0,
-                    destination_table_id = %current_metadata.table_id(),
-                    snapshot_id = %current_metadata.snapshot_id(),
-                    "dropping pre-existing destination table before table copy"
-                );
-
-                let (drop_result, pending_drop_result) = DropTableForCopyResult::new(());
-                destination
-                    .drop_table_for_copy(&current_replication_table_schema, drop_result)
-                    .await?;
-                let ShutdownResult::Ok(completed_drop_result) =
-                    with_shutdown!(pending_drop_result, shutdown_token)
-                else {
-                    return Ok(TableSyncResult::Stopped);
-                };
-                completed_drop_result.into_result()?;
+                return Ok(TableSyncResult::Stopped);
             }
 
             replication_client.delete_slot_if_exists(&slot_name).await?;
@@ -266,6 +318,20 @@ where
             let replicated_table_schema =
                 ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask);
             warn_if_partial_updates_rejected::<D>(&replicated_table_schema);
+
+            if existing.is_none()
+                && retire_detached_table(
+                    &store,
+                    &destination,
+                    &replication_transaction,
+                    &replicated_table_schema,
+                    &shutdown_token,
+                )
+                .await?
+                .should_shutdown()
+            {
+                return Ok(TableSyncResult::Stopped);
+            }
 
             let copy_attempt = Arc::new(TableCopyAttempt::new(TableCopyAttemptId::generate()));
             let copy_result = AssertUnwindSafe(async {

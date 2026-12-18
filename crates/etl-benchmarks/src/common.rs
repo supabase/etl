@@ -24,7 +24,7 @@ use etl::{
     },
     error::EtlResult,
     event::Event,
-    schema::{ReplicatedTableSchema, TableId},
+    schema::{ReplicatedTableSchema, TableId, TableName},
     test_utils::store::TestStore,
 };
 use etl_config::{
@@ -422,8 +422,16 @@ where
         D::unpublish_policy()
     }
 
+    async fn detached_table_for_copy(&self, source: &TableName) -> EtlResult<Option<TableId>> {
+        self.inner.detached_table_for_copy(source).await
+    }
+
     fn update_row_requirement() -> UpdateRowRequirement {
         D::update_row_requirement()
+    }
+
+    async fn startup(&self) -> EtlResult<()> {
+        self.inner.startup().await
     }
 
     async fn shutdown(&self) -> EtlResult<()> {

@@ -31,6 +31,7 @@ ordering and durability state because multiple workers can call them concurrentl
 | Optional method | When to override it |
 | --- | --- |
 | `unpublish_policy()` | Return `UnpublishPolicy::RetainMapping` if a future copy needs the old destination mapping and schemas. The default is `UnpublishPolicy::Delete`. Both policies leave destination rows intact on removal. |
+| `detached_table_for_copy()` | Identify a unique retained mapping for a recreated table at the same name. The default returns `None`. ETL checks that the old Postgres OID is gone before dropping the old copy. |
 | `update_row_requirement()` | Return `RequiresFullRows` if you cannot apply partial updates. ETL uses this to warn about incompatible replica identity. The default accepts partial rows. |
 | `startup()` | Recover pending operations or rebuild local state after ETL loads the cache and removes state for tables outside the publication. |
 | `abort_table_copy()` | Release volatile staging for an abandoned copy. Preserve committed rows and replay markers until `drop_table_for_copy()`. |

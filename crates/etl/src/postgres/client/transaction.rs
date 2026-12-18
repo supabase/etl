@@ -746,6 +746,15 @@ impl<'a> PgReplicationTransaction<'a> {
         self.core.get_replicated_column_names(table_id, table_schema, publication_name).await
     }
 
+    /// Checks the entire catalog in the copy snapshot. A renamed or
+    /// unpublished relation still owns its OID.
+    pub(crate) async fn relation_exists(&self, table_id: TableId) -> EtlResult<bool> {
+        let query = format!("select 1 from pg_catalog.pg_class where oid = {table_id}");
+        let messages = self.core.transaction.simple_query(&query).await?;
+
+        Ok(messages.iter().any(|message| matches!(message, SimpleQueryMessage::Row(_))))
+    }
+
     /// Exports the current transaction snapshot so child connections can share
     /// it.
     ///
