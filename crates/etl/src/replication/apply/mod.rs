@@ -1915,140 +1915,134 @@ where
 
         let status = result?;
 
-        if let Some(metadata) = metadata.as_ref() {
-            // Relation events trigger cleanup checks even when the schema has
-            // not changed. Accumulate their table IDs across accepted writes
-            // until a durable result carries a commit boundary we can persist.
-            // That boundary may precede relations in the batch, so retention
-            // must preserve schemas needed to replay the unfinished
-            // transaction. The first relation after restart also triggers a
-            // new check if an earlier cleanup was missed.
-            self.state
-                .pending_schema_cleanup_table_ids
-                .extend(metadata.relation_table_ids.iter().copied());
+        // Relation events trigger cleanup checks even when the schema has
+        // not changed. Accumulate their table IDs across accepted writes
+        // until a durable result carries a commit boundary we can persist.
+        // That boundary may precede relations in the batch, so retention
+        // must preserve schemas needed to replay the unfinished
+        // transaction. The first relation after restart also triggers a
+        // new check if an earlier cleanup was missed.
+        self.state
+            .pending_schema_cleanup_table_ids
+            .extend(metadata.relation_table_ids.iter().copied());
 
-            if metadata.durability == WriteEventsDurability::RequireDurable
-                && status == DestinationWriteStatus::Accepted
-            {
-                bail!(
-                    ErrorKind::DestinationError,
-                    "Destination was expected to durably persist last batch but it didn't do it"
-                );
-            }
+        if metadata.durability == WriteEventsDurability::RequireDurable
+            && status == DestinationWriteStatus::Accepted
+        {
+            bail!(
+                ErrorKind::DestinationError,
+                "Destination was expected to durably persist last batch but it didn't do it"
+            );
+        }
 
-            counter!(
-                ETL_EVENTS_PROCESSED_TOTAL,
+        counter!(
+            ETL_EVENTS_PROCESSED_TOTAL,
+            WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
+            REPLICATION_PATH_LABEL => CDC_REPLICATION_PATH,
+        )
+        .increment(metadata.event_count as u64);
+
+        // Empty writes are durability barriers rather than data batches, so
+        // they must not contribute observations to destination batch
+        // latency.
+        if metadata.event_count > 0 {
+            histogram!(
+                ETL_DESTINATION_BATCH_WRITE_DURATION_SECONDS,
                 WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
                 REPLICATION_PATH_LABEL => CDC_REPLICATION_PATH,
+                WRITE_STATUS_LABEL => status.as_str(),
             )
-            .increment(metadata.event_count as u64);
+            .record(completed_at.saturating_duration_since(metadata.dispatched_at).as_secs_f64());
+        }
 
-            // Empty writes are durability barriers rather than data batches, so
-            // they must not contribute observations to destination batch
-            // latency.
-            if metadata.event_count > 0 {
-                histogram!(
-                    ETL_DESTINATION_BATCH_WRITE_DURATION_SECONDS,
-                    WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
-                    REPLICATION_PATH_LABEL => CDC_REPLICATION_PATH,
-                    WRITE_STATUS_LABEL => status.as_str(),
-                )
-                .record(
-                    completed_at.saturating_duration_since(metadata.dispatched_at).as_secs_f64(),
-                );
-            }
+        metadata
+            .streaming_payload_metadata
+            .record_processed(D::name(), self.config.emit_egress_metrics);
 
-            metadata
-                .streaming_payload_metadata
-                .record_processed(D::name(), self.config.emit_egress_metrics);
-
-            match status {
-                DestinationWriteStatus::Accepted => {
-                    self.state.record_accepted_write(metadata, completed_at);
-                    #[cfg(feature = "failpoints")]
-                    if let Some(interval) = self.state.pending_durability_interval.as_mut()
-                        && etl_fail_point_active_for_parameter(
-                            APPLY_LOOP_EXPIRE_DURABILITY_FP,
-                            self.worker_context.worker_type().as_str(),
-                        )
-                    {
-                        interval.accepted_at -= MAX_DURABILITY_DEFERRAL;
-                    }
-                }
-                DestinationWriteStatus::Durable => {
-                    // A durable result also confirms every earlier accepted
-                    // write in the same ordered apply-loop stream.
-                    let deferred_interval = self.state.pending_durability_interval.take();
-                    if let Some(interval) = deferred_interval {
-                        histogram!(
-                            ETL_DESTINATION_DURABILITY_DURATION_SECONDS,
-                            WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
-                            REPLICATION_PATH_LABEL => CDC_REPLICATION_PATH,
-                            CONFIRMATION_LABEL => "deferred",
-                        )
-                        .record(
-                            completed_at
-                                .saturating_duration_since(interval.dispatched_at)
-                                .as_secs_f64(),
-                        );
-                        histogram!(
-                            ETL_DESTINATION_DURABILITY_WAIT_DURATION_SECONDS,
-                            WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
-                            REPLICATION_PATH_LABEL => CDC_REPLICATION_PATH,
-                        )
-                        .record(
-                            completed_at
-                                .saturating_duration_since(interval.accepted_at)
-                                .as_secs_f64(),
-                        );
-                    }
-
-                    // Empty durability barriers carry no items, so only writes
-                    // with items are recorded for the current result.
-                    if metadata.event_count > 0 {
-                        histogram!(
-                            ETL_DESTINATION_DURABILITY_DURATION_SECONDS,
-                            WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
-                            REPLICATION_PATH_LABEL => CDC_REPLICATION_PATH,
-                            CONFIRMATION_LABEL => "direct",
-                        )
-                        .record(
-                            completed_at
-                                .saturating_duration_since(metadata.dispatched_at)
-                                .as_secs_f64(),
-                        );
-                    }
-
-                    // A batch can end mid-transaction. Only commits advance
-                    // table sync.
-                    if let Some(commit_end_lsn) = metadata.commit_end_lsn {
-                        self.process_syncing_tables_after_flush(commit_end_lsn).await?;
-
-                        // Progress and table-sync state are now durable. Freeze
-                        // cleanup boundaries for pending tables using persisted
-                        // progress, which may precede relations in this batch.
-                        self.try_queue_schema_cleanup().await;
-                    }
-
-                    if let WorkerContext::Apply(ctx) = &self.worker_context {
-                        ctx.durability_monitor.confirmed(metadata.commit_end_lsn);
-                    }
+        match status {
+            DestinationWriteStatus::Accepted => {
+                self.state.record_accepted_write(&metadata, completed_at);
+                #[cfg(feature = "failpoints")]
+                if let Some(interval) = self.state.pending_durability_interval.as_mut()
+                    && etl_fail_point_active_for_parameter(
+                        APPLY_LOOP_EXPIRE_DURABILITY_FP,
+                        self.worker_context.worker_type().as_str(),
+                    )
+                {
+                    interval.accepted_at -= MAX_DURABILITY_DEFERRAL;
                 }
             }
+            DestinationWriteStatus::Durable => {
+                // A durable result also confirms every earlier accepted
+                // write in the same ordered apply-loop stream.
+                let deferred_interval = self.state.pending_durability_interval.take();
+                if let Some(interval) = deferred_interval {
+                    histogram!(
+                        ETL_DESTINATION_DURABILITY_DURATION_SECONDS,
+                        WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
+                        REPLICATION_PATH_LABEL => CDC_REPLICATION_PATH,
+                        CONFIRMATION_LABEL => "deferred",
+                    )
+                    .record(
+                        completed_at
+                            .saturating_duration_since(interval.dispatched_at)
+                            .as_secs_f64(),
+                    );
+                    histogram!(
+                        ETL_DESTINATION_DURABILITY_WAIT_DURATION_SECONDS,
+                        WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
+                        REPLICATION_PATH_LABEL => CDC_REPLICATION_PATH,
+                    )
+                    .record(
+                        completed_at.saturating_duration_since(interval.accepted_at).as_secs_f64(),
+                    );
+                }
 
-            // A keepalive-only table-sync completion records `Complete` before
-            // dispatching its empty durability barrier. The normal quiescent
-            // hook skips once an exit is requested, and shutdown drain does not
-            // run that hook. Complete the handoff here after the barrier has
-            // settled the carried commit LSN and the loop is quiescent again.
-            if metadata.event_count == 0
-                && metadata.durability == WriteEventsDurability::RequireDurable
-                && status == DestinationWriteStatus::Durable
-                && self.state.completion_requested()
-                && self.state.is_quiescent()
-            {
-                self.process_syncing_tables_when_quiescent().await?;
+                // Empty durability barriers carry no items, so only writes
+                // with items are recorded for the current result.
+                if metadata.event_count > 0 {
+                    histogram!(
+                        ETL_DESTINATION_DURABILITY_DURATION_SECONDS,
+                        WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
+                        REPLICATION_PATH_LABEL => CDC_REPLICATION_PATH,
+                        CONFIRMATION_LABEL => "direct",
+                    )
+                    .record(
+                        completed_at
+                            .saturating_duration_since(metadata.dispatched_at)
+                            .as_secs_f64(),
+                    );
+                }
+
+                // A batch can end mid-transaction. Only commits advance
+                // table sync.
+                if let Some(commit_end_lsn) = metadata.commit_end_lsn {
+                    self.process_syncing_tables_after_flush(commit_end_lsn).await?;
+
+                    // Progress and table-sync state are now durable. Freeze
+                    // cleanup boundaries for pending tables using persisted
+                    // progress, which may precede relations in this batch.
+                    self.try_queue_schema_cleanup().await;
+                }
+
+                if let WorkerContext::Apply(ctx) = &self.worker_context {
+                    ctx.durability_monitor.confirmed(metadata.commit_end_lsn);
+                }
             }
+        }
+
+        // A keepalive-only table-sync completion records `Complete` before
+        // dispatching its empty durability barrier. The normal quiescent
+        // hook skips once an exit is requested, and shutdown drain does not
+        // run that hook. Complete the handoff here after the barrier has
+        // settled the carried commit LSN and the loop is quiescent again.
+        if metadata.event_count == 0
+            && metadata.durability == WriteEventsDurability::RequireDurable
+            && status == DestinationWriteStatus::Durable
+            && self.state.completion_requested()
+            && self.state.is_quiescent()
+        {
+            self.process_syncing_tables_when_quiescent().await?;
         }
 
         if batch_queued {

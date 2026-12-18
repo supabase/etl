@@ -989,6 +989,33 @@ async fn idle_durability_settles_on_primary_keepalive() {
     assert!(test.writes_rx.try_recv().is_err());
 }
 
+/// An idle barrier must confirm durability before ETL acknowledges the commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_durability_barrier_rejects_accepted() {
+    let mut test = IdleDurabilityTest::start().await;
+    test.insert(1).await;
+    let (commit_end_lsn, result) = test.next_batch().await;
+    result.send(Ok(DestinationWriteStatus::Accepted));
+
+    let barrier = test.next_barrier().await;
+    barrier.send(Ok(DestinationWriteStatus::Accepted));
+
+    let error = tokio::time::timeout(IDLE_DURABILITY_WRITE_TIMEOUT, test.pipeline.wait())
+        .await
+        .expect("pipeline should stop after the invalid barrier reply")
+        .expect_err("pipeline should reject Accepted for a durability barrier");
+    assert_eq!(error.kind(), ErrorKind::DestinationError);
+    assert_eq!(
+        error.description(),
+        Some("Destination was expected to durably persist last batch but it didn't do it")
+    );
+    assert!(
+        test.store.get_replication_checkpoint(WorkerType::Apply).await.unwrap()
+            < Some(commit_end_lsn)
+    );
+    assert!(test.confirmed_lsn().await < commit_end_lsn);
+}
+
 /// Later inserts are accepted during the settle window and remain undurable
 /// together with the earlier write. Exported age grows from the first dispatch
 /// through acceptance and keepalives until durable confirmation.
