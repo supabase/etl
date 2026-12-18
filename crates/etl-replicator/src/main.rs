@@ -11,10 +11,8 @@ use etl::task::abort_and_join;
 use etl_config::shared::ReplicatorConfig;
 
 use crate::{
-    core::start_replicator_with_config,
-    error::{ReplicatorError, ReplicatorResult},
-    management_api::ManagementApiClient,
-    source_repair::SourceRepair,
+    core::start_replicator_with_config, error::ReplicatorResult,
+    management_api::ManagementApiClient, source_repair::SourceRepair,
 };
 
 /// The name of the environment variable which contains version information for
@@ -105,15 +103,7 @@ async fn async_main(
         return Err(error);
     };
 
-    let error_message = error.to_string();
-    match &error {
-        ReplicatorError::Etl(etl_error) => {
-            management_api.notify_error(error_message, etl_error).await;
-        }
-        _ => {
-            management_api.notify_error(error_message.clone(), error_message).await;
-        }
-    }
+    management_api.notify_error(&error).await;
 
     Err(error)
 }

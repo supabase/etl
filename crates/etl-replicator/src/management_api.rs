@@ -1,14 +1,17 @@
 use std::{
-    collections::hash_map::DefaultHasher,
     error::Error,
-    hash::{Hash, Hasher},
     net::{IpAddr, Ipv6Addr},
     time::Duration,
 };
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use etl::error::EtlError;
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
+
+use crate::error::ReplicatorError;
 
 /// Postmark template alias used for pipeline notifications.
 const PIPELINE_NOTIFICATION_TEMPLATE_ALIAS: &str = "etl-pipeline-notification";
@@ -57,6 +60,31 @@ struct PipelineErrorEmailFields<'a> {
 struct EtlEmailResponse {
     /// Whether the email was deduplicated.
     deduplicated: bool,
+}
+
+/// Identifies ETL failures by kind and description, preserving aggregate
+/// order and nesting without including per-attempt details or causes.
+struct EtlErrorIdentity<'a>(&'a EtlError);
+
+impl Serialize for EtlErrorIdentity<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let error = self.0;
+        match error.errors() {
+            Some(children) => serializer.collect_seq(children.iter().map(EtlErrorIdentity)),
+            None => (error.kind(), error.description()).serialize(serializer),
+        }
+    }
+}
+
+/// The API may compare keys from different replicator builds, so the digest
+/// and its encoding must stay stable across releases.
+fn fingerprint(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(bytes))
+}
+
+/// Builds the caller-owned deduplication key for a pipeline error.
+fn pipeline_error_dedup_key(pipeline_id: &str, error_hash: &str) -> String {
+    format!("{PIPELINE_ERROR_DEDUP_KEY_PREFIX}:{pipeline_id}:{error_hash}")
 }
 
 /// Authenticated client for the managed project's replication endpoints.
@@ -109,10 +137,21 @@ impl ManagementApiClient {
     ///
     /// Waits for the request to complete or time out. Failures are logged
     /// without propagating them to the pipeline.
-    pub(crate) async fn notify_error<H: Hash>(&self, error_message: String, error_hash: H) {
-        let error_hash = compute_error_hash(error_hash);
-        let dedup_key = pipeline_error_dedup_key(&self.pipeline_id, &error_hash);
+    pub(crate) async fn notify_error(&self, error: &ReplicatorError) {
+        let error_message = error.to_string();
+        let identity = match error {
+            ReplicatorError::Etl(error) => serde_json::to_vec(&EtlErrorIdentity(error)),
+            _ => serde_json::to_vec(&error_message),
+        };
+        let error_hash = match identity {
+            Ok(bytes) => fingerprint(&bytes),
+            Err(err) => {
+                warn!(error = %err, "failed to encode error notification identity");
+                return;
+            }
+        };
 
+        let dedup_key = pipeline_error_dedup_key(&self.pipeline_id, &error_hash);
         let email = self.pipeline_error_email_request(&dedup_key, &error_message);
 
         info!(
@@ -212,31 +251,20 @@ impl ManagementApiClient {
     }
 }
 
-/// Builds the caller-owned deduplication key for a pipeline error.
-fn pipeline_error_dedup_key(pipeline_id: &str, error_hash: &str) -> String {
-    format!("{PIPELINE_ERROR_DEDUP_KEY_PREFIX}:{pipeline_id}:{error_hash}")
-}
-
-/// Computes a stable hash for an error.
-///
-/// This provides a consistent identifier across multiple occurrences of the
-/// same error type, enabling grouping and deduplication in monitoring systems.
-fn compute_error_hash<H: Hash>(error_hash: H) -> String {
-    let mut hasher = DefaultHasher::new();
-    error_hash.hash(&mut hasher);
-    let hash_value = hasher.finish();
-
-    format!("{hash_value:016x}")
-}
-
 #[cfg(test)]
 mod tests {
-    use axum::{Router, http::StatusCode, response::IntoResponse, routing::post};
-    use etl::error::{ErrorKind, EtlError};
-    use tokio::net::TcpListener;
+    use axum::{Router, body::Bytes, http::StatusCode, response::IntoResponse, routing::post};
+    use etl::{
+        error::ErrorKind,
+        schema::TableId,
+        store::{MemoryStore, StateStore, TableRetryPolicy, TableState},
+    };
+    use serde_json::{Value, json};
+    use tokio::{net::TcpListener, sync::mpsc, time::timeout};
     use tokio_util::task::AbortOnDropHandle;
 
     use super::*;
+    use crate::error_reporting::ErrorReportingStateStore;
 
     fn error_notification_client(api_url: &str) -> ManagementApiClient {
         ManagementApiClient::new(
@@ -252,12 +280,14 @@ mod tests {
     async fn notification_server(
         status: StatusCode,
         body: &'static str,
-    ) -> (String, AbortOnDropHandle<()>) {
+    ) -> (String, AbortOnDropHandle<()>, mpsc::UnboundedReceiver<Bytes>) {
         let listener = TcpListener::bind("[::1]:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let (sender, requests) = mpsc::unbounded_channel();
         let app = Router::new().route(
             "/system/replication/abcdefghijklmnopqrst/emails",
-            post(move || async move {
+            post(move |request: Bytes| async move {
+                let _ = sender.send(request);
                 let mut response = (status, body).into_response();
                 response.headers_mut().insert(
                     axum::http::header::LOCATION,
@@ -271,7 +301,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         }));
 
-        (url, server)
+        (url, server, requests)
     }
 
     /// Failed response bodies are omitted and redirects are not followed.
@@ -281,7 +311,7 @@ mod tests {
             (StatusCode::BAD_REQUEST, "placeholder-response-secret"),
             (StatusCode::TEMPORARY_REDIRECT, "placeholder-response-secret"),
         ] {
-            let (url, server) = notification_server(status, body).await;
+            let (url, server, _) = notification_server(status, body).await;
             let client = error_notification_client(&url);
             let email = client.pipeline_error_email_request("test-key", "test-error");
 
@@ -293,7 +323,8 @@ mod tests {
             etl::task::abort_and_join(server).await.unwrap();
         }
 
-        let (url, server) = notification_server(StatusCode::OK, r#"{"deduplicated":true}"#).await;
+        let (url, server, _) =
+            notification_server(StatusCode::OK, r#"{"deduplicated":true}"#).await;
         let client = error_notification_client(&url);
         let email = client.pipeline_error_email_request("test-key", "test-error");
 
@@ -332,14 +363,14 @@ mod tests {
         );
 
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(
+            serde_json::from_slice::<Value>(
                 request
                     .body()
                     .and_then(reqwest::Body::as_bytes)
                     .expect("request body should be buffered"),
             )
             .expect("request body should contain valid JSON"),
-            serde_json::json!({
+            json!({
                 "template_alias": "etl-pipeline-notification",
                 "dedup_key": "pipeline-error:42:abc123",
                 "fields": {
@@ -353,36 +384,90 @@ mod tests {
         );
     }
 
-    /// Dynamic table details do not create separate notification groups.
-    #[test]
-    fn compute_error_hash_ignores_detail() {
-        let err1 = EtlError::from((
-            ErrorKind::SourceQueryFailed,
-            "Query execution failed",
-            "Table 'users' not found".to_owned(),
-        ));
-        let err2 = EtlError::from((
-            ErrorKind::SourceQueryFailed,
-            "Query execution failed",
-            "Table 'orders' not found".to_owned(),
-        ));
+    /// Pipeline and table failures share a key even when their diagnostics
+    /// differ.
+    #[tokio::test]
+    async fn pipeline_and_table_notifications_keep_the_same_key() {
+        let (url, server, mut requests) =
+            notification_server(StatusCode::OK, r#"{"deduplicated":false}"#).await;
+        let client = error_notification_client(&url);
+        let invalidated = |detail: &'static str| {
+            EtlError::from((
+                ErrorKind::ReplicationSlotInvalidated,
+                "Replication slot has been invalidated",
+                detail,
+            ))
+        };
+        let pipeline_error = ReplicatorError::Etl(invalidated("Pipeline slot"));
+        let table_error = invalidated("Table slot").with_source(std::io::Error::other("Slot lost"));
+        let table_message = table_error.to_string();
 
-        let hash1 = compute_error_hash(&err1);
-        let hash2 = compute_error_hash(&err2);
+        client.notify_error(&pipeline_error).await;
+        let pipeline_email: Value = serde_json::from_slice(&requests.try_recv().unwrap()).unwrap();
 
-        assert_eq!(hash1, hash2);
+        let store = ErrorReportingStateStore::new(MemoryStore::new(), Some(client));
+        let state = TableState::Errored {
+            reason: "Slot invalidated".to_owned(),
+            solution: None,
+            retry_policy: TableRetryPolicy::ManualRetry,
+            source_err: table_error,
+        };
+        store.update_table_state(TableId(1), state).await.unwrap();
+        let body = timeout(Duration::from_secs(5), requests.recv()).await.unwrap().unwrap();
+        let table_email: Value = serde_json::from_slice(&body).unwrap();
+        store.shutdown().await.unwrap();
+        etl::task::abort_and_join(server).await.unwrap();
+
+        assert_eq!(
+            pipeline_email["dedup_key"],
+            "pipeline-error:42:Y9RVAbrEFcvYN2Y4OMj89MAfELmOgw1Za7W3jbZ6D5o"
+        );
+        assert_eq!(table_email["dedup_key"], pipeline_email["dedup_key"]);
+        assert_eq!(pipeline_email["fields"]["notification_details"], pipeline_error.to_string());
+        assert_eq!(table_email["fields"]["notification_details"], table_message);
     }
 
+    /// Infrastructure failures use their full displayed message as the
+    /// identity.
+    #[tokio::test]
+    async fn non_etl_notification_uses_the_rendered_message() {
+        let (url, server, mut requests) =
+            notification_server(StatusCode::OK, r#"{"deduplicated":false}"#).await;
+        let client = error_notification_client(&url);
+        let error = ReplicatorError::from(std::io::Error::other("Connection refused"));
+
+        client.notify_error(&error).await;
+        let email: Value = serde_json::from_slice(&requests.try_recv().unwrap()).unwrap();
+        etl::task::abort_and_join(server).await.unwrap();
+
+        assert_eq!(
+            email["dedup_key"],
+            "pipeline-error:42:tHqd2YFTw8uukl5eqJU9Zz-Gp1O9sJbSBLTbSGOIBbA"
+        );
+        assert_eq!(email["fields"]["notification_details"], "I/O error: Connection refused");
+    }
+
+    /// A group retains the ordered tree of kinds and descriptions.
     #[test]
-    fn compute_error_hash_different_errors() {
-        let err1 =
-            EtlError::from((ErrorKind::SourceConnectionFailed, "Database connection failed"));
-        let err2 = EtlError::from((ErrorKind::SourceQueryFailed, "Query execution failed"));
+    fn notification_identity_preserves_nested_errors() {
+        let group = EtlError::from(vec![
+            EtlError::from((ErrorKind::SourceQueryFailed, "Query failed", "Dynamic detail")),
+            EtlError::from(vec![
+                (ErrorKind::DestinationQueryFailed, "Query failed"),
+                (ErrorKind::SourceQueryFailed, "Lookup failed"),
+            ]),
+        ]);
 
-        let hash1 = compute_error_hash(&err1);
-        let hash2 = compute_error_hash(&err2);
-
-        assert_ne!(hash1, hash2);
+        assert_eq!(
+            serde_json::to_value(EtlErrorIdentity(&group)).unwrap(),
+            json!([
+                ["SourceQueryFailed", "Query failed"],
+                [
+                    ["DestinationQueryFailed", "Query failed"],
+                    ["SourceQueryFailed", "Lookup failed"]
+                ]
+            ])
+        );
     }
 
     /// An IPv4-only endpoint must fail instead of bypassing IPv6 enforcement.

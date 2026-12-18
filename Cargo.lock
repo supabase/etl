@@ -1530,6 +1530,7 @@ name = "etl-replicator"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "configcat",
  "etl",
  "etl-config",
@@ -1545,6 +1546,7 @@ dependencies = [
  "sentry",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "sqlx",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
