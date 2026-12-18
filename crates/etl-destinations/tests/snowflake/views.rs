@@ -69,6 +69,21 @@ async fn restart_keeps_raw_only_and_blocked_views_offline() {
         write_table_rows(&reopened, &schema, vec![]).await.unwrap();
         assert!(query_rows(&sql, &views).await.unwrap().is_empty());
 
+        // An unknown suffix must not hide our own view on restart.
+        sql.execute_ddl(&format!(
+            "create view {public} comment = \
+             'supabase-etl:view:v1:[1181,1181,\"{physical}\"]:{}:unknown' as select 42 as sentinel",
+            "a".repeat(64)
+        ))
+        .await
+        .unwrap();
+        assert_eq!(fresh().startup().await.unwrap_err().kind(), ErrorKind::ConfigError);
+        assert_eq!(
+            query_rows(&sql, &format!("select sentinel from {public}")).await.unwrap(),
+            vec![vec![json!("42")]]
+        );
+        sql.execute_ddl(&format!("drop view {public}")).await.unwrap();
+
         store.reset_table_states_for_resync().await.unwrap();
         drop_table_for_copy(&reopened, &schema).await.unwrap();
         store.prepare_table_state_for_copy(id).await.unwrap();
