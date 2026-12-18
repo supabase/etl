@@ -15,6 +15,7 @@ use std::{
 };
 
 use etl_postgres::{numeric::ParseNumericError, time::ParseTimeError};
+use serde::Serialize;
 
 use crate::schema::{SchemaError, SchemaPlanError};
 
@@ -110,7 +111,10 @@ pub enum Retryability {
 /// This enum provides granular error classification to enable appropriate error
 /// handling strategies. Error kinds are organized by functional area and
 /// failure mode.
-#[derive(PartialEq, Eq, Copy, Clone, Debug, Hash)]
+///
+/// The replicator uses serialized variant names to deduplicate notifications
+/// across releases. Preserve the serialized name when renaming a variant.
+#[derive(PartialEq, Eq, Copy, Clone, Debug, Hash, Serialize)]
 #[non_exhaustive]
 pub enum ErrorKind {
     // Connection Errors
@@ -539,8 +543,8 @@ impl Hash for EtlError {
     /// - Source errors
     /// - Backtrace
     ///
-    /// This ensures that errors of the same category produce the same hash,
-    /// enabling stable grouping and deduplication across multiple occurrences.
+    /// The hash is suitable for grouping within a process. Enum discriminants
+    /// can change across releases.
     fn hash<H: Hasher>(&self, state: &mut H) {
         match &self.repr {
             ErrorRepr::Single(payload) => {
