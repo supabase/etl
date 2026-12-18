@@ -195,8 +195,11 @@ pub fn format_timestamp(value: &Timestamp<NaiveDateTime>) -> impl fmt::Display +
 pub fn format_timestamptz(value: &Timestamp<DateTime<Utc>>) -> impl fmt::Display + '_ {
     fmt::from_fn(move |f| match value {
         Timestamp::Value(value) => {
+            // The UTC offset is zero, so the stored UTC fields are the local
+            // ones. `date_naive` and `time` would each apply it anyway.
+            let value = value.naive_utc();
             let mut output = AsciiOutput::new(f);
-            push_date(&mut output, value.date_naive())?;
+            push_date(&mut output, value.date())?;
             output.push(b' ')?;
             push_time(&mut output, value.time())?;
             output.push_bytes(b"+00:00")?;
@@ -430,5 +433,44 @@ mod tests {
         assert!(parse_postgres_utc_offset("+0102:03").is_none());
         assert!(parse_postgres_utc_offset("+é").is_none());
         assert!(parse_postgres_utc_offset("+aéa").is_none());
+    }
+
+    /// Years 1 through 9999 take the hand-written path, which must render every
+    /// fraction width and a leap second exactly as chrono does.
+    #[test]
+    fn formatters_match_chrono_for_four_digit_years() {
+        let dates =
+            [(1, 1, 1), (9, 12, 31), (99, 6, 15), (999, 2, 28), (2000, 2, 29), (9999, 12, 31)]
+                .map(|(year, month, day)| NaiveDate::from_ymd_opt(year, month, day).unwrap());
+        let times = [
+            NaiveTime::from_hms_opt(0, 0, 0).unwrap(),
+            NaiveTime::from_hms_milli_opt(1, 2, 3, 4).unwrap(),
+            NaiveTime::from_hms_micro_opt(12, 34, 56, 789_012).unwrap(),
+            NaiveTime::from_hms_nano_opt(23, 59, 59, 999_999_999).unwrap(),
+            // chrono stores a leap second as a nanosecond count of at least one
+            // second.
+            NaiveTime::from_hms_nano_opt(23, 59, 59, 1_500_000_000).unwrap(),
+        ];
+
+        for date in dates {
+            assert_eq!(
+                format_date(&Date::Value(date)).to_string(),
+                date.format(DATE_FORMAT).to_string()
+            );
+
+            for time in times {
+                let local = date.and_time(time);
+                assert_eq!(
+                    format_timestamp(&Timestamp::Value(local)).to_string(),
+                    local.format(TIMESTAMP_FORMAT).to_string()
+                );
+
+                let utc = local.and_utc();
+                assert_eq!(
+                    format_timestamptz(&Timestamp::Value(utc)).to_string(),
+                    utc.format(TIMESTAMPTZ_FORMAT_HH_MM).to_string()
+                );
+            }
+        }
     }
 }
