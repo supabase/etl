@@ -257,7 +257,8 @@ mod tests {
     use etl::{
         error::ErrorKind,
         schema::TableId,
-        store::{MemoryStore, StateStore, TableRetryPolicy, TableState},
+        store::{StateStore, TableRetryPolicy, TableState},
+        test_utils::store::TestStore,
     };
     use serde_json::{Value, json};
     use tokio::{net::TcpListener, sync::mpsc, time::timeout};
@@ -405,7 +406,7 @@ mod tests {
         client.notify_error(&pipeline_error).await;
         let pipeline_email: Value = serde_json::from_slice(&requests.try_recv().unwrap()).unwrap();
 
-        let store = ErrorReportingStateStore::new(MemoryStore::new(), Some(client));
+        let store = ErrorReportingStateStore::new(TestStore::new(), Some(client));
         let state = TableState::Errored {
             reason: "Slot invalidated".to_owned(),
             solution: None,
