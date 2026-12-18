@@ -17,7 +17,6 @@ mod core;
 mod duckdb_error;
 mod encoding;
 mod external_maintenance;
-mod identity;
 mod inline_size;
 mod metrics;
 mod replay_epoch;
@@ -120,6 +119,20 @@ impl DuckLakeTableName {
                 source,
             )
         })
+    }
+
+    /// Parses and validates a stored replication target before restoring it.
+    pub(super) fn from_metadata_id(value: &str) -> EtlResult<Self> {
+        let table_name: Self = serde_json::from_str(value).map_err(|source| {
+            classified_error(
+                ErrorKind::InvalidState,
+                "DuckLake destination table metadata is invalid",
+                source,
+            )
+        })?;
+        table_name.validate_source_target()?;
+
+        Ok(table_name)
     }
 
     /// Returns whether this is an internal ETL helper table.

@@ -5,7 +5,6 @@ use std::{num::NonZeroU16, time::Duration};
 use etl::{
     config::BatchConfig,
     data::Cell,
-    destination::DestinationTableMetadata,
     event::{Event, EventType},
     pipeline::Pipeline,
     schema::{PgLsn, TableId, TableName},
@@ -15,7 +14,7 @@ use etl::{
     test_utils::{
         database::spawn_source_database,
         event::EventCondition,
-        faults::{FaultAction, FaultyOp},
+        faults::FaultyOp,
         pipeline::{PipelineBuilder, random_pipeline_id},
         store::{wait_for_table_state_type, wait_for_table_sync_complete},
         test_destination_wrapper::TestDestinationWrapper,
@@ -223,71 +222,6 @@ impl Resync {
             .await
             .unwrap();
         pipeline.shutdown_and_wait().await.unwrap();
-    }
-
-    /// Reproduce the original destination identifier without a physical UUID.
-    async fn store_legacy_mapping(&self, store: &PostgresStore) -> DestinationTableMetadata {
-        let metadata = store.get_destination_table_metadata(self.items).await.unwrap().unwrap();
-        let legacy = DestinationTableMetadata::new_applied(
-            DuckLakeTableName::new("public", "items").to_metadata_id().unwrap(),
-            metadata.snapshot_id(),
-            metadata.replication_mask().clone(),
-        );
-        store.store_destination_table_metadata(self.items, legacy.clone()).await.unwrap();
-
-        legacy
-    }
-
-    /// Replace the physical target without changing its name or columns.
-    fn replace_items(&self) -> String {
-        let conn = open_lake_conn(&self.lake.catalog_url, &self.lake.data_url);
-        conn.execute_batch(
-            "drop table lake.public.items;
-             create table lake.public.items (id bigint not null, amount integer not null);
-             insert into lake.public.items values (99, 900)",
-        )
-        .map_err(RedactedDuckDbError::from)
-        .unwrap();
-        self.items_uuid()
-    }
-
-    /// Check the catalog independently of ETL's stored identifier.
-    fn items_uuid(&self) -> String {
-        let conn = open_lake_conn(&self.lake.catalog_url, &self.lake.data_url);
-        conn.query_row(
-            "select table_uuid::varchar from ducklake_table_info('lake') where table_name = \
-             'items'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(RedactedDuckDbError::from)
-        .unwrap()
-    }
-
-    /// A blocked reset keeps the mapping for retry and never commits a copy.
-    async fn assert_blocked(
-        &self,
-        pipeline: Pipeline<PostgresStore, Target>,
-        store: &PostgresStore,
-        target: &Target,
-        uuid: &str,
-    ) {
-        wait_for_table_state_type(store, self.items, TableStateType::Errored, DEADLINE)
-            .await
-            .unwrap();
-        pipeline.shutdown_and_wait().await.unwrap();
-
-        let Some(TableState::Errored { reason, .. }) =
-            store.get_table_state(self.items).await.unwrap()
-        else {
-            panic!("Expected a table-specific ownership error")
-        };
-        assert!(reason.contains("ownership could not be verified"));
-        assert!(store.get_destination_table_metadata(self.items).await.unwrap().is_some());
-        assert!(!target.was_table_dropped_for_copy(self.items).await);
-        assert!(!target.get_table_rows().await.contains_key(&self.items));
-        assert_eq!(self.items_uuid(), uuid);
-        assert_eq!(self.copy_epochs(), (1, 1));
     }
 
     /// Count distinct copy epochs to distinguish a fresh copy from a replay.
@@ -498,53 +432,12 @@ async fn interrupted_resync_discards_the_committed_partial_copy() {
     assert_eq!(fixture.copy_epochs(), (3, 1));
 }
 
-/// Reusing a path while unpublished must not transfer ownership to ETL,
-/// including after another explicit reset and a fresh destination instance.
-#[tokio::test(flavor = "multi_thread")]
-async fn readding_a_table_preserves_an_external_replacement_across_retries() {
-    let fixture = Resync::replicated().await;
-    fixture.remove_and_readd().await;
-    let original = fixture.items_uuid();
-    let replacement = fixture.replace_items();
-    assert_ne!(original, replacement);
-
-    for retry in [false, true] {
-        if retry {
-            fixture.reset(&[fixture.items]).await;
-        }
-        let (mut pipeline, store, target) = fixture.writer().await;
-        pipeline.start().await.unwrap();
-        fixture.assert_blocked(pipeline, &store, &target, &replacement).await;
-        assert_eq!(fixture.items(), [(99, 900)]);
-    }
-    assert_eq!(fixture.other_rows(), [(1, 100), (2, 200), (3, 300)]);
-}
-
-/// A startup-only check would allow the wrong object to be dropped here.
-#[tokio::test(flavor = "multi_thread")]
-async fn reset_checks_identity_against_a_replacement_after_startup() {
-    let fixture = Resync::replicated().await;
-    fixture.reset(&[fixture.items]).await;
-    let (mut pipeline, store, target) = fixture.writer().await;
-    let (hold, held) = FaultAction::hold_dispatch();
-    target.inject_fault(FaultyOp::DropTableForCopy, hold).await;
-
-    pipeline.start().await.unwrap();
-    timeout(DEADLINE, held.wait_reached()).await.unwrap();
-    let replacement = fixture.replace_items();
-    held.release_ok();
-
-    fixture.assert_blocked(pipeline, &store, &target, &replacement).await;
-    assert_eq!(fixture.items(), [(99, 900)]);
-}
-
 /// Older versions could purge the mapping before the upgrade. A first
-/// attempt and a retry with pending CREATE metadata must both refuse to
+/// attempt and a subsequent retry must both refuse to
 /// append to, adopt, or delete an object already occupying that path.
 #[tokio::test(flavor = "multi_thread")]
 async fn missing_mapping_cannot_claim_an_existing_table_on_copy_or_retry() {
     let fixture = Resync::replicated().await;
-    let original = fixture.items_uuid();
     let store = PostgresStore::new(fixture.id.as_str(), fixture.db.config.clone()).await.unwrap();
     store.delete_table_state(fixture.items).await.unwrap();
     fixture.change_items().await;
@@ -556,44 +449,40 @@ async fn missing_mapping_cannot_claim_an_existing_table_on_copy_or_retry() {
         let (mut pipeline, store, target) = fixture.writer().await;
         pipeline.start().await.unwrap();
 
-        fixture.assert_blocked(pipeline, &store, &target, &original).await;
+        wait_for_table_state_type(&store, fixture.items, TableStateType::Errored, DEADLINE)
+            .await
+            .unwrap();
+        pipeline.shutdown_and_wait().await.unwrap();
+
+        let Some(TableState::Errored { reason, .. }) =
+            store.get_table_state(fixture.items).await.unwrap()
+        else {
+            panic!("Expected an unmapped table error");
+        };
+        assert!(reason.contains("already exists without a destination mapping"));
+        assert!(store.get_destination_table_metadata(fixture.items).await.unwrap().is_none());
+        assert!(!target.was_table_dropped_for_copy(fixture.items).await);
+        assert!(!target.get_table_rows().await.contains_key(&fixture.items));
         assert_eq!(fixture.items(), [(1, 10), (2, 20), (3, 30)]);
     }
 }
 
-/// A normal restart does not need permission to drop anything. It must keep
-/// streaming from a legacy mapping without resetting the table or its epoch.
+/// The persisted name remains usable after a restart without another copy.
 #[tokio::test(flavor = "multi_thread")]
-async fn legacy_mapping_still_streams_without_recopy_or_implicit_adoption() {
+async fn restart_streams_from_the_existing_name_mapping() {
     let fixture = Resync::replicated().await;
-    let original = fixture.items_uuid();
     let (mut pipeline, store, target) = fixture.writer().await;
-    let legacy = fixture.store_legacy_mapping(&store).await;
-    pipeline.start().await.unwrap();
+    let mapping = store.get_destination_table_metadata(fixture.items).await.unwrap().unwrap();
+    let name = DuckLakeTableName::new("public", "items").to_metadata_id().unwrap();
+    assert_eq!(mapping.table_id(), name);
 
+    pipeline.start().await.unwrap();
     fixture.finish(pipeline, &store, &target).await;
 
     assert!(!target.was_table_dropped_for_copy(fixture.items).await);
-    assert_eq!(store.get_destination_table_metadata(fixture.items).await.unwrap(), Some(legacy));
-    assert_eq!(fixture.items_uuid(), original);
+    assert_eq!(store.get_destination_table_metadata(fixture.items).await.unwrap(), Some(mapping));
     assert_eq!(fixture.items(), [(1, 10), (2, 20), (3, 30), (5, 50)]);
     assert_eq!(fixture.copy_epochs(), (1, 1));
-}
-
-/// Name-only metadata from before UUID tracking is insufficient evidence to
-/// delete an existing object, even if its schema matches exactly.
-#[tokio::test(flavor = "multi_thread")]
-async fn legacy_mapping_cannot_authorize_dropping_an_external_replacement() {
-    let fixture = Resync::replicated().await;
-    fixture.reset(&[fixture.items]).await;
-    let replacement = fixture.replace_items();
-    let (mut pipeline, store, target) = fixture.writer().await;
-    fixture.store_legacy_mapping(&store).await;
-
-    pipeline.start().await.unwrap();
-
-    fixture.assert_blocked(pipeline, &store, &target, &replacement).await;
-    assert_eq!(fixture.items(), [(99, 900)]);
 }
 
 /// A committed drop can outlive its acknowledgement. Retrying with a missing

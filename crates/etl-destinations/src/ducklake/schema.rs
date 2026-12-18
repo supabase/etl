@@ -327,7 +327,7 @@ pub(super) fn ducklake_default_expression(
         .and_then(|expression| render_ducklake_default_expression(&expression, typ))
 }
 
-/// Builds a `create table` DDL statement for the given table name
+/// Builds a `create table if not exists` DDL statement for the given table name
 /// and schema.
 ///
 /// The supplied columns are the destination-visible replicated columns in write
@@ -350,7 +350,8 @@ pub(super) fn build_create_table_sql_ducklake(
         .collect();
 
     format!(
-        "{parent}create schema if not exists {schema_name};\ncreate table {table_name} ({})",
+        "{parent}create schema if not exists {schema_name};\ncreate table if not exists \
+         {table_name} ({})",
         col_defs.join(",\n")
     )
 }
@@ -642,7 +643,7 @@ mod tests {
 
         assert_eq!(
             sql,
-            "create schema if not exists \"lake\".\"public\";\ncreate table \
+            "create schema if not exists \"lake\".\"public\";\ncreate table if not exists \
              \"lake\".\"public\".\"odd\"\"table\" (  \"select\" integer not null)"
         );
     }

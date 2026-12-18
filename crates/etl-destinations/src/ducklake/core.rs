@@ -91,7 +91,6 @@ use crate::{
             validate_expire_snapshots_older_than_sql,
         },
         external_maintenance::ExternalMaintenanceOperations,
-        identity::StoredTable,
         inline_size::DuckLakePendingInlineSizeSampler,
         metrics::{
             DuckLakeMetricsSampler, ETL_DUCKLAKE_CATALOG_POOLER_FALLBACKS_TOTAL,
@@ -2462,15 +2461,7 @@ where
         &self,
         replicated_table_schema: &ReplicatedTableSchema,
     ) -> EtlResult<()> {
-        let target =
-            match self.store.get_destination_table_metadata(replicated_table_schema.id()).await? {
-                Some(mapping) => self.stored_table(mapping.table_id())?,
-                None => {
-                    StoredTable::Legacy(self.source_table_name(replicated_table_schema.name())?)
-                }
-            };
-        let table_name = target.name().clone();
-        let metadata_schema = Arc::clone(&self.metadata_schema);
+        let table_name = self.resolve_destination_table_name(replicated_table_schema).await?;
         let table_write_permit = self.acquire_table_write_slot(&table_name).await?;
         self.discard_copy_buffer(replicated_table_schema.id());
         #[cfg(feature = "test-utils")]
@@ -2480,37 +2471,52 @@ where
         let checkpoint_guard = self.acquire_mutation_guard().await;
         let write_guard = DuckLakeWriteGuard::new(&table_write_permit, &checkpoint_guard);
         let replay_epoch = self.begin_table_replay_epoch_transition(&table_name).await?;
+        let table_name_for_drop = table_name.clone();
+
         self.run_duckdb_blocking(move |conn| -> EtlResult<()> {
             let _write_guard = write_guard;
-            let tx = conn.unchecked_transaction().map_err(|source| {
+            conn.execute_batch("begin transaction").map_err(|e| {
                 classified_error(
                     ErrorKind::DestinationQueryFailed,
                     "DuckLake BEGIN TRANSACTION failed",
-                    RedactedDuckDbError::from(source),
+                    RedactedDuckDbError::from(e),
                 )
             })?;
 
-            // A retry can observe a committed drop with the old mapping still
-            // in the source store. Never issue a name-only DROP on a miss.
-            if target.verified_uuid(&tx, &metadata_schema)?.is_some() {
-                let name = qualified_lake_table_name(target.name());
-                let sql = format!("drop table {name}");
-                tx.execute_batch(&sql).map_err(|source| {
+            let result = (|| -> EtlResult<()> {
+                let table_name = qualified_lake_table_name(&table_name_for_drop);
+                // A resync drops the table at the stored name. If someone
+                // replaces it outside ETL, this can drop the replacement.
+                // Checking physical identity is deferred.
+                let drop_table_sql = format!("drop table if exists {table_name};");
+                conn.execute_batch(&drop_table_sql).map_err(|e| {
                     classified_error_with_detail(
                         ErrorKind::DestinationQueryFailed,
                         "DuckLake DROP TABLE failed",
-                        format_query_error_detail(&sql),
-                        RedactedDuckDbError::from(source),
+                        format_query_error_detail(&drop_table_sql),
+                        RedactedDuckDbError::from(e),
                     )
                 })?;
+                Ok(())
+            })();
+
+            match result {
+                Ok(()) => conn.execute_batch("commit").map_err(|e| {
+                    classified_error(
+                        ErrorKind::DestinationQueryFailed,
+                        "DuckLake COMMIT failed",
+                        RedactedDuckDbError::from(e),
+                    )
+                }),
+                Err(error) => {
+                    let err = conn.execute_batch("rollback");
+                    if let Err(err) = err {
+                        let err = RedactedDuckDbError::from(err);
+                        tracing::error!(error = %err, "error rollback");
+                    }
+                    Err(error)
+                }
             }
-            tx.commit().map_err(|source| {
-                classified_error(
-                    ErrorKind::DestinationQueryFailed,
-                    "DuckLake COMMIT failed",
-                    RedactedDuckDbError::from(source),
-                )
-            })
         })
         .await?;
         self.complete_table_replay_epoch_transition(&table_name, &replay_epoch).await?;
@@ -3078,8 +3084,12 @@ where
         validate_type_changes(&table_name, &plan)?;
         self.cleanup_tombstone_columns_after_applied(&table_name, &current_schema).await;
 
-        let updated_metadata =
-            metadata.with_schema_change(new_snapshot_id, new_replication_mask)?;
+        let updated_metadata = DestinationTableMetadata::new_applied(
+            table_name.to_metadata_id()?,
+            current_snapshot_id,
+            current_replication_mask,
+        )
+        .with_schema_change(new_snapshot_id, new_replication_mask)?;
         self.applied_tables.lock().remove(&table_name);
         self.store.store_destination_table_metadata(table_id, updated_metadata.clone()).await?;
 
@@ -4103,6 +4113,40 @@ where
         Ok(())
     }
 
+    /// Rejects an occupied name before recording a new mapping.
+    async fn ensure_unmapped_table_is_absent(&self, name: &DuckLakeTableName) -> EtlResult<()> {
+        let catalog = quote_postgres_identifier(self.metadata_schema.as_ref());
+        let namespace_filter = table_namespace_filter(self.metadata_schema.as_ref());
+        let sql = format!(
+            r#"select exists (select 1 from {catalog}.ducklake_table t
+               join {catalog}.ducklake_schema s on s.schema_id = t.schema_id
+               where lower(s.schema_name collate "C") = lower($1 collate "C")
+                 and lower(t.table_name collate "C") = lower($2 collate "C")
+                 and s.end_snapshot is null and t.end_snapshot is null and {namespace_filter})"#
+        );
+        let exists: bool = sqlx::query_scalar(AssertSqlSafe(sql))
+            .bind(name.schema())
+            .bind(name.table())
+            .bind(name.namespace())
+            .fetch_one(&self.direct_pg_pool)
+            .await
+            .map_err(|source| {
+                classified_error(
+                    ErrorKind::DestinationQueryFailed,
+                    "DuckLake table lookup failed",
+                    source,
+                )
+            })?;
+        if exists {
+            return Err(etl_error!(
+                ErrorKind::InvalidState,
+                "DuckLake table already exists without a destination mapping",
+                format!("Move table {name} aside before retrying the copy.")
+            ));
+        }
+        Ok(())
+    }
+
     /// Creates a DuckLake table and brackets the DDL with destination metadata
     /// state transitions.
     async fn create_table_with_metadata(
@@ -4112,9 +4156,16 @@ where
         replicated_table_schema: &ReplicatedTableSchema,
     ) -> EtlResult<()> {
         validate_ducklake_table_shape(replicated_table_schema)?;
-        let metadata = self
-            .create_or_recover_table(table_id, table_name, replicated_table_schema, None)
-            .await?;
+        self.ensure_unmapped_table_is_absent(table_name).await?;
+
+        let metadata = DestinationTableMetadata::new_creating(
+            table_name.to_metadata_id()?,
+            replicated_table_schema.inner().snapshot_id,
+            replicated_table_schema.replication_mask().clone(),
+        );
+        self.store.store_destination_table_metadata(table_id, metadata.clone()).await?;
+
+        self.issue_create_table_stmt(table_name, replicated_table_schema).await?;
         self.reconcile_missing_replicated_columns(table_name, replicated_table_schema).await?;
         self.reconcile_table_sorting(table_name, replicated_table_schema).await?;
         self.reconcile_table_partitioning(table_name, replicated_table_schema).await?;
@@ -4125,45 +4176,42 @@ where
         Ok(())
     }
 
-    /// Persists an attempt before CREATE and recovers its physical UUID from
-    /// that same commit, including after an interrupted metadata write.
-    async fn create_or_recover_table(
+    /// Issues DuckLake's idempotent `create table if not exists` statement.
+    async fn issue_create_table_stmt(
         &self,
-        table_id: TableId,
         table_name: &DuckLakeTableName,
         replicated_table_schema: &ReplicatedTableSchema,
-        pending: Option<&DestinationTableMetadata>,
-    ) -> EtlResult<DestinationTableMetadata> {
-        let creating = |id| {
-            DestinationTableMetadata::new_creating(
-                id,
-                replicated_table_schema.inner().snapshot_id,
-                replicated_table_schema.replication_mask().clone(),
-            )
-        };
-        let target = match pending.map(|m| self.stored_table(m.table_id())).transpose()? {
-            Some(target @ StoredTable::Creating { .. }) => target,
-            _ => {
-                let target = StoredTable::creating(table_name);
-                self.store
-                    .store_destination_table_metadata(table_id, creating(target.encode()?))
-                    .await?;
-                target
-            }
-        };
+    ) -> EtlResult<()> {
         let column_schemas: Vec<_> = replicated_table_schema
             .destination_column_schemas(DUCKLAKE_COLUMN_NAME_MAPPING)
             .collect();
         let ddl = build_create_table_sql_ducklake(table_name, &column_schemas);
-        let metadata_schema = Arc::clone(&self.metadata_schema);
+        let table_name = table_name.clone();
         let checkpoint_guard = self.acquire_mutation_guard().await;
-        let id = self
-            .run_duckdb_blocking(move |conn| {
+
+        run_duckdb_blocking(
+            self.streaming_pool()?,
+            Arc::clone(&self.blocking_slots),
+            move |conn| -> EtlResult<()> {
                 let _checkpoint_guard = checkpoint_guard;
-                target.create(conn, &metadata_schema, &ddl)
-            })
-            .await?;
-        Ok(creating(id))
+                debug!(table = %table_name, "ducklake create table begin");
+                match conn.execute_batch(&ddl) {
+                    Ok(()) => {}
+                    Err(error) if is_create_table_conflict(&error, table_name.table()) => {}
+                    Err(error) => {
+                        return Err(classified_error_with_detail(
+                            ErrorKind::DestinationQueryFailed,
+                            "DuckLake create table failed",
+                            format_query_error_detail(&ddl),
+                            RedactedDuckDbError::from(error),
+                        ));
+                    }
+                }
+                debug!(table = %table_name, "ducklake create table finished");
+                Ok(())
+            },
+        )
+        .await
     }
 
     /// Loads an exact table schema snapshot from the store.
@@ -4245,7 +4293,7 @@ where
         &self,
         table_id: TableId,
         table_name: &DuckLakeTableName,
-        mut metadata: DestinationTableMetadata,
+        metadata: DestinationTableMetadata,
         target_schema: Option<&ReplicatedTableSchema>,
     ) -> EtlResult<DestinationTableMetadata> {
         warn!(
@@ -4278,9 +4326,7 @@ where
                 self.apply_schema_plan(table_name, &plan).await?;
             }
             DestinationTableSchema::Creating { .. } => {
-                metadata = self
-                    .create_or_recover_table(table_id, table_name, &target_schema, Some(&metadata))
-                    .await?;
+                self.issue_create_table_stmt(table_name, &target_schema).await?;
             }
             DestinationTableSchema::Applied { .. } => {
                 return Err(etl_error!(
@@ -4316,9 +4362,9 @@ where
     }
 
     /// Prevents configuration edits from redirecting an existing pipeline.
-    fn stored_table(&self, value: &str) -> EtlResult<StoredTable> {
-        let table = StoredTable::parse(value)?;
-        if table.name().namespace() != self.table_namespace.as_deref() {
+    fn stored_table_name(&self, value: &str) -> EtlResult<DuckLakeTableName> {
+        let table = DuckLakeTableName::from_metadata_id(value)?;
+        if table.namespace() != self.table_namespace.as_deref() {
             return Err(etl_error!(
                 ErrorKind::InvalidState,
                 "DuckLake table namespace cannot be changed",
@@ -4326,11 +4372,6 @@ where
             ));
         }
         Ok(table)
-    }
-
-    /// Returns only the logical name for non-destructive operations.
-    fn stored_table_name(&self, value: &str) -> EtlResult<DuckLakeTableName> {
-        Ok(self.stored_table(value)?.name().clone())
     }
 
     /// Resolves the ETL-owned destination table and completes pending setup.
@@ -4499,6 +4540,20 @@ where
             checkpoint_guard,
         )
         .await
+    }
+
+    /// Returns the stored destination table name or the deterministic default.
+    async fn resolve_destination_table_name(
+        &self,
+        replicated_table_schema: &ReplicatedTableSchema,
+    ) -> EtlResult<DuckLakeTableName> {
+        let table_id = replicated_table_schema.id();
+
+        if let Some(existing) = self.store.get_destination_table_metadata(table_id).await? {
+            return self.stored_table_name(existing.table_id());
+        }
+
+        self.source_table_name(replicated_table_schema.name())
     }
 
     /// Serializes table-local truncate and CDC mutation writes.
@@ -7125,79 +7180,6 @@ mod tests {
                 );
                 assert!(!text.contains(&format!(":{password}@")));
             }
-        }
-
-        /// Recovery after CREATE may use only the commit for this attempt.
-        /// A second attempt targeting the same path must not adopt the table.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn creation_recovery_verifies_the_original_commit() {
-            let dir = TempDir::new().unwrap();
-            let data = path_to_file_url(&dir.path().join("data"));
-            let (_database, catalog) = create_catalog_database().await;
-            let name = DuckLakeTableName::new("main", "items");
-            let creating = StoredTable::creating(&name);
-            let ddl = "create table lake.main.items (id bigint)";
-            let conn = open_lake_conn(&catalog, &data);
-            let schema = resolve_ducklake_metadata_schema_blocking(&conn).unwrap();
-            let owned = creating.create(&conn, &schema, ddl).unwrap();
-            drop(conn);
-
-            let restarted = open_lake_conn(&catalog, &data);
-            let restored = StoredTable::parse(&creating.encode().unwrap()).unwrap();
-            assert_eq!(restored.create(&restarted, &schema, ddl).unwrap(), owned);
-            let other = StoredTable::creating(&name);
-            assert_eq!(
-                other.create(&restarted, &schema, ddl).unwrap_err().kind(),
-                ErrorKind::InvalidState
-            );
-
-            restarted
-                .execute_batch(
-                    "drop table lake.main.items; create table lake.main.items (id bigint)",
-                )
-                .map_err(RedactedDuckDbError::from)
-                .unwrap();
-            assert_eq!(
-                restored.create(&restarted, &schema, ddl).unwrap_err().kind(),
-                ErrorKind::InvalidState
-            );
-        }
-
-        /// A writer replacing a verified object before DROP must force a
-        /// conflict or leave the replacement untouched in the newer snapshot.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn verified_drop_cannot_follow_a_concurrent_replacement() {
-            let dir = TempDir::new().unwrap();
-            let data = path_to_file_url(&dir.path().join("data"));
-            let (_database, catalog) = create_catalog_database().await;
-            let conn = open_lake_conn(&catalog, &data);
-            let schema = resolve_ducklake_metadata_schema_blocking(&conn).unwrap();
-            let creating = StoredTable::creating(&DuckLakeTableName::new("main", "items"));
-            let ddl = "create table lake.main.items (id bigint)";
-            let owned = StoredTable::parse(&creating.create(&conn, &schema, ddl).unwrap()).unwrap();
-            let other = open_lake_conn(&catalog, &data);
-            let tx = conn.unchecked_transaction().unwrap();
-            let original = owned.verified_uuid(&tx, &schema).unwrap().unwrap();
-
-            other
-                .execute_batch(
-                    "drop table lake.main.items; create table lake.main.items (id bigint); insert \
-                     into lake.main.items values (99)",
-                )
-                .map_err(RedactedDuckDbError::from)
-                .unwrap();
-            assert_eq!(owned.verified_uuid(&tx, &schema).unwrap().unwrap(), original);
-            let result = tx.execute_batch("drop table lake.main.items").and_then(|()| tx.commit());
-            assert!(result.is_err());
-
-            let fresh = open_lake_conn(&catalog, &data);
-            assert_eq!(
-                fresh
-                    .query_row("select id from lake.main.items", [], |row| row.get::<_, i64>(0))
-                    .map_err(RedactedDuckDbError::from)
-                    .unwrap(),
-                99
-            );
         }
 
         /// A pending replay epoch is stable until its table reset commits.
