@@ -142,9 +142,25 @@ impl VersionedBigQueryTableId {
         &self.0 == base_table_id
     }
 
-    /// Parses a physical table ID only when it belongs to `base_table_id`.
-    fn parse_for_base(table_id: &str, base_table_id: &BigQueryTableId) -> Option<Self> {
-        table_id.parse::<Self>().ok().filter(|table_id| table_id.belongs_to_base(base_table_id))
+    /// A base-36 UUID can consist entirely of digits. In that case we need
+    /// established metadata just as we do for legacy numeric versions.
+    fn can_drop_by_name(&self) -> bool {
+        matches!(self.1, TableVersionId::Random(_))
+            && self.1.to_string().bytes().any(|byte| byte.is_ascii_lowercase())
+    }
+
+    /// Creating is recorded before DDL and cannot establish ownership of a
+    /// numeric table. Applied and Applying refer to an existing target.
+    fn can_drop_on_reset(&self, metadata: &DestinationTableMetadata) -> bool {
+        !metadata.is_creating() || self.can_drop_by_name()
+    }
+
+    /// Only random versions of this base can be identified for cleanup by name.
+    fn parse_for_cleanup(table_id: &str, base_table_id: &BigQueryTableId) -> Option<Self> {
+        table_id
+            .parse::<Self>()
+            .ok()
+            .filter(|id| id.belongs_to_base(base_table_id) && id.can_drop_by_name())
     }
 }
 
@@ -620,7 +636,7 @@ where
             Ok(physical_table_ids) => physical_table_ids
                 .into_iter()
                 .filter_map(|physical_table_id| {
-                    VersionedBigQueryTableId::parse_for_base(&physical_table_id, base_table_id)
+                    VersionedBigQueryTableId::parse_for_cleanup(&physical_table_id, base_table_id)
                 })
                 .collect(),
             Err(error) => {
@@ -639,7 +655,8 @@ where
     /// authoritative.
     ///
     /// Failures are logged and leave unused tables behind. A later truncate or
-    /// explicit reset can retry cleanup; there is no persistent cleanup queue.
+    /// reset can rediscover random versions. Numeric orphans need manual
+    /// cleanup.
     async fn schedule_table_cleanup(&self, obsolete_table_ids: HashSet<VersionedBigQueryTableId>) {
         let client = self.client.clone();
         let dataset_id = self.dataset_id.clone();
@@ -716,7 +733,7 @@ where
         validate_bigquery_table_shape(replicated_table_schema)?;
 
         // A Creating target is abandoned without deletion here. Truncate or
-        // explicit reset can collect it after redirecting or removing the view.
+        // explicit reset can rediscover it if it has a random suffix.
         let bigquery_table_id = table_name_to_bigquery_table_id(replicated_table_schema.name())?;
         let table_target = Arc::new(TableTarget::new(
             VersionedBigQueryTableId::new(bigquery_table_id),
@@ -1443,13 +1460,12 @@ where
         let table_id = replicated_table_schema.id();
         let mut table_ids = HashSet::new();
 
-        // Always include the durable metadata target. BigQuery
-        // INFORMATION_SCHEMA can lag behind recently-created tables, but
-        // destination metadata is the source of truth for the table this
-        // pipeline last wrote to.
+        // Include the recorded target even if listing lags or fails.
         if let Some(metadata) = self.state_store.get_destination_table_metadata(table_id).await? {
-            table_ids
-                .insert(metadata_versioned_table_id_for_base(&metadata, &base_bigquery_table_id)?);
+            let target = metadata_versioned_table_id_for_base(&metadata, &base_bigquery_table_id)?;
+            if target.can_drop_on_reset(&metadata) {
+                table_ids.insert(target);
+            }
         }
 
         table_ids.extend(self.list_table_versions_for_cleanup(&base_bigquery_table_id).await);
@@ -2789,33 +2805,47 @@ mod tests {
     }
 
     #[test]
-    fn versioned_bigquery_table_id_parse_for_base_ignores_unrelated_tables() {
+    fn cleanup_discovery_only_accepts_random_versions_of_the_same_base() {
         let base_table_id = "users_table".to_owned();
 
-        assert_eq!(
-            VersionedBigQueryTableId::parse_for_base("users_table_2", &base_table_id),
-            Some(VersionedBigQueryTableId("users_table".to_owned(), TableVersionId::Legacy(2)))
-        );
-        assert_eq!(
-            VersionedBigQueryTableId::parse_for_base("users_table_backup", &base_table_id),
-            None
-        );
-        assert_eq!(
-            VersionedBigQueryTableId::parse_for_base("orders_table_2", &base_table_id),
-            None
-        );
-        assert_eq!(VersionedBigQueryTableId::parse_for_base("users_table", &base_table_id), None);
+        for id in [
+            "users_table",
+            "users_table_backup",
+            "users_table_2",
+            "users_table_2024121712000000000000000",
+            "orders_table_2",
+        ] {
+            assert_eq!(VersionedBigQueryTableId::parse_for_cleanup(id, &base_table_id), None);
+        }
 
-        let current = VersionedBigQueryTableId::new(base_table_id.clone());
-        let neighboring = VersionedBigQueryTableId::new(format!("{base_table_id}_archive"));
+        let version =
+            TableVersionId::Random(Uuid::from_u128(0x00112233_4455_4677_8899_aabbccddeeff));
+        let current = VersionedBigQueryTableId(base_table_id.clone(), version.clone());
+        let neighboring = VersionedBigQueryTableId(format!("{base_table_id}_archive"), version);
         assert_eq!(
-            VersionedBigQueryTableId::parse_for_base(&current.to_string(), &base_table_id),
+            VersionedBigQueryTableId::parse_for_cleanup(&current.to_string(), &base_table_id),
             Some(current)
         );
         assert_eq!(
-            VersionedBigQueryTableId::parse_for_base(&neighboring.to_string(), &base_table_id),
+            VersionedBigQueryTableId::parse_for_cleanup(&neighboring.to_string(), &base_table_id),
             None
         );
+    }
+
+    #[test]
+    fn reset_requires_an_established_target_for_numeric_versions() {
+        let schema = replicated_schema(IdentityType::PrimaryKey);
+        for name in ["users_table_3", "users_table_2024121712000000000000000"] {
+            let creating = DestinationTableMetadata::new_creating(
+                name.to_owned(),
+                schema.inner().snapshot_id,
+                schema.replication_mask().clone(),
+            );
+            let id = name.parse::<VersionedBigQueryTableId>().unwrap();
+
+            assert!(!id.can_drop_on_reset(&creating));
+            assert!(id.can_drop_on_reset(&creating.to_applied()));
+        }
     }
 
     #[test]
