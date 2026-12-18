@@ -122,10 +122,15 @@ the wrong version. Allow 26 extra bytes for the random suffix within
 Existing numeric versions stay active until the next replacement. Once ETL
 records a random suffix, rollback requires a version that reads both formats.
 
-After a truncate or reset, ETL attempts to delete old versions. A failed
-cleanup logs a warning and can leave unused tables until another truncate
-or reset. Before removing one manually, check **both** the view target and
-stored destination metadata. An interruption can leave them out of sync.
+After a truncate or reset, ETL attempts to delete the previous target and
+older versions it recognizes by their random suffix. A numeric suffix alone
+could identify an unrelated table, so ETL only deletes a numeric version
+when destination metadata confirms it was an established target.
+
+ETL logs cleanup failures. A later truncate or reset can rediscover random
+versions. Abandoned numeric versions require manual cleanup. Before removing
+one, check **both** the view target and stored destination metadata. An
+interruption can leave them out of sync.
 
 ### Query completion and recovery
 
@@ -483,7 +488,8 @@ diagnostics cannot rule out gaps. Keep the full history.
 - A coherent initial snapshot and all accepted history from that generation.
   Do not prune, manually edit or combine generations.
 
-ETL rejects key changes in partial updates. Successful ingestion of
+ETL rejects key changes on partial updates and on complete-row updates for
+tables that support companion-view materialization. Successful ingestion of
 complete rows alone cannot guarantee valid history. ETL only sees changes
 emitted by Postgres. DDL reaches the view with the next row event.
 [Default-value limitations](/explanation/schema-changes/#defaults-and-historical-rows)

@@ -3906,6 +3906,12 @@ where
                 }
             }
 
+            // The final group owns its rows. Release the input allocation
+            // before awaiting writes.
+            if event_iter.len() == 0 {
+                event_iter = Vec::new().into_iter().peekable();
+            }
+
             if !table_id_to_mutations.is_empty() {
                 self.ensure_applied_batches_table_exists().await?;
                 self.ensure_streaming_progress_table_exists().await?;

@@ -33,24 +33,6 @@ const OUTCOME_FIT: &str = "fit";
 /// Metric outcome: the row cannot fit a request.
 const OUTCOME_REJECTED: &str = "rejected";
 
-/// A complete zstd frame holding exactly one serialized row.
-#[derive(Debug)]
-pub(super) struct RowFrame {
-    bytes: Vec<u8>,
-}
-
-impl RowFrame {
-    /// Frame length in bytes.
-    pub(super) fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// Frame bytes.
-    pub(super) fn as_slice(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
 /// Result of one compression attempt into a capped buffer.
 enum Attempt {
     /// The frame is complete and within the attempt's output cap.
@@ -92,11 +74,11 @@ pub(super) fn compress_row_frame(
     cols: &[ColumnSchema],
     row: &TableRow,
     cdc: CdcMeta<'_>,
-) -> Result<RowFrame> {
+) -> Result<Vec<u8>> {
     match attempt(limits.request_limit, cols, row, cdc)? {
         Attempt::Complete { bytes } => {
             record_outcome(OUTCOME_FIT);
-            Ok(RowFrame { bytes })
+            Ok(bytes)
         }
         Attempt::Overflow { output_lower_bound } => {
             record_outcome(OUTCOME_REJECTED);

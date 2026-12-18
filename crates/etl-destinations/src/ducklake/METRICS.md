@@ -22,6 +22,7 @@ catalog reads after a pooler read failure, once per destination instance.
 ### Batch and retry metrics
 
 - `etl_ducklake_batch_commit_duration_seconds`
+- `etl_ducklake_batch_phase_duration_seconds`
 - `etl_ducklake_batch_prepared_mutations`
 - `etl_ducklake_upsert_rows`
 - `etl_ducklake_delete_predicates`
@@ -31,6 +32,11 @@ catalog reads after a pooler read failure, once per destination instance.
 
 Compare commit time with the number of mutations, upserts, and deletes.
 If retries rise, check for transaction conflicts and file visibility errors.
+
+The phase histogram shows how committed streaming batches spend their time
+across deletes, inserts, updates, watermark writes, and commits. Group by
+`phase` and `sub_batch_kind` to compare batch types. Phase times include any
+catalog or object-storage waits during those calls.
 
 ### Inline flush metrics
 

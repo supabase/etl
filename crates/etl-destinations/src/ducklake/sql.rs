@@ -3,6 +3,23 @@ use crate::{
     sql::quote_double_identifier,
 };
 
+/// Wraps comma-separated, already escaped SQL literals in a single allocation.
+pub(super) fn format_literals(prefix: &str, literals: &[String], suffix: &str) -> String {
+    let literal_bytes = literals.iter().map(String::len).sum::<usize>();
+    let separator_bytes = literals.len().saturating_sub(1) * ", ".len();
+    let mut sql =
+        String::with_capacity(prefix.len() + literal_bytes + separator_bytes + suffix.len());
+    sql.push_str(prefix);
+    for (index, literal) in literals.iter().enumerate() {
+        if index != 0 {
+            sql.push_str(", ");
+        }
+        sql.push_str(literal);
+    }
+    sql.push_str(suffix);
+    sql
+}
+
 /// Quotes a DuckDB SQL identifier for DuckLake SQL.
 ///
 /// DuckDB quoted identifiers are enclosed in double quotes, and embedded double

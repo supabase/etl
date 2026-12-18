@@ -142,9 +142,25 @@ impl VersionedBigQueryTableId {
         &self.0 == base_table_id
     }
 
-    /// Parses a physical table ID only when it belongs to `base_table_id`.
-    fn parse_for_base(table_id: &str, base_table_id: &BigQueryTableId) -> Option<Self> {
-        table_id.parse::<Self>().ok().filter(|table_id| table_id.belongs_to_base(base_table_id))
+    /// A base-36 UUID can consist entirely of digits. In that case we need
+    /// established metadata just as we do for legacy numeric versions.
+    fn can_drop_by_name(&self) -> bool {
+        matches!(self.1, TableVersionId::Random(_))
+            && self.1.to_string().bytes().any(|byte| byte.is_ascii_lowercase())
+    }
+
+    /// Creating is recorded before DDL and cannot establish ownership of a
+    /// numeric table. Applied and Applying refer to an existing target.
+    fn can_drop_on_reset(&self, metadata: &DestinationTableMetadata) -> bool {
+        !metadata.is_creating() || self.can_drop_by_name()
+    }
+
+    /// Only random versions of this base can be identified for cleanup by name.
+    fn parse_for_cleanup(table_id: &str, base_table_id: &BigQueryTableId) -> Option<Self> {
+        table_id
+            .parse::<Self>()
+            .ok()
+            .filter(|id| id.belongs_to_base(base_table_id) && id.can_drop_by_name())
     }
 }
 
@@ -620,7 +636,7 @@ where
             Ok(physical_table_ids) => physical_table_ids
                 .into_iter()
                 .filter_map(|physical_table_id| {
-                    VersionedBigQueryTableId::parse_for_base(&physical_table_id, base_table_id)
+                    VersionedBigQueryTableId::parse_for_cleanup(&physical_table_id, base_table_id)
                 })
                 .collect(),
             Err(error) => {
@@ -639,7 +655,8 @@ where
     /// authoritative.
     ///
     /// Failures are logged and leave unused tables behind. A later truncate or
-    /// explicit reset can retry cleanup; there is no persistent cleanup queue.
+    /// reset can rediscover random versions. Numeric orphans need manual
+    /// cleanup.
     async fn schedule_table_cleanup(&self, obsolete_table_ids: HashSet<VersionedBigQueryTableId>) {
         let client = self.client.clone();
         let dataset_id = self.dataset_id.clone();
@@ -716,7 +733,7 @@ where
         validate_bigquery_table_shape(replicated_table_schema)?;
 
         // A Creating target is abandoned without deletion here. Truncate or
-        // explicit reset can collect it after redirecting or removing the view.
+        // explicit reset can rediscover it if it has a random suffix.
         let bigquery_table_id = table_name_to_bigquery_table_id(replicated_table_schema.name())?;
         let table_target = Arc::new(TableTarget::new(
             VersionedBigQueryTableId::new(bigquery_table_id),
@@ -844,14 +861,18 @@ where
             })
             .collect::<EtlResult<Vec<BigQueryTableRow>>>()?;
 
+        let target_batches = calculate_target_batches_for_table_copy(&table_rows);
+        let mut table_rows_batches = split_table_rows(table_rows, target_batches);
+        // The first batch can still own the entire source vector's allocation
+        // after in-place collection and splitting. Trim it before network I/O.
+        if let Some(first) = table_rows_batches.first_mut() {
+            first.shrink_to_fit();
+        }
+
         // Validate and encode before preparation can create any remote state.
         // Copy partitions share preparation, then append independently.
         let (table_target, table_descriptor) =
             self.prepare_table_for_writes(replicated_table_schema, false).await?;
-
-        let target_batches = calculate_target_batches_for_table_copy(&table_rows);
-
-        let table_rows_batches = split_table_rows(table_rows, target_batches);
         let physical_table_id = &table_target.physical_id;
 
         let mut append_requests = Vec::with_capacity(table_rows_batches.len());
@@ -862,7 +883,7 @@ where
                     self.pipeline_id.clone(),
                     request_index,
                     &self.dataset_id,
-                    physical_table_id,
+                    (replicated_table_schema, physical_table_id),
                     table_descriptor.as_ref().clone(),
                     table_rows,
                 );
@@ -1268,6 +1289,12 @@ where
                 }
             }
 
+            // The final group owns its rows. Release the input allocation
+            // before awaiting writes.
+            if events_iter.len() == 0 {
+                events_iter = Vec::new().into_iter().peekable();
+            }
+
             if !table_id_to_data.is_empty() {
                 let mut append_requests = Vec::with_capacity(table_id_to_data.len());
 
@@ -1283,7 +1310,7 @@ where
                         self.pipeline_id.clone(),
                         request_index,
                         &self.dataset_id,
-                        physical_table_id,
+                        (&replicated_table_schema, physical_table_id),
                         table_descriptor.as_ref().clone(),
                         table_rows,
                     );
@@ -1433,13 +1460,12 @@ where
         let table_id = replicated_table_schema.id();
         let mut table_ids = HashSet::new();
 
-        // Always include the durable metadata target. BigQuery
-        // INFORMATION_SCHEMA can lag behind recently-created tables, but
-        // destination metadata is the source of truth for the table this
-        // pipeline last wrote to.
+        // Include the recorded target even if listing lags or fails.
         if let Some(metadata) = self.state_store.get_destination_table_metadata(table_id).await? {
-            table_ids
-                .insert(metadata_versioned_table_id_for_base(&metadata, &base_bigquery_table_id)?);
+            let target = metadata_versioned_table_id_for_base(&metadata, &base_bigquery_table_id)?;
+            if target.can_drop_on_reset(&metadata) {
+                table_ids.insert(target);
+            }
         }
 
         table_ids.extend(self.list_table_versions_for_cleanup(&base_bigquery_table_id).await);
@@ -1756,13 +1782,12 @@ fn bigquery_upsert_row(
 ) -> EtlResult<BigQueryTableRow> {
     ensure_bigquery_full_row_matches_schema(replicated_table_schema, &table_row)?;
 
-    let source_column_count = table_row.values().len();
     let tagged_cells =
         table_row.into_values().into_iter().enumerate().map(|(index, cell)| (index + 1, cell));
 
     BigQueryTableRow::try_from_cdc_cells(
         tagged_cells,
-        source_column_count,
+        replicated_table_schema,
         BigQueryOperationType::Upsert.as_str(),
         sequence_number,
     )
@@ -1778,7 +1803,7 @@ fn bigquery_update_rows(
     new_table_row: TableRow,
     old_table_row: Option<OldTableRow>,
     event_position: EventPosition,
-) -> EtlResult<Vec<BigQueryTableRow>> {
+) -> EtlResult<impl Iterator<Item = BigQueryTableRow> + fmt::Debug> {
     let primary_key_changed = match old_table_row.as_ref() {
         // PostgreSQL omits the old-side image only when the publisher determined it was
         // unnecessary. For primary-key identity, that means the destination key did not change.
@@ -1792,8 +1817,7 @@ fn bigquery_update_rows(
         }
     };
 
-    let mut rows = Vec::with_capacity(1 + usize::from(primary_key_changed));
-    if primary_key_changed {
+    let delete = if primary_key_changed {
         let Some(old_table_row) = old_table_row else {
             bail!(
                 ErrorKind::InvalidState,
@@ -1805,24 +1829,26 @@ fn bigquery_update_rows(
             );
         };
 
-        rows.push(bigquery_delete_row(
+        Some(bigquery_delete_row(
             replicated_table_schema,
             old_table_row,
             bigquery_sequence_number(event_position, BIGQUERY_SEQUENCE_ORDINAL_FIRST),
-        )?);
-    }
+        )?)
+    } else {
+        None
+    };
     let upsert_ordinal = if primary_key_changed {
         BIGQUERY_SEQUENCE_ORDINAL_SECOND
     } else {
         BIGQUERY_SEQUENCE_ORDINAL_FIRST
     };
-    rows.push(bigquery_upsert_row(
+    let upsert = bigquery_upsert_row(
         replicated_table_schema,
         new_table_row,
         bigquery_sequence_number(event_position, upsert_ordinal),
-    )?);
+    )?;
 
-    Ok(rows)
+    Ok(delete.into_iter().chain([upsert]))
 }
 
 /// Returns the full new row required for a BigQuery update upsert.
@@ -2073,13 +2099,12 @@ fn bigquery_delete_row(
     old_table_row: OldTableRow,
     sequence_number: impl Display,
 ) -> EtlResult<BigQueryTableRow> {
-    let source_column_count = replicated_table_schema.column_schemas().len();
     let tagged_cells =
         bigquery_primary_key_tagged_cells_from_old_row(replicated_table_schema, old_table_row)?;
 
     BigQueryTableRow::try_from_cdc_cells(
         tagged_cells,
-        source_column_count,
+        replicated_table_schema,
         BigQueryOperationType::Delete.as_str(),
         sequence_number,
     )
@@ -2163,7 +2188,7 @@ mod tests {
     use std::{future::pending, sync::Arc};
 
     use etl::{
-        data::Cell,
+        data::{Cell, Timestamp},
         event::{InsertEvent, RelationEvent},
         schema::{ColumnSchema, IdentityMask, PgLsn, SnapshotId, TableId, TableSchema, Type},
         store::{MemoryStore, SchemaStore, StateStore},
@@ -2780,33 +2805,47 @@ mod tests {
     }
 
     #[test]
-    fn versioned_bigquery_table_id_parse_for_base_ignores_unrelated_tables() {
+    fn cleanup_discovery_only_accepts_random_versions_of_the_same_base() {
         let base_table_id = "users_table".to_owned();
 
-        assert_eq!(
-            VersionedBigQueryTableId::parse_for_base("users_table_2", &base_table_id),
-            Some(VersionedBigQueryTableId("users_table".to_owned(), TableVersionId::Legacy(2)))
-        );
-        assert_eq!(
-            VersionedBigQueryTableId::parse_for_base("users_table_backup", &base_table_id),
-            None
-        );
-        assert_eq!(
-            VersionedBigQueryTableId::parse_for_base("orders_table_2", &base_table_id),
-            None
-        );
-        assert_eq!(VersionedBigQueryTableId::parse_for_base("users_table", &base_table_id), None);
+        for id in [
+            "users_table",
+            "users_table_backup",
+            "users_table_2",
+            "users_table_2024121712000000000000000",
+            "orders_table_2",
+        ] {
+            assert_eq!(VersionedBigQueryTableId::parse_for_cleanup(id, &base_table_id), None);
+        }
 
-        let current = VersionedBigQueryTableId::new(base_table_id.clone());
-        let neighboring = VersionedBigQueryTableId::new(format!("{base_table_id}_archive"));
+        let version =
+            TableVersionId::Random(Uuid::from_u128(0x00112233_4455_4677_8899_aabbccddeeff));
+        let current = VersionedBigQueryTableId(base_table_id.clone(), version.clone());
+        let neighboring = VersionedBigQueryTableId(format!("{base_table_id}_archive"), version);
         assert_eq!(
-            VersionedBigQueryTableId::parse_for_base(&current.to_string(), &base_table_id),
+            VersionedBigQueryTableId::parse_for_cleanup(&current.to_string(), &base_table_id),
             Some(current)
         );
         assert_eq!(
-            VersionedBigQueryTableId::parse_for_base(&neighboring.to_string(), &base_table_id),
+            VersionedBigQueryTableId::parse_for_cleanup(&neighboring.to_string(), &base_table_id),
             None
         );
+    }
+
+    #[test]
+    fn reset_requires_an_established_target_for_numeric_versions() {
+        let schema = replicated_schema(IdentityType::PrimaryKey);
+        for name in ["users_table_3", "users_table_2024121712000000000000000"] {
+            let creating = DestinationTableMetadata::new_creating(
+                name.to_owned(),
+                schema.inner().snapshot_id,
+                schema.replication_mask().clone(),
+            );
+            let id = name.parse::<VersionedBigQueryTableId>().unwrap();
+
+            assert!(!id.can_drop_on_reset(&creating));
+            assert!(id.can_drop_on_reset(&creating.to_applied()));
+        }
     }
 
     #[test]
@@ -3342,10 +3381,35 @@ mod tests {
     }
 
     #[test]
+    fn encoding_errors_use_replicated_positions_for_sparse_rows() {
+        let schema = replicated_schema_with_nonadjacent_primary_key();
+
+        let error = BigQueryTableRow::try_from_cdc_cells(
+            [(3, Cell::TimestampTz(Timestamp::PosInfinity))],
+            &schema,
+            BigQueryOperationType::Delete.as_str(),
+            BIGQUERY_COPY_SEQUENCE_NUMBER,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::ConversionError);
+        assert_eq!(
+            error.detail(),
+            Some("source_table=public.users, source_table_id=1, column=\"id\", field_number=3")
+        );
+        assert!(error.to_string().contains("Cannot encode infinite timestamp"));
+    }
+
+    #[test]
     fn copy_sequence_is_encoded_separately_from_the_last_formatted_cell() {
+        let schema = ReplicatedTableSchema::all(Arc::new(TableSchema::new(
+            TableId::new(1),
+            TableName::new("public".to_owned(), "events".to_owned()),
+            vec![ColumnSchema::new("id".to_owned(), Type::UUID, -1, 1, false).with_primary_key(1)],
+        )));
         let row = BigQueryTableRow::try_from_cdc_cells(
             [(1, Cell::Uuid(Uuid::nil()))],
-            1,
+            &schema,
             BigQueryOperationType::Upsert.as_str(),
             BIGQUERY_COPY_SEQUENCE_NUMBER,
         )
@@ -3387,7 +3451,8 @@ mod tests {
             Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(42), Cell::I32(1)]))),
             event_position,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
 
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -3422,7 +3487,8 @@ mod tests {
             Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(1)]))),
             event_position,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(
@@ -3450,7 +3516,8 @@ mod tests {
             ]))),
             event_position,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
 
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -3486,7 +3553,8 @@ mod tests {
             ]))),
             event_position,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
 
         assert_eq!(rows.len(), 2);
     }

@@ -145,37 +145,24 @@ fn cdc_columns(
     }
 }
 
-/// Builds a destination row from user cells and their CDC metadata.
-///
-/// Infinite dates and timestamps are rejected here, while the batch is
-/// prepared, so they fail it before any INSERT statement is sent.
-fn clickhouse_row(
-    cells: Vec<Cell>,
-    operation: CdcOperation,
-    event_position: EventPosition,
+/// Validates the entire copy before any INSERT, then moves cell vectors into
+/// the encoder one at a time without allocating another batch of rows.
+fn clickhouse_copy_rows(
+    table_rows: Vec<TableRow>,
     engine: ClickHouseEngine,
-) -> EtlResult<ClickHouseRow> {
-    ensure_finite_temporals(&cells)?;
+) -> EtlResult<impl ExactSizeIterator<Item = ClickHouseRow>> {
+    for row in &table_rows {
+        ensure_finite_temporals(row.values())?;
+    }
 
-    Ok(ClickHouseRow { cells, cdc: cdc_columns(operation, event_position, engine) })
+    let cdc = copy_cdc_columns(engine);
+    Ok(table_rows.into_iter().map(move |row| ClickHouseRow { cells: row.into_values(), cdc }))
 }
 
-/// Builds the destination row for one initial-copy row.
-///
-/// Initial-copy rows are tagged as INSERT with LSN 0 / tx_ordinal 0 (sentinel
-/// meaning "this row pre-dates the streaming cursor"). For ReplacingMergeTree,
-/// any streaming event then wins on FINAL because its packed `_etl_version` is
-/// non-zero.
-pub(super) fn clickhouse_copy_row(
-    table_row: TableRow,
-    engine: ClickHouseEngine,
-) -> EtlResult<ClickHouseRow> {
-    clickhouse_row(
-        table_row.into_values(),
-        CdcOperation::Insert,
-        EventPosition::new(PgLsn::from(0), 0),
-        engine,
-    )
+/// Initial rows predate the streaming cursor. A zero position ensures that
+/// subsequent changes win on ReplacingMergeTree.
+pub(super) fn copy_cdc_columns(engine: ClickHouseEngine) -> CdcColumns {
+    cdc_columns(CdcOperation::Insert, EventPosition::new(PgLsn::from(0), 0), engine)
 }
 
 /// Returns the ClickHouse columns ETL expects for a replicated schema under the
@@ -1531,11 +1518,7 @@ where
         batch_id: Option<TableCopyBatchId>,
         table_rows: Vec<TableRow>,
     ) -> EtlResult<()> {
-        let engine = self.inserter_config.engine;
-        let rows = table_rows
-            .into_iter()
-            .map(|table_row| clickhouse_copy_row(table_row, engine))
-            .collect::<EtlResult<_>>()?;
+        let rows = clickhouse_copy_rows(table_rows, self.inserter_config.engine)?;
 
         self.client
             .insert_rows(
@@ -1983,6 +1966,13 @@ where
                 }
             }
 
+            // Release the backing event allocation before the last network
+            // write.
+            if event_iter.len() == 0 {
+                drop(event_iter);
+                return self.flush_pending_rows(pending).await;
+            }
+
             self.flush_pending_rows(pending).await?;
 
             while let Some(Event::Relation(_)) = event_iter.peek() {
@@ -2039,12 +2029,15 @@ where
             let max_bytes = self.inserter_config.max_bytes_per_insert;
 
             tasks.spawn(async move {
-                let rows = rows
-                    .into_iter()
-                    .map(|PendingRow { operation, event_position, cells }| {
-                        clickhouse_row(cells, operation, event_position, engine)
-                    })
-                    .collect::<EtlResult<_>>()?;
+                // Keep validation ahead of the first statement for this table.
+                for row in &rows {
+                    ensure_finite_temporals(&row.cells)?;
+                }
+
+                let rows = rows.into_iter().map(move |row| ClickHouseRow {
+                    cells: row.cells,
+                    cdc: cdc_columns(row.operation, row.event_position, engine),
+                });
 
                 client
                     .insert_rows(
@@ -3859,17 +3852,48 @@ mod tests {
         assert_eq!(insertion_index, 1);
     }
 
+    /// A late invalid value must fail preparation before the first row is
+    /// available.
+    #[test]
+    fn copy_rows_validate_the_entire_batch_before_encoding() {
+        let rows = vec![
+            TableRow::new(vec![Cell::Null]),
+            TableRow::new(vec![Cell::Date(Date::PosInfinity)]),
+        ];
+
+        let result = clickhouse_copy_rows(rows, ClickHouseEngine::ReplacingMergeTree);
+
+        assert!(matches!(result, Err(error) if error.kind() == ErrorKind::ConversionError));
+    }
+
+    /// The lazy encoder retains row order and the initial copy position.
+    #[test]
+    fn copy_rows_keep_their_cells_and_zero_position() {
+        let rows = vec![TableRow::new(vec![Cell::I64(4)]), TableRow::new(vec![Cell::I64(9)])];
+
+        let mut rows = clickhouse_copy_rows(rows, ClickHouseEngine::ReplacingMergeTree).unwrap();
+
+        assert_eq!(rows.len(), 2);
+        for id in [4, 9] {
+            let row = rows.next().unwrap();
+            assert_eq!(row.cells, [Cell::I64(id)]);
+            assert_eq!(row.cdc, CdcColumns::ReplacingMergeTree { version: 0, deleted: false });
+        }
+        assert_eq!(rows.len(), 0);
+    }
+
     /// A MergeTree delete at the largest LSN carries the full `u64` on the
     /// wire, after the operation name and before the transaction ordinal.
     #[test]
     fn merge_tree_trailer_carries_full_lsn_range() {
-        let row = clickhouse_row(
-            Vec::new(),
-            CdcOperation::Delete,
-            EventPosition::new(PgLsn::from(u64::MAX), 7),
-            ClickHouseEngine::MergeTree,
-        )
-        .unwrap();
+        let row = ClickHouseRow {
+            cells: Vec::new(),
+            cdc: cdc_columns(
+                CdcOperation::Delete,
+                EventPosition::new(PgLsn::from(u64::MAX), 7),
+                ClickHouseEngine::MergeTree,
+            ),
+        };
         let mut buf = Vec::new();
 
         encode_row(&row, &[ColumnEncoding::Required; 3], &mut String::new(), &mut buf).unwrap();

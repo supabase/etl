@@ -127,6 +127,12 @@ fn take_data_events(iter: &mut EventIter) -> Vec<(TableId, Vec<Event>)> {
         tables[index].1.push(event);
     }
 
+    // The final group owns its rows. Release the input allocation before
+    // awaiting writes.
+    if iter.len() == 0 {
+        *iter = Vec::new().into_iter().peekable();
+    }
+
     tables
 }
 
@@ -518,10 +524,6 @@ where
         columns: &mut Option<CachedColumns>,
         channel: &mut Option<TableChannel<C>>,
     ) -> EtlResult<Completed> {
-        let (full_row, missing) =
-            normalize_update_row(&e.replicated_table_schema, e.updated_table_row, e.old_table_row)
-                .map_err(EtlError::from)?;
-
         let table_id = e.replicated_table_schema.id();
         let cached = self.prepare_columns(columns, &e.replicated_table_schema).await?;
         let offset = OffsetToken::new(e.commit_lsn, e.tx_ordinal);
@@ -529,6 +531,9 @@ where
             return Ok(Completed::default());
         }
 
+        let (full_row, missing) =
+            normalize_update_row(&e.replicated_table_schema, e.updated_table_row, e.old_table_row)
+                .map_err(EtlError::from)?;
         builder
             .push_row(
                 &cached.columns,
