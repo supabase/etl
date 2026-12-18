@@ -207,12 +207,21 @@ impl<'a> CompanionView<'a> {
         Ok(())
     }
 
-    /// Accepts only the original v1 signature and its exact blocked form.
-    fn owns(&self, comment: &str) -> bool {
-        let comment = comment.strip_suffix(BLOCKED_SUFFIX).unwrap_or(comment);
-        comment.strip_prefix(&self.owner).is_some_and(|digest| {
-            digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
-        })
+    /// A malformed signature for this owner must not be mistaken for a
+    /// foreign view and silently leave a stale definition online.
+    fn owns(&self, comment: &str) -> Result<bool> {
+        let Some(signature) = comment.strip_prefix(&self.owner) else {
+            return Ok(false);
+        };
+        let digest = signature.strip_suffix(BLOCKED_SUFFIX).unwrap_or(signature);
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Config(format!(
+                "Snowflake companion view '{}' has an invalid ownership signature",
+                self.name
+            )));
+        }
+
+        Ok(true)
     }
 
     /// Returns the sole owned view. Creation requires both names to be free of
@@ -229,7 +238,7 @@ impl<'a> CompanionView<'a> {
             if name != self.name && name != self.pending {
                 continue;
             }
-            if kind != "VIEW" || !self.owns(&comment) {
+            if kind != "VIEW" || !self.owns(&comment)? {
                 foreign = Some(name);
                 continue;
             }
@@ -307,13 +316,14 @@ mod tests {
     fn ownership_requires_an_exact_fingerprint_and_optional_block_marker() {
         let view = CompanionView::new(&"150".into(), TableId::new(42), "PUBLIC_USERS");
         let marker = format!("{}{}", view.owner, "a".repeat(64));
-        assert!(view.owns(&marker));
-        assert!(view.owns(&format!("{marker}:blocked")));
-        assert!(!view.owns(&format!("{marker}:blocked:blocked")));
-        assert!(!view.owns(&format!("{marker}:unknown")));
-        assert!(!view.owns(&format!("{}:blocked", view.owner)));
-        assert!(!view.owns(&format!("{}{}:blocked", view.owner, "z".repeat(64))));
-        assert!(!view.owns(&format!("{}:blocked", marker.replace("150", "151"))));
+        assert!(view.owns(&marker).unwrap());
+        assert!(view.owns(&format!("{marker}:blocked")).unwrap());
+        assert!(!view.owns(&format!("{}:blocked", marker.replace("150", "151"))).unwrap());
+
+        assert!(view.owns(&format!("{marker}:blocked:blocked")).is_err());
+        assert!(view.owns(&format!("{marker}:unknown")).is_err());
+        assert!(view.owns(&format!("{}:blocked", view.owner)).is_err());
+        assert!(view.owns(&format!("{}{}:blocked", view.owner, "z".repeat(64))).is_err());
     }
 
     #[test]
