@@ -16,8 +16,8 @@ use etl::{
     data::{OldTableRow, PartialTableRow, TableRow, UpdatedTableRow},
     destination::{
         Destination, DestinationTableMetadata, DestinationTableSchema, DestinationWriteStatus,
-        DropTableForCopyResult, TableCopyBatchId, WriteEventsDurability, WriteEventsResult,
-        WriteTableRowsResult,
+        DropTableForCopyResult, TableCopyBatchId, UnpublishPolicy, WriteEventsDurability,
+        WriteEventsResult, WriteTableRowsResult,
     },
     error::{ErrorKind, EtlResult, Retryability},
     etl_error,
@@ -988,8 +988,8 @@ where
         etl_config::shared::DestinationKind::Ducklake.as_str()
     }
 
-    fn retain_mapping_on_unpublish() -> bool {
-        true
+    fn unpublish_policy() -> UnpublishPolicy {
+        UnpublishPolicy::RetainMapping
     }
 
     async fn shutdown(&self) -> EtlResult<()> {

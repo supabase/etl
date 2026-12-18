@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 use crate::{
     bail,
     config::PipelineConfig,
-    destination::PipelineDestination,
+    destination::{PipelineDestination, UnpublishPolicy},
     error::{ErrorKind, EtlResult},
     etl_error,
     observability::register_metrics,
@@ -492,12 +492,15 @@ where
                 );
 
                 // Clear stale state before releasing the slot for reuse.
-                let operation = if D::retain_mapping_on_unpublish()
-                    && self.store.get_destination_table_metadata(table_id).await?.is_some()
-                {
-                    TableStateOperation::Detach { table_id }
-                } else {
-                    TableStateOperation::Delete { table_id }
+                let operation = match D::unpublish_policy() {
+                    UnpublishPolicy::RetainMapping
+                        if self.store.get_destination_table_metadata(table_id).await?.is_some() =>
+                    {
+                        TableStateOperation::Detach { table_id }
+                    }
+                    UnpublishPolicy::Delete | UnpublishPolicy::RetainMapping => {
+                        TableStateOperation::Delete { table_id }
+                    }
                 };
                 self.store.apply_table_state_operation(operation).await?;
 

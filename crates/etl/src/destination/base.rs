@@ -25,6 +25,18 @@ pub enum UpdateRowRequirement {
     RequiresFullRows,
 }
 
+/// Which ETL metadata to keep when a table leaves the publication.
+///
+/// Both policies release replication state and leave destination data intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnpublishPolicy {
+    /// Delete the destination mapping and stored source schemas.
+    Delete,
+    /// Keep an existing mapping and its source schemas for a future re-copy.
+    /// The destination must verify ownership before dropping the old table.
+    RetainMapping,
+}
+
 /// Trait for systems that can receive replicated data from ETL pipelines.
 ///
 /// [`Destination`] implementations define how replicated data is written to
@@ -43,11 +55,9 @@ pub trait Destination {
     /// Returns the name of the destination.
     fn name() -> &'static str;
 
-    /// Whether publication removal must preserve the destination mapping and
-    /// its source schemas for a subsequent drop before re-copy. Opt in only
-    /// when the destination can verify ownership before dropping the table.
-    fn retain_mapping_on_unpublish() -> bool {
-        false
+    /// Returns the cleanup policy for tables removed from the publication.
+    fn unpublish_policy() -> UnpublishPolicy {
+        UnpublishPolicy::Delete
     }
 
     /// Returns whether this destination can apply partial update rows.

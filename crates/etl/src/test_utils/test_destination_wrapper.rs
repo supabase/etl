@@ -14,8 +14,8 @@ use crate::{
     data::TableRow,
     destination::{
         ApplyLoopAsyncResultMetadata, Destination, DropTableForCopyResult, PipelineDestination,
-        TableCopyBatchId, UpdateRowRequirement, WriteEventsDurability, WriteEventsResult,
-        WriteTableRowsResult,
+        TableCopyBatchId, UnpublishPolicy, UpdateRowRequirement, WriteEventsDurability,
+        WriteEventsResult, WriteTableRowsResult,
     },
     error::EtlResult,
     event::Event,
@@ -253,8 +253,8 @@ where
         "wrapper"
     }
 
-    fn retain_mapping_on_unpublish() -> bool {
-        D::retain_mapping_on_unpublish()
+    fn unpublish_policy() -> UnpublishPolicy {
+        D::unpublish_policy()
     }
 
     fn update_row_requirement() -> UpdateRowRequirement {
