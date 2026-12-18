@@ -1,6 +1,6 @@
 //! PostgreSQL version constants and utilities.
 //!
-//! This module provides version constants for supported PostgreSQL versions and
+//! This module provides version constants for PostgreSQL releases and
 //! macros for ergonomic version comparison. Version numbers follow PostgreSQL's
 //! internal format: `MAJOR * 10000 + MINOR` for PostgreSQL 10 and later, and
 //! `MAJOR * 10000 + MINOR * 100 + PATCH` for earlier releases. For example,
@@ -8,7 +8,7 @@
 //!
 //! # Supported Versions
 //!
-//! ETL supports PostgreSQL 14 through 19.
+//! ETL supports PostgreSQL 15 through 19.
 
 use std::num::NonZeroI32;
 
