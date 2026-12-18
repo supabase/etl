@@ -62,8 +62,7 @@ pub struct CreateSlotResult {
 
 /// Result returned when retrieving an existing replication slot.
 ///
-/// Contains the confirmed flush LSN indicating how far replication has
-/// progressed.
+/// Reports replication progress and whether the slot was in use at lookup.
 #[derive(Debug, Clone)]
 pub struct GetSlotResult {
     /// The slot's confirmed flush position, initialized at its consistent
@@ -73,6 +72,8 @@ pub struct GetSlotResult {
     /// a commit end LSN. PostgreSQL may not have persisted its latest value
     /// across a server restart.
     pub confirmed_flush_lsn: PgLsn,
+    /// Whether a session held the slot when PostgreSQL inspected it.
+    pub active: bool,
 }
 
 /// The current state of a replication slot.
@@ -143,7 +144,8 @@ mod tests {
     #[test]
     fn existing_logical_slot_resumes_from_confirmed_flush_lsn() {
         let confirmed_flush_lsn = PgLsn::from(100u64);
-        let slot = GetOrCreateSlotResult::GetSlot(GetSlotResult { confirmed_flush_lsn });
+        let slot =
+            GetOrCreateSlotResult::GetSlot(GetSlotResult { confirmed_flush_lsn, active: false });
 
         assert_eq!(slot.get_start_lsn(), confirmed_flush_lsn);
     }
