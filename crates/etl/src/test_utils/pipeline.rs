@@ -6,6 +6,7 @@ use std::{
 use etl_config::shared::{
     BatchConfig, InvalidatedSlotBehavior, MemoryBackpressureConfig, PgConnectionConfig,
     PipelineConfig, ReplicationSlotConfig, ReplicationSlotPersistence, TableSyncCopyConfig,
+    UnsupportedSourceValueBehavior,
 };
 use rand::distr::{Alphanumeric, SampleString};
 use uuid::Uuid;
@@ -141,6 +142,7 @@ where
             max_table_sync_workers: NonZeroU16::MIN,
             table_sync_copy: TableSyncCopyConfig::IncludeAllTables,
             invalidated_slot_behavior: InvalidatedSlotBehavior::Error,
+            unsupported_source_value_behavior: UnsupportedSourceValueBehavior::StopPipeline,
             max_copy_connections_per_table: PipelineConfig::DEFAULT_MAX_COPY_CONNECTIONS_PER_TABLE,
             memory_refresh_interval_ms: PipelineConfig::DEFAULT_MEMORY_REFRESH_INTERVAL_MS,
             table_sync_monitor_refresh_interval_ms:
@@ -228,6 +230,16 @@ where
     /// invalidated.
     pub fn with_invalidated_slot_behavior(mut self, behavior: InvalidatedSlotBehavior) -> Self {
         self.config.invalidated_slot_behavior = behavior;
+        self
+    }
+
+    /// Sets the behavior when a streamed row holds a value that ETL can't
+    /// decode.
+    pub fn with_unsupported_source_value_behavior(
+        mut self,
+        behavior: UnsupportedSourceValueBehavior,
+    ) -> Self {
+        self.config.unsupported_source_value_behavior = behavior;
         self
     }
 

@@ -149,6 +149,33 @@ pub enum InvalidatedSlotBehavior {
     Recreate,
 }
 
+/// Behavior when a streamed row holds a value that Postgres accepts but ETL
+/// can't decode.
+///
+/// Retrying can't fix such a row, so with the default the pipeline keeps
+/// stopping on it until the row is no longer streamed.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq, Default)]
+#[cfg_attr(feature = "utoipa", derive(ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum UnsupportedSourceValueBehavior {
+    /// Stops the pipeline with an error.
+    ///
+    /// No change is skipped, so the destination keeps the full history of
+    /// every table.
+    #[default]
+    StopPipeline,
+    /// Marks only the affected table as errored and keeps replicating the
+    /// other tables.
+    ///
+    /// The errored table stops receiving changes, and its changes from the
+    /// failing row on are lost, including earlier changes of the same batch
+    /// that were not yet written to the destination. Since the destination
+    /// misses part of the table's history, the table can only recover with a
+    /// new initial copy: reset it to `Init` with the initial copy enabled in
+    /// [`TableSyncCopyConfig`].
+    StopTable,
+}
+
 /// Selects which published tables get an initial copy of existing rows.
 /// All published tables still stream subsequent changes.
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
@@ -462,6 +489,9 @@ pub struct PipelineConfig {
     /// Behavior when the main replication slot is found to be invalidated.
     #[serde(default)]
     pub invalidated_slot_behavior: InvalidatedSlotBehavior,
+    /// Behavior when a streamed row holds a value that ETL can't decode.
+    #[serde(default)]
+    pub unsupported_source_value_behavior: UnsupportedSourceValueBehavior,
     /// Whether `Pipeline::start` should run the source migrations that install
     /// the schema helper functions and the `ddl_command_end` event trigger.
     ///
@@ -595,6 +625,7 @@ impl PipelineConfig {
             memory_backpressure: default_memory_backpressure(),
             table_sync_copy: TableSyncCopyConfig::default(),
             invalidated_slot_behavior: InvalidatedSlotBehavior::default(),
+            unsupported_source_value_behavior: UnsupportedSourceValueBehavior::default(),
             run_source_migrations: default_run_source_migrations(),
             drain_on_shutdown: Self::DEFAULT_DRAIN_ON_SHUTDOWN,
             shutdown_drain_timeout_ms: Self::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
@@ -854,6 +885,9 @@ pub struct PipelineConfigWithoutSecrets {
     /// Behavior when the main replication slot is found to be invalidated.
     #[serde(default)]
     pub invalidated_slot_behavior: InvalidatedSlotBehavior,
+    /// Behavior when a streamed row holds a value that ETL can't decode.
+    #[serde(default)]
+    pub unsupported_source_value_behavior: UnsupportedSourceValueBehavior,
     /// Whether `Pipeline::start` should run the source migrations. See the
     /// field of the same name on [`PipelineConfig`].
     #[serde(default = "default_run_source_migrations")]
@@ -913,6 +947,7 @@ impl From<PipelineConfig> for PipelineConfigWithoutSecrets {
             memory_backpressure: value.memory_backpressure,
             table_sync_copy: value.table_sync_copy,
             invalidated_slot_behavior: value.invalidated_slot_behavior,
+            unsupported_source_value_behavior: value.unsupported_source_value_behavior,
             run_source_migrations: value.run_source_migrations,
             drain_on_shutdown: value.drain_on_shutdown,
             shutdown_drain_timeout_ms: value.shutdown_drain_timeout_ms,

@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use etl_config::shared::PipelineConfig;
+use etl_config::shared::{PipelineConfig, UnsupportedSourceValueBehavior};
 use futures::StreamExt;
 use metrics::{Counter, counter, histogram};
 use postgres_replication::{
@@ -3252,21 +3252,22 @@ where
 
     /// Handles a row that failed to decode because of its data.
     ///
-    /// The apply worker serves every table, so it errors only the row's table
-    /// and keeps streaming the others. A table sync worker owns a single
-    /// table, so it propagates the error to its existing per-table handling.
+    /// With [`UnsupportedSourceValueBehavior::StopTable`], the apply worker
+    /// errors only the row's table and keeps streaming the others. Otherwise,
+    /// and in a table sync worker, which owns a single table, the error is
+    /// propagated.
     async fn handle_row_data_error(
         &self,
         table_id: TableId,
         err: EtlError,
     ) -> EtlResult<HandleMessageResult> {
-        match &self.worker_context {
-            WorkerContext::Apply(ctx) => {
+        match (&self.worker_context, &self.config.unsupported_source_value_behavior) {
+            (WorkerContext::Apply(ctx), UnsupportedSourceValueBehavior::StopTable) => {
                 apply_worker::store_table_errored(ctx, table_id, err).await?;
 
                 Ok(HandleMessageResult::no_event())
             }
-            WorkerContext::TableSync(_) => Err(err),
+            _ => Err(err),
         }
     }
 
@@ -3560,8 +3561,8 @@ mod apply_worker {
     /// streaming.
     ///
     /// The apply slot keeps advancing for the other tables, so the skipped
-    /// changes can't be replayed: the table must recover through a full resync,
-    /// never a rollback to `Ready`. An active table sync worker owns the
+    /// changes can't be replayed: the table must recover through a new initial
+    /// copy. An active table sync worker owns the
     /// in-memory state that [`should_apply_changes`] reads first, so it is
     /// updated through it.
     pub(super) async fn store_table_errored<S, D>(
