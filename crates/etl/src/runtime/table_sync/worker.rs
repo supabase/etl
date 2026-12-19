@@ -15,7 +15,8 @@ use tracing::{Instrument, debug, error, info, warn};
 
 #[cfg(feature = "failpoints")]
 use crate::failpoints::{
-    TABLE_SYNC_AFTER_SYNC_DONE_WRITE_FP, TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP, etl_fail_point,
+    TABLE_SYNC_AFTER_SYNC_DONE_WRITE_FP, TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP,
+    TABLE_SYNC_BEFORE_CLEANUP_FP, etl_fail_point,
 };
 use crate::{
     bail,
@@ -713,6 +714,11 @@ where
 
         match apply_loop_result {
             ApplyLoopResult::Completed => {
+                // Let tests change the shared state between the handoff and
+                // the cleanup check.
+                #[cfg(feature = "failpoints")]
+                etl_fail_point(TABLE_SYNC_BEFORE_CLEANUP_FP)?;
+
                 // The terminal commit requests `Complete` before its
                 // destination write has finished. That intent must not become
                 // `ApplyLoopResult::Completed` until the write reports
