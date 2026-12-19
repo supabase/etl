@@ -172,7 +172,8 @@ pub enum UnsupportedSourceValueBehavior {
     /// that were not yet written to the destination. Since the destination
     /// misses part of the table's history, the table can only recover with a
     /// new initial copy: reset it to `Init` with the initial copy enabled in
-    /// [`TableSyncCopyConfig`].
+    /// [`TableSyncCopyConfig`]. That copy restores the table's current rows,
+    /// not the changes made while it was errored.
     StopTable,
 }
 
