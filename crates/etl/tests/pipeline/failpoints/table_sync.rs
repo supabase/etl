@@ -1206,7 +1206,7 @@ async fn stop_table_after_handoff_still_drops_table_sync_slot() {
     let reached = std::sync::Arc::new(tokio::sync::Notify::new());
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let release_rx = std::sync::Mutex::new(release_rx);
-    let reached_hit = reached.clone();
+    let reached_hit = std::sync::Arc::clone(&reached);
     fail::cfg_callback(TABLE_SYNC_BEFORE_CLEANUP_FP, move || {
         reached_hit.notify_one();
         tokio::task::block_in_place(|| {
@@ -1222,8 +1222,7 @@ async fn stop_table_after_handoff_still_drops_table_sync_slot() {
         .await
         .unwrap();
     let publication_name = format!("pub_{}", rand::random::<u32>());
-    database.create_publication(&publication_name, &[audit_log.clone()]).await.unwrap();
-
+    database.create_publication(&publication_name, std::slice::from_ref(&audit_log)).await.unwrap();
     let pipeline_id = random_pipeline_id();
     let slot_name: String =
         EtlReplicationSlot::for_table_sync_worker(&pipeline_id, table_id).try_into().unwrap();

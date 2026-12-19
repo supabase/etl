@@ -1,4 +1,12 @@
-use std::{any::Any, panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{
+    any::Any,
+    panic::AssertUnwindSafe,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use etl_config::shared::PipelineConfig;
@@ -86,6 +94,10 @@ struct TableSyncWorkerStateInner {
     table_state: Mutex<TableState>,
     /// Wakes waiters after the phase changes under the state mutex.
     changed: Notify,
+    /// Set once this task publishes `SyncDone`. Apply can replace that state
+    /// afterwards, for example with `Errored`, but the handoff stays done.
+    /// Only accessed while holding `table_state`, so `Relaxed` is enough.
+    handed_off: AtomicBool,
     /// Cancelled when the task's exit guard drops, even if the task exits
     /// before publishing a final phase.
     exited: CancellationToken,
@@ -105,6 +117,7 @@ impl TableSyncWorkerState {
                 table_id,
                 table_state: Mutex::new(table_state),
                 changed: Notify::new(),
+                handed_off: AtomicBool::new(false),
                 exited: CancellationToken::new(),
             }),
         }
@@ -160,9 +173,19 @@ impl<'a> TableSyncWorkerStateGuard<'a> {
             }
         }
 
+        let handed_off = matches!(state, TableState::SyncDone { .. });
         self.set(state);
+        if handed_off {
+            self.state.inner.handed_off.store(true, Ordering::Relaxed);
+        }
 
         Ok(())
+    }
+
+    /// Returns whether this task has published `SyncDone`, whatever the
+    /// current state is.
+    pub(crate) fn has_handed_off(&self) -> bool {
+        self.state.inner.handed_off.load(Ordering::Relaxed)
     }
 
     /// Waits for Apply to assign a catchup target or request shutdown.
@@ -728,10 +751,15 @@ where
                 // prematurely.
                 //
                 // The apply worker may already have observed the durable
-                // handover and moved the shared state to `Ready` before this
-                // worker reaches cleanup.
-                let table_state = state.lock().await.table_state.as_type();
-                if !table_state.has_completed_table_sync() {
+                // handover and moved the shared state to `Ready`, or to
+                // `Errored` if a later row failed to decode, before this
+                // worker reaches cleanup. Check the handoff itself rather
+                // than the current state.
+                let state_guard = state.lock().await;
+                let table_state = state_guard.table_state.as_type();
+                let handed_off = state_guard.has_handed_off();
+                drop(state_guard);
+                if !handed_off {
                     bail!(
                         ErrorKind::InvalidState,
                         "Table sync apply loop completed before reaching the expected state",
