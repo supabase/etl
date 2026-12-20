@@ -129,6 +129,48 @@ impl OutOfBandSourcePool {
         }
     }
 
+    /// Drops only inactive, permanent pgoutput slots in this database, while
+    /// the apply slot is also idle and available for reuse. Unlike worker
+    /// teardown, this never waits for a slot to be released.
+    pub(crate) async fn drop_inactive_table_sync_slots(
+        &self,
+        apply_slot: &str,
+        table_slots: &[String],
+    ) -> EtlResult<()> {
+        let query = sqlx::query(
+            r#"
+            with inactive_slots as (
+                select slot_name, wal_status
+                from pg_catalog.pg_replication_slots
+                where database = current_database()
+                  and plugin = 'pgoutput'
+                  and not temporary
+                  and not active
+            )
+            select pg_catalog.pg_drop_replication_slot(slot_name)
+            from inactive_slots
+            where slot_name::text = any($1::text[])
+              and exists (
+                  select 1 from inactive_slots
+                  where slot_name = $2 and wal_status <> 'lost'
+              )
+            "#,
+        )
+        .bind(table_slots)
+        .bind(apply_slot);
+
+        let (_, result) = self
+            .run_bounded(
+                "retired table sync slot cleanup",
+                || (),
+                async move |connection| query.execute(connection.executor()).await,
+            )
+            .await;
+
+        result?;
+        Ok(())
+    }
+
     /// Runs one query on the pool's only connection.
     ///
     /// Calls `before_query` once the connection is held, or once acquisition

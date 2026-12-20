@@ -377,6 +377,8 @@ async fn table_copy_reset_drops_destination_table_before_recopy() {
     let previous_orders_metadata =
         store.get_destination_table_metadata(orders_schema.id).await.unwrap().unwrap();
 
+    bigquery_database.create_table("test_users_2024", &[("age", "integer")]).await;
+
     let users_rows = bigquery_database.query_table(users_schema.name.clone()).await.unwrap();
     assert_eq!(
         parse_bigquery_table_rows::<BigQueryUser>(users_rows),
@@ -391,6 +393,7 @@ async fn table_copy_reset_drops_destination_table_before_recopy() {
         .insert_values(users_schema.name.clone(), &["name", "age"], &[&"after", &3])
         .await
         .unwrap();
+
     store.reset_table_state(users_schema.id).await.unwrap();
 
     database
@@ -426,9 +429,12 @@ async fn table_copy_reset_drops_destination_table_before_recopy() {
 
     assert!(destination.was_table_dropped_for_copy(users_schema.id).await);
     assert!(!destination.was_table_dropped_for_copy(orders_schema.id).await);
+    assert!(bigquery_database.get_table_metadata_by_id("test_users_2024").await.is_some());
+    let previous_id = previous_users_metadata.table_id();
+    assert!(bigquery_database.get_table_metadata_by_id(previous_id).await.is_none());
     assert_ne!(
         store.get_destination_table_metadata(users_schema.id).await.unwrap().unwrap().table_id(),
-        previous_users_metadata.table_id()
+        previous_id
     );
     assert_eq!(
         store.get_destination_table_metadata(orders_schema.id).await.unwrap().unwrap().table_id(),
@@ -849,10 +855,7 @@ async fn table_truncate_with_batching() {
 
     let bigquery_database = setup_bigquery_database().await;
 
-    // Simulate an interrupted truncate that already created `test_users_1`
-    // without the table options used by the restarted pipeline. BigQuery cannot
-    // replace it with a different partitioning kind, so recovery creates a
-    // fresh version and cleans up the legacy table after switching the view.
+    // An untracked numeric table could be a legacy orphan or unrelated data.
     bigquery_database.create_table("test_users_1", &[("age", "integer")]).await;
 
     let store = TestStore::new();
@@ -900,6 +903,12 @@ async fn table_truncate_with_batching() {
     users_sync_complete_notify.notified().await;
     orders_sync_complete_notify.notified().await;
 
+    let previous_users_metadata = store
+        .get_destination_table_metadata(database_schema.users_schema().id)
+        .await
+        .unwrap()
+        .unwrap();
+
     let events_notify = destination
         .wait_for_events(vec![
             EventCondition::TableCount(EventType::Insert, database_schema.users_schema().id, 4),
@@ -929,8 +938,10 @@ async fn table_truncate_with_batching() {
         .unwrap()
         .unwrap();
     assert!(users_metadata.table_id().starts_with("test_users_"));
-    assert_ne!(users_metadata.table_id(), "test_users_1");
-    assert!(bigquery_database.get_table_metadata_by_id("test_users_1").await.is_none());
+    let previous_id = previous_users_metadata.table_id();
+    assert_ne!(users_metadata.table_id(), previous_id);
+    assert!(bigquery_database.get_table_metadata_by_id(previous_id).await.is_none());
+    assert!(bigquery_database.get_table_metadata_by_id("test_users_1").await.is_some());
 
     let users_rows =
         bigquery_database.query_table(database_schema.users_schema().name).await.unwrap();

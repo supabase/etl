@@ -3,10 +3,7 @@
 //! Provides a database wrapper for managing BigQuery datasets and constants for
 //! connecting to Google Cloud BigQuery in test environments.
 
-use std::{
-    error::Error as _, fmt, future::Future, num::NonZeroU16, path::Path, str::FromStr,
-    time::Duration,
-};
+use std::{fmt, future::Future, num::NonZeroU16, path::Path, str::FromStr, time::Duration};
 
 use etl::{error::EtlError, pipeline::PipelineId, schema::TableName, store::DestinationStore};
 use gcp_bigquery_client::{
@@ -23,8 +20,8 @@ use uuid::Uuid;
 
 use crate::{
     bigquery::{
-        BigQueryDestination, client::read_service_account_key, query::execute_query,
-        table_name_to_bigquery_table_id,
+        BigQueryDestination, client::read_service_account_key, error::is_not_found,
+        query::execute_query, table_name_to_bigquery_table_id,
     },
     retry::{RetryPolicy, retry_with_backoff},
 };
@@ -79,14 +76,6 @@ where
         attempt_fn,
     )
     .await
-}
-
-/// Recognizes a missing table while preserving the query's typed error chain.
-fn is_missing_table_query_error(error: &EtlError) -> bool {
-    matches!(
-        error.source().and_then(|source| source.downcast_ref::<BQError>()),
-        Some(BQError::ResponseError { error }) if error.error.code == 404
-    )
 }
 
 /// Builds a query request whose result must reflect current destination state.
@@ -276,7 +265,7 @@ impl BigQueryDatabase {
             .await
             {
                 Ok(response) => (response.rows, false),
-                Err(error) if is_missing_table_query_error(&error) => (None, true),
+                Err(error) if is_not_found(&error) => (None, true),
                 Err(err) => panic!("Failed to query BigQuery table: {err:?}"),
             };
 
@@ -346,7 +335,7 @@ impl BigQueryDatabase {
             .await
             {
                 Ok(response) => response.rows.is_none_or(|rows| rows.is_empty()),
-                Err(error) if is_missing_table_query_error(&error) => false,
+                Err(error) if is_not_found(&error) => false,
                 Err(err) => panic!("Failed to query BigQuery table: {err:?}"),
             };
 
@@ -391,7 +380,7 @@ impl BigQueryDatabase {
             .await
             {
                 Ok(response) => response.rows,
-                Err(error) if is_missing_table_query_error(&error) => return None,
+                Err(error) if is_not_found(&error) => return None,
                 Err(err) => panic!("Failed to query BigQuery table schema: {err:?}"),
             };
 

@@ -160,7 +160,7 @@ fn prepare_copy_rows_with_offset_limit(
 
 /// Converts table rows into a retryable payload for DuckDB writes.
 pub(super) fn prepare_rows(table_rows: Vec<TableRow>, columns: &mut BatchColumns) -> PreparedRows {
-    if table_rows.iter().any(|row| row.values().iter().any(cell_requires_sql_literals)) {
+    if table_rows.iter().any(row_requires_sql_literals) {
         return PreparedRows::SqlLiterals(
             table_rows
                 .into_iter()
@@ -655,6 +655,11 @@ fn sql_row_literal(values: impl Iterator<Item = String>) -> String {
 /// Serializes a borrowed row into a SQL `VALUES (...)` tuple.
 pub(super) fn table_row_to_sql_literal_ref(row: &TableRow) -> String {
     sql_row_literal(row.values().iter().map(cell_to_sql_literal_ref))
+}
+
+/// Returns whether this row would change an appender batch to SQL literals.
+pub(super) fn row_requires_sql_literals(row: &TableRow) -> bool {
+    row.values().iter().any(cell_requires_sql_literals)
 }
 
 /// Returns whether a cell must bypass the DuckDB appender path.

@@ -1530,6 +1530,7 @@ name = "etl-replicator"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "configcat",
  "etl",
  "etl-config",
@@ -1545,6 +1546,7 @@ dependencies = [
  "sentry",
  "serde",
  "serde_json",
+ "sha2 0.11.1",
  "sqlx",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
@@ -1816,7 +1818,7 @@ dependencies = [
 [[package]]
 name = "gcp-bigquery-client"
 version = "0.28.0"
-source = "git+https://github.com/supabase/gcp-bigquery-client?rev=8035bcd1a7c3f08f8679326c40200b11901e38ed#8035bcd1a7c3f08f8679326c40200b11901e38ed"
+source = "git+https://github.com/supabase/gcp-bigquery-client?rev=1695b2f54b94b3fe9264f4838e06de9e6cf3fda8#1695b2f54b94b3fe9264f4838e06de9e6cf3fda8"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1828,6 +1830,7 @@ dependencies = [
  "prost",
  "prost-build",
  "prost-types",
+ "rand 0.9.5",
  "reqwest 0.12.28",
  "serde",
  "serde_json",

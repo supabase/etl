@@ -13,7 +13,9 @@ use etl::{
         TABLE_SYNC_AFTER_FINISHED_COPY_FP, TABLE_SYNC_AFTER_SYNC_DONE_WRITE_FP,
         TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP, TABLE_SYNC_BEFORE_SLOT_CREATION_FP,
     },
-    store::{StateStore, TableRetryPolicy, TableState, TableStateType, WorkerType},
+    postgres::client::PgReplicationClient,
+    schema::TableId,
+    store::{PostgresStore, StateStore, TableRetryPolicy, TableState, TableStateType, WorkerType},
     test_utils::{
         cdc_workload::notify_on_commit,
         database::{current_xid, replication_slot_state, spawn_source_database},
@@ -21,7 +23,7 @@ use etl::{
         faults::FaultyOp,
         memory_destination::MemoryDestination,
         pipeline::{PipelineBuilder, create_pipeline, random_pipeline_id, wait_for_pipeline_error},
-        store::TestStore,
+        store::{TestStore, wait_for_table_state_type},
         test_destination_wrapper::TestDestinationWrapper,
         test_schema::{
             TableSelection, assert_events_equal, build_expected_users_inserts, insert_orders_data,
@@ -33,10 +35,11 @@ use etl_config::shared::PipelineConfig;
 use etl_postgres::{
     application_name::{apply_worker_application_name, table_sync_worker_application_name},
     slots::EtlReplicationSlot,
+    tokio::test_utils::ReplicationSlotState,
 };
-use etl_telemetry::tracing::init_test_tracing;
+use etl_telemetry::{metrics::init_metrics_handle, tracing::init_test_tracing};
 use fail::FailScenario;
-use tokio_postgres::types::Type;
+use tokio_postgres::types::{PgLsn, Type};
 
 use crate::failpoints::support::{
     assert_table_schema_snapshots, pause_failpoint, wait_for_apply_worker_to_reach,
@@ -842,36 +845,202 @@ async fn table_sync_shutdown_cancels_pending_retry() {
     ));
 }
 
-/// A stored `SyncDone` survives an error before the worker publishes it.
-#[tokio::test(flavor = "multi_thread")]
-async fn table_sync_preserves_sync_done_after_post_write_error() {
+/// The slot PostgreSQL still considers active when the pipeline restarts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldSlot {
+    Neither,
+    Apply,
+    TableSync,
+}
+
+/// Reads the timed apply retry counter, which appears on the first retry.
+fn apply_retries(rendered: &str) -> u64 {
+    rendered
+        .lines()
+        .find(|line| {
+            line.starts_with("etl_worker_errors_total{")
+                && line.contains("worker_type=\"apply\"")
+                && line.contains("error_type=\"timed\"")
+        })
+        .map_or(0, |line| line.split_whitespace().last().unwrap().parse().unwrap())
+}
+
+/// A crash after persisting `SyncDone` leaves a slot that restart can reclaim
+/// without repeating the copy.
+async fn assert_restart_reclaims_table_sync_slot(held: HeldSlot) {
     let _scenario = FailScenario::setup();
     fail::cfg(TABLE_SYNC_AFTER_SYNC_DONE_WRITE_FP, "1*return(timed_retry)").unwrap();
     init_test_tracing();
 
-    let database = spawn_source_database().await;
+    let mut database = spawn_source_database().await;
     let schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
-    let table_id = schema.users_schema().id;
-    let store = TestStore::new();
-    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
-    let mut pipeline = create_pipeline(
-        &database.config,
-        random_pipeline_id(),
-        schema.publication_name(),
-        store.clone(),
-        destination.clone(),
-    );
+    let users = schema.users_schema();
+    let table_id = users.id;
+    let pipeline_id = random_pipeline_id();
+    let apply_slot: String = EtlReplicationSlot::for_apply_worker(&pipeline_id).try_into().unwrap();
+    let slot_name: String =
+        EtlReplicationSlot::for_table_sync_worker(&pipeline_id, table_id).try_into().unwrap();
 
+    insert_users_data(&mut database, &users.name, 1..=1).await;
+
+    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(TestStore::new()));
+    let config = database.config.clone();
+    // Reopen the store on every start to recover only durable state.
+    let new_pipeline = async || {
+        let store = PostgresStore::new(pipeline_id.as_str(), config.clone()).await.unwrap();
+        let pipeline = create_pipeline(
+            &config,
+            pipeline_id.as_str(),
+            schema.publication_name(),
+            store.clone(),
+            destination.clone(),
+        );
+        (pipeline, store)
+    };
+
+    let (mut pipeline, _) = new_pipeline().await;
     pipeline.start().await.unwrap();
-
     let error = wait_for_pipeline_error(&pipeline).await;
 
     assert_eq!(error.kind(), ErrorKind::InvalidState);
+    drop(pipeline);
+
+    database.wait_for_slot_inactive(&apply_slot).await;
+    database.wait_for_slot_inactive(&slot_name).await;
+
+    assert_eq!(
+        database.get_replication_slot_state(&slot_name).await.unwrap(),
+        Some(ReplicationSlotState::Inactive)
+    );
+
+    let (mut restarted, store) = new_pipeline().await;
+
     assert!(matches!(
         store.get_table_state(table_id).await.unwrap(),
         Some(TableState::SyncDone { .. })
     ));
+
+    // Sharing a pipeline name is insufficient without a durable handoff.
+    let untracked_slot: String =
+        EtlReplicationSlot::for_table_sync_worker(&pipeline_id, TableId::new(1))
+            .try_into()
+            .unwrap();
+    database
+        .client
+        .as_ref()
+        .unwrap()
+        .query_one("select pg_create_logical_replication_slot($1, 'pgoutput')", &[&untracked_slot])
+        .await
+        .unwrap();
+
+    let held_name = match held {
+        HeldSlot::Neither => None,
+        HeldSlot::Apply => Some(&apply_slot),
+        HeldSlot::TableSync => Some(&slot_name),
+    };
+    let mut previous = if let Some(name) = held_name {
+        let client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
+        let (stream, _) = client
+            .start_logical_replication(&schema.publication_name(), name, PgLsn::from(0), None)
+            .await
+            .unwrap();
+        Some((stream, client))
+    } else {
+        None
+    };
+
+    let streamed = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
+        .await;
+    let retry = (held == HeldSlot::Apply).then(|| {
+        let metrics = init_metrics_handle().unwrap();
+        let before = apply_retries(&metrics.render());
+        (metrics, before)
+    });
+
+    // A newly created apply slot would miss this change.
+    insert_users_data(&mut database, &users.name, 2..=2).await;
+    restarted.start().await.unwrap();
+
+    if let Some((metrics, before)) = retry {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while apply_retries(&metrics.render()) == before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("apply did not retry while the previous connection held its slot");
+
+        assert_eq!(
+            database.get_replication_slot_state(&slot_name).await.unwrap(),
+            Some(ReplicationSlotState::Inactive)
+        );
+        drop(previous.take());
+    }
+
+    streamed.wait_for(Duration::from_secs(30)).notified().await;
+    wait_for_table_state_type(&store, table_id, TableStateType::Ready, Duration::from_secs(30))
+        .await
+        .unwrap();
+    restarted.shutdown_and_wait().await.unwrap();
+
+    if held == HeldSlot::TableSync {
+        // A live sync slot must survive the first restart. Once idle it
+        // remains eligible even though Apply has already persisted Ready.
+        assert_eq!(
+            database.get_replication_slot_state(&slot_name).await.unwrap(),
+            Some(ReplicationSlotState::Active)
+        );
+        drop(previous);
+        database.wait_for_slot_inactive(&slot_name).await;
+        database.wait_for_slot_inactive(&apply_slot).await;
+
+        let (mut next, reopened) = new_pipeline().await;
+
+        assert_eq!(reopened.get_table_state(table_id).await.unwrap(), Some(TableState::Ready));
+
+        let streamed = destination
+            .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 2)])
+            .await;
+
+        insert_users_data(&mut database, &users.name, 3..=3).await;
+        next.start().await.unwrap();
+        streamed.wait_for(Duration::from_secs(30)).notified().await;
+        next.shutdown_and_wait().await.unwrap();
+    }
+
+    assert_eq!(database.get_replication_slot_state(&slot_name).await.unwrap(), None);
+    assert_eq!(
+        database.get_replication_slot_state(&untracked_slot).await.unwrap(),
+        Some(ReplicationSlotState::Inactive)
+    );
+
+    let events = destination.get_events().await;
+    let grouped = group_events_by_type_and_table_id(&events);
+    let inserts = grouped.get(&(EventType::Insert, table_id)).unwrap();
+    let expected = match held {
+        HeldSlot::TableSync => vec![("user_2", 2), ("user_3", 3)],
+        _ => vec![("user_2", 2)],
+    };
+
+    assert_events_equal(inserts, &build_expected_users_inserts(2, &users, expected));
+    assert_eq!(destination.get_table_rows().await[&table_id].len(), 1);
     assert!(!destination.was_table_dropped_for_copy(table_id).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_reclaims_table_sync_slot_after_sync_done_write() {
+    assert_restart_reclaims_table_sync_slot(HeldSlot::Neither).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_reclaims_table_sync_slot_after_apply_slot_retry() {
+    assert_restart_reclaims_table_sync_slot(HeldSlot::Apply).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_reclaims_table_sync_slot_only_after_it_becomes_idle() {
+    assert_restart_reclaims_table_sync_slot(HeldSlot::TableSync).await;
 }
 
 /// A rejected checkpoint deletion still leaves the completed slot gone.

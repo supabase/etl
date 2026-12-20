@@ -49,15 +49,13 @@ Use the steps below for a custom configuration.
 ## Prerequisites
 
 - Rust 1.95.0, as pinned by `rust-toolchain.toml`.
-- PostgreSQL 14 through 19 configured for logical replication, including a
+- PostgreSQL 15 through 19 configured for logical replication, including a
   replication user and publication. Complete
   [Configure Postgres](/guides/configure-postgres/) first, or use the local
   Postgres from `cargo --locked x init` and run `cargo --locked x seed` for `seed_pub`.
 - ClickHouse 23.5 or newer. Local Docker from `cargo --locked x init` is enough.
 
-PostgreSQL 15 or newer is required for column and row publication filters,
-and PostgreSQL 16 or newer is required when replication connects to a physical
-read replica.
+Replicating from a physical read replica requires PostgreSQL 16 or newer.
 
 ## Build the binary
 

@@ -624,7 +624,7 @@ impl PgReplicationClient {
     /// Returns an error in case of failure or missing slot.
     pub async fn get_slot(&self, slot_name: &str) -> EtlResult<GetSlotResult> {
         let query = format!(
-            r#"select confirmed_flush_lsn from pg_replication_slots where slot_name = {};"#,
+            r#"select confirmed_flush_lsn, active::int as active from pg_replication_slots where slot_name = {};"#,
             quote_literal(slot_name)
         );
 
@@ -633,9 +633,9 @@ impl PgReplicationClient {
             if let SimpleQueryMessage::Row(row) = result {
                 let confirmed_flush_lsn =
                     get_row_value::<PgLsn>(&row, "confirmed_flush_lsn", "pg_replication_slots")?;
-                let slot = GetSlotResult { confirmed_flush_lsn };
+                let active = get_row_value::<u8>(&row, "active", "pg_replication_slots")? != 0;
 
-                return Ok(slot);
+                return Ok(GetSlotResult { confirmed_flush_lsn, active });
             }
         }
 

@@ -51,7 +51,7 @@ impl TableSyncMonitor {
             loop {
                 ticker.tick().await;
 
-                match replication_lag_monitor.get_slot_state(&slot_name).await {
+                match replication_lag_monitor.source_pool().get_slot_state(&slot_name).await {
                     Ok(slot_state) => {
                         if slot_state != SlotState::Invalidated {
                             continue;
