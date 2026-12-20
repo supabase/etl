@@ -1,6 +1,6 @@
 use core::str;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     str::FromStr,
     sync::Arc,
@@ -41,6 +41,7 @@ pub(crate) const DDL_MESSAGE_PREFIX: &str = "supabase_etl_ddl";
 /// Unknown fields are ignored on purpose so the SQL payload can grow richer
 /// without forcing a synchronized rollout of every consumer.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "SchemaChangeMessagePayload")]
 pub(crate) struct SchemaChangeMessage {
     /// The command tag from `pg_event_trigger_ddl_commands().command_tag`.
     pub(crate) command_tag: String,
@@ -59,7 +60,209 @@ pub(crate) struct SchemaChangeMessage {
     /// The identity metadata emitted by Postgres for this table snapshot.
     pub(crate) identity: IdentityMessage,
     /// The columns of the table after the schema change.
+    ///
+    /// Fields that [`Self::capture`] does not mark as written may come from a
+    /// stale transaction snapshot.
     pub(crate) columns: Vec<ColumnSchemaMessage>,
+    /// Which captured fields describe the current table definition.
+    pub(crate) capture: ColumnCapture,
+}
+
+/// What a schema change message can report reliably about its columns.
+///
+/// The trigger reads catalogs through the DDL transaction's snapshot. Under
+/// `REPEATABLE READ` or `SERIALIZABLE`, that snapshot can predate another
+/// transaction's committed DDL, so a full column list can omit or revert
+/// changes ETL already stored. Catalog rows the transaction wrote itself are
+/// always current.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ColumnCapture {
+    /// Payloads from triggers before written markers describe every column
+    /// from the transaction snapshot and replace the stored schema.
+    Snapshot,
+    /// The catalog rows this transaction wrote, applied over the stored
+    /// schema.
+    Written(WrittenColumns),
+}
+
+/// The catalog rows a DDL transaction wrote for one table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WrittenColumns {
+    /// Writes by column number, for every captured column.
+    writes: HashMap<i32, ColumnWrites>,
+    /// Columns this transaction dropped.
+    dropped_attnums: Vec<i32>,
+    /// Columns whose default this statement removed, by their current name.
+    removed_default_columns: Vec<String>,
+}
+
+/// Which catalog rows a transaction wrote for one column.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ColumnWrites {
+    /// The `pg_attribute` row: name, type, nullability and missing value.
+    column: bool,
+    /// The `pg_attrdef` row: the default expression.
+    default: bool,
+    /// Whether the written `pg_attribute` row says a default exists.
+    has_default: bool,
+}
+
+impl WrittenColumns {
+    /// Applies the written fields of `captured` over `previous`.
+    ///
+    /// Unwritten fields keep their stored values, because the transaction
+    /// snapshot may not see changes that earlier transactions committed.
+    /// Unwritten columns missing from `previous` are stale versions of
+    /// columns another transaction dropped. Without a stored schema, the
+    /// captured columns are the best available description.
+    fn apply(
+        &self,
+        previous: Option<&TableSchema>,
+        captured: Vec<ColumnSchema>,
+    ) -> Vec<ColumnSchema> {
+        let mut columns: BTreeMap<i32, ColumnSchema> = previous
+            .map(|previous| {
+                previous
+                    .column_schemas
+                    .iter()
+                    .map(|column| (column.ordinal_position, column.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for column in captured {
+            let writes = self.writes.get(&column.ordinal_position).copied().unwrap_or_default();
+
+            match columns.get_mut(&column.ordinal_position) {
+                Some(stored) if writes.column => {
+                    // A written row without a written default can still point
+                    // at a default the snapshot cannot see.
+                    let default_expression = if writes.default || !writes.has_default {
+                        column.default_expression.clone()
+                    } else {
+                        stored.default_expression.take()
+                    };
+                    *stored = column.with_default_expression_option(default_expression);
+                }
+                Some(stored) => {
+                    if writes.default {
+                        stored.default_expression = column.default_expression;
+                    }
+                    // Identity comes from the message for every column.
+                    stored.primary_key_ordinal_position = column.primary_key_ordinal_position;
+                }
+                None if writes.column || previous.is_none() => {
+                    columns.insert(column.ordinal_position, column);
+                }
+                None => {}
+            }
+        }
+
+        for attnum in &self.dropped_attnums {
+            columns.remove(attnum);
+        }
+
+        // Names are current after this statement's column writes.
+        for name in &self.removed_default_columns {
+            for column in columns.values_mut().filter(|column| &column.name == name) {
+                column.default_expression = None;
+            }
+        }
+
+        columns.into_values().collect()
+    }
+}
+
+/// A schema change message as emitted, before written markers are checked.
+#[derive(Deserialize)]
+struct SchemaChangeMessagePayload {
+    command_tag: String,
+    publication_name: Option<String>,
+    nspname: String,
+    relname: String,
+    oid: u32,
+    identity: IdentityMessage,
+    columns: Vec<ColumnPayload>,
+    /// Columns this transaction dropped, absent from older payloads.
+    #[serde(default)]
+    dropped_attnums: Option<Vec<i32>>,
+    /// Defaults this statement removed, absent from older payloads.
+    #[serde(default)]
+    removed_default_columns: Option<Vec<String>>,
+}
+
+/// One captured column with its written markers, absent from older payloads.
+#[derive(Deserialize)]
+struct ColumnPayload {
+    #[serde(flatten)]
+    column: ColumnSchemaMessage,
+    #[serde(default)]
+    written: Option<bool>,
+    #[serde(default)]
+    default_written: Option<bool>,
+    #[serde(default)]
+    has_default: Option<bool>,
+}
+
+impl TryFrom<SchemaChangeMessagePayload> for SchemaChangeMessage {
+    type Error = &'static str;
+
+    fn try_from(payload: SchemaChangeMessagePayload) -> Result<Self, Self::Error> {
+        let marked_columns = payload
+            .columns
+            .iter()
+            .filter(|column| {
+                column.written.is_some()
+                    || column.default_written.is_some()
+                    || column.has_default.is_some()
+            })
+            .count();
+        let marked_message =
+            payload.dropped_attnums.is_some() || payload.removed_default_columns.is_some();
+
+        // A payload either predates written markers or carries all of them.
+        // Mixing would silently treat stale fields as written.
+        let capture = if marked_columns == 0 && !marked_message {
+            ColumnCapture::Snapshot
+        } else {
+            let mut writes = HashMap::with_capacity(payload.columns.len());
+            for column in &payload.columns {
+                let (Some(written), Some(default_written), Some(has_default)) =
+                    (column.written, column.default_written, column.has_default)
+                else {
+                    return Err("Incomplete written column markers");
+                };
+
+                writes.insert(
+                    column.column.attnum,
+                    ColumnWrites { column: written, default: default_written, has_default },
+                );
+            }
+
+            let (Some(dropped_attnums), Some(removed_default_columns)) =
+                (payload.dropped_attnums, payload.removed_default_columns)
+            else {
+                return Err("Incomplete written column markers");
+            };
+
+            ColumnCapture::Written(WrittenColumns {
+                writes,
+                dropped_attnums,
+                removed_default_columns,
+            })
+        };
+
+        Ok(Self {
+            command_tag: payload.command_tag,
+            publication_name: payload.publication_name,
+            nspname: payload.nspname,
+            relname: payload.relname,
+            oid: payload.oid,
+            identity: payload.identity,
+            columns: payload.columns.into_iter().map(|column| column.column).collect(),
+            capture,
+        })
+    }
 }
 
 impl SchemaChangeMessage {
@@ -87,15 +290,28 @@ impl SchemaChangeMessage {
     /// This is used to update the stored table schema when a DDL change is
     /// detected. The snapshot ID identifies both the transaction's COMMIT
     /// record start and the logical DDL message LSN within that transaction.
-    pub(crate) fn into_table_schema(self, snapshot_id: SnapshotId) -> TableSchema {
-        build_table_schema(
-            self.table_id(),
+    ///
+    /// `previous` is the newest stored schema before this message. Payloads
+    /// with written markers apply only written fields over it; older payloads
+    /// replace it.
+    pub(crate) fn into_table_schema(
+        self,
+        snapshot_id: SnapshotId,
+        previous: Option<&TableSchema>,
+    ) -> TableSchema {
+        let captured = build_column_schemas(self.columns, self.identity.primary_key_attnums);
+        let column_schemas = match &self.capture {
+            ColumnCapture::Snapshot => captured,
+            ColumnCapture::Written(written) => written.apply(previous, captured),
+        };
+
+        TableSchema::with_snapshot_id(
+            TableId::new(self.oid),
             TableName::new(self.nspname, self.relname),
-            self.columns,
-            self.identity.primary_key_attnums,
-            self.identity.primary_key_condeferrable,
+            column_schemas,
             snapshot_id,
         )
+        .with_primary_key_deferrable(self.identity.primary_key_condeferrable)
     }
 }
 
@@ -1496,7 +1712,7 @@ mod tests {
         }"#
         .parse::<SchemaChangeMessage>()
         .unwrap()
-        .into_table_schema(SnapshotId::initial());
+        .into_table_schema(SnapshotId::initial(), None);
 
         assert!(!schema.primary_key_deferrable);
     }
@@ -1518,9 +1734,250 @@ mod tests {
         }"#
         .parse::<SchemaChangeMessage>()
         .unwrap()
-        .into_table_schema(SnapshotId::initial());
+        .into_table_schema(SnapshotId::initial(), None);
 
         assert!(schema.primary_key_deferrable);
+    }
+
+    /// One captured column for a written-marker payload.
+    fn written_column(
+        attnum: i32,
+        name: &str,
+        default_expression: Option<&str>,
+        (written, default_written, has_default): (bool, bool, bool),
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "attname": name, "attnum": attnum, "atttypid": Type::INT4.oid(),
+            "atttypmod": -1, "formatted_type": "integer", "attnotnull": false,
+            "default_expression": default_expression,
+            "written": written, "default_written": default_written, "has_default": has_default
+        })
+    }
+
+    /// Applies a written-marker payload over `previous` columns.
+    fn apply_written_message(
+        previous: Vec<ColumnSchema>,
+        columns: Vec<serde_json::Value>,
+        dropped_attnums: &[i32],
+        removed_default_columns: &[&str],
+    ) -> Vec<(i32, String, Option<String>)> {
+        let previous = TableSchema::new(
+            TableId::new(42),
+            TableName::new("public".to_owned(), "items".to_owned()),
+            previous,
+        );
+        let message = serde_json::json!({
+            "command_tag": "ALTER TABLE", "nspname": "public", "relname": "items", "oid": 42,
+            "identity": { "primary_key_attnums": [], "relreplident": "d", "replica_identity_attnums": [] },
+            "columns": columns,
+            "dropped_attnums": dropped_attnums,
+            "removed_default_columns": removed_default_columns,
+        });
+
+        message
+            .to_string()
+            .parse::<SchemaChangeMessage>()
+            .unwrap()
+            .into_table_schema(SnapshotId::initial(), Some(&previous))
+            .column_schemas
+            .into_iter()
+            .map(|column| (column.ordinal_position, column.name, column.default_expression))
+            .collect()
+    }
+
+    fn int_column(attnum: i32, name: &str, default_expression: Option<&str>) -> ColumnSchema {
+        ColumnSchema::new(name.to_owned(), Type::INT4, -1, attnum, true)
+            .with_default_expression_option(default_expression.map(str::to_owned))
+    }
+
+    fn summary(columns: &[(i32, &str, Option<&str>)]) -> Vec<(i32, String, Option<String>)> {
+        columns
+            .iter()
+            .map(|(attnum, name, default)| {
+                (*attnum, (*name).to_owned(), default.map(str::to_owned))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn schema_change_message_without_written_markers_replaces_the_stored_schema() {
+        let message = serde_json::json!({
+            "command_tag": "ALTER TABLE", "nspname": "public", "relname": "items", "oid": 42,
+            "identity": { "primary_key_attnums": [], "relreplident": "d", "replica_identity_attnums": [] },
+            "columns": [{
+                "attname": "a", "attnum": 2, "atttypid": Type::INT4.oid(), "atttypmod": -1,
+                "formatted_type": "integer", "attnotnull": false, "default_expression": null
+            }]
+        });
+        let previous = TableSchema::new(
+            TableId::new(42),
+            TableName::new("public".to_owned(), "items".to_owned()),
+            vec![int_column(1, "id", None), int_column(2, "a", None)],
+        );
+
+        let message = message.to_string().parse::<SchemaChangeMessage>().unwrap();
+        let schema = message.into_table_schema(SnapshotId::initial(), Some(&previous));
+
+        assert_eq!(schema.column_schemas.len(), 1);
+        assert_eq!(schema.column_schemas[0].name, "a");
+    }
+
+    #[test]
+    fn schema_change_message_rejects_incomplete_written_markers() {
+        let complete = serde_json::json!({
+            "command_tag": "ALTER TABLE", "nspname": "public", "relname": "items", "oid": 42,
+            "identity": { "primary_key_attnums": [], "relreplident": "d", "replica_identity_attnums": [] },
+            "columns": [written_column(2, "a", None, (true, false, false))],
+            "dropped_attnums": [],
+            "removed_default_columns": []
+        });
+        assert!(complete.to_string().parse::<SchemaChangeMessage>().is_ok());
+
+        let mut missing_column_marker = complete.clone();
+        missing_column_marker["columns"][0].as_object_mut().unwrap().remove("has_default");
+        let mut missing_message_marker = complete.clone();
+        missing_message_marker.as_object_mut().unwrap().remove("dropped_attnums");
+        let mut markers_without_columns = complete;
+        markers_without_columns["columns"][0].as_object_mut().unwrap().remove("written");
+        markers_without_columns["columns"][0].as_object_mut().unwrap().remove("default_written");
+        markers_without_columns["columns"][0].as_object_mut().unwrap().remove("has_default");
+
+        for payload in [missing_column_marker, missing_message_marker, markers_without_columns] {
+            let error = payload.to_string().parse::<SchemaChangeMessage>().unwrap_err();
+
+            assert_eq!(error.kind(), ErrorKind::ConversionError);
+        }
+    }
+
+    /// A stale snapshot omits a column an earlier transaction added and still
+    /// shows the old name of a column it renamed.
+    #[test]
+    fn written_columns_keep_changes_a_stale_snapshot_cannot_see() {
+        let columns = apply_written_message(
+            vec![
+                int_column(1, "id", None),
+                int_column(2, "a", None),
+                int_column(3, "renamed_b", None),
+                int_column(4, "c", None),
+            ],
+            vec![
+                written_column(1, "id", None, (false, false, false)),
+                written_column(2, "a2", None, (true, false, false)),
+                written_column(3, "b", None, (false, false, false)),
+            ],
+            &[],
+            &[],
+        );
+
+        assert_eq!(
+            columns,
+            summary(&[(1, "id", None), (2, "a2", None), (3, "renamed_b", None), (4, "c", None)])
+        );
+    }
+
+    #[test]
+    fn written_columns_ignore_stale_versions_of_columns_dropped_earlier() {
+        let columns = apply_written_message(
+            vec![int_column(1, "id", None)],
+            vec![
+                written_column(1, "id", None, (false, false, false)),
+                written_column(2, "dropped_elsewhere", None, (false, false, false)),
+            ],
+            &[],
+            &[],
+        );
+
+        assert_eq!(columns, summary(&[(1, "id", None)]));
+    }
+
+    #[test]
+    fn written_columns_remove_columns_this_transaction_dropped() {
+        let columns = apply_written_message(
+            vec![int_column(1, "id", None), int_column(4, "c", None)],
+            // The stale snapshot can still show the dropped column as live.
+            vec![
+                written_column(1, "id", None, (false, false, false)),
+                written_column(4, "c", None, (false, false, false)),
+            ],
+            &[4],
+            &[],
+        );
+
+        assert_eq!(columns, summary(&[(1, "id", None)]));
+    }
+
+    #[test]
+    fn written_columns_take_defaults_only_from_written_rows() {
+        let columns = apply_written_message(
+            vec![
+                int_column(1, "kept", Some("5")),
+                int_column(2, "renamed", Some("6")),
+                int_column(3, "cleared", Some("7")),
+                int_column(4, "replaced", Some("8")),
+            ],
+            vec![
+                // Unwritten: the stale default is ignored.
+                written_column(1, "kept", Some("1"), (false, false, true)),
+                // Written column whose default exists but was not written.
+                written_column(2, "renamed2", Some("2"), (true, false, true)),
+                // Written column without a default.
+                written_column(3, "cleared", None, (true, false, false)),
+                // Written default on an otherwise unwritten column.
+                written_column(4, "replaced", Some("9"), (false, true, true)),
+            ],
+            &[],
+            &[],
+        );
+
+        assert_eq!(
+            columns,
+            summary(&[
+                (1, "kept", Some("5")),
+                (2, "renamed2", Some("6")),
+                (3, "cleared", None),
+                (4, "replaced", Some("9")),
+            ])
+        );
+    }
+
+    /// A stale snapshot cannot see a default another transaction added and
+    /// this one removed, so the removal arrives by the column's current name.
+    #[test]
+    fn written_columns_remove_defaults_by_name_after_column_writes() {
+        let columns = apply_written_message(
+            vec![int_column(2, "a", Some("5")), int_column(3, "b", Some("9"))],
+            vec![
+                written_column(2, "a_old", None, (true, false, true)),
+                written_column(3, "b", None, (false, false, false)),
+            ],
+            &[],
+            &["a_old"],
+        );
+
+        assert_eq!(columns, summary(&[(2, "a_old", None), (3, "b", Some("9"))]));
+    }
+
+    #[test]
+    fn written_columns_without_a_stored_schema_use_the_captured_columns() {
+        let message = serde_json::json!({
+            "command_tag": "ALTER TABLE", "nspname": "public", "relname": "items", "oid": 42,
+            "identity": { "primary_key_attnums": [], "relreplident": "d", "replica_identity_attnums": [] },
+            "columns": [
+                written_column(1, "id", None, (false, false, false)),
+                written_column(2, "c", Some("1"), (false, false, true)),
+            ],
+            "dropped_attnums": [2],
+            "removed_default_columns": []
+        });
+
+        let schema = message
+            .to_string()
+            .parse::<SchemaChangeMessage>()
+            .unwrap()
+            .into_table_schema(SnapshotId::initial(), None);
+
+        assert_eq!(schema.column_schemas.len(), 1);
+        assert_eq!(schema.column_schemas[0].name, "id");
     }
 
     fn event_schema(columns: Vec<ColumnSchema>) -> ReplicatedTableSchema {

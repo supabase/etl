@@ -537,8 +537,9 @@ pub fn check_pgoutput_relation_materialization(data: &[u8]) {
     let primary_key_attnums: HashSet<i32> =
         schema_change.identity.primary_key_attnums.iter().copied().collect();
     let identity = schema_change.identity.clone();
-    let table_schema =
-        Arc::new(schema_change.into_table_schema(SnapshotId::new(PgLsn::from(1), PgLsn::from(1))));
+    let table_schema = Arc::new(
+        schema_change.into_table_schema(SnapshotId::new(PgLsn::from(1), PgLsn::from(1)), None),
+    );
     assert_eq!(table_schema.column_schemas.len(), column_count);
     assert!(
         table_schema

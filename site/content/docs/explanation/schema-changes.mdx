@@ -568,7 +568,18 @@ catalog queries. PostgreSQL's internal relation cache can recognize the newer
 table definition without refreshing the SQL snapshot. Acquiring a table lock
 or committing the transaction does not repair an incomplete captured schema.
 
-Run migrations in short, fresh `READ COMMITTED` transactions on the source.
+Column changes are safe under these snapshots. The trigger marks the column and
+default catalog rows the transaction wrote itself, which always describe the
+current definition, and lists columns it dropped. A `sql_drop` trigger records
+defaults the statement removed, including ones the snapshot never saw. ETL
+applies only those changes over its stored schema, keeping earlier
+transactions' changes. For example, if one transaction adds `email` while
+another, using an older snapshot, renames `name` to `full_name`, the stored
+schema has both columns.
+
+Identity, table names, and publication filters are still read from the
+transaction snapshot. Run migrations in short, fresh `READ COMMITTED`
+transactions on the source.
 Changing ETL's connection isolation does not change the trigger's visibility.
 `SERIALIZABLE` is not a workaround: it does not guarantee that every affected
 DDL transaction will abort. See PostgreSQL's

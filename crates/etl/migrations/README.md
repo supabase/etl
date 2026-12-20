@@ -20,6 +20,15 @@ for supported `ALTER TABLE` and
 `ALTER PUBLICATION` commands. Messages roll back with their DDL and are assumed
 to come from the trusted ETL source trigger.
 
+The trigger reads catalogs through the DDL transaction's snapshot, which can be
+stale under `REPEATABLE READ` or `SERIALIZABLE`. Each column therefore marks
+whether this transaction wrote its `pg_attribute` row (`written`) and its
+`pg_attrdef` row (`default_written`), and messages list `dropped_attnums`.
+A `sql_drop` trigger records defaults the statement removed in the
+transaction-local `supabase_etl.removed_defaults` setting, which the message
+trigger reports as `removed_default_columns` and clears. ETL applies only
+written fields over its stored schema; payloads without markers replace it.
+
 Copy and CDC share three catalog helpers:
 
 - `etl.describe_table_columns` returns non-generated columns in physical

@@ -1404,6 +1404,80 @@ async fn ddl_metric_labels_preserve_supported_tags_and_bound_unknown_tags() {
     }
 }
 
+/// DDL in a transaction whose snapshot predates another transaction's DDL
+/// keeps both transactions' changes, including a default the stale snapshot
+/// never saw, and later rows decode with the combined schema.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_snapshot_ddl_keeps_concurrent_schema_changes() {
+    init_test_tracing();
+
+    let SyncedPipeline { database, table_name, table_id, store, destination, pipeline, .. } =
+        SyncedPipeline::start(
+            "stale_snapshot_ddl",
+            &[("name", "text"), ("age", "integer default 5")],
+        )
+        .await;
+    let table = table_name.as_quoted_identifier();
+
+    // Initial schema, two concurrent statements and two stale statements.
+    let schema_stored_notify = store.notify_on_table_schema_count(table_id, 5).await;
+    let insert_notify = destination
+        .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table_id, 1)])
+        .await;
+
+    // The first statement takes the repeatable read snapshot before the
+    // concurrent DDL commits.
+    let stale = database.duplicate().await;
+    let stale_client = stale.client.as_ref().unwrap();
+    stale_client.batch_execute("begin isolation level repeatable read; select 1").await.unwrap();
+
+    database.run_sql(&format!("alter table {table} add column email text")).await.unwrap();
+    database.run_sql(&format!("alter table {table} alter column age set default 7")).await.unwrap();
+
+    stale_client
+        .batch_execute(&format!(
+            "alter table {table} rename column name to full_name;
+             alter table {table} alter column age drop default;
+             commit"
+        ))
+        .await
+        .unwrap();
+
+    schema_stored_notify.notified().await;
+
+    database
+        .run_sql(&format!(
+            "insert into {table} (full_name, age, email) values ('Alice', 25, 'alice@example.com')"
+        ))
+        .await
+        .unwrap();
+
+    // A stale stored schema stops the pipeline at this row instead.
+    insert_notify.notified().await;
+
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    let table_schemas = store.table_schema_snapshots().await;
+    let latest = &table_schemas.get(&table_id).unwrap().last().unwrap().1;
+    assert_table_schema_column_names_types(
+        latest,
+        &[
+            ("id", Type::INT8),
+            ("full_name", Type::TEXT),
+            ("age", Type::INT4),
+            ("email", Type::TEXT),
+        ],
+    );
+    let age = latest.column_schemas.iter().find(|column| column.name == "age").unwrap();
+    assert_eq!(age.default_expression, None);
+
+    let events = destination.get_events().await;
+    let Event::Insert(insert) = get_last_insert_event(&events, table_id) else {
+        panic!("expected insert event");
+    };
+    assert_eq!(insert.table_row.values().len(), 4);
+}
+
 /// A column swap whose snapshot was never captured stops replication before
 /// the stale decoder writes source values into the wrong columns, including
 /// when a harmless width change precedes the swapped columns.

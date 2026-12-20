@@ -2557,7 +2557,26 @@ where
         // The `remote_final_lsn` is the `commit_lsn` of the current
         // transaction.
         let snapshot_id = schema_snapshot_id_from_message(remote_final_lsn, message);
-        let table_schema = schema_change_message.into_table_schema(snapshot_id);
+
+        // Messages with written markers apply over the newest stored schema,
+        // which already includes every earlier transaction's changes.
+        let previous_schema = match self.schema_store.get_table_schema(&table_id, snapshot_id).await
+        {
+            Ok(previous_schema) => previous_schema,
+            Err(err) => {
+                counter!(
+                    ETL_DDL_SCHEMA_CHANGES_TOTAL,
+                    WORKER_TYPE_LABEL => self.worker_context.worker_type().as_str(),
+                    COMMAND_TAG_LABEL => command_tag,
+                    OUTCOME_LABEL => "failed_store",
+                )
+                .increment(1);
+
+                return Err(err);
+            }
+        };
+        let table_schema =
+            schema_change_message.into_table_schema(snapshot_id, previous_schema.as_deref());
         let previous_state = self.table_decoding_states.remove(&table_id);
         self.table_decoding_states
             .insert(table_id, TableDecodingState::pending_relation(snapshot_id, previous_state));
