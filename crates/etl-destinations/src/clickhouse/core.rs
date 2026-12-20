@@ -42,6 +42,7 @@ use crate::{
             CDC_LSN_COLUMN_NAME, CDC_OPERATION_COLUMN_NAME, CDC_TX_ORDINAL_COLUMN_NAME,
             CURRENT_VIEW_SUFFIX, clickhouse_type, create_current_view_sql, create_table_sql,
             drop_current_view_sql, supports_column_default, trailing_cdc_columns,
+            validate_type_changes,
         },
     },
     recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
@@ -144,37 +145,24 @@ fn cdc_columns(
     }
 }
 
-/// Builds a destination row from user cells and their CDC metadata.
-///
-/// Infinite dates and timestamps are rejected here, while the batch is
-/// prepared, so they fail it before any INSERT statement is sent.
-fn clickhouse_row(
-    cells: Vec<Cell>,
-    operation: CdcOperation,
-    event_position: EventPosition,
+/// Validates the entire copy before any INSERT, then moves cell vectors into
+/// the encoder one at a time without allocating another batch of rows.
+fn clickhouse_copy_rows(
+    table_rows: Vec<TableRow>,
     engine: ClickHouseEngine,
-) -> EtlResult<ClickHouseRow> {
-    ensure_finite_temporals(&cells)?;
+) -> EtlResult<impl ExactSizeIterator<Item = ClickHouseRow>> {
+    for row in &table_rows {
+        ensure_finite_temporals(row.values())?;
+    }
 
-    Ok(ClickHouseRow { cells, cdc: cdc_columns(operation, event_position, engine) })
+    let cdc = copy_cdc_columns(engine);
+    Ok(table_rows.into_iter().map(move |row| ClickHouseRow { cells: row.into_values(), cdc }))
 }
 
-/// Builds the destination row for one initial-copy row.
-///
-/// Initial-copy rows are tagged as INSERT with LSN 0 / tx_ordinal 0 (sentinel
-/// meaning "this row pre-dates the streaming cursor"). For ReplacingMergeTree,
-/// any streaming event then wins on FINAL because its packed `_etl_version` is
-/// non-zero.
-pub(super) fn clickhouse_copy_row(
-    table_row: TableRow,
-    engine: ClickHouseEngine,
-) -> EtlResult<ClickHouseRow> {
-    clickhouse_row(
-        table_row.into_values(),
-        CdcOperation::Insert,
-        EventPosition::new(PgLsn::from(0), 0),
-        engine,
-    )
+/// Initial rows predate the streaming cursor. A zero position ensures that
+/// subsequent changes win on ReplacingMergeTree.
+pub(super) fn copy_cdc_columns(engine: ClickHouseEngine) -> CdcColumns {
+    cdc_columns(CdcOperation::Insert, EventPosition::new(PgLsn::from(0), 0), engine)
 }
 
 /// Returns the ClickHouse columns ETL expects for a replicated schema under the
@@ -261,75 +249,6 @@ fn clickhouse_add_column_definition(
             },
         );
     (destination_column_schema, !preserve_not_null)
-}
-
-/// Returns whether `typ` holds wall-clock timestamps without a time zone.
-fn is_wall_clock_timestamp(typ: &Type) -> bool {
-    matches!(*typ, Type::TIMESTAMP | Type::TIMESTAMP_ARRAY)
-}
-
-/// Rejects source type changes that change the mapped ClickHouse type before
-/// any metadata or DDL mutation.
-///
-/// ETL does not alter ClickHouse column types. Postgres rewrites existing rows
-/// with its own cast or `USING` expression and emits no row events for that
-/// rewrite, so a ClickHouse `CAST` of the stored rows could disagree with the
-/// source. Writing new rows into the old column would instead reinterpret
-/// RowBinary bytes or fail every insert. Changes that keep the mapped type,
-/// such as `varchar(50)` to `varchar(100)`, need no DDL and are accepted.
-///
-/// `timestamp` and `timestamptz` share a ClickHouse type, but a change between
-/// them is still rejected: Postgres converts existing values through the
-/// session time zone, so stored ClickHouse rows would no longer match.
-fn ensure_clickhouse_type_changes_are_supported(
-    table_name: &str,
-    plan: &SchemaPlan,
-) -> EtlResult<()> {
-    for operation in plan.ordered_operations() {
-        let SchemaOperation::AlterColumn { alteration } = operation else {
-            continue;
-        };
-        if alteration.kind() != ColumnAlterationKind::Type {
-            continue;
-        }
-
-        let before = alteration.before_column_schema();
-        let after = alteration.after_column_schema();
-        // Nullability is a separate alteration kind, so compare the types
-        // alone.
-        let before_type = clickhouse_type(&before.typ, false, false);
-        let after_type = clickhouse_type(&after.typ, false, false);
-        if before_type != after_type {
-            return Err(etl_error!(
-                ErrorKind::SourceSchemaError,
-                "ClickHouse cannot apply a source column type change",
-                format!(
-                    "Table '{table_name}' changes column '{}' from {} to {}, which changes its \
-                     ClickHouse type from '{before_type}' to '{after_type}'. ETL does not convert \
-                     existing ClickHouse rows. Resynchronize the table.",
-                    after.name,
-                    before.typ.name(),
-                    after.typ.name(),
-                )
-            ));
-        }
-        if is_wall_clock_timestamp(&before.typ) != is_wall_clock_timestamp(&after.typ) {
-            return Err(etl_error!(
-                ErrorKind::SourceSchemaError,
-                "ClickHouse cannot apply a source column type change",
-                format!(
-                    "Table '{table_name}' changes column '{}' from {} to {}. Postgres converts \
-                     existing values through the session time zone, and ETL does not convert \
-                     existing ClickHouse rows. Resynchronize the table.",
-                    after.name,
-                    before.typ.name(),
-                    after.typ.name(),
-                )
-            ));
-        }
-    }
-
-    Ok(())
 }
 
 /// Returns physical user columns after validating the trailing ETL columns.
@@ -474,8 +393,6 @@ fn summarize_column_names<'a>(column_names: impl IntoIterator<Item = &'a str>) -
 }
 
 /// Rejects the previous MergeTree column layout without attempting repair.
-///
-/// This check is only relevant to tables created during the closed alpha.
 ///
 /// Only the missing transaction ordinal is recognized: other name/order drift,
 /// metadata types, and an existing source column with that name are not treated
@@ -1601,11 +1518,7 @@ where
         batch_id: Option<TableCopyBatchId>,
         table_rows: Vec<TableRow>,
     ) -> EtlResult<()> {
-        let engine = self.inserter_config.engine;
-        let rows = table_rows
-            .into_iter()
-            .map(|table_row| clickhouse_copy_row(table_row, engine))
-            .collect::<EtlResult<_>>()?;
+        let rows = clickhouse_copy_rows(table_rows, self.inserter_config.engine)?;
 
         self.client
             .insert_rows(
@@ -1715,7 +1628,7 @@ where
         let clickhouse_table_name = metadata.table_id();
         let plan = current_schema.plan_schema_change(new_schema, CLICKHOUSE_COLUMN_NAME_MAPPING)?;
         ensure_clickhouse_renames_are_supported(clickhouse_table_name, &plan)?;
-        ensure_clickhouse_type_changes_are_supported(clickhouse_table_name, &plan)?;
+        validate_type_changes(clickhouse_table_name, &plan)?;
         if matches!(self.inserter_config.engine, ClickHouseEngine::ReplacingMergeTree) {
             reject_pk_alters_under_replacing_merge_tree(
                 clickhouse_table_name,
@@ -1724,11 +1637,7 @@ where
                 new_schema,
             )?;
         }
-        // Applied metadata proves the table is at the current layout, so the
-        // current endpoint alone identifies a closed-alpha MergeTree table.
-        // Reject it before any cache, metadata, or DDL mutation so the operator
-        // sees the upgrade instruction with the table and metadata untouched,
-        // exactly as the DML and recovery paths behave.
+        // Reject legacy layouts before mutating cached or persisted state.
         let actual_columns = self.client.table_columns(clickhouse_table_name).await?;
         reject_legacy_merge_tree_layout(
             clickhouse_table_name,
@@ -1762,7 +1671,6 @@ where
             return Err(err);
         }
 
-        // Mark as Applied.
         self.store
             .store_destination_table_metadata(table_id, updated_metadata.to_applied())
             .await?;
@@ -1795,7 +1703,7 @@ where
     ) -> EtlResult<()> {
         let is_replacing_merge_tree =
             matches!(self.inserter_config.engine, ClickHouseEngine::ReplacingMergeTree);
-        ensure_clickhouse_type_changes_are_supported(clickhouse_table_name, plan)?;
+        validate_type_changes(clickhouse_table_name, plan)?;
         if plan.is_empty() {
             if is_replacing_merge_tree {
                 self.refresh_current_view(clickhouse_table_name, after_schema).await?;
@@ -2058,9 +1966,15 @@ where
                 }
             }
 
+            // Release the backing event allocation before the last network
+            // write.
+            if event_iter.len() == 0 {
+                drop(event_iter);
+                return self.flush_pending_rows(pending).await;
+            }
+
             self.flush_pending_rows(pending).await?;
 
-            // Process Relation events (schema changes) sequentially.
             while let Some(Event::Relation(_)) = event_iter.peek() {
                 if let Some(Event::Relation(relation)) = event_iter.next() {
                     self.handle_relation_event(&relation.replicated_table_schema).await?;
@@ -2115,12 +2029,15 @@ where
             let max_bytes = self.inserter_config.max_bytes_per_insert;
 
             tasks.spawn(async move {
-                let rows = rows
-                    .into_iter()
-                    .map(|PendingRow { operation, event_position, cells }| {
-                        clickhouse_row(cells, operation, event_position, engine)
-                    })
-                    .collect::<EtlResult<_>>()?;
+                // Keep validation ahead of the first statement for this table.
+                for row in &rows {
+                    ensure_finite_temporals(&row.cells)?;
+                }
+
+                let rows = rows.into_iter().map(move |row| ClickHouseRow {
+                    cells: row.cells,
+                    cdc: cdc_columns(row.operation, row.event_position, engine),
+                });
 
                 client
                     .insert_rows(
@@ -2923,14 +2840,22 @@ mod tests {
             ColumnSchema, IdentityMask, PgLsn, ReplicationMask, SnapshotId, TableName, TableSchema,
         },
     };
+    use etl_config::shared::DestinationKind;
 
     use super::*;
-    use crate::clickhouse::{
-        encoding::{ColumnEncoding, encode_cell, encode_row},
-        schema::{
-            CDC_LSN_COLUMN_NAME, CDC_OPERATION_COLUMN_NAME, CDC_TX_ORDINAL_COLUMN_NAME,
-            ETL_DELETED_COLUMN_NAME, ETL_VERSION_COLUMN_NAME, clickhouse_column_type,
+    use crate::{
+        clickhouse::{
+            encoding::{ColumnEncoding, encode_cell, encode_row},
+            schema::{
+                CDC_LSN_COLUMN_NAME, CDC_OPERATION_COLUMN_NAME, CDC_TX_ORDINAL_COLUMN_NAME,
+                ETL_DELETED_COLUMN_NAME, ETL_VERSION_COLUMN_NAME, clickhouse_column_type,
+            },
         },
+        test_utils::{
+            replicated_schema, replicated_schema_with_column_name,
+            replicated_schema_with_partial_primary_key, replicated_schema_with_primary_key_type,
+        },
+        type_change::tests::assert_type_change_matrix,
     };
 
     /// Creates a synthetic composite snapshot ID for tests.
@@ -2940,6 +2865,15 @@ mod tests {
 
     fn clickhouse_column(name: &str, type_name: &str) -> ClickHouseTableColumn {
         ClickHouseTableColumn { name: name.to_owned(), type_name: type_name.to_owned() }
+    }
+
+    #[test]
+    fn type_change_matrix() {
+        assert_type_change_matrix(
+            DestinationKind::ClickHouse,
+            CLICKHOUSE_COLUMN_NAME_MAPPING,
+            |_, plan| validate_type_changes("events", plan),
+        );
     }
 
     /// Builds a minimal replicated schema for `table_id`; only the id matters.
@@ -3110,18 +3044,12 @@ mod tests {
             (ColumnPresenceChangeReason::TableSchema, None, Some("2"), "Int32"),
             (ColumnPresenceChangeReason::ReplicationMask, Some("1"), None, "Nullable(Int32)"),
         ] {
-            // GIVEN: a NOT NULL source column with a future default and
-            // optional add-time value.
             let source = ColumnSchema::new("score".to_owned(), Type::INT4, -1, 1, false)
                 .with_default_expression("2".to_owned())
                 .with_missing_value_expression(missing.map(ToOwned::to_owned));
 
-            // WHEN: ClickHouse plans the column addition for the given change
-            // reason.
             let (column, force_nullable) = clickhouse_add_column_definition(&source, reason);
 
-            // THEN: only physical additions keep the initial default and NOT
-            // NULL type.
             assert_eq!(column.default_expression.as_deref(), expected_default);
             assert_eq!(clickhouse_column_type(&column, force_nullable), expected_type);
         }
@@ -3132,18 +3060,13 @@ mod tests {
     #[test]
     fn column_addition_checks_historical_default_with_type_modifier() {
         for (missing, force_nullable) in [("'abc'::text", false), ("'abcd'::text", true)] {
-            // GIVEN: a NOT NULL varchar(3) column with an in-bounds or
-            // overflowing add-time value.
             let source = ColumnSchema::new("code".to_owned(), Type::VARCHAR, 7, 1, false)
                 .with_default_expression("'future'::text".to_owned())
                 .with_missing_value_expression(Some(missing.to_owned()));
 
-            // WHEN: ClickHouse plans the physical column addition.
             let (column, actual_force_nullable) =
                 clickhouse_add_column_definition(&source, ColumnPresenceChangeReason::TableSchema);
 
-            // THEN: the column stays NOT NULL only when the add-time value fits
-            // varchar(3).
             assert_eq!(column.default_expression.as_deref(), Some(missing));
             assert_eq!(actual_force_nullable, force_nullable);
         }
@@ -3235,50 +3158,6 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::DestinationSchemaRewind);
     }
 
-    fn replicated_schema(identity_type: IdentityType) -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 2, true),
-            ],
-        ));
-        let replication_mask = ReplicationMask::all(&table_schema);
-        let identity_mask = match identity_type {
-            IdentityType::Full => IdentityMask::from_bytes(vec![1, 1]),
-            IdentityType::PrimaryKey => IdentityMask::from_bytes(vec![1, 0]),
-            IdentityType::AlternativeKey => IdentityMask::from_bytes(vec![0, 1]),
-            IdentityType::Missing => IdentityMask::from_bytes(vec![0, 0]),
-        };
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
-    }
-
-    /// Builds a schema with the requested primary-key type and identity.
-    fn replicated_schema_with_primary_key_type(
-        primary_key_type: Type,
-        identity_type: IdentityType,
-    ) -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), primary_key_type, -1, 1, false)
-                    .with_primary_key(1),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 2, true),
-            ],
-        ));
-        let replication_mask = ReplicationMask::all(&table_schema);
-        let identity_mask = match identity_type {
-            IdentityType::Full => IdentityMask::from_bytes(vec![1, 1]),
-            IdentityType::PrimaryKey => IdentityMask::from_bytes(vec![1, 0]),
-            IdentityType::AlternativeKey => IdentityMask::from_bytes(vec![0, 1]),
-            IdentityType::Missing => IdentityMask::from_bytes(vec![0, 0]),
-        };
-
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
-    }
-
     /// Builds a primary-key identity schema with two key columns whose physical
     /// order differs from primary-key ordinal order.
     fn replicated_composite_primary_key_schema() -> ReplicatedTableSchema {
@@ -3316,42 +3195,10 @@ mod tests {
         ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
     }
 
-    fn replicated_schema_with_partial_primary_key() -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("tenant_id".to_owned(), Type::INT4, -1, 1, false)
-                    .with_primary_key(1),
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 2, false).with_primary_key(2),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 3, true),
-            ],
-        ));
-        let replication_mask = ReplicationMask::from_bytes(vec![0, 1, 1]);
-        let identity_mask = IdentityMask::from_bytes(vec![0, 1, 0]);
-
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
-    }
-
-    fn replicated_schema_with_column_name(column_name: &str) -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
-                ColumnSchema::new(column_name.to_owned(), Type::TEXT, -1, 2, true),
-            ],
-        ));
-
-        ReplicatedTableSchema::all(table_schema)
-    }
-
     #[test]
     fn clickhouse_rows_for_update_emits_old_key_tombstone_when_primary_key_changes() {
-        // GIVEN: An update changes the primary key from one to two.
         let update_row = TableRow::new(vec![Cell::I32(2), Cell::String("updated".to_owned())]);
 
-        // WHEN: Destination rows are prepared from the old key image.
         let rows = clickhouse_rows_for_update(
             &replicated_schema(IdentityType::PrimaryKey),
             UpdatedTableRow::Full(update_row.clone()),
@@ -3359,7 +3206,6 @@ mod tests {
         )
         .unwrap();
 
-        // THEN: The old key is tombstoned and the new row is preserved.
         assert_eq!(
             rows.destination_old_key_tombstone,
             Some(TableRow::new(vec![Cell::I32(1), Cell::Null]))
@@ -3369,11 +3215,10 @@ mod tests {
 
     #[test]
     fn clickhouse_rows_for_update_projects_composite_old_key_in_schema_order() {
-        // GIVEN: Composite key ordinals differ from schema column order.
+        // The fixture's primary-key order differs from its schema order.
         let update_row =
             TableRow::new(vec![Cell::I32(2), Cell::I32(10), Cell::String("updated".to_owned())]);
 
-        // WHEN: An update changes one column of the composite key.
         let rows = clickhouse_rows_for_update(
             &replicated_composite_primary_key_schema(),
             UpdatedTableRow::Full(update_row.clone()),
@@ -3381,7 +3226,6 @@ mod tests {
         )
         .unwrap();
 
-        // THEN: The tombstone uses schema order and the new row is intact.
         assert_eq!(
             rows.destination_old_key_tombstone,
             Some(TableRow::new(vec![Cell::I32(1), Cell::I32(10), Cell::Null]))
@@ -3391,10 +3235,8 @@ mod tests {
 
     #[test]
     fn clickhouse_rows_for_update_skips_tombstone_when_primary_key_is_unchanged() {
-        // GIVEN: A full-identity update changes only a non-key column.
         let update_row = TableRow::new(vec![Cell::I32(1), Cell::String("updated".to_owned())]);
 
-        // WHEN: Destination rows are prepared from the full old row.
         let rows = clickhouse_rows_for_update(
             &replicated_schema(IdentityType::Full),
             UpdatedTableRow::Full(update_row.clone()),
@@ -3405,17 +3247,14 @@ mod tests {
         )
         .unwrap();
 
-        // THEN: No tombstone is emitted and the updated row is preserved.
         assert_eq!(rows.destination_old_key_tombstone, None);
         assert_eq!(rows.destination_updated_row, update_row);
     }
 
     #[test]
     fn clickhouse_rows_for_update_accepts_primary_key_identity_without_old_row() {
-        // GIVEN: A primary-key identity update supplies a complete new row.
         let update_row = TableRow::new(vec![Cell::I32(1), Cell::String("updated".to_owned())]);
 
-        // WHEN: Destination rows are prepared without an old row image.
         let rows = clickhouse_rows_for_update(
             &replicated_schema(IdentityType::PrimaryKey),
             UpdatedTableRow::Full(update_row.clone()),
@@ -3423,14 +3262,12 @@ mod tests {
         )
         .unwrap();
 
-        // THEN: The update is accepted without a tombstone.
         assert_eq!(rows.destination_old_key_tombstone, None);
         assert_eq!(rows.destination_updated_row, update_row);
     }
 
     #[test]
     fn clickhouse_rows_for_update_uses_postgres_nan_equality_for_primary_keys() {
-        // GIVEN: Scalar and array primary keys contain NaN values.
         let cases = [
             (Type::FLOAT4, Cell::F32(f32::NAN)),
             (Type::FLOAT8, Cell::F64(f64::NAN)),
@@ -3438,7 +3275,6 @@ mod tests {
             (Type::FLOAT8_ARRAY, Cell::Array(ArrayCell::F64(vec![Some(f64::NAN), None]))),
         ];
 
-        // WHEN: A non-key column changes but the NaN key is unchanged.
         for (primary_key_type, primary_key_value) in cases {
             let rows = clickhouse_rows_for_update(
                 &replicated_schema_with_primary_key_type(primary_key_type, IdentityType::Full),
@@ -3453,11 +3289,9 @@ mod tests {
             )
             .unwrap();
 
-            // THEN: PostgreSQL NaN equality prevents a spurious tombstone.
             assert!(rows.destination_old_key_tombstone.is_none());
         }
 
-        // WHEN: A non-NaN element changes in an array primary key.
         let rows = clickhouse_rows_for_update(
             &replicated_schema_with_primary_key_type(Type::FLOAT8_ARRAY, IdentityType::Full),
             UpdatedTableRow::Full(TableRow::new(vec![
@@ -3471,15 +3305,11 @@ mod tests {
         )
         .unwrap();
 
-        // THEN: The actual key change still produces a tombstone.
         assert!(rows.destination_old_key_tombstone.is_some());
     }
 
     #[test]
     fn clickhouse_rows_for_update_uses_postgres_nan_equality_for_key_image() {
-        // GIVEN: The old key image and new row both have a NaN primary key.
-
-        // WHEN: Rows are prepared using primary-key replica identity.
         let rows = clickhouse_rows_for_update(
             &replicated_schema_with_primary_key_type(Type::FLOAT8, IdentityType::PrimaryKey),
             UpdatedTableRow::Full(TableRow::new(vec![
@@ -3490,17 +3320,14 @@ mod tests {
         )
         .unwrap();
 
-        // THEN: PostgreSQL NaN equality prevents a spurious tombstone.
         assert!(rows.destination_old_key_tombstone.is_none());
     }
 
     #[test]
     fn clickhouse_rows_for_update_accepts_alternative_identity_with_full_old_row() {
-        // GIVEN: An alternative-identity update changes the primary key.
         let old_row = TableRow::new(vec![Cell::I32(1), Cell::String("before".to_owned())]);
         let update_row = TableRow::new(vec![Cell::I32(2), Cell::String("updated".to_owned())]);
 
-        // WHEN: Destination rows are prepared from the full old row.
         let rows = clickhouse_rows_for_update(
             &replicated_schema(IdentityType::AlternativeKey),
             UpdatedTableRow::Full(update_row.clone()),
@@ -3508,16 +3335,12 @@ mod tests {
         )
         .unwrap();
 
-        // THEN: The old row is tombstoned and the new row is preserved.
         assert_eq!(rows.destination_old_key_tombstone, Some(old_row));
         assert_eq!(rows.destination_updated_row, update_row);
     }
 
     #[test]
     fn clickhouse_rows_for_update_rejects_alternative_identity_key_image() {
-        // GIVEN: An update supplies only an alternative-identity key image.
-
-        // WHEN: Destination rows are prepared from that key image.
         let error = clickhouse_rows_for_update(
             &replicated_schema(IdentityType::AlternativeKey),
             UpdatedTableRow::Full(TableRow::new(vec![
@@ -3528,15 +3351,11 @@ mod tests {
         )
         .unwrap_err();
 
-        // THEN: The unsafe replica identity is rejected.
         assert_eq!(error.kind(), ErrorKind::SourceReplicaIdentityError);
     }
 
     #[test]
     fn clickhouse_rows_for_update_rejects_composite_alternative_identity_key_image() {
-        // GIVEN: A composite alternative identity omits the primary key.
-
-        // WHEN: Rows are prepared from the two-column key image.
         let error = clickhouse_rows_for_update(
             &replicated_schema_with_composite_alternative_identity(),
             UpdatedTableRow::Full(TableRow::new(vec![
@@ -3551,15 +3370,11 @@ mod tests {
         )
         .unwrap_err();
 
-        // THEN: The unsafe replica identity is rejected.
         assert_eq!(error.kind(), ErrorKind::SourceReplicaIdentityError);
     }
 
     #[test]
     fn clickhouse_rows_for_update_rejects_alternative_identity_without_old_row() {
-        // GIVEN: An alternative-identity update has no old row image.
-
-        // WHEN: Destination rows are prepared from the new row alone.
         let error = clickhouse_rows_for_update(
             &replicated_schema(IdentityType::AlternativeKey),
             UpdatedTableRow::Full(TableRow::new(vec![
@@ -3570,15 +3385,11 @@ mod tests {
         )
         .unwrap_err();
 
-        // THEN: The unsafe replica identity is rejected.
         assert_eq!(error.kind(), ErrorKind::SourceReplicaIdentityError);
     }
 
     #[test]
     fn clickhouse_rows_for_update_rejects_malformed_new_row_width_without_old_row() {
-        // GIVEN: A primary-key update has an undersized complete new row.
-
-        // WHEN: Destination rows are prepared without an old row image.
         let error = clickhouse_rows_for_update(
             &replicated_schema(IdentityType::PrimaryKey),
             UpdatedTableRow::Full(TableRow::new(vec![Cell::I32(1)])),
@@ -3586,15 +3397,11 @@ mod tests {
         )
         .unwrap_err();
 
-        // THEN: The malformed row width is rejected as invalid state.
         assert_eq!(error.kind(), ErrorKind::InvalidState);
     }
 
     #[test]
     fn clickhouse_rows_for_update_rejects_malformed_full_old_row_width() {
-        // GIVEN: A full-identity update has an undersized old row.
-
-        // WHEN: Rows are prepared with a correctly sized new row.
         let error = clickhouse_rows_for_update(
             &replicated_schema(IdentityType::Full),
             UpdatedTableRow::Full(TableRow::new(vec![
@@ -3605,16 +3412,13 @@ mod tests {
         )
         .unwrap_err();
 
-        // THEN: The malformed old row width is rejected as invalid state.
         assert_eq!(error.kind(), ErrorKind::InvalidState);
     }
 
     #[test]
     fn clickhouse_rows_for_update_rejects_partial_rows_before_identity_checks() {
-        // GIVEN: An alternative-identity update contains a partial new row.
         let partial_row = PartialTableRow::new(2, TableRow::new(vec![Cell::I32(1)]), vec![1]);
 
-        // WHEN: Destination rows are prepared without an old row image.
         let error = clickhouse_rows_for_update(
             &replicated_schema(IdentityType::AlternativeKey),
             UpdatedTableRow::Partial(partial_row),
@@ -3622,7 +3426,6 @@ mod tests {
         )
         .unwrap_err();
 
-        // THEN: The partial-row error precedes replica identity validation.
         assert_eq!(error.kind(), ErrorKind::SourceReplicaIdentityError);
         assert!(error.to_string().contains("partial update row"));
         // AND: It tells the user the statement that fixes the source table.
@@ -3632,7 +3435,6 @@ mod tests {
     /// A full update row carrying a NULL array encodes as an empty array.
     #[test]
     fn clickhouse_full_update_row_encodes_null_array_as_empty_array() {
-        // GIVEN: The replicated schema contains a nullable array column.
         let table_schema = Arc::new(TableSchema::new(
             TableId::new(1),
             TableName::new("public".to_owned(), "users".to_owned()),
@@ -3640,7 +3442,6 @@ mod tests {
         ));
         let schema = ReplicatedTableSchema::all(table_schema);
 
-        // WHEN: A complete update row containing a null array is encoded.
         let row = clickhouse_full_update_row(
             &schema,
             UpdatedTableRow::Full(TableRow::new(vec![Cell::Null])),
@@ -3649,7 +3450,6 @@ mod tests {
         let mut buf = Vec::new();
         encode_cell(&row.values()[0], ColumnEncoding::Array, &mut String::new(), &mut buf).unwrap();
 
-        // THEN: RowBinary carries a zero-length array.
         assert_eq!(buf, [0x00]);
     }
 
@@ -3663,40 +3463,27 @@ mod tests {
 
     #[test]
     fn expand_key_row_rejects_short_primary_key_payload() {
-        // GIVEN: An empty key payload must identify a single-column key.
-
-        // WHEN: The key image is expanded to a complete row.
         let err =
             expand_key_row(TableRow::new(vec![]), &replicated_schema(IdentityType::PrimaryKey))
                 .unwrap_err();
 
-        // THEN: The missing key value is rejected as invalid state.
         assert_eq!(err.kind(), ErrorKind::InvalidState);
         assert!(err.to_string().contains("Expected 1 key values"));
     }
 
     #[test]
     fn expand_key_row_rejects_composite_alternative_identity() {
-        // GIVEN: The key image contains a composite alternative identity.
-
-        // WHEN: The key image is expanded to a complete row.
         let err = expand_key_row(
             TableRow::new(vec![Cell::I32(10), Cell::String("before".to_owned())]),
             &replicated_schema_with_composite_alternative_identity(),
         )
         .unwrap_err();
 
-        // THEN: The unsafe replica identity is rejected.
         assert_eq!(err.kind(), ErrorKind::SourceReplicaIdentityError);
     }
 
     #[test]
     fn validate_clickhouse_table_shape_allows_other_engine_metadata_columns() {
-        // GIVEN: Source columns use MergeTree metadata names.
-
-        // WHEN: The schema is validated for ReplacingMergeTree.
-
-        // THEN: The other engine's metadata names are accepted.
         for column_name in
             [CDC_OPERATION_COLUMN_NAME, CDC_LSN_COLUMN_NAME, CDC_TX_ORDINAL_COLUMN_NAME]
         {
@@ -3707,11 +3494,6 @@ mod tests {
             .unwrap();
         }
 
-        // GIVEN: Source columns use ReplacingMergeTree metadata names.
-
-        // WHEN: The schema is validated for MergeTree.
-
-        // THEN: The other engine's metadata names are accepted.
         for column_name in [ETL_VERSION_COLUMN_NAME, ETL_DELETED_COLUMN_NAME] {
             validate_clickhouse_table_shape(
                 &replicated_schema_with_column_name(column_name),
@@ -3774,9 +3556,8 @@ mod tests {
 
     #[test]
     fn validate_clickhouse_table_shape_rejects_deferrable_primary_key() {
-        // GIVEN: A keyed table whose primary key is DEFERRABLE. PostgreSQL
-        // cannot use a deferrable key as the replica identity, so the table
-        // publishes updates and deletes with FULL identity.
+        // PostgreSQL cannot use a deferrable key as the replica identity, so
+        // use `REPLICA IDENTITY FULL`.
         let table_schema = Arc::new(
             TableSchema::new(
                 TableId::new(3),
@@ -3795,10 +3576,8 @@ mod tests {
             ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask);
 
         for engine in [ClickHouseEngine::MergeTree, ClickHouseEngine::ReplacingMergeTree] {
-            // WHEN: Either engine validates the table.
             let err = validate_clickhouse_table_shape(&schema, engine).unwrap_err();
 
-            // THEN: The deferrable-key check rejects it.
             assert_eq!(err.kind(), ErrorKind::SourceSchemaError);
             assert_eq!(err.description(), Some("ClickHouse requires a non-deferrable primary key"));
         }
@@ -3806,11 +3585,9 @@ mod tests {
 
     #[test]
     fn validate_clickhouse_table_name_rejects_current_view_suffix_under_replacing_merge_tree() {
-        // GIVEN: an encoded name that equals another table's current view.
         let source_name = TableName::new("public".to_owned(), "foo_current".to_owned());
         let clickhouse_table_name = "public_foo__current";
 
-        // WHEN: validated for both engines.
         let error = validate_clickhouse_table_name(
             clickhouse_table_name,
             &source_name,
@@ -3823,7 +3600,6 @@ mod tests {
             ClickHouseEngine::MergeTree,
         );
 
-        // THEN: only the engine with current views rejects it.
         assert_eq!(error.kind(), ErrorKind::SourceSchemaError);
         merge_tree.unwrap();
     }
@@ -4076,17 +3852,48 @@ mod tests {
         assert_eq!(insertion_index, 1);
     }
 
+    /// A late invalid value must fail preparation before the first row is
+    /// available.
+    #[test]
+    fn copy_rows_validate_the_entire_batch_before_encoding() {
+        let rows = vec![
+            TableRow::new(vec![Cell::Null]),
+            TableRow::new(vec![Cell::Date(Date::PosInfinity)]),
+        ];
+
+        let result = clickhouse_copy_rows(rows, ClickHouseEngine::ReplacingMergeTree);
+
+        assert!(matches!(result, Err(error) if error.kind() == ErrorKind::ConversionError));
+    }
+
+    /// The lazy encoder retains row order and the initial copy position.
+    #[test]
+    fn copy_rows_keep_their_cells_and_zero_position() {
+        let rows = vec![TableRow::new(vec![Cell::I64(4)]), TableRow::new(vec![Cell::I64(9)])];
+
+        let mut rows = clickhouse_copy_rows(rows, ClickHouseEngine::ReplacingMergeTree).unwrap();
+
+        assert_eq!(rows.len(), 2);
+        for id in [4, 9] {
+            let row = rows.next().unwrap();
+            assert_eq!(row.cells, [Cell::I64(id)]);
+            assert_eq!(row.cdc, CdcColumns::ReplacingMergeTree { version: 0, deleted: false });
+        }
+        assert_eq!(rows.len(), 0);
+    }
+
     /// A MergeTree delete at the largest LSN carries the full `u64` on the
     /// wire, after the operation name and before the transaction ordinal.
     #[test]
     fn merge_tree_trailer_carries_full_lsn_range() {
-        let row = clickhouse_row(
-            Vec::new(),
-            CdcOperation::Delete,
-            EventPosition::new(PgLsn::from(u64::MAX), 7),
-            ClickHouseEngine::MergeTree,
-        )
-        .unwrap();
+        let row = ClickHouseRow {
+            cells: Vec::new(),
+            cdc: cdc_columns(
+                CdcOperation::Delete,
+                EventPosition::new(PgLsn::from(u64::MAX), 7),
+                ClickHouseEngine::MergeTree,
+            ),
+        };
         let mut buf = Vec::new();
 
         encode_row(&row, &[ColumnEncoding::Required; 3], &mut String::new(), &mut buf).unwrap();
@@ -4110,8 +3917,8 @@ mod tests {
 
     #[test]
     fn row_binary_layout_accepts_destination_nullability() {
-        // GIVEN: The source columns are NOT NULL, but ClickHouse made `score`
-        // nullable when the column was added.
+        // ClickHouse can make an added column nullable even when the source
+        // schema declares `NOT NULL`.
         let expected_columns = vec![
             clickhouse_column("id", "Int64"),
             clickhouse_column("score", "Int32"),
@@ -4125,7 +3932,6 @@ mod tests {
             clickhouse_column(CDC_OPERATION_COLUMN_NAME, "String"),
         ];
 
-        // WHEN: The layout is built from the actual table.
         let layout = row_binary_layout_from_clickhouse_columns(
             "test_table",
             &expected_columns,
@@ -4133,7 +3939,6 @@ mod tests {
         )
         .unwrap();
 
-        // THEN: Only the Nullable wrapper adds a null marker.
         assert_eq!(
             layout.column_encodings(),
             [
@@ -4148,7 +3953,6 @@ mod tests {
     /// Any column drift other than an outer `Nullable(...)` rejects the table.
     #[test]
     fn row_binary_layout_rejects_clickhouse_schema_drift() {
-        // GIVEN: an expected layout and physical tables that differ from it.
         let expected_columns =
             vec![clickhouse_column("id", "Int64"), clickhouse_column("name", "String")];
         let cases = [
@@ -4166,7 +3970,6 @@ mod tests {
         ];
 
         for actual_columns in cases {
-            // WHEN: the layout is built from the drifted table.
             let error = row_binary_layout_from_clickhouse_columns(
                 "test_table",
                 &expected_columns,
@@ -4174,7 +3977,6 @@ mod tests {
             )
             .unwrap_err();
 
-            // THEN: the table is reported as corrupted.
             assert_eq!(error.kind(), ErrorKind::CorruptedTableSchema, "{actual_columns:?}");
         }
     }

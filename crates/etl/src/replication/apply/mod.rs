@@ -32,8 +32,8 @@ use tracing::{debug, error, info, warn};
 
 #[cfg(feature = "failpoints")]
 use crate::failpoints::{
-    APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP, APPLY_LOOP_EXPIRE_DURABILITY_FP,
-    APPLY_LOOP_PAUSE_INTAKE_FP, STORE_REPLICATION_CHECKPOINT_FP, etl_fail_point_active,
+    APPLY_LOOP_EXPIRE_DURABILITY_FP, APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP,
+    APPLY_LOOP_PAUSE_INTAKE_FP, APPLY_LOOP_SKIP_CHECKPOINT_FP, etl_fail_point_active,
     etl_fail_point_active_for_parameter,
 };
 use crate::{
@@ -1340,7 +1340,6 @@ where
             }
         };
 
-        // We tear down all the tasks of the apply loop.
         apply_loop.tasks.teardown().await?;
 
         Ok(result)
@@ -1388,7 +1387,6 @@ where
             // hide a blocked loop.
             self.state.activity_handle.ping();
 
-            // If we have a result from the apply loop, we should stop the loop.
             if let Some(result) = iteration_result {
                 return Ok(result);
             }
@@ -1489,15 +1487,10 @@ where
         tokio::select! {
             biased;
 
-            // PRIORITY 1: Handle shutdown signals. Shutdown stops new intake
-            // first and then lets the loop drain or wait as needed.
             _ = self.shutdown_token.cancelled() => {
                 self.handle_shutdown_signal();
             }
 
-            // PRIORITY 2: Handle PostgreSQL connection lifecycle updates. A
-            // closed or errored source connection always stops the loop
-            // immediately.
             changed = connection_updates_rx.changed() => {
                 Self::handle_connection_update(changed, connection_updates_rx)?;
             }
@@ -1506,25 +1499,17 @@ where
             // when source intake is paused by memory backpressure.
             result = self.tasks.wait_for_feedback_failure() => result?,
 
-            // PRIORITY 3: Handle the pending destination write result.
-            // Finishing an in-flight flush may advance progress and unblock a
-            // queued batch.
             apply_result = Self::wait_for_flush_result(self.state.pending_flush_result_mut()), if self.state.has_pending_flush_result() => {
                 self.handle_flush_result(apply_result)
                     .await?;
             }
 
-            // PRIORITY 4: Bound deferral independently of source traffic and
-            // backpressure. Disable the timer during a write to avoid both
-            // competing dispatches and a ready-timer spin while it completes.
+            // A ready timer during a write would spin or dispatch twice.
             _ = Self::wait_for_deadline(durability_deadline), if !self.state.has_pending_flush_result() => {
                 self.settle_overdue_durability().await?;
             }
 
-            // PRIORITY 5: Flush ETL-owned decoded memory as soon as emergency
-            // backpressure activates. Destination-result polling remains
-            // independent, so pausing source intake cannot prevent retained
-            // batches from draining.
+            // Keep polling destination results while source intake is paused.
             backpressure_active = Self::wait_for_memory_update(batch_memory_subscription.as_mut()), if batch_memory_subscription.is_some() => {
                 match backpressure_active {
                     Some(true) => self.flush_batch("memory backpressure activated").await?,
@@ -1533,15 +1518,10 @@ where
                 }
             }
 
-            // PRIORITY 6: Handle batch flush timer expiry. This prevents
-            // buffered work from waiting forever when traffic is low.
             _ = Self::wait_for_deadline(flush_deadline), if self.state.can_wait_for_deadline() => {
                 self.flush_batch("flush deadline reached").await?;
             }
 
-            // PRIORITY 7: Process incoming replication messages from
-            // PostgreSQL. New WAL messages are only accepted while the loop is
-            // still actively ingesting.
             maybe_message = replication_message_stream.next(), if self.state.can_process_messages() => {
                 self.handle_stream_message(
                     maybe_message,
@@ -1582,7 +1562,6 @@ where
         connection_updates_rx: &mut watch::Receiver<PostgresConnectionUpdate>,
         batch_memory_subscription: &mut Option<MemoryMonitorSubscription>,
     ) -> EtlResult<Option<ApplyLoopResult>> {
-        // If we are done with unresolved work, we can finish the shutdown.
         if let Some(result) = self.try_finish() {
             return Ok(Some(result));
         }
@@ -1592,7 +1571,6 @@ where
         tokio::select! {
             biased;
 
-            // PRIORITY 1: Handle PostgreSQL connection lifecycle updates.
             changed = connection_updates_rx.changed() => {
                 Self::handle_connection_update(changed, connection_updates_rx)?;
             }
@@ -1601,15 +1579,12 @@ where
             // when source intake is paused by memory backpressure.
             result = self.tasks.wait_for_feedback_failure() => result?,
 
-            // PRIORITY 2: Handle the pending destination write result.
             apply_result = Self::wait_for_flush_result(self.state.pending_flush_result_mut()), if self.state.has_pending_flush_result() => {
                 self.handle_flush_result(apply_result)
                     .await?;
             }
 
-            // PRIORITY 3: Preserve the same pressure-drain behavior if shutdown
-            // wins the activation race and moves the loop into its draining
-            // state first.
+            // Pressure can activate just after shutdown starts draining.
             backpressure_active = Self::wait_for_memory_update(batch_memory_subscription.as_mut()), if batch_memory_subscription.is_some() => {
                 match backpressure_active {
                     Some(true) => self.flush_batch("memory backpressure activated during shutdown drain").await?,
@@ -1618,7 +1593,6 @@ where
                 }
             }
 
-            // PRIORITY 4: Handle batch flush timer expiry.
             _ = Self::wait_for_deadline(flush_deadline), if self.state.can_wait_for_deadline() => {
                 self.flush_batch("flush deadline reached during shutdown drain").await?;
             }
@@ -1798,7 +1772,6 @@ where
                 }
             };
 
-        // If there are no tables to try to prune, we don't want to attempt it.
         if retention_snapshot_ids.is_empty() {
             self.state.pending_schema_cleanup_table_ids.clear();
 
@@ -1940,7 +1913,6 @@ where
         // outcome.
         let (metadata, completed_at, result) = flush_result.into_parts_with_completion();
 
-        // If there was an error in the flushing, we return it immediately.
         let status = result?;
 
         if let Some(metadata) = metadata.as_ref() {
@@ -2047,16 +2019,8 @@ where
                         );
                     }
 
-                    // We process the syncing tables with the last end lsn that
-                    // the batch contains.
-                    //
-                    // Note that it could be that there is no end lsn for a
-                    // specific batch, which could happen if we process a huge
-                    // transaction, and we don't reach the commit before
-                    // flushing. In that case, we don't process syncing tables,
-                    // meaning that progress is not tracked, since it's not
-                    // going to do anything because we can only track progress
-                    // at commit boundaries.
+                    // A batch can end mid-transaction. Only commits advance
+                    // table sync.
                     if let Some(commit_end_lsn) = metadata.commit_end_lsn {
                         self.process_syncing_tables_after_flush(commit_end_lsn).await?;
 
@@ -2105,14 +2069,11 @@ where
         maybe_message: Option<EtlResult<ReplicationMessage<LogicalReplicationMessage>>>,
         replication_client: &PgReplicationClient,
     ) -> EtlResult<()> {
-        // If there is no message anymore, it means that the connection has been
-        // closed or had some issues, we must handle this case.
         let Some(message) = maybe_message else {
             let is_closed = replication_client.is_closed();
             return Err(self.build_stream_ended_error(is_closed));
         };
 
-        // If the Postgres had an error, we want to raise it immediately.
         let message = message?;
 
         self.handle_replication_message_and_flush(message).await
@@ -2162,21 +2123,13 @@ where
                     .push(Event::Relation(relation), StreamingPayloadMetadata::default());
             }
 
-            // We add the element to the pending batch.
             self.state.event_batch.push(event, result.streaming_payload_metadata);
 
-            // We update the last end lsn of the commit that we encountered, if
-            // any.
             self.state.update_last_commit_end_lsn(result.end_lsn);
 
-            // We start the batch timer for the flushing. This timer is needed
-            // to control force flushing if the batch-size hint threshold is not
-            // reached in time.
             self.state.set_flush_deadline_if_needed(self.max_batch_fill_duration);
         }
 
-        // We check for the batch flushing conditions before deciding whether to
-        // flush or not.
         let batch_size_hint_bytes_reached = self.state.event_batch.size_hint_bytes()
             >= self.batch_memory_governor.batch_size_target_bytes();
         let early_flush_requested = result.end_batch;
@@ -2201,7 +2154,6 @@ where
     /// ([`FlushState::InFlightWithQueuedBatch`]) and dispatched from
     /// [`Self::handle_flush_result`] once that flush resolves.
     async fn flush_batch(&mut self, reason: &str) -> EtlResult<()> {
-        // If the batch is empty, we don't need to do anything.
         if !self.state.has_pending_batch() {
             return Ok(());
         }
@@ -2331,9 +2283,6 @@ where
             ctx.durability_monitor.dispatched(replay_frontier);
         }
 
-        // Create the flush result channel: the sender is handed to the
-        // destination and the pending receiver is stored on the loop state
-        // until the destination signals completion.
         let (flush_result, pending_flush_result) = WriteEventsResult::new(metadata);
         // Await dispatch without racing shutdown so an inline write is not
         // interrupted. Destinations should offload long-running writes and
@@ -2345,14 +2294,14 @@ where
         // retriable error while the destination still owns the batch.
         #[cfg(feature = "failpoints")]
         if etl_fail_point_active_for_parameter(
-            APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP,
+            APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP,
             self.worker_context.worker_type().as_str(),
         ) {
             bail!(
                 ErrorKind::WithTimedRetry,
                 "Failpoint triggered an error",
                 format!(
-                    "Failpoint '{APPLY_LOOP_AFTER_EVENT_BATCH_DISPATCH_FP}' failed the apply loop \
+                    "Failpoint '{APPLY_LOOP_FAIL_AFTER_BATCH_DISPATCH_FP}' failed the apply loop \
                      after dispatching an event batch"
                 )
             );
@@ -2528,7 +2477,6 @@ where
         &mut self,
         message: &protocol::MessageBody,
     ) -> EtlResult<HandleMessageResult> {
-        // If the prefix is unknown, we don't want to process it.
         let prefix = message.prefix()?;
         if prefix != DDL_MESSAGE_PREFIX {
             warn!(
@@ -2623,7 +2571,6 @@ where
             "received ddl schema change message"
         );
 
-        // Store the new schema version in the store.
         if let Err(err) = self.schema_store.store_table_schema(table_schema).await {
             counter!(
                 ETL_DDL_SCHEMA_CHANGES_TOTAL,
@@ -2700,13 +2647,11 @@ where
             );
         }
 
-        // Emit the transaction metrics.
         counter!(ETL_TRANSACTIONS_TOTAL).increment(1);
         histogram!(ETL_TRANSACTION_SIZE).record(transaction.change_count as f64);
 
         let end_lsn = PgLsn::from(message.end_lsn());
 
-        // Process syncing tables after commit (worker-specific behavior).
         let should_end_batch = self.process_syncing_tables_after_commit_event(end_lsn).await?;
 
         let tx_ordinal = transaction.next_ordinal();
@@ -3273,7 +3218,6 @@ where
             }
         }
 
-        // If nothing to apply, skip conversion entirely.
         if truncated_tables.is_empty() {
             return Ok(HandleMessageResult::no_event());
         }
@@ -3340,7 +3284,7 @@ where
     ///
     /// Dispatches to worker-specific implementation based on the worker
     /// context. Publishes the persisted commit boundary to the feedback task
-    /// unless draining for shutdown.
+    /// while the slot is still needed, unless draining for shutdown.
     async fn process_syncing_tables_after_flush(&mut self, current_lsn: PgLsn) -> EtlResult<()> {
         debug!(
             worker_type = %self.worker_context.worker_type(),
@@ -3379,25 +3323,17 @@ where
 
         self.state.record_exit_intent(exit_intent);
 
-        // Persist progress only after worker-specific state processing
-        // succeeds.
-        //
-        // The apply-worker hook above intentionally reads the progress that was
-        // durable before this flush. If this flush is the first one to reach a
-        // SyncDone boundary, that hook leaves the table in SyncDone, this write
-        // advances the persisted checkpoint, and the next quiescent or
-        // after-flush evaluation may move the table to Ready once this
-        // connection has also materialized its decoder. This one-evaluation
-        // delay establishes `Ready(H) => persisted apply checkpoint >= H`
-        // without an atomic state/checkpoint write.
-        //
-        // This per-flush write deliberately minimizes the replay window when
-        // PostgreSQL slot feedback has not advanced yet. It could be coalesced
-        // across durable flushes if production metrics show that checkpoint
-        // write amplification is material, at the cost of replaying more
-        // already-flushed events after a crash. Any such optimization must keep
-        // Ready transitions and schema cleanup gated on the checkpoint that is
-        // actually persisted, never on a deferred in-memory candidate.
+        if matches!(exit_intent, Some(ExitIntent::Complete)) {
+            // SyncDone records the durable handoff. The worker can go
+            // straight to best-effort slot and checkpoint cleanup.
+            return Ok(());
+        }
+
+        // The worker hook reads the previous durable checkpoint. If this flush
+        // crosses the handoff LSN, only a later evaluation can mark the table
+        // Ready, once its decoder is loaded and this checkpoint is persisted.
+        // Writing on every durable flush bounds replay while slot feedback
+        // lags. Gate schema pruning on persisted progress too.
         let persisted_checkpoint_lsn = self.persist_replication_checkpoint(current_lsn).await?;
         debug_assert!(persisted_checkpoint_lsn >= current_lsn);
 
@@ -3430,10 +3366,8 @@ where
         let worker_type = self.worker_context.worker_type();
 
         #[cfg(feature = "failpoints")]
-        if etl_fail_point_active_for_parameter(
-            STORE_REPLICATION_CHECKPOINT_FP,
-            worker_type.as_str(),
-        ) {
+        if etl_fail_point_active_for_parameter(APPLY_LOOP_SKIP_CHECKPOINT_FP, worker_type.as_str())
+        {
             warn!(
                 %worker_type,
                 %checkpoint_lsn,
@@ -4568,19 +4502,17 @@ mod tests {
         /// key-based destinations deduplicating on the old key.
         #[test]
         fn relation_with_changed_primary_key_is_detected() {
-            // GIVEN: a stored snapshot keyed on `id` alone.
             let mut case = published_case(
                 &[("id", Type::INT4), ("region", Type::TEXT)],
                 &[("id", Type::INT4), ("region", Type::TEXT)],
             );
             case.stored_primary_key = vec!["id".to_owned()];
 
-            // WHEN: the relation flags `(id, region)` as its default identity.
+            // The relation advertises both columns as the default identity.
             for column in &mut case.relation_columns {
                 column.2 = true;
             }
 
-            // THEN: the key change is reported as misaligning.
             assert_eq!(mismatch_kind(&case), Some(RelationSchemaMismatchKind::PrimaryKey));
         }
 
@@ -4589,28 +4521,24 @@ mod tests {
         /// explicit-index or full identity never imply a key change.
         #[test]
         fn relation_key_flags_match_only_default_identity_primary_keys() {
-            // GIVEN: matching columns where only `id` is the stored key.
             let mut case = published_case(
                 &[("id", Type::INT4), ("region", Type::TEXT)],
                 &[("id", Type::INT4), ("region", Type::TEXT)],
             );
             case.stored_primary_key = vec!["id".to_owned()];
 
-            // WHEN/THEN: no flags, as for a deferrable or invalid key, agree.
             assert_eq!(mismatch_kind(&case), None);
 
-            // WHEN/THEN: default identity flagging the stored key agrees.
             case.relation_columns[0].2 = true;
             assert_eq!(mismatch_kind(&case), None);
 
-            // WHEN/THEN: explicit-index identity flags its own index, not
-            // necessarily the primary key, without a mismatch.
+            // An explicit replica-identity index can flag a column outside
+            // the primary key.
             case.replica_identity = b'i';
             case.relation_columns[0].2 = false;
             case.relation_columns[1].2 = true;
             assert_eq!(mismatch_kind(&case), None);
 
-            // WHEN/THEN: full identity flags every column without a mismatch.
             case.replica_identity = b'f';
             for column in &mut case.relation_columns {
                 column.2 = true;
@@ -4640,17 +4568,13 @@ mod tests {
         /// relation now maps it to a native type.
         #[test]
         fn relation_with_native_type_for_stored_text_keeps_decoding() {
-            // GIVEN: a stored snapshot that decodes `a` as text.
-            // WHEN: the relation maps `a` to a native type.
             let case = published_case(&[("a", Type::INT8)], &[("a", Type::TEXT)]);
 
-            // THEN: the difference is harmless, so replication continues.
             assert_eq!(mismatch_kind(&case), Some(RelationSchemaMismatchKind::TextCompatibleType));
 
-            // GIVEN/WHEN: the reverse, a native stored type receiving text.
+            // A stored native type could reject arbitrary source text.
             let reverse = published_case(&[("a", Type::TEXT)], &[("a", Type::INT8)]);
 
-            // THEN: native decoding of arbitrary text still stops replication.
             assert_eq!(mismatch_kind(&reverse), Some(RelationSchemaMismatchKind::Type));
         }
 
@@ -4658,18 +4582,15 @@ mod tests {
         // metadata stale.
         #[test]
         fn relation_with_changed_type_modifier_is_detected() {
-            // GIVEN: a relation whose varchar modifier (14) differs from the
-            // stored schema (-1).
             let case = published_case(&[("a", Type::VARCHAR)], &[("a", Type::VARCHAR)]);
             let mut bytes = encode_relation(&case).to_vec();
+            // The single column's type modifier occupies the last four bytes.
             *bytes.last_chunk_mut::<4>().unwrap() = 14_i32.to_be_bytes();
             let relation = parse_relation(&Bytes::from(bytes));
 
-            // WHEN: the relation is materialized against the stored schema.
             let (_, mismatch) =
                 replicated_table_schema_from_relation(stored_schema(&case), &relation).unwrap();
 
-            // THEN: a TypeModifier mismatch is reported.
             assert_eq!(
                 mismatch.map(|mismatch| mismatch.kind()),
                 Some(RelationSchemaMismatchKind::TypeModifier)

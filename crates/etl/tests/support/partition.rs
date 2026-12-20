@@ -1,7 +1,10 @@
+//! A year-and-month partition tree shared by catalog and pipeline tests.
+
 use etl::schema::{TableId, TableName};
 use etl_postgres::tokio::test_utils::PgDatabase;
 use tokio_postgres::Client;
 
+/// Names and PostgreSQL OIDs used to assert which parts of the tree replicate.
 #[derive(Debug)]
 pub(crate) struct NestedPartitionHierarchy {
     pub(crate) root_table_name: TableName,
@@ -14,10 +17,16 @@ pub(crate) struct NestedPartitionHierarchy {
     pub(crate) p_2026_02_table_id: TableId,
 }
 
+/// Builds a child table name in the parent's schema.
 pub(crate) fn partition_table_name(table_name: &TableName, partition_name: &str) -> TableName {
     TableName::new(table_name.schema.clone(), format!("{}_{}", table_name.name, partition_name))
 }
 
+/// Creates two year partitions with two month leaves each.
+///
+/// # Panics
+///
+/// Panics if PostgreSQL rejects the fixture or a table OID cannot be read.
 pub(crate) async fn create_nested_partition_hierarchy(
     database: &PgDatabase<Client>,
     table_name: TableName,

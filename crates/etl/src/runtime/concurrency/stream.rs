@@ -203,10 +203,6 @@ where
             return Poll::Ready(None);
         }
 
-        // PRIORITY 1: Memory backpressure. If memory backpressure is active and
-        // there are buffered items, flush immediately to avoid accumulating
-        // more memory in this stream.
-        //
         // The subscription stream is polled once per outer poll rather than
         // once per item. The hot loop below still reads the current watch value
         // after each item so a memory transition during a ready-drain can flush
@@ -246,7 +242,6 @@ where
             return Poll::Pending;
         }
 
-        // PRIORITY 2: Poll underlying stream for new items.
         loop {
             match this.stream.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(item))) => {
@@ -260,7 +255,6 @@ where
                         ))));
                     }
 
-                    // Add the new item to the batch and track its size.
                     let item_size_hint_bytes = item.size_hint();
                     *this.batch_size_hint_bytes =
                         this.batch_size_hint_bytes.saturating_add(item_size_hint_bytes);
@@ -326,7 +320,6 @@ where
             }
         }
 
-        // PRIORITY 3: Time-based emission check.
         if !this.items.is_empty()
             && let Some(deadline) = this.deadline.as_mut().as_pin_mut()
         {
@@ -526,8 +519,7 @@ mod tests {
         memory.set_backpressure_active_for_test(true);
         let memory_sub = memory.subscribe();
 
-        // When backpressure is active, wrapped stream stays pending even if it
-        // has data.
+        // Use an immediately ready source to isolate the backpressure gate.
         let mut stream = Box::pin(MemoryBackpressureStream::wrap(
             futures::stream::iter(vec![10]),
             "test_stream",
@@ -542,7 +534,6 @@ mod tests {
 
         memory.set_backpressure_active_for_test(false);
 
-        // Once unblocked, wrapper yields underlying item.
         let item = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
         assert_eq!(item, Some(10));
     }
@@ -638,7 +629,6 @@ mod tests {
         let batch = stream.next().await.unwrap().unwrap();
         assert_eq!(batch, vec![SizedToken { value: 1, bytes: 100 }]);
 
-        // The stream remains paused until the memory monitor releases it.
         poll_fn(|cx| match stream.as_mut().poll_next(cx) {
             Poll::Pending => Poll::Ready(()),
             _ => panic!("expected source intake to remain paused"),
@@ -708,7 +698,6 @@ mod tests {
 
         memory.set_backpressure_active_for_test(false);
 
-        // Releasing pressure lets the final one-item batch through.
         let batch = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
         assert_eq!(batch, Some(Ok(vec![1])));
     }
@@ -858,8 +847,6 @@ mod tests {
         })
         .await;
 
-        // Advancing past the deadline should trigger timeout-based flush to
-        // bound latency.
         tokio::time::advance(Duration::from_millis(120)).await;
 
         let flushed = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
@@ -916,13 +903,9 @@ mod tests {
             test_batch_memory_governor(&memory),
         ));
 
-        // End-of-stream with buffered items must emit one final batch before
-        // completion.
         let last = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
         assert_eq!(last, Some(Ok(vec![7, 8])));
 
-        // A subsequent poll must return None, proving the stream transitions to
-        // ended state.
         let done = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
         assert!(done.is_none());
     }
@@ -941,8 +924,6 @@ mod tests {
             test_batch_memory_governor(&memory),
         ));
 
-        // Empty streams should complete immediately without emitting empty
-        // batches.
         let result = poll_fn(|cx| stream.as_mut().poll_next(cx)).await;
         assert!(result.is_none());
     }

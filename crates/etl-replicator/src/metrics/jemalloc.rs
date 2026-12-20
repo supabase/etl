@@ -12,9 +12,9 @@
 
 use std::{fmt::Display, time::Duration};
 
+use etl::task::TaskGroup;
 use metrics::{Unit, describe_gauge, gauge};
 use tikv_jemalloc_ctl::{epoch, opt, raw, stats};
-use tokio_util::task::AbortOnDropHandle;
 use tracing::{debug, warn};
 
 use crate::metrics::{APP_TYPE_LABEL, APP_TYPE_VALUE};
@@ -129,7 +129,6 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// Reads and logs opt.* values to verify the malloc_conf settings were applied.
 /// Uses raw mallctl for decay settings not exposed by the typed API.
 fn log_jemalloc_config() {
-    // Read typed opt values.
     let background_thread = opt::background_thread::read().ok();
     let opt_narenas = opt::narenas::read().ok(); // 0 = auto
     let tcache = opt::tcache::read().ok();
@@ -212,60 +211,60 @@ fn register_metrics() {
 /// This function should be called after
 /// [`etl_telemetry::metrics::init_metrics`] to ensure the metrics recorder is
 /// installed.
-pub(super) fn spawn_jemalloc_metrics_task() -> AbortOnDropHandle<()> {
+pub(super) fn spawn_jemalloc_metrics_task(tasks: &mut TaskGroup<()>) {
     register_metrics();
     log_jemalloc_config();
 
-    AbortOnDropHandle::new(tokio::spawn(async move {
+    tasks.spawn(async {
         // Initialize MIBs once for efficient repeated lookups. MIBs translate
         // string keys to numeric indices, avoiding string parsing on each read.
         let epoch_mib = match epoch::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc epoch mib");
-                return;
+                return Ok(());
             }
         };
         let allocated_mib = match stats::allocated::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc allocated mib");
-                return;
+                return Ok(());
             }
         };
         let active_mib = match stats::active::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc active mib");
-                return;
+                return Ok(());
             }
         };
         let resident_mib = match stats::resident::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc resident mib");
-                return;
+                return Ok(());
             }
         };
         let mapped_mib = match stats::mapped::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc mapped mib");
-                return;
+                return Ok(());
             }
         };
         let retained_mib = match stats::retained::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc retained mib");
-                return;
+                return Ok(());
             }
         };
         let metadata_mib = match stats::metadata::mib() {
             Ok(mib) => mib,
             Err(err) => {
                 warn!(error = %err, "failed to initialize jemalloc metadata mib");
-                return;
+                return Ok(());
             }
         };
 
@@ -277,7 +276,6 @@ pub(super) fn spawn_jemalloc_metrics_task() -> AbortOnDropHandle<()> {
                 continue;
             }
 
-            // Read all statistics.
             let allocated = allocated_mib.read().unwrap_or(0) as f64;
             let active = active_mib.read().unwrap_or(0) as f64;
             let resident = resident_mib.read().unwrap_or(0) as f64;
@@ -285,7 +283,6 @@ pub(super) fn spawn_jemalloc_metrics_task() -> AbortOnDropHandle<()> {
             let retained = retained_mib.read().unwrap_or(0) as f64;
             let metadata = metadata_mib.read().unwrap_or(0) as f64;
 
-            // Update gauges with app_type labels.
             gauge!(JEMALLOC_ALLOCATED_BYTES, APP_TYPE_LABEL => APP_TYPE_VALUE).set(allocated);
             gauge!(JEMALLOC_ACTIVE_BYTES, APP_TYPE_LABEL => APP_TYPE_VALUE).set(active);
             gauge!(JEMALLOC_RESIDENT_BYTES, APP_TYPE_LABEL => APP_TYPE_VALUE).set(resident);
@@ -310,5 +307,5 @@ pub(super) fn spawn_jemalloc_metrics_task() -> AbortOnDropHandle<()> {
 
             tokio::time::sleep(POLL_INTERVAL).await;
         }
-    }))
+    });
 }

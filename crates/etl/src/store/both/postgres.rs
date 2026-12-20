@@ -145,7 +145,6 @@ impl Inner {
     fn set_table_state(&mut self, table_id: TableId, state: TableState) {
         let states = Arc::make_mut(&mut self.table_states);
 
-        // Decrement old state count if the state existed.
         if let Some(old_state) = states.get(&table_id) {
             let old_state_type: TableStateType = old_state.into();
             if let Some(count) = self.state_counts.get_mut(&old_state_type) {
@@ -153,7 +152,6 @@ impl Inner {
             }
         }
 
-        // Increment new state count.
         let new_state: TableStateType = (&state).into();
         let state_count = self.state_counts.entry(new_state).or_default();
         *state_count = state_count.saturating_add(1);
@@ -481,7 +479,6 @@ impl StateStore for PostgresStore {
                 })
                 .collect::<EtlResult<Vec<_>>>()?;
 
-        // Perform all database updates in a single transaction.
         inner.usable = false;
         self.transaction(async |tx| {
             for (table_id, state_type, metadata) in db_updates {
@@ -499,7 +496,6 @@ impl StateStore for PostgresStore {
         })
         .await?;
 
-        // Update the cache.
         for (table_id, state) in updates {
             inner.set_table_state(table_id, state);
         }
@@ -507,42 +503,6 @@ impl StateStore for PostgresStore {
         inner.usable = true;
 
         Ok(())
-    }
-
-    /// Rolls back a table to its previous state.
-    ///
-    /// Returns the restored state, or an error if no previous state exists.
-    async fn rollback_table_state(&self, table_id: TableId) -> EtlResult<TableState> {
-        let mut inner = self.lock_cache().await?;
-
-        inner.usable = false;
-        let restored_state = self
-            .transaction(async |tx| {
-                let restored_row = pg_table_state::rollback_table_state(
-                    tx.executor(),
-                    self.pipeline_id.as_str(),
-                    table_id,
-                )
-                .await?
-                .ok_or_else(|| {
-                    etl_error!(
-                        ErrorKind::StateRollbackError,
-                        "Previous table state not found",
-                        "No previous state available to roll back to for this table"
-                    )
-                })?;
-
-                let restored_state = TableState::from_state_row(restored_row)?;
-
-                Ok(restored_state)
-            })
-            .await?;
-
-        inner.set_table_state(table_id, restored_state.clone());
-        emit_table_metrics(&inner.state_counts);
-        inner.usable = true;
-
-        Ok(restored_state)
     }
 
     async fn get_replication_checkpoint(
@@ -828,8 +788,11 @@ impl TableStateLifecycleStore for PostgresStore {
         let mut inner = self.lock_cache().await?;
 
         match operation {
-            TableStateOperation::PrepareForCopy { table_id } => {
+            TableStateOperation::PrepareForCopy { table_id }
+            | TableStateOperation::Delete { table_id } => {
                 let worker_type = WorkerType::TableSync { table_id };
+                let delete_table_state = matches!(operation, TableStateOperation::Delete { .. });
+
                 inner.usable = false;
                 self.transaction(async |tx| {
                     pg_destination_table_metadata::delete_destination_table_metadata(
@@ -860,6 +823,15 @@ impl TableStateLifecycleStore for PostgresStore {
                         )
                     })?;
 
+                    if delete_table_state {
+                        pg_table_state::delete_table_state(
+                            tx.executor(),
+                            self.pipeline_id.as_str(),
+                            table_id,
+                        )
+                        .await?;
+                    }
+
                     checkpoint::delete_replication_checkpoint_for_table(
                         tx.executor(),
                         self.pipeline_id.as_str(),
@@ -881,11 +853,13 @@ impl TableStateLifecycleStore for PostgresStore {
                 inner.schema_prune_boundaries.remove(&table_id);
                 inner.replication_checkpoints.remove(&worker_type);
 
+                if delete_table_state {
+                    inner.remove_table_state(table_id);
+                    emit_table_metrics(&inner.state_counts);
+                }
+
                 inner.table_schemas.remove_table(table_id);
                 inner.destination_tables_metadata.remove(&table_id);
-                inner.usable = true;
-
-                Ok(())
             }
             TableStateOperation::ResetForResync => {
                 let (state_type, metadata) = TableState::Init.to_storage_format()?;
@@ -929,79 +903,12 @@ impl TableStateLifecycleStore for PostgresStore {
                     inner.set_table_state(table_id, TableState::Init);
                 }
                 emit_table_metrics(&inner.state_counts);
-                inner.usable = true;
-
-                Ok(())
-            }
-            TableStateOperation::Delete { table_id } => {
-                let worker_type = WorkerType::TableSync { table_id };
-                inner.usable = false;
-                self.transaction(async |tx| {
-                    pg_destination_table_metadata::delete_destination_table_metadata(
-                        tx.executor(),
-                        self.pipeline_id.as_str(),
-                        table_id,
-                    )
-                    .await
-                    .map_err(|err| {
-                        etl_error!(
-                            ErrorKind::SourceQueryFailed,
-                            "Destination table metadata deletion failed",
-                            source: err
-                        )
-                    })?;
-
-                    schema::delete_table_schema_for_table(
-                        tx.executor(),
-                        self.pipeline_id.as_str(),
-                        table_id,
-                    )
-                    .await
-                    .map_err(|err| {
-                        etl_error!(
-                            ErrorKind::SourceQueryFailed,
-                            "Table schema deletion failed",
-                            source: err
-                        )
-                    })?;
-
-                    pg_table_state::delete_table_state(
-                        tx.executor(),
-                        self.pipeline_id.as_str(),
-                        table_id,
-                    )
-                    .await?;
-
-                    checkpoint::delete_replication_checkpoint_for_table(
-                        tx.executor(),
-                        self.pipeline_id.as_str(),
-                        table_id,
-                    )
-                    .await
-                    .map_err(|err| {
-                        etl_error!(
-                            ErrorKind::SourceQueryFailed,
-                            "Replication checkpoint deletion failed",
-                            source: err
-                        )
-                    })?;
-
-                    Ok(())
-                })
-                .await?;
-
-                inner.schema_prune_boundaries.remove(&table_id);
-                inner.replication_checkpoints.remove(&worker_type);
-
-                inner.remove_table_state(table_id);
-                emit_table_metrics(&inner.state_counts);
-                inner.table_schemas.remove_table(table_id);
-                inner.destination_tables_metadata.remove(&table_id);
-                inner.usable = true;
-
-                Ok(())
             }
         }
+
+        inner.usable = true;
+
+        Ok(())
     }
 }
 

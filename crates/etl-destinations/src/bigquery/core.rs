@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Display,
+    fmt::{self, Display},
     num::NonZeroU16,
     str::FromStr,
     sync::Arc,
@@ -40,9 +40,7 @@ use crate::{
         client::{BigQueryClient, BigQueryOperationType},
         encoding::BigQueryTableRow,
         metrics::{ETL_BQ_APPEND_BATCHES_BATCH_SIZE, register_metrics},
-        schema::{
-            column_default_sql, column_schemas_to_table_descriptor, postgres_to_bigquery_type,
-        },
+        schema::{column_default_sql, column_schemas_to_table_descriptor, validate_type_changes},
     },
     recovery::{ensure_destination_schema_matches_metadata, ensure_relation_schema_transition},
     table_name::try_stringify_table_name,
@@ -144,9 +142,25 @@ impl VersionedBigQueryTableId {
         &self.0 == base_table_id
     }
 
-    /// Parses a physical table ID only when it belongs to `base_table_id`.
-    fn parse_for_base(table_id: &str, base_table_id: &BigQueryTableId) -> Option<Self> {
-        table_id.parse::<Self>().ok().filter(|table_id| table_id.belongs_to_base(base_table_id))
+    /// A base-36 UUID can consist entirely of digits. In that case we need
+    /// established metadata just as we do for legacy numeric versions.
+    fn can_drop_by_name(&self) -> bool {
+        matches!(self.1, TableVersionId::Random(_))
+            && self.1.to_string().bytes().any(|byte| byte.is_ascii_lowercase())
+    }
+
+    /// Creating is recorded before DDL and cannot establish ownership of a
+    /// numeric table. Applied and Applying refer to an existing target.
+    fn can_drop_on_reset(&self, metadata: &DestinationTableMetadata) -> bool {
+        !metadata.is_creating() || self.can_drop_by_name()
+    }
+
+    /// Only random versions of this base can be identified for cleanup by name.
+    fn parse_for_cleanup(table_id: &str, base_table_id: &BigQueryTableId) -> Option<Self> {
+        table_id
+            .parse::<Self>()
+            .ok()
+            .filter(|id| id.belongs_to_base(base_table_id) && id.can_drop_by_name())
     }
 }
 
@@ -622,7 +636,7 @@ where
             Ok(physical_table_ids) => physical_table_ids
                 .into_iter()
                 .filter_map(|physical_table_id| {
-                    VersionedBigQueryTableId::parse_for_base(&physical_table_id, base_table_id)
+                    VersionedBigQueryTableId::parse_for_cleanup(&physical_table_id, base_table_id)
                 })
                 .collect(),
             Err(error) => {
@@ -641,7 +655,8 @@ where
     /// authoritative.
     ///
     /// Failures are logged and leave unused tables behind. A later truncate or
-    /// explicit reset can retry cleanup; there is no persistent cleanup queue.
+    /// reset can rediscover random versions. Numeric orphans need manual
+    /// cleanup.
     async fn schedule_table_cleanup(&self, obsolete_table_ids: HashSet<VersionedBigQueryTableId>) {
         let client = self.client.clone();
         let dataset_id = self.dataset_id.clone();
@@ -715,11 +730,10 @@ where
             }
         }
 
-        // We validate that the table is compatible with BigQuery.
         validate_bigquery_table_shape(replicated_table_schema)?;
 
         // A Creating target is abandoned without deletion here. Truncate or
-        // explicit reset can collect it after redirecting or removing the view.
+        // explicit reset can rediscover it if it has a random suffix.
         let bigquery_table_id = table_name_to_bigquery_table_id(replicated_table_schema.name())?;
         let table_target = Arc::new(TableTarget::new(
             VersionedBigQueryTableId::new(bigquery_table_id),
@@ -843,27 +857,24 @@ where
         let table_rows = table_rows
             .into_iter()
             .map(|row| {
-                bigquery_upsert_row(
-                    replicated_table_schema,
-                    row,
-                    BIGQUERY_COPY_SEQUENCE_NUMBER.to_owned(),
-                )
+                bigquery_upsert_row(replicated_table_schema, row, BIGQUERY_COPY_SEQUENCE_NUMBER)
             })
             .collect::<EtlResult<Vec<BigQueryTableRow>>>()?;
+
+        let target_batches = calculate_target_batches_for_table_copy(&table_rows);
+        let mut table_rows_batches = split_table_rows(table_rows, target_batches);
+        // The first batch can still own the entire source vector's allocation
+        // after in-place collection and splitting. Trim it before network I/O.
+        if let Some(first) = table_rows_batches.first_mut() {
+            first.shrink_to_fit();
+        }
 
         // Validate and encode before preparation can create any remote state.
         // Copy partitions share preparation, then append independently.
         let (table_target, table_descriptor) =
             self.prepare_table_for_writes(replicated_table_schema, false).await?;
-
-        // Calculate optimal target batches based on estimated row size.
-        let target_batches = calculate_target_batches_for_table_copy(&table_rows);
-
-        // Split table rows into optimal batches for parallel execution.
-        let table_rows_batches = split_table_rows(table_rows, target_batches);
         let physical_table_id = &table_target.physical_id;
 
-        // Create append requests from the split rows.
         let mut append_requests = Vec::with_capacity(table_rows_batches.len());
         for (request_index, table_rows) in table_rows_batches.into_iter().enumerate() {
             if !table_rows.is_empty() {
@@ -872,7 +883,7 @@ where
                     self.pipeline_id.clone(),
                     request_index,
                     &self.dataset_id,
-                    physical_table_id,
+                    (replicated_table_schema, physical_table_id),
                     table_descriptor.as_ref().clone(),
                     table_rows,
                 );
@@ -940,7 +951,6 @@ where
 
         // The guard above proves that equal snapshots have equal masks.
         if current_snapshot_id == new_snapshot_id {
-            // Schema hasn't changed, nothing to do.
             debug!(
                 table_id = %table_id,
                 snapshot_id = %new_snapshot_id,
@@ -960,7 +970,6 @@ where
             "bigquery table schema change detected"
         );
 
-        // Get the current schema from the schema store to compute the diff.
         let current_table_schema =
             self.state_store.get_table_schema(&table_id, current_snapshot_id).await?.ok_or_else(
                 || {
@@ -976,7 +985,6 @@ where
                 },
             )?;
 
-        // Build a ReplicatedTableSchema using the stored replication mask.
         let current_schema =
             ReplicatedTableSchema::from_mask(current_table_schema, current_replication_mask);
         ensure_bigquery_primary_key_unchanged(&current_schema, new_replicated_table_schema)?;
@@ -1210,10 +1218,7 @@ where
                 (ReplicatedTableSchema, Vec<BigQueryTableRow>),
             > = HashMap::new();
 
-            // Process events until we hit a truncate or relation event, or run
-            // out of events. Truncate and Relation events require flushing all
-            // batched data first before they can be processed, to maintain
-            // correct ordering.
+            // Flush earlier rows before applying a truncate or schema change.
             while let Some(event) = events_iter.peek() {
                 if matches!(event, Event::Truncate(_) | Event::Relation(_)) {
                     break;
@@ -1279,13 +1284,17 @@ where
                         )?);
                     }
                     event => {
-                        // Every other event type is currently not supported.
                         debug!(event_type = %event.event_type(), "skipping unsupported event type");
                     }
                 }
             }
 
-            // Process accumulated events for each table.
+            // The final group owns its rows. Release the input allocation
+            // before awaiting writes.
+            if events_iter.len() == 0 {
+                events_iter = Vec::new().into_iter().peekable();
+            }
+
             if !table_id_to_data.is_empty() {
                 let mut append_requests = Vec::with_capacity(table_id_to_data.len());
 
@@ -1301,7 +1310,7 @@ where
                         self.pipeline_id.clone(),
                         request_index,
                         &self.dataset_id,
-                        physical_table_id,
+                        (&replicated_table_schema, physical_table_id),
                         table_descriptor.as_ref().clone(),
                         table_rows,
                     );
@@ -1313,9 +1322,6 @@ where
                 }
             }
 
-            // Process any Relation events (schema changes) that caused the
-            // batch to flush. Multiple consecutive Relation events are
-            // processed sequentially.
             while let Some(Event::Relation(_)) = events_iter.peek() {
                 if let Some(Event::Relation(relation)) = events_iter.next() {
                     self.handle_relation_event(&relation.replicated_table_schema).await?;
@@ -1409,10 +1415,8 @@ where
                 )
                 .await?;
 
-            // Update the view to point to the new table.
             self.ensure_view_points_to_table(&mut table, &next_table_target).await?;
 
-            // Update the metadata to point to the new table.
             let metadata = DestinationTableMetadata::new_applied(
                 next_table_target.physical_id.clone(),
                 replicated_table_schema.inner().snapshot_id,
@@ -1456,13 +1460,12 @@ where
         let table_id = replicated_table_schema.id();
         let mut table_ids = HashSet::new();
 
-        // Always include the durable metadata target. BigQuery
-        // INFORMATION_SCHEMA can lag behind recently-created tables, but
-        // destination metadata is the source of truth for the table this
-        // pipeline last wrote to.
+        // Include the recorded target even if listing lags or fails.
         if let Some(metadata) = self.state_store.get_destination_table_metadata(table_id).await? {
-            table_ids
-                .insert(metadata_versioned_table_id_for_base(&metadata, &base_bigquery_table_id)?);
+            let target = metadata_versioned_table_id_for_base(&metadata, &base_bigquery_table_id)?;
+            if target.can_drop_on_reset(&metadata) {
+                table_ids.insert(target);
+            }
         }
 
         table_ids.extend(self.list_table_versions_for_cleanup(&base_bigquery_table_id).await);
@@ -1595,65 +1598,35 @@ fn validate_bigquery_table_shape(replicated_table_schema: &ReplicatedTableSchema
 /// field is added. That would turn an unknown value from publication filtering
 /// into invented data, so this transition requires a table resynchronization.
 ///
-/// ETL does not alter BigQuery column types. Postgres rewrites existing rows
-/// with its own cast or `USING` expression and emits no row events for that
-/// rewrite, and BigQuery allows only a few in-place widenings. Writing new
-/// rows into the old column would instead make BigQuery reject every append
-/// or store different values, such as epoch microseconds read as a packed
-/// civil time after `timestamp` becomes `timestamptz`. Changes that keep the
-/// mapped type, such as `int4` to `int8` or `varchar(50)` to `text`, need no
-/// DDL and are accepted.
+/// BigQuery requires streaming to stop before ALTER COLUMN SET DATA TYPE.
+/// Only reuse a column if the incoming writer and historical values agree.
 fn validate_bigquery_schema_plan(
     new_schema: &ReplicatedTableSchema,
     plan: &SchemaPlan,
 ) -> EtlResult<()> {
     for operation in plan.ordered_operations() {
-        match operation {
-            SchemaOperation::AddColumn { after_column_schema, reason }
-                if *reason == ColumnPresenceChangeReason::ReplicationMask
-                    && is_array_type(&after_column_schema.typ) =>
-            {
-                bail!(
-                    ErrorKind::SourceSchemaError,
-                    "BigQuery cannot add a source array through publication filtering",
-                    format!(
-                        "Table '{}' column '{}' is an array newly included by the publication. \
-                         BigQuery repeated fields cannot be NULL and initialize existing rows to \
-                         an empty array, so ETL cannot preserve unknown historical values. \
-                         Resynchronize the table to replicate this column.",
-                        new_schema.name(),
-                        after_column_schema.name
-                    )
-                );
-            }
-            SchemaOperation::AlterColumn { alteration }
-                if alteration.kind() == ColumnAlterationKind::Type =>
-            {
-                let before = alteration.before_column_schema();
-                let after = alteration.after_column_schema();
-                let before_type = postgres_to_bigquery_type(&before.typ);
-                let after_type = postgres_to_bigquery_type(&after.typ);
-                if before_type != after_type {
-                    bail!(
-                        ErrorKind::SourceSchemaError,
-                        "BigQuery cannot apply a source column type change",
-                        format!(
-                            "Table '{}' changes column '{}' from {} to {}, which changes its \
-                             BigQuery type from '{before_type}' to '{after_type}'. ETL does not \
-                             convert existing BigQuery rows. Resynchronize the table.",
-                            new_schema.name(),
-                            after.name,
-                            before.typ.name(),
-                            after.typ.name(),
-                        )
-                    );
-                }
-            }
-            _ => {}
+        let SchemaOperation::AddColumn { after_column_schema, reason } = operation else {
+            continue;
+        };
+        if *reason == ColumnPresenceChangeReason::ReplicationMask
+            && is_array_type(&after_column_schema.typ)
+        {
+            bail!(
+                ErrorKind::SourceSchemaError,
+                "BigQuery cannot add a source array through publication filtering",
+                format!(
+                    "Table '{}' column '{}' is an array newly included by the publication. \
+                     BigQuery repeated fields cannot be NULL and initialize existing rows to an \
+                     empty array, so ETL cannot preserve unknown historical values. Resynchronize \
+                     the table to replicate this column.",
+                    new_schema.name(),
+                    after_column_schema.name
+                )
+            );
         }
     }
 
-    Ok(())
+    validate_type_changes(new_schema.name(), plan)
 }
 
 /// Rejects source primary-key changes that BigQuery cannot apply in place.
@@ -1772,9 +1745,11 @@ where
 /// the same source event position without this extra section. The internal
 /// ordinal makes the ordering within generated rows explicit instead of relying
 /// on append order or BigQuery ingestion-time tie-breaking.
-fn bigquery_sequence_number(event_position: EventPosition, internal_ordinal: u64) -> String {
+fn bigquery_sequence_number(event_position: EventPosition, internal_ordinal: u64) -> impl Display {
     let commit_lsn = u64::from(event_position.commit_lsn);
-    format!("{commit_lsn:016x}/{:016x}/{internal_ordinal:016x}", event_position.tx_ordinal)
+    let tx_ordinal = event_position.tx_ordinal;
+
+    fmt::from_fn(move |f| write!(f, "{commit_lsn:016x}/{tx_ordinal:016x}/{internal_ordinal:016x}"))
 }
 
 /// Checks a complete row before positional fields or CDC metadata are encoded.
@@ -1803,17 +1778,16 @@ fn ensure_bigquery_full_row_matches_schema(
 fn bigquery_upsert_row(
     replicated_table_schema: &ReplicatedTableSchema,
     table_row: TableRow,
-    sequence_number: String,
+    sequence_number: impl Display,
 ) -> EtlResult<BigQueryTableRow> {
     ensure_bigquery_full_row_matches_schema(replicated_table_schema, &table_row)?;
 
-    let source_column_count = table_row.values().len();
     let tagged_cells =
         table_row.into_values().into_iter().enumerate().map(|(index, cell)| (index + 1, cell));
 
     BigQueryTableRow::try_from_cdc_cells(
         tagged_cells,
-        source_column_count,
+        replicated_table_schema,
         BigQueryOperationType::Upsert.as_str(),
         sequence_number,
     )
@@ -1829,7 +1803,7 @@ fn bigquery_update_rows(
     new_table_row: TableRow,
     old_table_row: Option<OldTableRow>,
     event_position: EventPosition,
-) -> EtlResult<Vec<BigQueryTableRow>> {
+) -> EtlResult<impl Iterator<Item = BigQueryTableRow> + fmt::Debug> {
     let primary_key_changed = match old_table_row.as_ref() {
         // PostgreSQL omits the old-side image only when the publisher determined it was
         // unnecessary. For primary-key identity, that means the destination key did not change.
@@ -1843,8 +1817,7 @@ fn bigquery_update_rows(
         }
     };
 
-    let mut rows = Vec::with_capacity(1 + usize::from(primary_key_changed));
-    if primary_key_changed {
+    let delete = if primary_key_changed {
         let Some(old_table_row) = old_table_row else {
             bail!(
                 ErrorKind::InvalidState,
@@ -1856,24 +1829,26 @@ fn bigquery_update_rows(
             );
         };
 
-        rows.push(bigquery_delete_row(
+        Some(bigquery_delete_row(
             replicated_table_schema,
             old_table_row,
             bigquery_sequence_number(event_position, BIGQUERY_SEQUENCE_ORDINAL_FIRST),
-        )?);
-    }
+        )?)
+    } else {
+        None
+    };
     let upsert_ordinal = if primary_key_changed {
         BIGQUERY_SEQUENCE_ORDINAL_SECOND
     } else {
         BIGQUERY_SEQUENCE_ORDINAL_FIRST
     };
-    rows.push(bigquery_upsert_row(
+    let upsert = bigquery_upsert_row(
         replicated_table_schema,
         new_table_row,
         bigquery_sequence_number(event_position, upsert_ordinal),
-    )?);
+    )?;
 
-    Ok(rows)
+    Ok(delete.into_iter().chain([upsert]))
 }
 
 /// Returns the full new row required for a BigQuery update upsert.
@@ -2122,15 +2097,14 @@ fn bigquery_primary_key_tagged_cells_from_old_row(
 fn bigquery_delete_row(
     replicated_table_schema: &ReplicatedTableSchema,
     old_table_row: OldTableRow,
-    sequence_number: String,
+    sequence_number: impl Display,
 ) -> EtlResult<BigQueryTableRow> {
-    let source_column_count = replicated_table_schema.column_schemas().len();
     let tagged_cells =
         bigquery_primary_key_tagged_cells_from_old_row(replicated_table_schema, old_table_row)?;
 
     BigQueryTableRow::try_from_cdc_cells(
         tagged_cells,
-        source_column_count,
+        replicated_table_schema,
         BigQueryOperationType::Delete.as_str(),
         sequence_number,
     )
@@ -2148,7 +2122,6 @@ fn calculate_target_batches_for_table_copy(table_rows: &[BigQueryTableRow]) -> u
 
     let estimated_row_size = encoded_row.encoded_len();
 
-    // Calculate how many rows would fit in target batch size.
     let rows_per_batch = MAX_BATCH_SIZE_BYTES.checked_div(estimated_row_size).unwrap_or(total_rows);
 
     // Calculate target number of batches, ensuring at least 1. We don't care
@@ -2185,7 +2158,6 @@ fn split_table_rows(
         return vec![table_rows];
     }
 
-    // Calculate optimal rows per batch to maximize parallelism.
     let optimal_rows_per_batch = total_rows.div_ceil(target_batches);
 
     if optimal_rows_per_batch == 0 {
@@ -2216,12 +2188,13 @@ mod tests {
     use std::{future::pending, sync::Arc};
 
     use etl::{
-        data::Cell,
+        data::{Cell, Timestamp},
         event::{InsertEvent, RelationEvent},
         schema::{ColumnSchema, IdentityMask, PgLsn, SnapshotId, TableId, TableSchema, Type},
         store::{MemoryStore, SchemaStore, StateStore},
         test_utils::destination::{write_events, write_table_rows},
     };
+    use etl_config::shared::DestinationKind;
     use futures::FutureExt;
     use gcp_bigquery_client::{
         auth::Authenticator,
@@ -2236,6 +2209,13 @@ mod tests {
     };
 
     use super::*;
+    use crate::{
+        test_utils::{
+            replicated_schema, replicated_schema_with_column_name,
+            replicated_schema_with_partial_primary_key,
+        },
+        type_change::tests::assert_type_change_matrix,
+    };
 
     /// Bounds lifecycle failures without using time to order cleanup.
     const CLEANUP_TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -2307,26 +2287,6 @@ mod tests {
         ))
     }
 
-    fn replicated_schema(identity_type: IdentityType) -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 2, true),
-            ],
-        ));
-        let replication_mask = ReplicationMask::all(&table_schema);
-        let identity_mask = match identity_type {
-            IdentityType::Full => IdentityMask::from_bytes(vec![1, 1]),
-            IdentityType::PrimaryKey => IdentityMask::from_bytes(vec![1, 0]),
-            IdentityType::AlternativeKey => IdentityMask::from_bytes(vec![0, 1]),
-            IdentityType::Missing => IdentityMask::from_bytes(vec![0, 0]),
-        };
-
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
-    }
-
     /// Builds distinct keyed tables for concurrency tests.
     fn schema_for_table(id: u32) -> ReplicatedTableSchema {
         let mut schema = replicated_schema(IdentityType::PrimaryKey).inner().clone();
@@ -2354,41 +2314,10 @@ mod tests {
         destination.lock_table(schema.id()).await.view_target = Some(target);
     }
 
-    /// Builds a keyed schema with one caller-named non-key column.
-    fn replicated_schema_with_column_name(column_name: &str) -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false).with_primary_key(1),
-                ColumnSchema::new(column_name.to_owned(), Type::TEXT, -1, 2, true),
-            ],
-        ));
-
-        ReplicatedTableSchema::all(table_schema)
-    }
-
     /// Encodes tagged cells the same way [`BigQueryTableRow`] does, for
     /// comparison against a row produced by the code under test.
     fn expected_row_bytes(tagged_cells: Vec<(usize, Cell)>) -> Vec<u8> {
         BigQueryTableRow::try_from_tagged_cells(tagged_cells).unwrap().encode_to_vec()
-    }
-
-    fn replicated_schema_with_partial_primary_key() -> ReplicatedTableSchema {
-        let table_schema = Arc::new(TableSchema::new(
-            TableId::new(1),
-            TableName::new("public".to_owned(), "users".to_owned()),
-            vec![
-                ColumnSchema::new("tenant_id".to_owned(), Type::INT4, -1, 1, false)
-                    .with_primary_key(1),
-                ColumnSchema::new("id".to_owned(), Type::INT4, -1, 2, false).with_primary_key(2),
-                ColumnSchema::new("name".to_owned(), Type::TEXT, -1, 3, true),
-            ],
-        ));
-        let replication_mask = etl::schema::ReplicationMask::from_bytes(vec![0, 1, 1]);
-        let identity_mask = IdentityMask::from_bytes(vec![0, 1, 0]);
-
-        ReplicatedTableSchema::from_masks(table_schema, replication_mask, identity_mask)
     }
 
     /// Builds a two-column schema with caller-selected primary-key membership
@@ -2876,33 +2805,47 @@ mod tests {
     }
 
     #[test]
-    fn versioned_bigquery_table_id_parse_for_base_ignores_unrelated_tables() {
+    fn cleanup_discovery_only_accepts_random_versions_of_the_same_base() {
         let base_table_id = "users_table".to_owned();
 
-        assert_eq!(
-            VersionedBigQueryTableId::parse_for_base("users_table_2", &base_table_id),
-            Some(VersionedBigQueryTableId("users_table".to_owned(), TableVersionId::Legacy(2)))
-        );
-        assert_eq!(
-            VersionedBigQueryTableId::parse_for_base("users_table_backup", &base_table_id),
-            None
-        );
-        assert_eq!(
-            VersionedBigQueryTableId::parse_for_base("orders_table_2", &base_table_id),
-            None
-        );
-        assert_eq!(VersionedBigQueryTableId::parse_for_base("users_table", &base_table_id), None);
+        for id in [
+            "users_table",
+            "users_table_backup",
+            "users_table_2",
+            "users_table_2024121712000000000000000",
+            "orders_table_2",
+        ] {
+            assert_eq!(VersionedBigQueryTableId::parse_for_cleanup(id, &base_table_id), None);
+        }
 
-        let current = VersionedBigQueryTableId::new(base_table_id.clone());
-        let neighboring = VersionedBigQueryTableId::new(format!("{base_table_id}_archive"));
+        let version =
+            TableVersionId::Random(Uuid::from_u128(0x00112233_4455_4677_8899_aabbccddeeff));
+        let current = VersionedBigQueryTableId(base_table_id.clone(), version.clone());
+        let neighboring = VersionedBigQueryTableId(format!("{base_table_id}_archive"), version);
         assert_eq!(
-            VersionedBigQueryTableId::parse_for_base(&current.to_string(), &base_table_id),
+            VersionedBigQueryTableId::parse_for_cleanup(&current.to_string(), &base_table_id),
             Some(current)
         );
         assert_eq!(
-            VersionedBigQueryTableId::parse_for_base(&neighboring.to_string(), &base_table_id),
+            VersionedBigQueryTableId::parse_for_cleanup(&neighboring.to_string(), &base_table_id),
             None
         );
+    }
+
+    #[test]
+    fn reset_requires_an_established_target_for_numeric_versions() {
+        let schema = replicated_schema(IdentityType::PrimaryKey);
+        for name in ["users_table_3", "users_table_2024121712000000000000000"] {
+            let creating = DestinationTableMetadata::new_creating(
+                name.to_owned(),
+                schema.inner().snapshot_id,
+                schema.replication_mask().clone(),
+            );
+            let id = name.parse::<VersionedBigQueryTableId>().unwrap();
+
+            assert!(!id.can_drop_on_reset(&creating));
+            assert!(id.can_drop_on_reset(&creating.to_applied()));
+        }
     }
 
     #[test]
@@ -3082,7 +3025,6 @@ mod tests {
 
     #[test]
     fn validate_bigquery_table_shape_rejects_deferrable_primary_key() {
-        // GIVEN: a table whose primary key is DEFERRABLE.
         let table_schema = Arc::new(
             TableSchema::new(
                 TableId::new(1),
@@ -3097,10 +3039,8 @@ mod tests {
         );
         let replicated_table_schema = ReplicatedTableSchema::all(table_schema);
 
-        // WHEN: BigQuery validates the table.
         let error = validate_bigquery_table_shape(&replicated_table_schema).unwrap_err();
 
-        // THEN: it rejects the deferrable key.
         assert_eq!(error.kind(), ErrorKind::SourceSchemaError);
         assert_eq!(error.description(), Some("BigQuery requires a non-deferrable primary key"));
     }
@@ -3387,7 +3327,7 @@ mod tests {
         let row = bigquery_delete_row(
             &replicated_table_schema,
             OldTableRow::Key(TableRow::new(vec![Cell::I32(42), Cell::I32(7)])),
-            "lsn:1".to_owned(),
+            "lsn:1",
         )
         .unwrap();
 
@@ -3426,7 +3366,7 @@ mod tests {
                 Cell::String("alice".to_owned()),
                 Cell::I32(7),
             ])),
-            "lsn:1".to_owned(),
+            "lsn:1",
         )
         .unwrap();
 
@@ -3441,11 +3381,56 @@ mod tests {
     }
 
     #[test]
+    fn encoding_errors_use_replicated_positions_for_sparse_rows() {
+        let schema = replicated_schema_with_nonadjacent_primary_key();
+
+        let error = BigQueryTableRow::try_from_cdc_cells(
+            [(3, Cell::TimestampTz(Timestamp::PosInfinity))],
+            &schema,
+            BigQueryOperationType::Delete.as_str(),
+            BIGQUERY_COPY_SEQUENCE_NUMBER,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::ConversionError);
+        assert_eq!(
+            error.detail(),
+            Some("source_table=public.users, source_table_id=1, column=\"id\", field_number=3")
+        );
+        assert!(error.to_string().contains("Cannot encode infinite timestamp"));
+    }
+
+    #[test]
+    fn copy_sequence_is_encoded_separately_from_the_last_formatted_cell() {
+        let schema = ReplicatedTableSchema::all(Arc::new(TableSchema::new(
+            TableId::new(1),
+            TableName::new("public".to_owned(), "events".to_owned()),
+            vec![ColumnSchema::new("id".to_owned(), Type::UUID, -1, 1, false).with_primary_key(1)],
+        )));
+        let row = BigQueryTableRow::try_from_cdc_cells(
+            [(1, Cell::Uuid(Uuid::nil()))],
+            &schema,
+            BigQueryOperationType::Upsert.as_str(),
+            BIGQUERY_COPY_SEQUENCE_NUMBER,
+        )
+        .unwrap();
+
+        assert_eq!(
+            row.encode_to_vec(),
+            expected_row_bytes(vec![
+                (1, Cell::String("00000000-0000-0000-0000-000000000000".to_owned())),
+                (2, Cell::String("UPSERT".to_owned())),
+                (3, Cell::String("0/0/0".to_owned())),
+            ])
+        );
+    }
+
+    #[test]
     fn bigquery_sequence_number_uses_three_64_bit_hex_sections() {
         let event_position = EventPosition::new(PgLsn::from(u64::MAX), u64::MAX);
 
         assert_eq!(
-            bigquery_sequence_number(event_position, u64::MAX),
+            bigquery_sequence_number(event_position, u64::MAX).to_string(),
             "ffffffffffffffff/ffffffffffffffff/ffffffffffffffff"
         );
     }
@@ -3466,7 +3451,8 @@ mod tests {
             Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(42), Cell::I32(1)]))),
             event_position,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
 
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -3501,7 +3487,8 @@ mod tests {
             Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(1)]))),
             event_position,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
 
         assert_eq!(rows.len(), 1);
         assert_eq!(
@@ -3529,7 +3516,8 @@ mod tests {
             ]))),
             event_position,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
 
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -3565,7 +3553,8 @@ mod tests {
             ]))),
             event_position,
         )
-        .unwrap();
+        .unwrap()
+        .collect::<Vec<_>>();
 
         assert_eq!(rows.len(), 2);
     }
@@ -3802,12 +3791,8 @@ mod tests {
             let mut rows = model
                 .iter()
                 .map(|(id, value)| {
-                    bigquery_upsert_row(
-                        &schema,
-                        row(*id, value),
-                        BIGQUERY_COPY_SEQUENCE_NUMBER.to_owned(),
-                    )
-                    .unwrap()
+                    bigquery_upsert_row(&schema, row(*id, value), BIGQUERY_COPY_SEQUENCE_NUMBER)
+                        .unwrap()
                 })
                 .collect::<Vec<_>>();
             let old_image = |id: i32, value: &Option<String>| {
@@ -4012,10 +3997,8 @@ mod tests {
             let a = Some("a".to_owned());
             let b = Some("b".to_owned());
             let mut rows = vec![
-                bigquery_upsert_row(&schema, row(1, &a), BIGQUERY_COPY_SEQUENCE_NUMBER.to_owned())
-                    .unwrap(),
-                bigquery_upsert_row(&schema, row(2, &b), BIGQUERY_COPY_SEQUENCE_NUMBER.to_owned())
-                    .unwrap(),
+                bigquery_upsert_row(&schema, row(1, &a), BIGQUERY_COPY_SEQUENCE_NUMBER).unwrap(),
+                bigquery_upsert_row(&schema, row(2, &b), BIGQUERY_COPY_SEQUENCE_NUMBER).unwrap(),
             ];
             let key = |id| Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(id)])));
             let position = |ordinal| EventPosition::new(PgLsn::from(u64::MAX), ordinal);
@@ -4040,7 +4023,15 @@ mod tests {
     }
 
     /// Type changes that BigQuery keeps must not change what new values mean.
-    ///
+    #[test]
+    fn type_change_matrix() {
+        assert_type_change_matrix(
+            DestinationKind::BigQuery,
+            BIGQUERY_COLUMN_NAME_MAPPING,
+            validate_bigquery_schema_plan,
+        );
+    }
+
     /// ETL does not alter BigQuery column types. An accepted type change keeps
     /// the column created for the old source type while later rows are written
     /// with the new type's writer descriptor. The compatibility oracle follows
@@ -4050,50 +4041,10 @@ mod tests {
         use gcp_bigquery_client::storage::{ColumnMode, ColumnType};
 
         use super::*;
-        use crate::bigquery::schema::postgres_to_bigquery_type;
-
-        /// Source types with a dedicated BigQuery mapping, plus representative
-        /// string-fallback types.
-        const SUPPORTED_TYPES: &[Type] = &[
-            Type::BOOL,
-            Type::INT2,
-            Type::INT4,
-            Type::INT8,
-            Type::FLOAT4,
-            Type::FLOAT8,
-            Type::NUMERIC,
-            Type::BYTEA,
-            Type::DATE,
-            Type::TIME,
-            Type::TIMETZ,
-            Type::TIMESTAMP,
-            Type::TIMESTAMPTZ,
-            Type::UUID,
-            Type::JSON,
-            Type::JSONB,
-            Type::OID,
-            Type::TEXT,
-            Type::VARCHAR,
-            Type::BOOL_ARRAY,
-            Type::INT2_ARRAY,
-            Type::INT4_ARRAY,
-            Type::INT8_ARRAY,
-            Type::FLOAT4_ARRAY,
-            Type::FLOAT8_ARRAY,
-            Type::NUMERIC_ARRAY,
-            Type::BYTEA_ARRAY,
-            Type::DATE_ARRAY,
-            Type::TIME_ARRAY,
-            Type::TIMETZ_ARRAY,
-            Type::TIMESTAMP_ARRAY,
-            Type::TIMESTAMPTZ_ARRAY,
-            Type::UUID_ARRAY,
-            Type::JSON_ARRAY,
-            Type::JSONB_ARRAY,
-            Type::OID_ARRAY,
-            Type::TEXT_ARRAY,
-            Type::VARCHAR_ARRAY,
-        ];
+        use crate::{
+            bigquery::schema::postgres_to_bigquery_type,
+            type_change::tests::{accepts, builtins, element},
+        };
 
         /// How BigQuery reads a writer field into an existing column.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4134,44 +4085,18 @@ mod tests {
             OtherText,
         }
 
-        /// Returns the element type of an array type, or the type itself.
-        fn element_type(typ: &Type) -> Type {
-            match *typ {
-                Type::BOOL_ARRAY => Type::BOOL,
-                Type::INT2_ARRAY => Type::INT2,
-                Type::INT4_ARRAY => Type::INT4,
-                Type::INT8_ARRAY => Type::INT8,
-                Type::FLOAT4_ARRAY => Type::FLOAT4,
-                Type::FLOAT8_ARRAY => Type::FLOAT8,
-                Type::NUMERIC_ARRAY => Type::NUMERIC,
-                Type::BYTEA_ARRAY => Type::BYTEA,
-                Type::DATE_ARRAY => Type::DATE,
-                Type::TIME_ARRAY => Type::TIME,
-                Type::TIMETZ_ARRAY => Type::TIMETZ,
-                Type::TIMESTAMP_ARRAY => Type::TIMESTAMP,
-                Type::TIMESTAMPTZ_ARRAY => Type::TIMESTAMPTZ,
-                Type::UUID_ARRAY => Type::UUID,
-                Type::JSON_ARRAY => Type::JSON,
-                Type::JSONB_ARRAY => Type::JSONB,
-                Type::OID_ARRAY => Type::OID,
-                Type::TEXT_ARRAY => Type::TEXT,
-                Type::VARCHAR_ARRAY => Type::VARCHAR,
-                _ => typ.clone(),
-            }
-        }
-
         /// Returns what a writer field of `column_type` means for `typ`.
         fn meaning(column_type: ColumnType, typ: &Type) -> Meaning {
-            let element = element_type(typ);
+            let element = element(typ).unwrap_or(typ);
             match column_type {
                 ColumnType::Bool => Meaning::Boolean,
-                ColumnType::Int32 | ColumnType::Int64 if element == Type::TIMESTAMPTZ => {
+                ColumnType::Int32 | ColumnType::Int64 if *element == Type::TIMESTAMPTZ => {
                     Meaning::EpochMicros
                 }
                 ColumnType::Int32 | ColumnType::Int64 => Meaning::Integer,
                 ColumnType::Float | ColumnType::Double => Meaning::Float,
                 ColumnType::Bytes => Meaning::Bytes,
-                ColumnType::String => match element {
+                ColumnType::String => match *element {
                     Type::NUMERIC => Meaning::DecimalText,
                     Type::DATE => Meaning::DateText,
                     Type::TIME => Meaning::TimeText,
@@ -4267,53 +4192,25 @@ mod tests {
                     .is_ok_and(|plan| validate_bigquery_schema_plan(&new, &plan).is_ok())
         }
 
-        /// Returns every accepted type change BigQuery reads as `reading`.
-        fn accepted_changes_read_as(reading: Reading) -> Vec<String> {
-            SUPPORTED_TYPES
-                .iter()
-                .flat_map(|before| SUPPORTED_TYPES.iter().map(move |after| (before, after)))
-                .filter(|(before, after)| before != after)
-                .filter(|(before, after)| {
-                    change_is_accepted(before, after)
-                        && reading_after_change(before, after) == reading
-                })
-                .map(|(before, after)| {
-                    format!("{before} -> {after} ({})", postgres_to_bigquery_type(before))
-                })
-                .collect()
-        }
-
-        /// Every supported type is written with a protobuf type its own
-        /// BigQuery column reads without changing the value, so the descriptor
-        /// and DDL mappings cannot drift apart.
+        /// Check the writer descriptor against the existing column for every
+        /// allowed pair, including unchanged types. The shared matrix covers
+        /// rejections even when the underlying wire types happen to match.
         #[test]
-        fn every_type_is_written_with_a_wire_type_its_column_reads_unchanged() {
-            for typ in SUPPORTED_TYPES {
-                assert_eq!(reading_after_change(typ, typ), Reading::Same, "{typ}");
-            }
-        }
+        fn accepted_type_changes_preserve_wire_meaning() {
+            let types = builtins();
+            for before in &types {
+                for after in &types {
+                    if !accepts(DestinationKind::BigQuery, before, after) {
+                        continue;
+                    }
 
-        /// Common widening migrations stay accepted and keep their meaning.
-        #[test]
-        fn widening_type_changes_keep_wire_meaning() {
-            for (before, after) in [
-                (Type::INT2, Type::INT4),
-                (Type::INT2, Type::INT8),
-                (Type::INT4, Type::INT8),
-                (Type::FLOAT4, Type::FLOAT8),
-                (Type::VARCHAR, Type::TEXT),
-                (Type::UUID, Type::TEXT),
-                (Type::TIMETZ, Type::TEXT),
-                (Type::JSON, Type::JSONB),
-                (Type::INT4_ARRAY, Type::INT8_ARRAY),
-                (Type::VARCHAR_ARRAY, Type::TEXT_ARRAY),
-            ] {
-                assert!(change_is_accepted(&before, &after), "{before} -> {after}");
-                assert_eq!(
-                    reading_after_change(&before, &after),
-                    Reading::Same,
-                    "{before} -> {after}"
-                );
+                    assert!(change_is_accepted(before, after), "{before} -> {after}");
+                    assert_eq!(
+                        reading_after_change(before, after),
+                        Reading::Same,
+                        "{before} -> {after}"
+                    );
+                }
             }
         }
 
@@ -4328,21 +4225,6 @@ mod tests {
                 Reading::Reinterpreted
             );
             assert!(!change_is_accepted(&Type::TIMESTAMP, &Type::TIMESTAMPTZ));
-        }
-
-        /// No accepted type change may make BigQuery store a different value
-        /// without an error.
-        #[test]
-        fn type_changes_bigquery_would_reinterpret_are_rejected_before_ddl() {
-            let changes = accepted_changes_read_as(Reading::Reinterpreted);
-            assert!(changes.is_empty(), "accepted reinterpreting changes:\n{}", changes.join("\n"));
-        }
-
-        /// No accepted type change may make every later append fail.
-        #[test]
-        fn type_changes_bigquery_cannot_read_are_rejected_before_ddl() {
-            let changes = accepted_changes_read_as(Reading::Rejected);
-            assert!(changes.is_empty(), "accepted unreadable changes:\n{}", changes.join("\n"));
         }
     }
 }

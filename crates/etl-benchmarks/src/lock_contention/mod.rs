@@ -1,9 +1,8 @@
 //! Lock-contention profile of a pipeline that copies tables while CDC streams.
 //!
-//! The run uses [`PostgresStore`], so the store's cache lock is on the path,
-//! and keeps writers busy during the initial copy, so table-sync workers and
-//! the apply worker run at the same time. [`profiler`] records how long tasks
-//! wait for each tokio lock.
+//! Concurrent writes keep apply and table-sync workers active during the
+//! initial copy. The profiler measures how long tasks wait for Tokio locks,
+//! including the [`etl::store::PostgresStore`] cache lock.
 
 mod profiler;
 

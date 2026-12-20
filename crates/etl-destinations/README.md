@@ -1,23 +1,23 @@
 # `etl-destinations`
 
 Built-in destination implementations for [Supabase ETL](https://supabase.github.io/etl/).
-Enable only the destination feature you need when embedding the `etl` crate or
-building `etl-replicator`.
+Enable the destination feature you need. For example, to embed ClickHouse,
+add `etl-destinations` with `features = ["clickhouse"]` at the same revision
+as `etl`. Keep the [Cargo patches](https://supabase.github.io/etl/guides/first-pipeline/#create-the-project)
+in your workspace root. Import the destination and its settings from
+`etl_destinations::clickhouse`.
 
-| Feature | Destination | Status |
+| Feature | Setup and example | Implementation notes |
 | --- | --- | --- |
-| `clickhouse` | ClickHouse | Public alpha |
-| `bigquery` | Google BigQuery | Public alpha |
-| `ducklake` | DuckLake | Public alpha |
-| `snowflake` | Snowflake | Public alpha |
+| `clickhouse` | [Local ClickHouse](../etl-examples/README.md#clickhouse) | [Engines and upgrades](src/clickhouse/README.md) |
+| `bigquery` | [BigQuery dataset](../etl-examples/README.md#bigquery) | [Views and physical versions](https://supabase.github.io/etl/reference/destinations/#bigquery) |
+| `ducklake` | [Postgres catalog and local files](../etl-examples/README.md#ducklake) | [Source namespaces](#ducklake-source-namespaces) |
+| `snowflake` | [Snowpipe Streaming](../etl-examples/README.md#snowflake) | [Keys, roles, and views](src/snowflake/README.md) |
 
-Public alpha describes the managed-service release stage. Local and self-hosted
-use of the open-source destinations is unrestricted.
+Use the [destination reference](https://supabase.github.io/etl/reference/destinations/)
+to compare key requirements, schema changes, and limitations.
 
-ClickHouse is the easiest destination to run locally. BigQuery is the most
-mature cloud destination. See the
-[Destinations reference](https://supabase.github.io/etl/reference/destinations/)
-for release status, requirements, and limitations.
+## DuckLake maintenance
 
 DuckLake external maintenance is configured at runtime with
 `maintenance_mode`: `disabled`, `kubernetes`, or `postgres`. The default is
@@ -25,7 +25,8 @@ DuckLake external maintenance is configured at runtime with
 `ETL_DUCKLAKE_MAINTENANCE_CR_NAME` and
 `ETL_DUCKLAKE_MAINTENANCE_CR_NAMESPACE`. Postgres coordination uses the same
 Postgres catalog connection as DuckLake and stores coordination state in the
-`etl` schema.
+`etl` schema. Use the [DuckLake metrics](src/ducklake/METRICS.md) to check
+write latency, maintenance pauses, and file growth.
 
 ## DuckLake source namespaces
 

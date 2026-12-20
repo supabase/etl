@@ -1,10 +1,10 @@
-use std::{error::Error as _, fmt, io, num::NonZeroU16};
+use std::{fmt, io, num::NonZeroU16};
 
 use etl::{
-    error::{ErrorKind, EtlError, EtlResult, Retryability},
+    error::{ErrorKind, EtlError, EtlResult},
     etl_error,
     pipeline::PipelineId,
-    schema::{ColumnSchema, ReplicatedTableSchema, Type, is_array_type},
+    schema::{ColumnSchema, ReplicatedTableSchema, TableId, TableName, Type, is_array_type},
 };
 use etl_config::shared::{
     BigQueryPartitionBy, BigQueryTableOptions, BigQueryTimePartitionGranularity,
@@ -12,23 +12,20 @@ use etl_config::shared::{
 use gcp_bigquery_client::{
     Client,
     client_builder::ClientBuilder,
-    error::{BQError, ResponseError},
-    google::{
-        cloud::bigquery::storage::v1::{
-            RowError, StorageError, row_error::RowErrorCode, storage_error::StorageErrorCode,
-        },
-        rpc::Status as GoogleRpcStatus,
-    },
+    error::BQError,
+    google::cloud::bigquery::storage::v1::{RowError, row_error::RowErrorCode},
     model::{
         query_parameter::QueryParameter, query_parameter_type::QueryParameterType,
         query_parameter_value::QueryParameterValue, query_request::QueryRequest,
         query_response::ResultSet,
     },
-    storage::{AppendRequest, AppendResult, StorageApiConfig, StreamName, TableDescriptor},
+    storage::{
+        AppendRequest, AppendResult, StorageApiConfig, StreamName, TableDescriptor,
+        append_row_errors,
+    },
     yup_oauth2::ServiceAccountKey,
 };
 use metrics::counter;
-use prost::Message;
 use rand::{random, random_range};
 use reqwest::Client as HttpClient;
 use serde::{
@@ -39,18 +36,19 @@ use tokio::time::{Duration, Instant, sleep};
 use tonic::Code;
 use tracing::{debug, error, info, warn};
 
-use crate::{
-    bigquery::{
-        BIGQUERY_COLUMN_NAME_MAPPING,
-        encoding::BigQueryTableRow,
-        metrics::{
-            ETL_BQ_APPEND_BATCHES_BATCH_ERRORS_TOTAL, ETL_BQ_APPEND_BATCHES_BATCH_ROW_ERRORS_TOTAL,
-        },
-        query::execute_query,
-        schema::{create_columns_spec, postgres_to_bigquery_type},
-        sql::{quote_identifier, quote_information_schema_tables_path, quote_table_path},
+use crate::bigquery::{
+    BIGQUERY_COLUMN_NAME_MAPPING,
+    encoding::BigQueryTableRow,
+    error::{
+        bq_error_to_etl_error, error_code_label, is_missing_column_default_error,
+        is_retryable_schema_propagation_error, key_error, provider_error, storage_detail,
     },
-    retry::{ClassifiedError, classified_error, classified_error_with_detail},
+    metrics::{
+        ETL_BQ_APPEND_BATCHES_BATCH_ERRORS_TOTAL, ETL_BQ_APPEND_BATCHES_BATCH_ROW_ERRORS_TOTAL,
+    },
+    query::{execute_query, execute_query_with_context},
+    schema::{create_columns_spec, postgres_to_bigquery_type},
+    sql::{quote_identifier, quote_information_schema_tables_path, quote_table_path},
 };
 
 /// Multiplier for calculating max inflight requests from pool size.
@@ -93,21 +91,6 @@ const REST_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// fails as a retryable request error instead of hanging until the query
 /// deadline, or forever for calls without one.
 pub(super) const REST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// BigQuery response reasons that are transient even when surfaced with a 4xx
-/// status code.
-const TRANSIENT_BIGQUERY_RESPONSE_REASONS: &[&str] = &[
-    "backendError",
-    "internalError",
-    "badGateway",
-    "jobBackendError",
-    "jobInternalError",
-    "jobRateLimitExceeded",
-    "rateLimitExceeded",
-];
-/// Protobuf type name for BigQuery storage errors embedded in gRPC status
-/// details.
-const BIGQUERY_STORAGE_ERROR_TYPE_NAME: &str = "google.cloud.bigquery.storage.v1.StorageError";
 
 /// BigQuery project identifier.
 pub type BigQueryProjectId = String;
@@ -321,15 +304,11 @@ impl fmt::Display for BigQueryOperationType {
     }
 }
 
-/// Result of processing one append request, used to determine retry strategy.
-#[derive(Debug)]
-enum AppendRequestProcessResult {
-    /// Request succeeded.
-    Success,
-    /// Request had row-level errors.
-    RowErrors { errors: Vec<RowError> },
-    /// Request had a request-level error.
-    RequestError { error: BQError },
+/// Failures from all wire messages in one managed append.
+#[derive(Default)]
+struct AppendFailures {
+    row_errors: Vec<RowError>,
+    request_errors: Vec<BQError>,
 }
 
 /// Aggregated result of processing a set of append requests.
@@ -346,6 +325,25 @@ struct RetryableAppendRequest {
     detail: String,
 }
 
+/// Source identity for diagnostics, independent of the physical BigQuery table.
+#[derive(Debug, Clone)]
+struct SourceTable {
+    id: TableId,
+    name: TableName,
+}
+
+impl From<&ReplicatedTableSchema> for SourceTable {
+    fn from(schema: &ReplicatedTableSchema) -> Self {
+        Self { id: schema.id(), name: schema.name().clone() }
+    }
+}
+
+impl fmt::Display for SourceTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "source_table={}, source_table_id={}", self.name, self.id)
+    }
+}
+
 /// A BigQuery append request with local retry context.
 ///
 /// Retries retain the same physical target and encoded rows, including their
@@ -354,6 +352,8 @@ struct RetryableAppendRequest {
 pub(super) struct BigQueryAppendRequest {
     /// Request sent to the Storage Write API client.
     request: AppendRequest<BigQueryTableRow>,
+    /// Source table at the time the rows were encoded.
+    source_table: SourceTable,
     /// BigQuery dataset id targeted by the request.
     dataset_id: BigQueryDatasetId,
     /// BigQuery table id targeted by the request.
@@ -433,100 +433,19 @@ fn retry_delay_with_jitter(delay: Duration) -> Duration {
     random_range((delay / 2)..=delay)
 }
 
-/// Processes one append result and determines its success or failure mode.
-///
-/// Row errors are permanent failures (bad data, schema mismatch) and fail
-/// immediately. Request errors are surfaced for retry decision by the caller.
-fn process_append_result(append_result: AppendResult) -> AppendRequestProcessResult {
-    let mut row_errors = Vec::new();
-
+/// The SDK splits large appends into wire messages. Each rejection has its
+/// own row indexes and count, and a later permanent failure must prevent
+/// retrying the whole append even if the first failure was transient.
+fn process_append_result(append_result: AppendResult) -> AppendFailures {
+    let mut failures = AppendFailures::default();
     for response in append_result.responses {
         match response {
-            Ok(response) => {
-                // Row-level errors are permanent failures (bad data, schema
-                // mismatch, etc).
-                if !response.row_errors.is_empty() {
-                    row_errors.extend(response.row_errors);
-                }
-            }
-            Err(status) => {
-                return AppendRequestProcessResult::RequestError { error: BQError::from(status) };
-            }
+            Ok(response) => failures.row_errors.extend(response.row_errors),
+            Err(status) => failures.request_errors.push(BQError::from(status)),
         }
     }
 
-    if !row_errors.is_empty() {
-        AppendRequestProcessResult::RowErrors { errors: row_errors }
-    } else {
-        AppendRequestProcessResult::Success
-    }
-}
-
-/// Extracts the gRPC status code as a string from a [`BQError`] for metrics
-/// labeling.
-fn error_code_label(error: &BQError) -> &'static str {
-    match error {
-        BQError::TonicStatusError(status) => match status.code() {
-            Code::Ok => "ok",
-            Code::Cancelled => "cancelled",
-            Code::Unknown => "unknown",
-            Code::InvalidArgument => "invalid_argument",
-            Code::DeadlineExceeded => "deadline_exceeded",
-            Code::NotFound => "not_found",
-            Code::AlreadyExists => "already_exists",
-            Code::PermissionDenied => "permission_denied",
-            Code::ResourceExhausted => "resource_exhausted",
-            Code::FailedPrecondition => "failed_precondition",
-            Code::Aborted => "aborted",
-            Code::OutOfRange => "out_of_range",
-            Code::Unimplemented => "unimplemented",
-            Code::Internal => "internal",
-            Code::Unavailable => "unavailable",
-            Code::DataLoss => "data_loss",
-            Code::Unauthenticated => "unauthenticated",
-        },
-        _ => "other",
-    }
-}
-
-/// Transport failures, server errors, rate limits, schema updates that are
-/// still propagating to Storage Write, and the gRPC codes BigQuery documents as
-/// transient may succeed when sent again. Authentication failures, rejected
-/// requests, malformed or redirected HTTP requests, and local errors repeat.
-impl ClassifiedError for BQError {
-    fn retryability(&self) -> Retryability {
-        match self {
-            BQError::RequestError(error) if !error.is_builder() && !error.is_redirect() => {
-                Retryability::Retryable
-            }
-            BQError::TonicTransportError(_) => Retryability::Retryable,
-            BQError::ResponseError { error }
-                if error.error.code >= 500
-                    || error.error.code == 429
-                    || error.error.errors.iter().any(|nested_error| {
-                        nested_error.get("reason").is_some_and(|reason| {
-                            TRANSIENT_BIGQUERY_RESPONSE_REASONS.contains(&reason.as_str())
-                        })
-                    }) =>
-            {
-                Retryability::Retryable
-            }
-            BQError::TonicStatusError(status) => match status.code() {
-                Code::Unavailable
-                | Code::Internal
-                | Code::Aborted
-                | Code::Cancelled
-                | Code::DeadlineExceeded
-                | Code::ResourceExhausted
-                | Code::Unknown => Retryability::Retryable,
-                Code::InvalidArgument if is_retryable_schema_propagation_error(self) => {
-                    Retryability::Retryable
-                }
-                _ => Retryability::Permanent,
-            },
-            _ => Retryability::Permanent,
-        }
-    }
+    failures
 }
 
 /// Builds the error returned when local Storage Write retries are exhausted.
@@ -549,7 +468,7 @@ fn storage_write_retry_timeout_error(detail: &str) -> EtlError {
 }
 
 /// Converts BigQuery row errors to ETL destination errors.
-fn row_error_to_etl_error(err: RowError) -> EtlError {
+fn row_error_to_etl_error(source_table: &SourceTable, err: RowError) -> EtlError {
     let code = RowErrorCode::try_from(err.code)
         .map_or("UNKNOWN_ROW_ERROR_CODE", |code| code.as_str_name());
 
@@ -557,255 +476,68 @@ fn row_error_to_etl_error(err: RowError) -> EtlError {
         ErrorKind::DestinationError,
         "BigQuery rejected a row in the append request",
         format!(
-            "BigQuery rejected row {} with code {}. The detailed BigQuery message was omitted to \
-             avoid exposing source row values.",
+            "BigQuery rejected row {} with code {} ({source_table}). The detailed BigQuery \
+             message was omitted to avoid exposing source row values.",
             err.index, code
         )
     )
 }
 
-/// Returns whether any nested error in a BigQuery REST response has `reason`.
-fn has_response_reason(error: &ResponseError, reason: &str) -> bool {
-    error.error.errors.iter().any(|nested_error| {
-        nested_error.get("reason").is_some_and(|nested_reason| nested_reason == reason)
-    })
-}
+/// Resolve only known schema diagnostics against local field names. BigQuery
+/// may append the full descriptor and stream path to these messages.
+fn append_context(source: &SourceTable, table: &TableDescriptor, error: &BQError) -> String {
+    let context = format!("operation=append, {source}");
+    let BQError::TonicStatusError(status) = error else { return context };
+    if status.code() != Code::InvalidArgument || append_row_errors(status).is_some() {
+        return context;
+    }
 
-/// Converts BigQuery errors to ETL errors with appropriate classification.
-///
-/// Maps BigQuery error types to ETL error kinds for consistent error handling.
-pub(super) fn bq_error_to_etl_error(err: BQError) -> EtlError {
-    let (kind, description) = match &err {
-        // Authentication related errors
-        BQError::InvalidServiceAccountKey(_) => {
-            (ErrorKind::DestinationAuthenticationError, "Invalid BigQuery service account key")
-        }
-        BQError::InvalidServiceAccountAuthenticator(_) => (
-            ErrorKind::DestinationAuthenticationError,
-            "Invalid BigQuery service account authenticator",
-        ),
-        BQError::InvalidInstalledFlowAuthenticator(_) => (
-            ErrorKind::DestinationAuthenticationError,
-            "Invalid BigQuery installed flow authenticator",
-        ),
-        BQError::InvalidApplicationDefaultCredentialsAuthenticator(_) => (
-            ErrorKind::DestinationAuthenticationError,
-            "Invalid BigQuery application default credentials",
-        ),
-        BQError::InvalidAuthorizedUserAuthenticator(_) => (
-            ErrorKind::DestinationAuthenticationError,
-            "Invalid BigQuery authorized user authenticator",
-        ),
-        BQError::AuthError(_) => {
-            (ErrorKind::DestinationAuthenticationError, "BigQuery authentication error")
-        }
-        BQError::YupAuthError(_) => {
-            (ErrorKind::DestinationAuthenticationError, "BigQuery OAuth authentication error")
-        }
-        BQError::NoToken => {
-            (ErrorKind::DestinationAuthenticationError, "BigQuery authentication token missing")
-        }
-
-        // Network and transport errors
-        BQError::RequestError(_) => (ErrorKind::DestinationIoError, "BigQuery request failed"),
-        BQError::TonicTransportError(_) => {
-            (ErrorKind::DestinationIoError, "BigQuery transport error")
-        }
-
-        // Access errors. A 403 can also mean a rate limit or quota, so a
-        // missing grant is identified by its reason.
-        BQError::ResponseError { error } if error.error.code == 401 => {
-            (ErrorKind::DestinationAuthenticationError, "BigQuery authentication failed")
-        }
-        BQError::ResponseError { error } if has_response_reason(error, "accessDenied") => {
-            (ErrorKind::PermissionDenied, "BigQuery access denied")
-        }
-
-        // Query and data errors
-        BQError::ResponseError { .. } => {
-            (ErrorKind::DestinationQueryFailed, "BigQuery response error")
-        }
-        BQError::NoDataAvailable => {
-            (ErrorKind::InvalidState, "BigQuery result set positioning error")
-        }
-        BQError::InvalidColumnIndex { .. } => {
-            (ErrorKind::InvalidData, "BigQuery invalid column index")
-        }
-        BQError::InvalidColumnName { .. } => {
-            (ErrorKind::InvalidData, "BigQuery invalid column name")
-        }
-        BQError::InvalidColumnType { .. } => {
-            (ErrorKind::ConversionError, "BigQuery column type mismatch")
-        }
-
-        // Serialization errors
-        BQError::SerializationError(_) => {
-            (ErrorKind::SerializationError, "BigQuery JSON serialization error")
-        }
-
-        // gRPC errors
-        BQError::TonicInvalidMetadataValueError(_) => {
-            (ErrorKind::InvalidData, "BigQuery invalid metadata value")
-        }
-        BQError::TonicStatusError(status) => match status.code() {
-            Code::Unavailable => (ErrorKind::DestinationError, "BigQuery unavailable"),
-
-            Code::Internal => (ErrorKind::DestinationError, "BigQuery internal error"),
-
-            Code::Aborted => (ErrorKind::DestinationError, "BigQuery operation aborted"),
-
-            Code::Cancelled => (ErrorKind::DestinationError, "BigQuery operation cancelled"),
-
-            // The append may have completed remotely. The Storage Write client
-            // retries the same CDC mutations before surfacing this failure.
-            Code::DeadlineExceeded => (ErrorKind::DestinationError, "BigQuery deadline exceeded"),
-
-            Code::ResourceExhausted => (ErrorKind::DestinationError, "BigQuery resource exhausted"),
-
-            // The library has already retried recognized stream-close cases.
-            // Remaining precondition failures require operator intervention.
-            Code::FailedPrecondition => {
-                (ErrorKind::DestinationError, "BigQuery precondition failed")
-            }
-
-            // Transport failures can leave the remote outcome unknown. The
-            // library handles recognized transient cases before this mapping.
-            Code::Unknown => (ErrorKind::DestinationError, "BigQuery unknown error"),
-
-            // The credentials were accepted but lack an IAM grant.
-            Code::PermissionDenied => (ErrorKind::PermissionDenied, "BigQuery permission denied"),
-
-            Code::Unauthenticated => {
-                (ErrorKind::DestinationAuthenticationError, "BigQuery authentication failed")
-            }
-
-            Code::InvalidArgument => (ErrorKind::DestinationError, "BigQuery invalid argument"),
-
-            Code::NotFound => (ErrorKind::DestinationTableMissing, "BigQuery entity not found"),
-
-            Code::AlreadyExists => {
-                (ErrorKind::DestinationTableAlreadyExists, "BigQuery entity already exists")
-            }
-
-            Code::OutOfRange => (ErrorKind::DestinationError, "BigQuery offset out of range"),
-
-            Code::Unimplemented => {
-                (ErrorKind::DestinationError, "BigQuery operation not supported")
-            }
-
-            Code::DataLoss => (ErrorKind::DestinationError, "BigQuery data loss"),
-
-            Code::Ok => (ErrorKind::DestinationError, "BigQuery unexpected ok status"),
-        },
-
-        // Concurrency and task errors
-        BQError::SemaphorePermitError(_) => {
-            (ErrorKind::DestinationError, "BigQuery semaphore permit error")
-        }
-        BQError::TokioTaskError(_) => {
-            (ErrorKind::DestinationError, "BigQuery task execution error")
-        }
-        BQError::ConnectionPoolError(_) => {
-            (ErrorKind::DestinationError, "BigQuery connection pool error")
-        }
-    };
-
-    let detail = if let BQError::TonicStatusError(status) = &err {
-        let storage_error_codes = decode_storage_error_codes(status);
-        (!storage_error_codes.is_empty())
-            .then(|| format!("storage_error_codes={}", storage_error_codes.join(",")))
+    let message = status.message();
+    let candidate = if message.starts_with("Found incompatible fields:") {
+        message
+            .split_once("extra proto fields: '")
+            .and_then(|(_, tail)| tail.split_once('\''))
+            .map(|(names, _)| names.split(',').next().unwrap_or_default())
+    } else if message.starts_with("The proto field ") {
+        message
+            .split_once(", the proto field type ")
+            .and_then(|(head, _)| head.rsplit_once('.'))
+            .map(|(_, name)| name)
     } else {
         None
     };
-
-    match detail {
-        Some(detail) => classified_error_with_detail(kind, description, detail, err),
-        None => classified_error(kind, description, err),
+    match table.field_descriptors.iter().find(|field| Some(field.name.as_str()) == candidate) {
+        Some(field) => format!("{context}, field_number={}, column={:?}", field.number, field.name),
+        None => context,
     }
 }
 
-/// Decodes BigQuery Storage error codes from gRPC status details when present.
-fn decode_storage_error_codes(status: &tonic::Status) -> Vec<&'static str> {
-    let Ok(rpc_status) = GoogleRpcStatus::decode(status.details()) else {
-        return Vec::new();
-    };
-
-    rpc_status
-        .details
-        .iter()
-        .filter(|detail| {
-            detail.type_url.rsplit('/').next() == Some(BIGQUERY_STORAGE_ERROR_TYPE_NAME)
-        })
-        .filter_map(|detail| StorageError::decode(detail.value.as_slice()).ok())
-        .filter_map(|storage_error| StorageErrorCode::try_from(storage_error.code).ok())
-        .map(|code| code.as_str_name())
-        .collect()
-}
-
-/// Returns true when the request-level BigQuery error matches the documented
-/// Storage Write schema-propagation cases.
-///
-/// BigQuery documents `StorageErrorCode::SCHEMA_MISMATCH_EXTRA_FIELDS` as the
-/// structured signal for schema mismatch during appends. We fall back to the
-/// observed schema-mismatch message forms only when BigQuery does not provide a
-/// structured storage error code in the gRPC details.
-fn is_retryable_schema_propagation_error(error: &BQError) -> bool {
-    let BQError::TonicStatusError(status) = error else {
-        return false;
-    };
-
-    if status.code() != Code::InvalidArgument {
-        return false;
+/// Retains the client's sanitized row summary in the detail because Sentry
+/// omits source chains when several append requests fail together.
+fn append_error_to_etl_error(
+    source_table: &SourceTable,
+    table: &TableDescriptor,
+    error: BQError,
+) -> EtlError {
+    if let BQError::TonicStatusError(status) = &error
+        && let Some((_, count)) = append_row_errors(status)
+    {
+        counter!(ETL_BQ_APPEND_BATCHES_BATCH_ROW_ERRORS_TOTAL).increment(count as u64);
     }
 
-    let storage_error_codes = decode_storage_error_codes(status);
-    if !storage_error_codes.is_empty() {
-        return storage_error_codes
-            .contains(&StorageErrorCode::SchemaMismatchExtraFields.as_str_name());
-    }
-
-    let message = status.message().to_ascii_lowercase();
-    message.contains("missing in the proto message")
-        || message.contains("extra proto fields")
-        || message.contains("schema_mismatch_extra_field")
-        || message.contains("schema_mismatch_extra_fields")
+    let context = append_context(source_table, table, &error);
+    provider_error(error, &context)
 }
 
 /// Returns true for Storage Write `NOT_FOUND` responses that need table
 /// existence confirmation before retrying.
 fn is_storage_write_not_found(error: &BQError) -> bool {
-    let BQError::TonicStatusError(status) = error else {
-        return false;
-    };
-
-    status.code() == Code::NotFound
+    matches!(error, BQError::TonicStatusError(status) if status.code() == Code::NotFound)
 }
 
 /// Returns retry detail for Storage Write schema update propagation errors.
 fn retryable_storage_write_schema_update_detail(error: &BQError) -> Option<String> {
-    if is_retryable_schema_propagation_error(error) {
-        return Some(error.to_string());
-    }
-
-    None
-}
-
-/// Returns retry detail for Storage Write `NOT_FOUND` errors when the table
-/// exists according to the BigQuery table API.
-async fn retryable_storage_write_not_found_detail(
-    client: &BigQueryClient,
-    request: &BigQueryAppendRequest,
-    error: &BQError,
-) -> EtlResult<Option<String>> {
-    if !is_storage_write_not_found(error) {
-        return Ok(None);
-    }
-
-    if client.table_exists(&request.dataset_id, &request.table_id).await? {
-        return Ok(Some(error.to_string()));
-    }
-
-    Ok(None)
+    is_retryable_schema_propagation_error(error).then(|| storage_detail(error))
 }
 
 /// Returns retry detail when a Storage Write append failed with a locally
@@ -815,39 +547,22 @@ async fn retryable_storage_write_error_detail(
     request: &BigQueryAppendRequest,
     error: &BQError,
 ) -> EtlResult<Option<String>> {
-    // BigQuery table metadata can reflect a schema update before Storage Write
-    // append streams accept rows encoded with that updated schema.
-    if let Some(detail) = retryable_storage_write_schema_update_detail(error) {
-        return Ok(Some(detail));
-    }
-
-    // Storage Write `NOT_FOUND` can be stale default-stream routing when the
-    // table still exists after a delete/recreate. This intentionally covers
-    // both BigQuery's explicit "is re-created" message and generic "Requested
-    // entity was not found" responses.
-    if let Some(detail) = retryable_storage_write_not_found_detail(client, request, error).await? {
-        return Ok(Some(detail));
-    }
-
-    Ok(None)
-}
-
-/// Returns whether BigQuery rejected `DROP DEFAULT` because no default exists.
-fn is_missing_column_default_error(error: &EtlError) -> bool {
-    let Some(BQError::ResponseError { error }) =
-        error.source().and_then(|source| source.downcast_ref::<BQError>())
-    else {
-        return false;
+    // Metadata can reflect a schema change before Storage Write accepts it.
+    // After a table replacement, even a generic NOT_FOUND may refer to a
+    // stale stream. Confirm the table exists before retrying that case.
+    let detail = if let Some(detail) = retryable_storage_write_schema_update_detail(error) {
+        detail
+    } else if is_storage_write_not_found(error)
+        && client.table_exists(&request.dataset_id, &request.table_id).await?
+    {
+        "The table exists but its write stream was not found. Check for a recent table replacement."
+            .to_owned()
+    } else {
+        return Ok(None);
     };
 
-    error.error.code == 400
-        && error.error.errors.iter().any(|nested_error| {
-            nested_error.get("reason").is_some_and(|reason| reason == "invalid")
-                && nested_error.get("message").is_some_and(|message| {
-                    message.starts_with("Cannot DROP DEFAULT value from column ")
-                        && message.ends_with(" which does not have a DEFAULT value.")
-                })
-        })
+    let context = append_context(&request.source_table, request.request.table_descriptor(), error);
+    Ok(Some(format!("{context}, {detail}")))
 }
 
 /// Client for interacting with Google BigQuery.
@@ -877,7 +592,7 @@ impl BigQueryClient {
         sa_key_file: &str,
         connection_pool_size: NonZeroU16,
     ) -> EtlResult<BigQueryClient> {
-        let sa_key = read_service_account_key(sa_key_file).await.map_err(bq_error_to_etl_error)?;
+        let sa_key = read_service_account_key(sa_key_file).await.map_err(key_error)?;
         let client = client_builder(connection_pool_size)?
             .build_from_service_account_key(sa_key, false)
             .await
@@ -895,7 +610,7 @@ impl BigQueryClient {
         sa_key: &str,
         connection_pool_size: NonZeroU16,
     ) -> EtlResult<BigQueryClient> {
-        let sa_key = parse_service_account_key(sa_key.as_bytes()).map_err(bq_error_to_etl_error)?;
+        let sa_key = parse_service_account_key(sa_key.as_bytes()).map_err(key_error)?;
         let client = client_builder(connection_pool_size)?
             .build_from_service_account_key(sa_key, false)
             .await
@@ -978,9 +693,7 @@ impl BigQueryClient {
              {max_staleness_option}"
         );
 
-        let _ = self.query(QueryRequest::new(query)).await?;
-
-        Ok(())
+        self.execute_ddl(query, &format!("operation=create_table, table={table_id}")).await
     }
 
     /// Truncates all data from a BigQuery table.
@@ -996,11 +709,9 @@ impl BigQueryClient {
 
         info!(%full_table_name, "truncating table in bigquery");
 
-        let delete_query = format!("truncate table {full_table_name}",);
+        let query = format!("truncate table {full_table_name}");
 
-        let _ = self.query(QueryRequest::new(delete_query)).await?;
-
-        Ok(())
+        self.execute_ddl(query, &format!("operation=truncate_table, table={table_id}")).await
     }
 
     /// Creates or replaces a view that points to the specified versioned table.
@@ -1022,9 +733,11 @@ impl BigQueryClient {
             "create or replace view {full_view_name} as select * from {full_target_table_name}"
         );
 
-        let _ = self.query(QueryRequest::new(query)).await?;
-
-        Ok(())
+        self.execute_ddl(
+            query,
+            &format!("operation=create_or_replace_view, view={view_name}, table={target_table_id}"),
+        )
+        .await
     }
 
     /// Drops a view from BigQuery.
@@ -1041,9 +754,7 @@ impl BigQueryClient {
 
         let query = format!("drop view if exists {full_view_name}");
 
-        let _ = self.query(QueryRequest::new(query)).await?;
-
-        Ok(())
+        self.execute_ddl(query, &format!("operation=drop_view, view={view_name}")).await
     }
 
     /// Drops a table from BigQuery.
@@ -1060,9 +771,7 @@ impl BigQueryClient {
 
         let query = format!("drop table if exists {full_table_name}");
 
-        let _ = self.query(QueryRequest::new(query)).await?;
-
-        Ok(())
+        self.execute_ddl(query, &format!("operation=drop_table, table={table_id}")).await
     }
 
     /// Lists physical table ID strings matching a base table prefix.
@@ -1097,7 +806,14 @@ impl BigQueryClient {
             }),
         }]);
 
-        let mut result_set = self.query(request).await?;
+        let response = execute_query_with_context(
+            &self.client,
+            &self.project_id,
+            request,
+            &format!("operation=list_tables, table={base_table_id}"),
+        )
+        .await?;
+        let mut result_set = ResultSet::new_from_query_response(response);
         let mut physical_table_ids = Vec::new();
 
         while result_set.next_row() {
@@ -1148,9 +864,11 @@ impl BigQueryClient {
         // supported default through a separate ALTER COLUMN statement.
         let query = format!("alter table {full_table_name} add column {column_name} {column_type}");
 
-        let _ = self.query(QueryRequest::new(query)).await?;
-
-        Ok(())
+        self.execute_ddl(
+            query,
+            &format!("operation=add_column, table={table_id}, column={column_name}"),
+        )
+        .await
     }
 
     /// Drops a column from an existing BigQuery table.
@@ -1170,9 +888,11 @@ impl BigQueryClient {
 
         let query = format!("alter table {full_table_name} drop column {column_name}");
 
-        let _ = self.query(QueryRequest::new(query)).await?;
-
-        Ok(())
+        self.execute_ddl(
+            query,
+            &format!("operation=drop_column, table={table_id}, column={column_name}"),
+        )
+        .await
     }
 
     /// Renames a column in an existing BigQuery table.
@@ -1194,9 +914,14 @@ impl BigQueryClient {
 
         let query = format!("alter table {full_table_name} rename column {old_name} to {new_name}");
 
-        let _ = self.query(QueryRequest::new(query)).await?;
-
-        Ok(())
+        self.execute_ddl(
+            query,
+            &format!(
+                "operation=rename_column, table={table_id}, column={old_name}, \
+                 new_column={new_name}"
+            ),
+        )
+        .await
     }
 
     /// Sets a rendered default expression on a BigQuery column.
@@ -1217,9 +942,11 @@ impl BigQueryClient {
              {default_expression}"
         );
 
-        let _ = self.query(QueryRequest::new(query)).await?;
-
-        Ok(())
+        self.execute_ddl(
+            query,
+            &format!("operation=set_default, table={table_id}, column={column_name}"),
+        )
+        .await
     }
 
     /// Clears a default expression from a BigQuery column when present.
@@ -1237,8 +964,14 @@ impl BigQueryClient {
         let query =
             format!("alter table {full_table_name} alter column {column_name} drop default");
 
-        match self.query(QueryRequest::new(query)).await {
-            Ok(_) => {}
+        match self
+            .execute_ddl(
+                query,
+                &format!("operation=drop_default, table={table_id}, column={column_name}"),
+            )
+            .await
+        {
+            Ok(()) => {}
             Err(error) if is_missing_column_default_error(&error) => {
                 debug!(
                     table_id = %table_id,
@@ -1259,12 +992,15 @@ impl BigQueryClient {
         table_id: &BigQueryTableId,
         column_name: &str,
     ) -> EtlResult<()> {
-        let table = self
-            .client
-            .table()
-            .get(&self.project_id, dataset_id, table_id, None)
-            .await
-            .map_err(bq_error_to_etl_error)?;
+        let table =
+            self.client.table().get(&self.project_id, dataset_id, table_id, None).await.map_err(
+                |error| {
+                    provider_error(
+                        error,
+                        &format!("operation=get_schema, table={table_id}, column={column_name}"),
+                    )
+                },
+            )?;
         let column_mode = table
             .schema
             .fields
@@ -1298,9 +1034,11 @@ impl BigQueryClient {
         let query =
             format!("alter table {full_table_name} alter column {column_name} drop not null");
 
-        let _ = self.query(QueryRequest::new(query)).await?;
-
-        Ok(())
+        self.execute_ddl(
+            query,
+            &format!("operation=drop_not_null, table={table_id}, column={column_name}"),
+        )
+        .await
     }
 
     /// Checks whether a table exists in the BigQuery dataset.
@@ -1314,7 +1052,9 @@ impl BigQueryClient {
         match self.client.table().get(&self.project_id, dataset_id, table_id, None).await {
             Ok(_) => Ok(true),
             Err(BQError::ResponseError { error }) if error.error.code == 404 => Ok(false),
-            Err(error) => Err(bq_error_to_etl_error(error)),
+            Err(error) => {
+                Err(provider_error(error, &format!("operation=get_table, table={table_id}")))
+            }
         }
     }
 
@@ -1329,7 +1069,7 @@ impl BigQueryClient {
         match result {
             Ok(_) => Ok(true),
             Err(BQError::ResponseError { error }) if error.error.code == 404 => Ok(false),
-            Err(e) => Err(bq_error_to_etl_error(e)),
+            Err(error) => Err(provider_error(error, "operation=get_dataset")),
         }
     }
 
@@ -1449,7 +1189,7 @@ impl BigQueryClient {
                     });
                 }
 
-                return Err(bq_error_to_etl_error(error));
+                return Err(provider_error(error, "operation=append_batch"));
             }
         };
 
@@ -1458,56 +1198,77 @@ impl BigQueryClient {
 
         for append_result in append_results {
             let request_index = append_result.request_index;
+            let request = &append_requests[request_index];
 
-            match process_append_result(append_result) {
-                AppendRequestProcessResult::Success => {
-                    debug!(request_index, "append request processed successfully");
-                }
-                AppendRequestProcessResult::RowErrors { errors: row_errors } => {
-                    let error_count = row_errors.len();
-                    if error_count > 0 {
-                        error!(
-                            request_index,
-                            error_count, "append request has row errors, failing append operation"
-                        );
+            let AppendFailures { row_errors, request_errors } =
+                process_append_result(append_result);
+            if row_errors.is_empty() && request_errors.is_empty() {
+                debug!(request_index, "append request processed successfully");
+                continue;
+            }
 
-                        counter!(ETL_BQ_APPEND_BATCHES_BATCH_ROW_ERRORS_TOTAL)
-                            .increment(error_count as u64);
-                    }
+            if !row_errors.is_empty() {
+                error!(
+                    request_index,
+                    error_count = row_errors.len(),
+                    "append request has row errors, failing append operation"
+                );
 
-                    for row_error in row_errors {
-                        errors.push(row_error_to_etl_error(row_error));
-                    }
-                }
-                AppendRequestProcessResult::RequestError { error: request_error } => {
-                    // Request-level errors retain their request index, so only
-                    // the affected request needs to be classified and retried.
-                    if let Some(detail) = retryable_storage_write_error_detail(
-                        self,
-                        &append_requests[request_index],
-                        &request_error,
-                    )
-                    .await?
-                    {
-                        retryable_request_details[request_index] = Some(detail);
+                counter!(ETL_BQ_APPEND_BATCHES_BATCH_ROW_ERRORS_TOTAL)
+                    .increment(row_errors.len() as u64);
+                errors.extend(
+                    row_errors
+                        .into_iter()
+                        .map(|error| row_error_to_etl_error(&request.source_table, error)),
+                );
+            }
+
+            // All wire messages target the same stream. Check its table at
+            // most once and retain at most one retry per managed append.
+            let mut checked_table = false;
+            for request_error in request_errors {
+                if is_storage_write_not_found(&request_error) {
+                    if checked_table {
                         continue;
                     }
-
-                    let error_code = error_code_label(&request_error);
-                    warn!(
-                        request_index,
-                        error = %request_error,
-                        "append request failed after library retries"
-                    );
-
-                    counter!(
-                        ETL_BQ_APPEND_BATCHES_BATCH_ERRORS_TOTAL,
-                        "error_code" => error_code
-                    )
-                    .increment(1);
-
-                    errors.push(bq_error_to_etl_error(request_error));
+                    checked_table = true;
                 }
+
+                match retryable_storage_write_error_detail(self, request, &request_error).await {
+                    Ok(Some(detail)) => {
+                        retryable_request_details[request_index].get_or_insert(detail);
+                        continue;
+                    }
+                    Err(error) => {
+                        // A failed metadata lookup must not hide a permanent
+                        // row rejection.
+                        errors.push(error);
+                        continue;
+                    }
+                    Ok(None) => {}
+                }
+
+                let error_code = error_code_label(&request_error);
+                let error = append_error_to_etl_error(
+                    &request.source_table,
+                    request.request.table_descriptor(),
+                    request_error,
+                );
+                warn!(
+                    request_index,
+                    source_table_id = %request.source_table.id,
+                    source_table = %request.source_table.name,
+                    error = %error,
+                    "append request failed after library retries"
+                );
+
+                counter!(
+                    ETL_BQ_APPEND_BATCHES_BATCH_ERRORS_TOTAL,
+                    "error_code" => error_code
+                )
+                .increment(1);
+
+                errors.push(error);
             }
         }
 
@@ -1545,7 +1306,7 @@ impl BigQueryClient {
         pipeline_id: PipelineId,
         request_index: usize,
         dataset_id: &BigQueryDatasetId,
-        table_id: &BigQueryTableId,
+        (schema, table_id): (&ReplicatedTableSchema, &BigQueryTableId),
         table_descriptor: TableDescriptor,
         validated_rows: Vec<BigQueryTableRow>,
     ) -> BigQueryAppendRequest {
@@ -1556,6 +1317,7 @@ impl BigQueryClient {
 
         BigQueryAppendRequest {
             request: AppendRequest::new(stream_name, table_descriptor, validated_rows, trace_id),
+            source_table: schema.into(),
             dataset_id: dataset_id.clone(),
             table_id: table_id.clone(),
         }
@@ -1569,6 +1331,15 @@ impl BigQueryClient {
         execute_query(&self.client, &self.project_id, request)
             .await
             .map(ResultSet::new_from_query_response)
+    }
+
+    /// Waits for generated DDL to complete without including SQL in
+    /// diagnostics.
+    async fn execute_ddl(&self, query: String, context: &str) -> EtlResult<()> {
+        let request = QueryRequest::new(query);
+        execute_query_with_context(&self.client, &self.project_id, request, context).await?;
+
+        Ok(())
     }
 
     /// Creates max staleness option clause for CDC table creation.
@@ -1586,15 +1357,27 @@ impl fmt::Debug for BigQueryClient {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{error::Error as _, sync::Arc};
 
-    use etl::schema::{TableId, TableName, TableSchema};
+    use etl::{error::Retryability, schema::TableSchema};
     use gcp_bigquery_client::{
-        error::NestedResponseError,
-        google::cloud::bigquery::storage::v1::{AppendRowsResponse, append_rows_response},
+        error::{NestedResponseError, ResponseError},
+        google::{
+            cloud::bigquery::storage::v1::{
+                AppendRowsResponse, StorageError, append_rows_response,
+                storage_error::StorageErrorCode,
+            },
+            rpc::Status as GoogleRpcStatus,
+        },
+        storage::{ColumnMode, ColumnType, FieldDescriptor},
     };
+    use prost::Message;
 
     use super::*;
+    use crate::retry::ClassifiedError;
+
+    /// Protobuf type URL suffix for the structured status fixture.
+    const BIGQUERY_STORAGE_ERROR_TYPE_NAME: &str = "google.cloud.bigquery.storage.v1.StorageError";
 
     /// A complete credential-shaped fixture containing only placeholders.
     const SERVICE_ACCOUNT_DOCUMENT: &str = r#"{
@@ -1630,9 +1413,15 @@ mod tests {
         ] {
             let error = parse_service_account_key(document.as_bytes()).err().unwrap();
             assert_no_credential_value(&error);
-            assert!(error.to_string().contains("invalid type: string"));
-            assert!(error.to_string().contains("expected a service-account JSON object"));
-            assert!(error.to_string().contains("at line 1 column"));
+            assert!(error.source().unwrap().to_string().contains("invalid type: string"));
+            assert!(
+                error
+                    .source()
+                    .unwrap()
+                    .to_string()
+                    .contains("expected a service-account JSON object")
+            );
+            assert!(error.source().unwrap().to_string().contains("at line 1 column"));
         }
     }
 
@@ -1665,7 +1454,7 @@ mod tests {
         let invalid_utf8 = b"{\"private_key\":\"placeholder-\xff\"}";
         let error = parse_service_account_key(invalid_utf8).err().unwrap();
         assert_no_credential_value(&error);
-        assert!(error.to_string().contains("invalid unicode code point"));
+        assert!(error.source().unwrap().to_string().contains("invalid unicode code point"));
     }
 
     /// Non-object documents and trailing input remain recoverable parse errors.
@@ -1681,7 +1470,7 @@ mod tests {
         let document = format!("{SERVICE_ACCOUNT_DOCUMENT} true");
         let error = parse_service_account_key(document.as_bytes()).err().unwrap();
         assert_no_credential_value(&error);
-        assert!(error.to_string().contains("trailing characters"));
+        assert!(error.source().unwrap().to_string().contains("trailing characters"));
     }
 
     /// Credential values and ignored extension fields retain SDK semantics.
@@ -1994,19 +1783,78 @@ mod tests {
     }
 
     #[test]
+    fn schema_diagnostics_only_name_matching_writer_fields() {
+        let table = TableDescriptor {
+            field_descriptors: vec![FieldDescriptor {
+                name: "event_id".into(),
+                number: 1,
+                typ: ColumnType::Int64,
+                mode: ColumnMode::Nullable,
+            }],
+        };
+        let source = SourceTable::from(&replicated_schema_with_identity(42, "events"));
+
+        for (message, named) in [
+            ("Found incompatible fields: extra proto fields: 'event_id' untrusted", true),
+            (
+                "The proto field untrusted.event_id, the proto field type int64, BigQuery field \
+                 type STRING",
+                true,
+            ),
+            ("Found incompatible fields: extra proto fields: 'untrusted'", false),
+            ("Found incompatible fields: extra proto fields: '雪", false),
+            ("untrusted value extra proto fields: 'event_id'", false),
+            ("The proto field untrusted", false),
+        ] {
+            let error = BQError::from(tonic::Status::invalid_argument(message));
+            let context = append_context(&source, &table, &error);
+
+            assert!(context.contains("source_table=public.events"));
+            assert_eq!(context.contains("field_number=1, column=\"event_id\""), named);
+            assert!(!context.contains("untrusted"));
+            if let Some(detail) = retryable_storage_write_schema_update_detail(&error) {
+                assert!(!detail.contains("untrusted"));
+            }
+            let error = append_error_to_etl_error(&source, &table, error);
+            assert!(!format!("{error} {error:?}").contains("untrusted"));
+        }
+    }
+
+    #[test]
+    fn untrusted_status_text_is_not_promoted_to_row_diagnostics() {
+        let status = tonic::Status::invalid_argument(
+            "BigQuery rejected append [row_index=7, code=FIELDS_ERROR]",
+        );
+        let error = append_error_to_etl_error(
+            &SourceTable::from(&replicated_schema()),
+            &TableDescriptor { field_descriptors: vec![] },
+            BQError::from(status),
+        );
+
+        assert_eq!(error.kind(), ErrorKind::DestinationError);
+        assert_eq!(error.retryability(), Retryability::Permanent);
+        assert!(error.detail().unwrap().contains("grpc_code=invalid_argument"));
+        assert!(!error.to_string().contains("row_index=7"));
+    }
+
+    #[test]
     fn row_error_omits_provider_message() {
-        let error = row_error_to_etl_error(RowError {
-            index: 7,
-            code: RowErrorCode::FieldsError as i32,
-            message: "invalid value: customer@example.com".to_owned(),
-        });
+        let error = row_error_to_etl_error(
+            &SourceTable::from(&replicated_schema_with_identity(42, "events")),
+            RowError {
+                index: 7,
+                code: RowErrorCode::FieldsError as i32,
+                message: "invalid value: customer@example.com".to_owned(),
+            },
+        );
 
         assert_eq!(error.description(), Some("BigQuery rejected a row in the append request"));
         assert_eq!(
             error.detail(),
             Some(
-                "BigQuery rejected row 7 with code FIELDS_ERROR. The detailed BigQuery message \
-                 was omitted to avoid exposing source row values."
+                "BigQuery rejected row 7 with code FIELDS_ERROR (source_table=public.events, \
+                 source_table_id=42). The detailed BigQuery message was omitted to avoid exposing \
+                 source row values."
             )
         );
         assert!(!error.to_string().contains("customer@example.com"));
@@ -2213,7 +2061,29 @@ mod tests {
             successful_bytes_sent: 0,
         });
 
-        assert!(matches!(result, AppendRequestProcessResult::RequestError { .. }));
+        assert_eq!(result.request_errors.len(), 1);
+        assert!(is_retryable_schema_propagation_error(&result.request_errors[0]));
+    }
+
+    #[test]
+    fn split_append_retains_permanent_rejections_after_a_transient_failure() {
+        let mut rejected = successful_append_response();
+        rejected.row_errors.push(RowError { index: 1, ..Default::default() });
+        let result = process_append_result(AppendResult {
+            request_index: 0,
+            responses: vec![
+                Err(tonic::Status::unavailable("busy")),
+                Ok(rejected),
+                Err(tonic::Status::invalid_argument("invalid row")),
+            ],
+            total_bytes_sent: 128,
+            successful_bytes_sent: 0,
+        });
+
+        assert_eq!(result.row_errors.len(), 1);
+        assert_eq!(result.request_errors.len(), 2);
+        assert_eq!(result.request_errors[0].retryability(), Retryability::Retryable);
+        assert_eq!(result.request_errors[1].retryability(), Retryability::Permanent);
     }
 
     #[test]
@@ -2226,7 +2096,8 @@ mod tests {
             successful_bytes_sent: 64,
         });
 
-        assert!(matches!(result, AppendRequestProcessResult::Success));
+        assert!(result.row_errors.is_empty());
+        assert!(result.request_errors.is_empty());
     }
 
     #[test]
@@ -2242,10 +2113,17 @@ mod tests {
 
     #[test]
     fn generic_not_found_requires_table_exists_probe() {
-        let error = BQError::from(tonic::Status::not_found("Requested entity was not found"));
+        let result = process_append_result(AppendResult {
+            request_index: 0,
+            responses: vec![Err(tonic::Status::not_found("Requested entity was not found"))],
+            total_bytes_sent: 128,
+            successful_bytes_sent: 0,
+        });
 
-        assert!(is_storage_write_not_found(&error));
-        assert!(retryable_storage_write_schema_update_detail(&error).is_none());
+        assert_eq!(result.request_errors.len(), 1);
+        let error = &result.request_errors[0];
+        assert!(is_storage_write_not_found(error));
+        assert!(retryable_storage_write_schema_update_detail(error).is_none());
     }
 
     /// Keeps equal jitter within bounds for zero, fractional, and capped
@@ -2271,20 +2149,6 @@ mod tests {
                 assert!(jittered_delay <= delay);
             }
         }
-    }
-
-    #[test]
-    fn process_append_result_does_not_retry_generic_not_found() {
-        let result = process_append_result(AppendResult {
-            request_index: 0,
-            responses: vec![Err(tonic::Status::not_found(
-                "Table 123:dataset.test_users_0 was not found.",
-            ))],
-            total_bytes_sent: 128,
-            successful_bytes_sent: 0,
-        });
-
-        assert!(matches!(result, AppendRequestProcessResult::RequestError { .. }));
     }
 
     #[test]

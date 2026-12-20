@@ -240,15 +240,20 @@ impl Validate for PgConnectionConfigWithoutSecrets {}
 
 impl From<PgConnectionConfig> for PgConnectionConfigWithoutSecrets {
     fn from(value: PgConnectionConfig) -> Self {
-        PgConnectionConfigWithoutSecrets {
-            host: value.host,
-            hostaddr: value.hostaddr,
-            port: value.port,
-            name: value.name,
-            username: value.username,
-            tls: value.tls,
-            keepalive: value.keepalive,
-        }
+        // An exhaustive pattern makes new fields a compile error here until
+        // the conversion explicitly forwards or discards them.
+        let PgConnectionConfig {
+            host,
+            hostaddr,
+            port,
+            name,
+            username,
+            password: _,
+            tls,
+            keepalive,
+        } = value;
+
+        Self { host, hostaddr, port, name, username, tls, keepalive }
     }
 }
 
@@ -341,10 +346,6 @@ impl IntoConnectOptions<SqlxConnectOptions> for PgConnectionConfig {
         connect_options = connect_options
             .password(self.password.as_ref().map_or("", |password| password.expose_secret()));
 
-        // TODO: Apply the configured TCP keepalive settings when SQLx supports
-        // them for Postgres.
-
-        // Apply options if provided
         if let Some(opts) = options {
             connect_options = connect_options.options(opts.to_key_value_pairs());
         }
@@ -369,15 +370,7 @@ impl IntoConnectOptions<TokioPgConnectOptions> for PgConnectionConfig {
             .host(self.host.clone())
             .port(self.port)
             .user(self.username.clone())
-            //
-            // We set only ssl_mode from the tls config here and not trusted_root_certs because we
-            // are using rustls for tls connections and rust_postgres crate doesn't yet support
-            // rustls. See the following for details:
-            //
-            // * PgReplicationClient::connect_tls method
-            // * https://github.com/sfackler/rust-postgres/issues/421
-            //
-            // TODO: Does setting ssl mode has an effect here?
+            // The replication client passes trusted roots to rustls separately.
             .ssl_mode(ssl_mode);
 
         if let Some(hostaddr) = self.hostaddr {
@@ -388,18 +381,14 @@ impl IntoConnectOptions<TokioPgConnectOptions> for PgConnectionConfig {
             config.password(password.expose_secret());
         }
 
-        // Always enable TCP keepalive to prevent idle connection timeouts,
-        // especially on managed Postgres services like Supabase. This is
-        // critical during parallel table copies where the main connection holds
-        // an exported snapshot but sits idle while child connections perform
-        // the actual data copy.
+        // The connection that exports the snapshot can sit idle while
+        // parallel copy workers read from it.
         config
             .keepalives(true)
             .keepalives_idle(Duration::from_secs(self.keepalive.idle_secs))
             .keepalives_interval(Duration::from_secs(self.keepalive.interval_secs))
             .keepalives_retries(u32::from(self.keepalive.retries));
 
-        // Apply options if provided
         if let Some(opts) = options {
             config.options(opts.to_options_string());
         }
@@ -419,6 +408,7 @@ impl IntoConnectOptions<TokioPgConnectOptions> for PgConnectionConfig {
 mod tests {
     use std::process::Command;
 
+    use serde_json::{json, to_value};
     use sqlx::ConnectOptions;
 
     use super::*;
@@ -584,15 +574,27 @@ mod tests {
     }
 
     #[test]
-    fn config_without_secrets_preserves_hostaddr() {
-        let hostaddr = "2a05:d014:1c06:5f0c:d7a9:8616:bee2:30df".parse().unwrap();
-        let config = pg_connection_config(Some(hostaddr));
+    fn config_without_secrets_serializes_only_public_fields() {
+        let hostaddr = "2001:db8::10".parse().unwrap();
+        let mut config = pg_connection_config(Some(hostaddr));
+        config.password = Some(SecretString::from("placeholder-password"));
+        config.keepalive = TcpKeepaliveConfig { idle_secs: 45, interval_secs: 15, retries: 5 };
 
         let config_without_secrets = PgConnectionConfigWithoutSecrets::from(config);
-        let serialized = serde_json::to_value(&config_without_secrets).unwrap();
+        let serialized = to_value(&config_without_secrets).unwrap();
 
-        assert_eq!(config_without_secrets.hostaddr, Some(hostaddr));
-        assert_eq!(serialized["hostaddr"], hostaddr.to_string());
+        assert_eq!(
+            serialized,
+            json!({
+                "host": "db.abcdefghijklmnopqrst.supabase.co",
+                "hostaddr": "2001:db8::10",
+                "port": 5432,
+                "name": "postgres",
+                "username": "postgres",
+                "tls": { "trusted_root_certs": "root-certs", "enabled": true },
+                "keepalive": { "idle_secs": 45, "interval_secs": 15, "retries": 5 },
+            })
+        );
     }
 
     #[test]

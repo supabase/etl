@@ -1,12 +1,9 @@
 //! Fault injection primitives for destination test wrappers.
 //!
-//! Destinations report through two channels: the method return value (dispatch)
-//! and the async result handle (completion). Faults target either channel:
-//! [`FaultAction::Reject`] refuses work before the inner destination runs,
-//! while the response actions let the inner destination run and then fail,
-//! hold, or delay what the apply loop observes. Faults are queued FIFO per
-//! operation and consumed one per call; an empty queue means fully transparent
-//! behavior.
+//! Dispatch faults reject or hold an operation before the inner destination
+//! runs. Response faults let the inner destination run and then fail, hold, or
+//! delay what the apply loop observes. Each operation consumes its faults in
+//! the order they were registered.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -65,6 +62,9 @@ pub enum FaultAction {
     /// The destination refuses the work; the method returns `Err` and the inner
     /// destination never runs.
     Reject(InjectedError),
+    /// Blocks the call before the inner destination runs, until the paired
+    /// [`HoldHandle`] releases it.
+    HoldDispatch(HoldGate),
     /// The inner destination does the work, then reports failure.
     ///
     /// This models the lost-response ambiguity: the destination applied the
@@ -90,19 +90,22 @@ impl FaultAction {
         Self::FailAfterWrite(InjectedError::new(kind, message))
     }
 
-    /// Creates a hold action and the handle that releases it.
+    /// Creates a dispatch hold and the handle that releases it.
+    pub fn hold_dispatch() -> (Self, HoldHandle) {
+        let (gate, handle) = HoldGate::pair();
+
+        (Self::HoldDispatch(gate), handle)
+    }
+
+    /// Creates a response hold and the handle that releases it.
     ///
     /// Unlike [`FaultAction::RespondSlowly`], a hold is indefinite and
     /// test-controlled: the handle observes when the operation is held and
     /// chooses the outcome on release.
     pub fn hold() -> (Self, HoldHandle) {
-        let (reached_tx, reached_rx) = watch::channel(false);
-        let (release_tx, release_rx) = oneshot::channel();
+        let (gate, handle) = HoldGate::pair();
 
-        let action = Self::HoldResponse(HoldGate { reached_tx, release_rx });
-        let handle = HoldHandle { reached_rx: Mutex::new(reached_rx), release_tx };
-
-        (action, handle)
+        (Self::HoldResponse(gate), handle)
     }
 }
 
@@ -113,7 +116,7 @@ enum Release {
     Err(InjectedError),
 }
 
-/// Wrapper-side half of a hold: blocks an async result until released.
+/// Wrapper-side half of a hold.
 #[derive(Debug)]
 pub struct HoldGate {
     reached_tx: watch::Sender<bool>,
@@ -121,6 +124,15 @@ pub struct HoldGate {
 }
 
 impl HoldGate {
+    fn pair() -> (Self, HoldHandle) {
+        let (reached_tx, reached_rx) = watch::channel(false);
+        let (release_tx, release_rx) = oneshot::channel();
+        let gate = Self { reached_tx, release_rx };
+        let handle = HoldHandle { reached_rx: Mutex::new(reached_rx), release_tx };
+
+        (gate, handle)
+    }
+
     /// Holds `inner_result` until the paired handle releases it.
     ///
     /// On [`HoldHandle::release_ok`] the inner destination's captured result
@@ -142,7 +154,7 @@ impl HoldGate {
     }
 }
 
-/// Test-side half of a hold: observes and releases a held async result.
+/// Test-side half of a hold for a destination operation.
 #[derive(Debug)]
 pub struct HoldHandle {
     reached_rx: Mutex<watch::Receiver<bool>>,
@@ -150,8 +162,7 @@ pub struct HoldHandle {
 }
 
 impl HoldHandle {
-    /// Waits until the held operation has completed on the inner destination
-    /// and its result is being withheld.
+    /// Waits until the operation reaches its dispatch or response hold.
     ///
     /// # Panics
     ///
@@ -166,13 +177,12 @@ impl HoldHandle {
             .expect("hold gate dropped before the hold point was reached");
     }
 
-    /// Releases the held result, passing the inner destination's captured
-    /// result through unchanged.
+    /// Allows dispatch to proceed or releases the captured response.
     pub fn release_ok(self) {
         let _ = self.release_tx.send(Release::Ok);
     }
 
-    /// Releases the held result, replacing it with an injected error.
+    /// Rejects the dispatch or replaces the captured response with an error.
     pub fn release_err(self, kind: ErrorKind, message: impl Into<String>) {
         let _ = self.release_tx.send(Release::Err(InjectedError::new(kind, message)));
     }
@@ -191,6 +201,10 @@ pub async fn apply_response_fault<T>(
         Some(FaultAction::Reject(injected) | FaultAction::FailAfterWrite(injected)) => {
             Err(injected.to_etl_error())
         }
+        Some(FaultAction::HoldDispatch(_)) => Err(etl_error!(
+            ErrorKind::InvalidState,
+            "Dispatch hold reached the destination response phase"
+        )),
         Some(FaultAction::HoldResponse(gate)) => gate.apply(inner_result).await,
         Some(FaultAction::RespondSlowly(duration)) => {
             sleep(duration).await;
@@ -239,17 +253,14 @@ mod tests {
 
     #[tokio::test]
     async fn injector_returns_none_without_scripted_faults() {
-        // GIVEN: an injector with no faults
         let injector = FaultInjector::new();
 
-        // THEN: every operation passes through
         assert!(injector.next(FaultyOp::WriteEvents).await.is_none());
         assert!(injector.next(FaultyOp::Shutdown).await.is_none());
     }
 
     #[tokio::test]
     async fn injector_consumes_faults_in_fifo_order_per_operation() {
-        // GIVEN: two faults on write_events and one on shutdown
         let injector = FaultInjector::new();
         injector
             .inject(
@@ -270,64 +281,52 @@ mod tests {
             )
             .await;
 
-        // WHEN: write_events faults are consumed
         let first = injector.next(FaultyOp::WriteEvents).await;
         let second = injector.next(FaultyOp::WriteEvents).await;
         let third = injector.next(FaultyOp::WriteEvents).await;
 
-        // THEN: they fire in injection order, then the queue is empty
         assert!(matches!(first, Some(FaultAction::Reject(_))));
         assert!(matches!(second, Some(FaultAction::FailAfterWrite(_))));
         assert!(third.is_none());
 
-        // THEN: the shutdown queue is independent
         assert!(injector.next(FaultyOp::Shutdown).await.is_some());
     }
 
     #[tokio::test]
     async fn injected_error_carries_kind_and_message() {
-        // GIVEN: an injected error
         let injected = InjectedError::new(ErrorKind::DestinationTimeout, "boom");
 
-        // WHEN: it fires
         let err = injected.to_etl_error();
 
-        // THEN: the error carries the injected kind and message
         assert_eq!(err.kind(), ErrorKind::DestinationTimeout);
         assert_eq!(err.detail(), Some("boom"));
     }
 
     #[tokio::test]
     async fn hold_gate_passes_captured_result_through_on_release_ok() {
-        // GIVEN: a held operation whose inner result is Ok(42)
         let (action, handle) = FaultAction::hold();
         let FaultAction::HoldResponse(gate) = action else {
             panic!("hold() must produce a HoldResponse action");
         };
         let held = tokio::spawn(gate.apply(Ok::<_, EtlError>(42)));
 
-        // WHEN: the test observes the hold and releases it
         handle.wait_reached().await;
         handle.release_ok();
 
-        // THEN: the captured inner result passes through unchanged
         assert_eq!(held.await.unwrap().unwrap(), 42);
     }
 
     #[tokio::test]
     async fn hold_gate_replaces_result_on_release_err() {
-        // GIVEN: a held operation whose inner result is Ok
         let (action, handle) = FaultAction::hold();
         let FaultAction::HoldResponse(gate) = action else {
             panic!("hold() must produce a HoldResponse action");
         };
         let held = tokio::spawn(gate.apply(Ok::<_, EtlError>(())));
 
-        // WHEN: the test releases it with an injected error
         handle.wait_reached().await;
         handle.release_err(ErrorKind::DestinationConnectionFailed, "lost response");
 
-        // THEN: the injected error replaces the inner result
         let err = held.await.unwrap().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DestinationConnectionFailed);
         assert_eq!(err.detail(), Some("lost response"));
@@ -335,20 +334,16 @@ mod tests {
 
     #[tokio::test]
     async fn apply_response_fault_passes_through_or_replaces_the_inner_result() {
-        // GIVEN: an inner result of Ok(7) WHEN: no fault is scripted
         let ok = apply_response_fault(None, Ok::<_, EtlError>(7)).await;
 
-        // THEN: the inner result passes through unchanged
         assert_eq!(ok.unwrap(), 7);
 
-        // WHEN: a failure after write is scripted
         let failed = apply_response_fault(
             Some(FaultAction::fail_after_write(ErrorKind::DestinationTimeout, "late boom")),
             Ok::<_, EtlError>(7),
         )
         .await;
 
-        // THEN: the injected error replaces the inner result
         let err = failed.unwrap_err();
         assert_eq!(err.kind(), ErrorKind::DestinationTimeout);
         assert_eq!(err.detail(), Some("late boom"));
@@ -356,17 +351,14 @@ mod tests {
 
     #[tokio::test]
     async fn hold_gate_fails_loudly_when_handle_dropped_without_release() {
-        // GIVEN: a hold whose handle is dropped without releasing
         let (action, handle) = FaultAction::hold();
         let FaultAction::HoldResponse(gate) = action else {
             panic!("hold() must produce a HoldResponse action");
         };
         drop(handle);
 
-        // WHEN: the held operation applies
         let result = gate.apply(Ok::<_, EtlError>(())).await;
 
-        // THEN: it fails instead of unblocking silently
         assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidState);
     }
 }

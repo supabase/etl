@@ -1,4 +1,4 @@
-import { Brand, PipelinesMark } from '@/components/brand';
+import { Brand } from '@/components/brand';
 import { siteConfig } from '@/lib/site';
 import { source } from '@/lib/source';
 import { DocsLayout } from 'fumadocs-ui/layouts/docs';
@@ -15,27 +15,7 @@ export default function DocumentationLayout({ children }: { children: ReactNode 
         sm: { 'aria-label': 'Search Supabase ETL documentation' },
       }}
       themeSwitch={{ mode: 'light-dark-system' }}
-      sidebar={{
-        collapsible: false,
-        defaultOpenLevel: 1,
-        footer: (
-          <a
-            className="etl-sidebar-pipelines"
-            href={siteConfig.supabaseDocs}
-            target="_blank"
-            rel="noreferrer"
-          >
-            <PipelinesMark />
-            <span className="etl-sidebar-pipelines-copy">
-              <strong>Using Supabase?</strong>
-              <small>Try Supabase Pipelines</small>
-            </span>
-            <span className="etl-sidebar-pipelines-arrow" aria-hidden="true">
-              ↗
-            </span>
-          </a>
-        ),
-      }}
+      sidebar={{ collapsible: false, defaultOpenLevel: 1 }}
     >
       {children}
     </DocsLayout>

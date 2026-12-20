@@ -5,7 +5,7 @@ two independent sets:
 
 | Directory | Owns | Applied by |
 | --- | --- | --- |
-| [`source/`](source/) | Source schema snapshots, DDL event triggers, and publication-aware schema-change messages. | `Pipeline::start` through `etl::postgres::migrations::run_source_migrations`, unless explicitly disabled. |
+| [`source/`](source/) | Source schema snapshots, DDL event triggers, and publication-aware schema-change messages. | `Pipeline::start` calls `etl::migrations::run_source_migrations` by default. On a standby, install on the primary first. |
 | [`postgres_store/`](postgres_store/) | Durable replication progress, table state, stored schemas, and destination metadata. | `etl::store::PostgresStore::new`. |
 
 Every pipeline needs the source helpers, including pipelines using a custom state
@@ -15,8 +15,8 @@ owned by `etl-maintenance`.
 
 ## Schema capture contract
 
-Schema-change handling is in **public beta**. The `ddl_command_end` trigger
-emits transactional `supabase_etl_ddl` messages for supported `ALTER TABLE` and
+The `ddl_command_end` trigger emits transactional `supabase_etl_ddl` messages
+for supported `ALTER TABLE` and
 `ALTER PUBLICATION` commands. Messages roll back with their DDL and are assumed
 to come from the trusted ETL source trigger.
 
@@ -54,10 +54,10 @@ this avoids opening each table and rebuilding table-wide deparse contexts.
 Generated expressions are excluded. The legacy `describe_table_schema` helper
 remains available for older binaries.
 
-The trigger runs in the customer's DDL session. `SECURITY DEFINER` supplies
-privileges, not connection settings, so the column helper pins the date,
-interval, float, timezone, and bytea settings of ETL's own connections. Defaults
-and missing values therefore render identically in customer and ETL sessions.
+The trigger runs in the session that issued the DDL. `SECURITY DEFINER`
+changes privileges but inherits session settings. The column helper pins
+date, interval, float, timezone, and bytea settings to match ETL connections
+so that defaults and missing values render consistently.
 
 Helpers use qualified catalog references and `search_path = pg_catalog`. They do
 not list `pg_temp`, which connection poolers such as Multigres reject.
@@ -71,13 +71,13 @@ pipeline role needs explicit grants, listed in the
 [configuration guide](../../../site/content/docs/guides/configure-postgres.mdx).
 
 The trigger function is `SECURITY DEFINER` so DDL issuers need no helper
-grants. It also matters with Supabase's `supautils`, which skips non-superuser
+grants. It also matters with the `supautils` extension, which skips non-superuser
 event triggers for superusers: privileged `ALTER PUBLICATION` runs elevated, and
 only a definer function is checked against the outer, real user. `supautils`
 never captures DDL run directly by superusers or reserved roles, including the
 ETL role itself; tables changed that way may need resynchronization.
 
-Capture never blocks customer DDL. A capture error raises a warning and lets
+A capture error raises a warning and lets
 the DDL commit without a snapshot. ETL does not learn that a snapshot is
 missing until a later relation disagrees with the stored schema: unknown
 columns, a different column order, a different type, or, under default replica
@@ -145,7 +145,7 @@ DDL capture. Ordinary DML can continue.
 Live publication membership, row-filter, and partition-topology changes require
 resynchronization; emitted metadata does not move rows into or out of a
 publication. See the documented
-[current limitations](../../../site/content/docs/explanation/schema-changes.mdx#current-limitations).
+[current limitations](https://supabase.github.io/etl/explanation/schema-changes/#current-limitations).
 PostgreSQL 15-only catalogs remain in separately planned branches so PostgreSQL
 14 never references unavailable catalogs.
 
@@ -165,13 +165,15 @@ where a down migration is supported.
 
 ## Applying and testing
 
-`cargo x migrate` creates the configured local database if necessary, applies the
-Postgres store set, then the source set. `cargo x init` includes this step. The
+`cargo --locked x migrate` creates the configured local database if necessary, applies the
+Postgres store set, then the source set. `cargo --locked x init` includes this step. The
 command reads `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASSWORD`,
 and `POSTGRES_DB`; see the [development guide](../../../DEVELOPMENT.md).
 
-When source migrations are disabled, apply the latest source set before starting
-this binary: initial copy requires the new column and publication helpers. The
+When source migrations are disabled, apply the latest source set before
+starting replication. The [replicator migration command](../../../DEVELOPMENT.md#source-migrations-without-replication)
+applies both sets without starting workers. Initial copy requires the column
+and publication helpers. The
 upgrade grants the new helpers only to the trigger function's owner, which may
 differ from the upgrading role, so capture keeps working. A pipeline
 role that does not own the helpers needs the grants in the
@@ -193,12 +195,12 @@ Runtime source setup skips migration execution on physical standbys. Apply the
 source migrations on the primary and allow them to replay before starting a
 pipeline against a standby.
 
-The integration tests in [`tests/migrations.rs`](../tests/migrations.rs) cover
+The integration tests in [`tests/postgres/migrations.rs`](../tests/postgres/migrations.rs) cover
 upgrade/rollback compatibility, queued legacy messages, trigger state across
 upgrades, and shared history. With the local Postgres services running:
 
 ```bash
-cargo nextest run --locked -p etl --all-features --test main -E 'test(migrations::)'
+cargo nextest run --locked -p etl --all-features --test postgres -E 'test(migrations::)'
 ```
 
 ## Pipeline identity backfill

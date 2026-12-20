@@ -72,7 +72,7 @@ where
     }
 
     // Runtime metrics begin only once the pipeline has started successfully.
-    let metrics_tasks = metrics::spawn_metrics_tasks();
+    let mut metrics_tasks = metrics::spawn_metrics_tasks();
 
     let pipeline_wait = pipeline.wait();
     tokio::pin!(pipeline_wait);
@@ -105,7 +105,7 @@ where
         }
     }
 
-    metrics_tasks.abort_and_wait().await?;
+    metrics_tasks.shutdown().await?;
 
     Ok(())
 }

@@ -21,14 +21,13 @@ use tracing::warn;
 
 use crate::{
     config::PgConnectionConfig,
-    error::EtlResult,
     observability::{
         CDC_REPLICATION_PATH, COPY_REPLICATION_PATH, ETL_REPLICATION_RECEIVE_WAL_LAG_BYTES,
         ETL_REPLICATION_WAL_LAG_BYTES, PIPELINE_ID_LABEL, REPLICATION_PATH_LABEL,
         WORKER_TYPE_LABEL,
     },
     pipeline::PipelineId,
-    postgres::{OutOfBandSourcePool, client::SlotState},
+    postgres::OutOfBandSourcePool,
     replication::WorkerType,
     schema::TableId,
     task::spawn_best_effort_task,
@@ -173,7 +172,7 @@ impl Drop for ReplicationLagSamplerLifetime {
 pub(crate) struct ReplicationLagMonitor {
     /// Pipeline identity scopes both slot selection and exported series.
     pipeline_id: PipelineId,
-    /// Bounded source SQL pool shared with copy-slot validity checks.
+    /// Bounded source SQL pool shared with slot checks and startup cleanup.
     source_pool: OutOfBandSourcePool,
     /// Weak entries cannot keep completed workers alive.
     workers: Arc<Mutex<HashMap<WorkerType, Weak<Mutex<WorkerProgress>>>>>,
@@ -220,9 +219,9 @@ impl ReplicationLagMonitor {
         )
     }
 
-    /// Checks copy-slot validity without using the replication connection.
-    pub(crate) async fn get_slot_state(&self, slot_name: &str) -> EtlResult<SlotState> {
-        self.source_pool.get_slot_state(slot_name).await
+    /// Shares the bounded source pool without using a replication connection.
+    pub(crate) fn source_pool(&self) -> &OutOfBandSourcePool {
+        &self.source_pool
     }
 
     /// Starts the single best-effort sampler owned by the pipeline.

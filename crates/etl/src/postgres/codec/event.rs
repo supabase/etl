@@ -966,10 +966,8 @@ fn convert_update_tuple_to_updated_table_row(
 
     let mut old_row_resolver = OldRowResolver::new(old_table_row, column_count)?;
 
-    let mut full_values = Vec::with_capacity(column_count);
-    let mut present_values = Vec::new();
+    let mut values = Vec::with_capacity(column_count);
     let mut missing_column_indexes = Vec::new();
-    let mut partial_row = false;
 
     let mut identity_columns = replicated_table_schema.identity_column_schemas().peekable();
     for (index, (column_schema, tuple_data)) in
@@ -986,39 +984,25 @@ fn convert_update_tuple_to_updated_table_row(
             let _ = identity_columns.next();
         }
         match convert_tuple_data_to_cell(index, column_schema, tuple_data, old_value)? {
-            ConvertedTupleCell::Present(value) if partial_row => {
-                present_values.push(value);
-            }
-            ConvertedTupleCell::Present(value) => full_values.push(value),
-            ConvertedTupleCell::Missing => {
-                if !partial_row {
-                    // This is the first column we cannot reconstruct. Up to
-                    // this point `full_values` held a dense prefix of known
-                    // values, so we move that prefix into `present_values` and
-                    // continue collecting only the values we do know plus the
-                    // indexes we do not.
-                    present_values.reserve(column_count.saturating_sub(index));
-                    present_values.append(&mut full_values);
-                    partial_row = true;
-                }
-                // Missing indexes stay in replicated-column order so consumers
-                // can align the sparse row against the attached replicated
-                // schema without guessing positions.
-                missing_column_indexes.push(index);
-            }
+            ConvertedTupleCell::Present(value) => values.push(value),
+            ConvertedTupleCell::Missing => missing_column_indexes.push(index),
         }
     }
 
     old_row_resolver.finish()?;
 
-    if partial_row {
+    if missing_column_indexes.is_empty() {
+        Ok(UpdatedTableRow::Full(TableRow::new(values)))
+    } else {
+        // TableRow charges the vector's capacity to the batch. Release the
+        // slots for missing TOAST values before it caches the size.
+        values.shrink_to_fit();
+
         Ok(UpdatedTableRow::Partial(PartialTableRow::new(
             column_count,
-            TableRow::new(present_values),
+            TableRow::new(values),
             missing_column_indexes,
         )))
-    } else {
-        Ok(UpdatedTableRow::Full(TableRow::new(full_values)))
     }
 }
 
@@ -1291,9 +1275,6 @@ fn convert_tuple_data_to_cell(
 ) -> EtlResult<ConvertedTupleCell> {
     match tuple_data {
         protocol::TupleData::Null => {
-            // If a column schema is nullable and there is no value, it's fine,
-            // but if it's not nullable this is a problem, and we need to raise
-            // it.
             if column_schema.nullable {
                 Ok(ConvertedTupleCell::Present(Cell::Null))
             } else {
@@ -1346,7 +1327,7 @@ mod tests {
     #[cfg(feature = "test-utils")]
     use crate::test_utils::property::{pg_text, run_property};
     use crate::{
-        data::{Cell, OldTableRow, PartialTableRow, TableRow, UpdatedTableRow},
+        data::{Cell, OldTableRow, PartialTableRow, SizeHint, TableRow, UpdatedTableRow},
         error::ErrorKind,
         event::{DeleteEvent, UpdateEvent},
         postgres::codec::event::{
@@ -1455,13 +1436,9 @@ mod tests {
     /// Malformed DDL payloads fail without panicking and retain their cause.
     #[test]
     fn schema_change_message_rejects_malformed_json_with_source() {
-        // GIVEN: truncated, non-object, and non-ASCII malformed JSON payloads.
         for payload in ["", "{", "[]", "null", "{\"columns\": [", "{\"relname\": \"旧"] {
-            // WHEN: the payload is parsed as a schema change message.
             let error = payload.parse::<SchemaChangeMessage>().unwrap_err();
 
-            // THEN: parsing returns a ConversionError with the underlying serde
-            // cause.
             assert_eq!(error.kind(), ErrorKind::ConversionError);
             assert!(std::error::Error::source(&error).is_some());
         }
@@ -1471,42 +1448,32 @@ mod tests {
     /// payloads.
     #[test]
     fn column_schema_message_preserves_legacy_and_captured_missing_values() {
-        // GIVEN: a legacy column payload without missing_value_expression.
         let legacy = serde_json::json!({
             "attname": "score", "attnum": 2, "atttypid": Type::INT4.oid(),
             "atttypmod": -1, "formatted_type": "integer", "attnotnull": false,
             "default_expression": "2"
         });
 
-        // WHEN: the legacy payload is deserialized.
         let parsed: ColumnSchemaMessage = serde_json::from_value(legacy.clone()).unwrap();
 
-        // THEN: missing_value_expression defaults to None.
         assert!(parsed.missing_value_expression.is_none());
 
+        // SQL null is carried as the text of the captured expression.
         for expression in ["1", "null"] {
-            // GIVEN: a current payload carrying a string
-            // missing_value_expression.
             let mut current = legacy.clone();
             current["missing_value_expression"] = serde_json::json!(expression);
 
-            // WHEN: the payload is deserialized and converted into a
-            // ColumnSchema.
             let parsed: ColumnSchemaMessage = serde_json::from_value(current).unwrap();
             let columns = build_column_schemas(vec![parsed], vec![]);
 
-            // THEN: both default_expression and missing_value_expression are
-            // preserved.
             assert_eq!(columns[0].default_expression.as_deref(), Some("2"));
             assert_eq!(columns[0].missing_value_expression.as_deref(), Some(expression));
         }
 
-        // GIVEN: non-string missing_value_expression values.
         for invalid in [serde_json::json!(1), serde_json::json!([]), serde_json::json!({})] {
             let mut current = legacy.clone();
             current["missing_value_expression"] = invalid;
 
-            // WHEN / THEN: deserialization rejects the invalid field type.
             assert!(serde_json::from_value::<ColumnSchemaMessage>(current).is_err());
         }
     }
@@ -1774,8 +1741,6 @@ mod tests {
             ("d", Some(vec![3]), vec![3]),
             ("i", Some(vec![3]), vec![3]),
         ] {
-            // GIVEN: a legacy or resolved identity payload for each
-            // replica-identity mode.
             let mut payload = serde_json::json!({
                 "primary_key_attnums": [1],
                 "relreplident": mode,
@@ -1785,19 +1750,14 @@ mod tests {
                 payload["replica_identity_attnums"] = serde_json::json!(resolved);
             }
 
-            // WHEN: the payload is deserialized into IdentityMessage.
             let identity: IdentityMessage = serde_json::from_value(payload).unwrap();
 
-            // THEN: explicit resolved keys win and legacy payloads normalize to
-            // protocol keys.
             assert_eq!(identity.replica_identity_attnums, expected);
             assert!(!identity.primary_key_condeferrable);
         }
 
-        // GIVEN: a deferrable primary key with default replica identity in
-        // either payload shape.
+        // A deferrable primary key has no protocol key under default identity.
         for keys in ["replica_identity_attnums", "replica_identity_index_attnums"] {
-            // WHEN: the payload is deserialized.
             let identity: IdentityMessage = serde_json::from_value(serde_json::json!({
                 "primary_key_attnums": [1],
                 "primary_key_condeferrable": true,
@@ -1806,8 +1766,6 @@ mod tests {
             }))
             .unwrap();
 
-            // THEN: deferrability is kept and protocol identity keys remain
-            // empty.
             assert!(identity.primary_key_condeferrable);
             assert!(identity.replica_identity_attnums.is_empty());
         }
@@ -1816,7 +1774,6 @@ mod tests {
     /// Missing explicit-index metadata must not silently become an empty key.
     #[test]
     fn identity_payload_rejects_missing_or_malformed_keys() {
-        // GIVEN: an explicit-index identity payload missing both key arrays.
         for keys in [None, Some(serde_json::Value::Null)] {
             let mut payload = serde_json::json!({
                 "primary_key_attnums": [1],
@@ -1826,12 +1783,9 @@ mod tests {
                 payload["replica_identity_attnums"] = keys;
             }
 
-            // WHEN / THEN: deserialization fails instead of defaulting to an
-            // empty key.
             assert!(serde_json::from_value::<IdentityMessage>(payload).is_err());
         }
 
-        // GIVEN: out-of-range or non-integer replica identity attnums.
         for keys in [
             serde_json::json!(["bad"]),
             serde_json::json!([0]),
@@ -1845,7 +1799,6 @@ mod tests {
                 "replica_identity_attnums": keys,
             });
 
-            // WHEN / THEN: deserialization rejects the invalid column number.
             assert!(serde_json::from_value::<IdentityMessage>(payload).is_err());
         }
     }
@@ -2036,6 +1989,58 @@ mod tests {
                 vec![1],
             ))
         );
+    }
+
+    /// Missing values on either side of a present column keep their original
+    /// positions.
+    #[test]
+    fn partial_update_preserves_present_values_between_missing_columns() {
+        let schema = event_schema(vec![
+            ColumnSchema::new("a".to_owned(), Type::TEXT, -1, 1, false),
+            ColumnSchema::new("id".to_owned(), Type::INT8, -1, 2, false).with_primary_key(1),
+            ColumnSchema::new("b".to_owned(), Type::TEXT, -1, 3, false),
+        ]);
+        let tuple = [
+            TupleData::UnchangedToast,
+            TupleData::Text(b"7".to_vec().into()),
+            TupleData::UnchangedToast,
+        ];
+
+        let row = convert_update_tuple_to_updated_table_row(&schema, &tuple, None).unwrap();
+
+        assert_eq!(
+            row,
+            UpdatedTableRow::Partial(PartialTableRow::new(
+                3,
+                TableRow::new(vec![Cell::I64(7)]),
+                vec![0, 2],
+            ))
+        );
+    }
+
+    #[test]
+    fn partial_update_only_charges_present_cells_to_the_batch() {
+        let schema = event_schema(vec![
+            ColumnSchema::new("id".to_owned(), Type::INT8, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("value".to_owned(), Type::INT8, -1, 2, false),
+            ColumnSchema::new("a".to_owned(), Type::TEXT, -1, 3, false),
+            ColumnSchema::new("b".to_owned(), Type::TEXT, -1, 4, false),
+        ]);
+        let tuple = [
+            TupleData::Text(Bytes::from_static(b"1")),
+            TupleData::Text(Bytes::from_static(b"2")),
+            TupleData::UnchangedToast,
+            TupleData::UnchangedToast,
+        ];
+
+        let row = convert_update_tuple_to_updated_table_row(&schema, &tuple, None).unwrap();
+        let UpdatedTableRow::Partial(row) = row else {
+            panic!("expected a partial update");
+        };
+
+        let expected = TableRow::new(vec![Cell::I64(1), Cell::I64(2)]);
+        assert_eq!(row.table_row(), &expected);
+        assert_eq!(row.table_row().size_hint(), expected.size_hint());
     }
 
     #[test]

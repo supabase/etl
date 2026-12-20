@@ -84,15 +84,13 @@ enum PipelineState {
 /// publication to a destination. It manages source preparation, initial table
 /// copies, streaming replication, worker coordination, and graceful shutdown.
 ///
-/// The pipeline operates in two main phases:
-/// 1. **Initial table synchronization** - Copies existing data from source
-///    tables
-/// 2. **Continuous replication** - Streams ongoing changes from the replication
-///    log
+/// Each table synchronizes independently. A table-sync worker copies a
+/// snapshot and catches up on changes committed during the copy. The apply
+/// worker can already be streaming changes for other tables.
 ///
-/// Multiple table sync workers run in parallel during the initial stage, while
-/// a single apply worker processes replication streams for tables that were
-/// already copied.
+/// Use a distinct [`PipelineConfig::id`] for each pipeline on a Postgres
+/// cluster and reuse it across restarts. When constructing a
+/// [`crate::store::PostgresStore`], pass the same ID to the store.
 ///
 /// Dropping the pipeline aborts its workers and background monitors.
 /// Use [`Pipeline::shutdown_and_wait`] to drain writes and finish destination
@@ -121,13 +119,10 @@ where
     /// explicitly started using [`Pipeline::start`]. The store tracks persisted
     /// replication checkpoints, table schemas, destination table metadata, and
     /// table lifecycle state, while the destination receives replicated data.
-    /// The pipeline ID is extracted from the configuration, ensuring
-    /// consistency between pipeline identity and configuration settings.
+    /// The caller supplies the store. Setting
+    /// [`PipelineConfig::store_pg_connection`] alone does not construct or
+    /// redirect it.
     pub fn new(config: PipelineConfig, store: S, destination: D) -> Self {
-        // Register metrics here during pipeline creation to avoid burdening the
-        // users of etl crate to explicitly calling it. Since this method is
-        // safe to call multiple times, it is ok even if there are multiple
-        // pipelines created.
         register_metrics();
 
         Self {
@@ -162,6 +157,10 @@ where
     /// This method initializes the connection to Postgres, prepares every
     /// store cache, creates the table synchronization worker pool, and starts
     /// the apply worker for processing replication stream events.
+    ///
+    /// Success means the workers have started. It does not imply that every
+    /// table has finished its initial copy. Await [`Self::wait`] to observe
+    /// errors from running workers.
     ///
     /// An invalid pipeline ID, invalid copy concurrency, an unsupported retry
     /// delay, invalid slot options, or a blank trust
@@ -201,10 +200,8 @@ where
             "starting pipeline"
         );
 
-        // Source migrations install schema helper functions and DDL event
-        // triggers used by all stores. Creating the `ddl_command_end` event
-        // trigger requires superuser, so this is gated: a de-elevated role can
-        // disable it and have an admin install the source objects out-of-band.
+        // An administrator can preinstall the event trigger for a replication
+        // role without superuser privileges.
         if self.config.run_source_migrations {
             migrations::run_source_migrations(&self.config.pg_connection).await?;
         } else {
@@ -214,27 +211,16 @@ where
             );
         }
 
-        // We create the first connection to Postgres.
         let replication_client =
             PgReplicationClient::connect(self.config.pg_connection.clone()).await?;
 
-        // Load every store cache before reconciling table states or starting
-        // destinations and workers.
+        // Reconcile publication membership before destinations read cached
+        // state.
         self.store.load_cache().await?;
-
-        // Reconcile the cached table states with current publication
-        // membership.
         self.initialize_table_states(&replication_client).await?;
-
-        // We then let destinations perform their startup sequence if any.
         self.destination.startup().await?;
 
-        // We create the table sync workers pool to manage all table sync
-        // workers in a central place.
         let pool = Arc::new(TableSyncWorkerPool::new());
-
-        // We create the permits semaphore which is used to control how many
-        // table sync workers can be running at the same time.
         let table_sync_worker_permits =
             Arc::new(Semaphore::new(usize::from(self.config.max_table_sync_workers.get())));
 
@@ -262,7 +248,6 @@ where
         let slot_creation_monitor = SlotCreationMonitor::new(self.pipeline_id.clone());
         let slot_creation_metrics_task = slot_creation_monitor.spawn_slot_creation_metrics_task();
 
-        // We create and start the apply worker.
         let apply_worker = ApplyWorker::new(
             self.pipeline_id.clone(),
             Arc::clone(&self.config),
@@ -320,7 +305,6 @@ where
             return Ok(());
         };
 
-        // We get all pipeline tasks that we will wait on.
         let Some(PipelineTasks {
             apply_worker,
             pool,
@@ -471,7 +455,6 @@ where
         &self,
         replication_client: &PgReplicationClient,
     ) -> EtlResult<()> {
-        // We need to make sure that the publication exists.
         if !replication_client.publication_exists(&self.config.publication_name).await? {
             bail!(
                 ErrorKind::ConfigError,
@@ -494,17 +477,13 @@ where
 
         let table_states = self.store.get_table_states().await?;
 
-        // Initialize states for newly added tables in the publication.
         for table_id in &publication_table_ids {
             if !table_states.contains_key(table_id) {
                 self.store.update_table_state(*table_id, TableState::Init).await?;
             }
         }
 
-        // Detect and purge tables that have been removed from the publication.
-        //
-        // The purging doesn't delete any data in the destination, it just
-        // removes internal state for that table.
+        // Removing a table from the publication leaves destination data intact.
         let publication_set: HashSet<TableId> = publication_table_ids.iter().copied().collect();
         for &table_id in table_states.keys() {
             if !publication_set.contains(&table_id) {
@@ -513,12 +492,9 @@ where
                     "table removed from publication, purging stored state and slot"
                 );
 
-                // We delete all table state before removing the slot, so that
-                // we don't incur in the case where we have a slot tied to an
-                // invalid state.
+                // Clear stale state before releasing the slot for reuse.
                 self.store.delete_table_state(table_id).await?;
 
-                // We try to delete the replication slot.
                 let slot_name: String =
                     EtlReplicationSlot::for_table_sync_worker(&self.pipeline_id, table_id)
                         .try_into()?;
@@ -547,21 +523,20 @@ mod tests {
         runtime::{BatchMemoryGovernor, TableSyncWorker},
         store::{PostgresStore, StateStore},
         test_utils::{
-            memory_destination::MemoryDestination, notifying_store::NotifyingStore,
-            pipeline::PipelineBuilder,
+            memory_destination::MemoryDestination, pipeline::PipelineBuilder, store::TestStore,
         },
     };
 
     /// Release an ephemeral loopback port so the kernel refuses the source
     /// connection.
-    fn unreachable_source() -> Pipeline<NotifyingStore, MemoryDestination<NotifyingStore>> {
+    fn unreachable_source() -> Pipeline<TestStore, MemoryDestination<TestStore>> {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let config = serde_json::from_value(serde_json::json!({
             "host": "localhost", "port": port, "name": "test",
             "username": "test", "tls": {"enabled": false, "trusted_root_certs": ""}
         }))
         .unwrap();
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         PipelineBuilder::new(
             config,
             "1",
@@ -661,7 +636,7 @@ mod tests {
             "password": null, "tls": { "enabled": false, "trusted_root_certs": "" }
         }))
         .unwrap();
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let pipeline = PipelineBuilder::new(
             config,
             "1",

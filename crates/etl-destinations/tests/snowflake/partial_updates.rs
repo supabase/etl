@@ -1,3 +1,8 @@
+//! Snowflake materialized state after partial updates, replay, and resync.
+//!
+//! The cases distinguish omission from SQL and JSON nulls, including
+//! unchanged TOAST values under PostgreSQL's DEFAULT and FULL replica identity.
+
 use std::sync::Arc;
 
 use etl::{
@@ -11,8 +16,8 @@ use etl::{
     store::{SchemaStore, StateStore, TableStateLifecycleStore},
     test_utils::{
         destination::{drop_table_for_copy, write_events, write_table_rows},
-        notifying_store::NotifyingStore,
         pipeline::random_pipeline_id,
+        store::TestStore,
     },
 };
 use etl_destinations::snowflake::{
@@ -76,7 +81,7 @@ async fn materialization_history_lifetimes_and_restart() {
         format!("{}.{}.{}", quote(config.database()), quote(config.schema()), quote(&snapshot));
     let table = table_schema(TableId::new(1173), name);
     let schema = ReplicatedTableSchema::all(Arc::new(table.clone()));
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     store.store_table_schema(table).await.unwrap();
     let destination =
         Destination::new(Client::new(Arc::clone(&auth), 1173.to_string().into()), store.clone());
@@ -136,7 +141,7 @@ async fn materialization_history_lifetimes_and_restart() {
                 .unwrap(),
             DestinationWriteStatus::Durable
         );
-        // Persist the generated query after mixed complete and partial updates.
+
         sql.execute_ddl(&format!("create transient table {snapshot_name} as {query}"))
             .await
             .unwrap();
@@ -330,7 +335,7 @@ async fn postgres_external_toast(full_identity: bool) {
     let physical = format!("{}_{}", name.schema.replace('_', "__"), name.name.replace('_', "__"))
         .to_uppercase();
     with_table_cleanup(&sql, &[&physical], || async {
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let pipeline_id = random_pipeline_id();
         let raw_destination =
             Destination::new(Client::new(Arc::clone(&auth), pipeline_id.as_str().into()), store.clone());
@@ -758,7 +763,7 @@ async fn cold_open_rejects_missing_mask_column() {
     let physical = format!("PUBLIC_{name}").to_uppercase();
     let table = table_schema(TableId::new(1175), name);
     let schema = ReplicatedTableSchema::all(Arc::new(table.clone()));
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     store.store_table_schema(table).await.unwrap();
 
     let pipeline_id = random_pipeline_id();

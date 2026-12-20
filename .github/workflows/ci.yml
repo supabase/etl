@@ -152,7 +152,7 @@ jobs:
 
       - name: Check AWS-LC integration tests
         run: |
-          cargo check --locked -p etl --test main --no-default-features \
+          cargo check --locked -p etl --tests --no-default-features \
             --features tls-rustls-aws-lc-rs,test-utils
 
   snowflake:
@@ -250,9 +250,6 @@ jobs:
           - name: PostgreSQL 15
             version: '15'
             image: postgres:15
-          - name: PostgreSQL 14
-            version: '14'
-            image: postgres:14
           - name: OrioleDB beta14 (PostgreSQL 17)
             version: '17'
             image: orioledb/orioledb:beta14-pg17

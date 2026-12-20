@@ -1,9 +1,8 @@
 //! Crash-and-replay property for DuckLake.
 //!
-//! DuckLake commits each streaming batch together with a per-table watermark,
-//! so a replayed or retried batch at or below the watermark is skipped. Its
-//! tables hold current rows, so any replayed copy shows up as a duplicate key.
-//! Every change shape is supported, including partial updates.
+//! Generated CDC drives the pipeline through crashes, lost acknowledgements,
+//! and rejected writes. Reading committed rows after restart checks that
+//! DuckLake's persisted watermarks prevent duplicate application.
 
 use std::time::Duration;
 
@@ -47,7 +46,7 @@ fn lake_table_exists(conn: &Connection, table: &DuckLakeTableName) -> Result<boo
     Ok(count > 0)
 }
 
-/// One DuckLake lake receiving one case.
+/// Owns the lake for one generated workload.
 struct DuckLakeTarget {
     /// Catalog database and data directory of the lake.
     lake: DuckLakeTestEnv,
@@ -65,8 +64,6 @@ impl CrashReplayTarget for DuckLakeTarget {
     }
 
     async fn build_destination(&self, store: PostgresStore) -> Self::Destination {
-        // The production default keeps cases realistic and follows it when it
-        // changes.
         DuckLakeDestination::new(
             self.lake.catalog_url.clone(),
             self.lake.data_url.clone(),
@@ -82,12 +79,10 @@ impl CrashReplayTarget for DuckLakeTarget {
     }
 
     async fn current_rows(&self, table: &TableName) -> Result<Vec<WorkloadRecord>, TestCaseError> {
-        // A fresh connection can see stale catalog metadata until checkpoint.
         checkpoint_lake(&self.lake.catalog_url, &self.lake.data_url);
         let conn = open_lake_conn(&self.lake.catalog_url, &self.lake.data_url);
 
-        // Table sync writes every table at least once, even when its copy is
-        // empty, so a missing table is a destination defect, not an empty one.
+        // An empty copy still creates its table.
         let table = DuckLakeTableName::from_source(table);
         if !lake_table_exists(&conn, &table)? {
             return Err(TestCaseError::fail(format!(
@@ -107,8 +102,6 @@ impl CrashReplayTarget for DuckLakeTarget {
     }
 }
 
-/// DuckLake converges to the source after crashes, lost acknowledgements,
-/// and rejected writes.
 #[tokio::test(flavor = "multi_thread")]
 async fn crash_replay_converges() {
     init_test_tracing();

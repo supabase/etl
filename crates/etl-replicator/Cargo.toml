@@ -18,19 +18,25 @@ default = ["bigquery", "clickhouse", "ducklake", "snowflake"]
 any-destination = []
 bigquery = ["any-destination", "etl-destinations/bigquery"]
 clickhouse = ["any-destination", "etl-destinations/clickhouse"]
-ducklake = ["any-destination", "etl-destinations/ducklake", "etl-maintenance/ducklake"]
+ducklake = [
+    "any-destination",
+    "dep:k8s-openapi",
+    "etl-destinations/ducklake",
+    "etl-maintenance/ducklake",
+]
 snowflake = ["any-destination", "etl-destinations/snowflake"]
 egress = ["etl/egress"]
 
 [dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
+base64 = { workspace = true, features = ["alloc"] }
 configcat = { workspace = true }
 etl = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
 etl-config = { workspace = true }
 etl-destinations = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
 etl-maintenance = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
 etl-telemetry = { workspace = true }
-k8s-openapi = { workspace = true, features = ["latest"] }
+k8s-openapi = { workspace = true, features = ["latest"], optional = true }
 metrics = { workspace = true }
 rand = { workspace = true, features = ["thread_rng"] }
 reqwest = { workspace = true, features = ["rustls-tls", "rustls-tls-native-roots", "json"] }
@@ -39,6 +45,7 @@ secrecy = { workspace = true }
 sentry = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "migrate"] }
 
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
@@ -52,6 +59,7 @@ tikv-jemallocator = { workspace = true }
 
 [dev-dependencies]
 etl = { workspace = true, features = ["test-utils"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

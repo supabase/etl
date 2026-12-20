@@ -12,7 +12,7 @@ use etl::{
 };
 use tracing::info;
 
-use crate::{management_api::ManagementApiClient, sentry};
+use crate::{error::ReplicatorError, management_api::ManagementApiClient, sentry};
 
 /// State store decorator that reports persisted table replication errors.
 ///
@@ -69,9 +69,8 @@ impl<S> ErrorReportingStateStore<S> {
                     sentry::capture_table_error(update.table_id, &update.source_err);
 
                     if let Some(notification_client) = notification_client {
-                        notification_client
-                            .notify_error(update.source_err.to_string(), &update.source_err)
-                            .await;
+                        let error = ReplicatorError::Etl(update.source_err);
+                        notification_client.notify_error(&error).await;
                     }
                 })
                 .await;
@@ -127,15 +126,9 @@ where
 
         self.inner.update_table_states(updates).await?;
 
-        // We optimistically report the error updates without blocking the
-        // method.
         self.report_errored_updates(reportable_errors).await?;
 
         Ok(())
-    }
-
-    async fn rollback_table_state(&self, table_id: TableId) -> EtlResult<TableState> {
-        self.inner.rollback_table_state(table_id).await
     }
 
     async fn get_replication_checkpoint(

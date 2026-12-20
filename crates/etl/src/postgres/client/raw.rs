@@ -624,7 +624,7 @@ impl PgReplicationClient {
     /// Returns an error in case of failure or missing slot.
     pub async fn get_slot(&self, slot_name: &str) -> EtlResult<GetSlotResult> {
         let query = format!(
-            r#"select confirmed_flush_lsn from pg_replication_slots where slot_name = {};"#,
+            r#"select confirmed_flush_lsn, active::int as active from pg_replication_slots where slot_name = {};"#,
             quote_literal(slot_name)
         );
 
@@ -633,9 +633,9 @@ impl PgReplicationClient {
             if let SimpleQueryMessage::Row(row) = result {
                 let confirmed_flush_lsn =
                     get_row_value::<PgLsn>(&row, "confirmed_flush_lsn", "pg_replication_slots")?;
-                let slot = GetSlotResult { confirmed_flush_lsn };
+                let active = get_row_value::<u8>(&row, "active", "pg_replication_slots")? != 0;
 
-                return Ok(slot);
+                return Ok(GetSlotResult { confirmed_flush_lsn, active });
             }
         }
 
@@ -1090,17 +1090,13 @@ mod tests {
 
     #[test]
     fn replication_base_name_fits_worker_suffix_without_clamping() {
-        // --- GIVEN: a worker suffix with pipeline id and table oid summing to
-        // 15 digits, the documented no-clamp bound for the replication
-        // base name ---
+        // The replication base name leaves room for 15 combined ID digits.
         let name = table_sync_worker_application_name(
             APP_NAME_REPLICATOR_REPLICATION,
             99_999,
             TableId::new(u32::MAX),
         );
 
-        // --- THEN: the name fits Postgres's 63-byte limit with the base intact
-        // ---
         assert!(name.len() <= 63, "worker application_name '{name}' exceeds Postgres limit");
         assert!(name.starts_with(APP_NAME_REPLICATOR_REPLICATION));
     }

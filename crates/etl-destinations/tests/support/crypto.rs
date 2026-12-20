@@ -1,6 +1,8 @@
+//! Process-wide TLS provider setup for destination tests.
+
 use std::sync::Once;
 
-/// Installs the default cryptographic provider for rustls in tests.
+/// Attempts to install the AWS-LC provider once per test process.
 pub(crate) fn install_crypto_provider() {
     static INIT_CRYPTO: Once = Once::new();
     INIT_CRYPTO.call_once(|| {

@@ -1,3 +1,6 @@
+//! Integration tests for destination clients, writes, and replication
+//! pipelines.
+
 mod support;
 
 #[cfg(all(feature = "bigquery", feature = "test-utils"))]

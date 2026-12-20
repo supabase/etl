@@ -4,39 +4,16 @@ description: Implement your own stores and destinations.
 icon: Blocks
 ---
 
-Implement a store and an HTTP destination. Start with
-[First Pipeline](/guides/first-pipeline/) or be familiar with ETL basics.
-Your implementation can live entirely in your own project; it does not need to
-be accepted as an official built-in destination. See
-[Destinations](/reference/destinations/#custom-destinations-and-upstream-support)
-for the distinction and upstream maintenance expectations.
+Send customer updates to a local HTTP service using the database from
+[First Pipeline](/guides/first-pipeline/#set-up-postgres). You’ll implement
+a store to track progress and a destination to send requests.
 
 ## Understanding the Destination Trait
 
-ETL uses two write methods. Initial sync uses both: it copies existing rows,
-then catches up changes before ongoing replication begins.
-
-| Method | When | Data |
-| --- | --- | --- |
-| `write_table_rows()` | Copying existing rows during initial sync | `Option<TableCopyBatchId>` and `Vec<TableRow>` |
-| `write_events()` | Catch-up and ongoing replication | `Vec<Event>` including `Relation` schema events |
-
-<Callout className="etl-callout" type="info" title="Note">
-  During initial sync, parallel table sync workers each process their own
-  replication slot, so `Begin` and `Commit` transaction markers may appear
-  multiple times. These repeated markers do not by themselves duplicate row
-  events, but ETL is at-least-once, so destination writes should still be
-  idempotent across retries and restarts.
-</Callout>
-
-Schema notifications arrive as ordered `Event::Relation` values inside
-`write_events()` batches. Compare the snapshot and replication mask with applied
-metadata first; repeated identical notifications need no transition. If your
-destination keeps physical schemas, flush writes that still use the previous
-schema before applying a supported transition, then continue with following
-rows. See
-[Schema Changes](/explanation/schema-changes/) for publication-mask additions,
-defaults, recovery, and current limitations.
+ETL sends snapshot rows to `write_table_rows()` and later changes to
+`write_events()`. Preserve [event order](/explanation/events/#event-batching)
+across schema changes. Make writes idempotent because retries can replay
+events and parallel workers can repeat transaction markers.
 
 ## Create the project [#create-the-project] [step]
 
@@ -46,7 +23,7 @@ cd etl-custom
 rustup override set 1.95.0
 ```
 
-Update `Cargo.toml`:
+Replace `Cargo.toml` with the following manifest.
 
 ```toml title="Cargo.toml"
 [package]
@@ -76,39 +53,13 @@ sqlx-postgres = { git = "https://github.com/supabase/sqlx", rev = "ed1c63355ad74
 
 ## Implement a custom store [#implement-a-custom-store] [step]
 
-Create `src/custom_store.rs`. A store must implement **four traits** (see [Extension Points](/explanation/traits/) for full details):
-
-- `CachedStore` - Complete cache preparation and refresh
-- `SchemaStore` - Versioned table schema storage, retrieval, and pruning
-- `StateStore` - Table state, persisted replication checkpoints, and destination table metadata tracking
-- `TableStateLifecycleStore` - Store lifecycle operations for table-copy preparation, resync resets, and publication changes
-
-`SharedStateStore`, `DestinationStore`, and `PipelineStore` are
-blanket-implemented facades over these traits plus the required
-clone/thread-safety bounds, so custom stores do not implement those directly.
-The state, schema, and lifecycle traits inherit `CachedStore`, so helpers do
-not repeat that bound when using one of those capabilities.
-
-Startup calls `CachedStore::load_cache()` once to prepare all retained schemas,
-table states, destination metadata, and worker checkpoints before initialization
-reads, destinations, or workers run. Persistent implementations load these
-together and publish a complete cache only after success. Failed or cancelled
-loads must not expose partial state. Getters can recover an unusable cache;
-writes and lifecycle operations maintain it after persistence succeeds.
-
-For a persistent cache, an interrupted commit can leave the database outcome
-unknown even when the Rust future has been dropped. Prevent subsequent access
-from trusting stale data until recovery has established the committed state.
-See [PostgreSQL cache concurrency and recovery](/explanation/traits/#postgresql-ownership-and-concurrency)
-for the built-in store's ownership contract, locking protocol, isolation level,
-and recovery behavior.
+Create `src/custom_store.rs`. Implement `CachedStore`, `SchemaStore`,
+`StateStore`, and `TableStateLifecycleStore`. ETL provides the
+[combined traits](/explanation/traits/#combining-traits) automatically.
 
 <Callout className="etl-callout" type="warn" title="Instructional store">
-  This example keeps state in memory so the trait contract is visible in one
-  file, including rollback during an in-process retry. It does not survive a
-  process restart. A production store must durably and atomically persist state
-  history, checkpoints, schemas, and destination metadata before acknowledging
-  each write.
+  This store loses state on exit. A persistent implementation must publish
+  changes atomically and [recover after interrupted commits](/explanation/traits/#postgresql-ownership-and-concurrency).
 </Callout>
 
 ```rust title="src/custom_store.rs" lineNumbers
@@ -119,20 +70,18 @@ use tracing::info;
 
 use etl::{
     destination::DestinationTableMetadata,
-    error::{ErrorKind, EtlResult},
+    error::EtlResult,
     schema::{PgLsn, SnapshotId, TableId, TableSchema},
     store::{
         CachedStore, SchemaStore, StateStore, TableState, TableStateLifecycleStore, TableStateOperation,
         TableStates, WorkerType,
     },
 };
-use etl::etl_error;
 
 #[derive(Debug, Clone, Default)]
 struct TableEntry {
     schemas: HashMap<SnapshotId, Arc<TableSchema>>,
     state: Option<TableState>,
-    state_history: Vec<TableState>,
     destination_metadata: Option<DestinationTableMetadata>,
 }
 
@@ -250,28 +199,10 @@ impl StateStore for CustomStore {
     async fn update_table_states(&self, updates: Vec<(TableId, TableState)>) -> EtlResult<()> {
         let mut tables = self.tables.lock().await;
         for (table_id, state) in updates {
-            info!("table {} -> {:?}", table_id.0, state);
-            let entry = tables.entry(table_id).or_default();
-            if let Some(current_state) = entry.state.replace(state) {
-                entry.state_history.push(current_state);
-            }
+            info!(table_id = table_id.0, %state, "stored table state");
+            tables.entry(table_id).or_default().state = Some(state);
         }
         Ok(())
-    }
-
-    async fn rollback_table_state(&self, table_id: TableId) -> EtlResult<TableState> {
-        let mut tables = self.tables.lock().await;
-        let entry = tables.get_mut(&table_id).ok_or_else(|| {
-            etl_error!(ErrorKind::StateRollbackError, "No table state available to roll back")
-        })?;
-        let previous_state = entry.state_history.pop().ok_or_else(|| {
-            etl_error!(
-                ErrorKind::StateRollbackError,
-                "No previous state available to roll back to"
-            )
-        })?;
-        entry.state = Some(previous_state.clone());
-        Ok(previous_state)
     }
 
     async fn get_replication_checkpoint(
@@ -340,9 +271,7 @@ impl TableStateLifecycleStore for CustomStore {
             TableStateOperation::ResetForResync => {
                 let mut tables = self.tables.lock().await;
                 for entry in tables.values_mut() {
-                    if let Some(current_state) = entry.state.replace(TableState::Init) {
-                        entry.state_history.push(current_state);
-                    }
+                    entry.state = Some(TableState::Init);
                 }
                 let mut checkpoints = self.checkpoints.lock().await;
                 checkpoints.remove(&WorkerType::Apply);
@@ -362,53 +291,36 @@ impl TableStateLifecycleStore for CustomStore {
 }
 ```
 
-The module will be compiled when it is declared in `src/main.rs` in the
-[Wire it together](#wire-it-together) step.
-
 ## Implement a custom destination [#implement-a-custom-destination] [step]
 
-Create `src/http_destination.rs`. A destination implements the `Destination` trait with **four required methods**:
+Create `src/http_destination.rs`. Use `TaskRegistry` to dispatch slow
+HTTP writes from `write_events()` and join them at shutdown. Each task
+owns its request and result handle. Capturing the registry itself would
+create an ownership cycle.
 
-- `name()` - Return an identifier for logging
-- `drop_table_for_copy()` - Idempotently drop destination objects and replay state before restarting a table copy using the previously stored replicated table schema
-- `write_table_rows()` - Receive rows during initial sync together with the current replicated table schema
-- `write_events()` - Receive change events (batches may span multiple tables)
-
-There are also optional `startup()` and `shutdown()` methods with default no-op implementations. Override `startup()` if your destination needs to reconcile active durable ETL metadata with physical destination objects after a restart. Override `shutdown()` if your destination needs cleanup when the pipeline shuts down.
-
-ETL is **at least once**, so make row and event writes idempotent. Complete
-every async result handle: send `DestinationWriteStatus::Durable` from this
-immediate example after a successful write. ETL clears copy-scoped store state
-only after `drop_table_for_copy()` succeeds, so use the supplied schema to find
-the object to remove. See [Extension Points](/explanation/traits/#destination)
-for deferred `Accepted` writes, copy batch IDs, empty durability barriers, and
-startup/shutdown hooks.
-
-The example runs HTTP event writes in a `TaskRegistry` so `write_events()` can
-return promptly and the apply loop can keep progressing. Each task owns only
-its client, URL, payload, and result handle; it does not capture the registry.
-The destination drains those tasks in `shutdown()` after workers complete
-successfully. A worker failure skips this hook; dropping the destination's last
-registry owner requests cancellation without waiting. A panic during draining
-also returns immediately and drops remaining task handles. Copy writes remain
-inline because ETL already runs copy partitions in separate workers. They can be
-cancelled mid-request, so the remote `drop-for-copy` endpoint must ensure that
-requests from an earlier copy cannot modify the replacement table.
+Copy workers can send requests inline. Cancellation can leave a request
+running on the server, so `drop-for-copy` must prevent earlier requests
+from changing the replacement table. See the [destination contract](/explanation/traits/#destination).
 
 ```rust title="src/http_destination.rs" lineNumbers
+use std::time::Duration;
+
+use etl::{
+    bail,
+    data::TableRow,
+    destination::{
+        Destination, DestinationWriteStatus, DropTableForCopyResult, TableCopyBatchId,
+        WriteEventsDurability, WriteEventsResult, WriteTableRowsResult,
+    },
+    error::{ErrorKind, EtlResult},
+    etl_error,
+    event::Event,
+    schema::ReplicatedTableSchema,
+    task::TaskRegistry,
+};
 use reqwest::Client;
 use serde_json::json;
-use std::time::Duration;
 use tracing::{info, warn};
-
-use etl::destination::{
-    Destination, DestinationWriteStatus, DropTableForCopyResult, WriteEventsDurability,
-    TableCopyBatchId, WriteEventsResult, WriteTableRowsResult,
-};
-use etl::error::{ErrorKind, EtlResult};
-use etl::task::TaskRegistry;
-use etl::{data::TableRow, event::Event, schema::ReplicatedTableSchema};
-use etl::{bail, etl_error};
 
 #[derive(Debug, Clone)]
 pub struct HttpDestination {
@@ -427,17 +339,17 @@ impl HttpDestination {
     }
 
     async fn post(client: &Client, url: &str, body: serde_json::Value) -> EtlResult<()> {
-        for attempt in 1..=3 {
+        for attempt in 1_u64..=3 {
             match client.post(url).json(&body).send().await {
                 Ok(resp) if resp.status().is_success() => return Ok(()),
                 Ok(resp) if resp.status().is_client_error() => {
                     bail!(ErrorKind::Unknown, "Client error", resp.status());
                 }
                 Ok(resp) => warn!("attempt {}/3: status {}", attempt, resp.status()),
-                Err(e) => warn!("attempt {}/3: {}", attempt, e),
+                Err(e) => warn!(attempt, error = %e.without_url(), "HTTP request failed"),
             }
             if attempt < 3 {
-                tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
             }
         }
         bail!(ErrorKind::Unknown, "Request failed after retries");
@@ -515,17 +427,7 @@ impl Destination for HttpDestination {
         info!("writing {} events", events.len());
 
         let payload = json!({
-            "events": events.iter().map(|e| {
-                match e {
-                    Event::Insert(i) => json!({"type": "insert", "table": i.replicated_table_schema.name().to_string()}),
-                    Event::Update(u) => json!({"type": "update", "table": u.replicated_table_schema.name().to_string()}),
-                    Event::Delete(d) => json!({"type": "delete", "table": d.replicated_table_schema.name().to_string()}),
-                    Event::Begin(_) => json!({"type": "begin"}),
-                    Event::Commit(_) => json!({"type": "commit"}),
-                    Event::Relation(r) => json!({"type": "relation", "table": r.replicated_table_schema.name().to_string()}),
-                    Event::Truncate(t) => json!({"type": "truncate", "tables": t.truncated_tables.iter().map(|table| table.name().to_string()).collect::<Vec<_>>() }),
-                }
-            }).collect::<Vec<_>>()
+            "events": events.iter().map(|event| event.event_type().to_string()).collect::<Vec<_>>()
         });
 
         let client = self.client.clone();
@@ -540,81 +442,50 @@ impl Destination for HttpDestination {
 }
 ```
 
-The module will be compiled after the next step wires it into the pipeline.
-
 ## Wire it together [#wire-it-together] [step]
 
-Create `src/main.rs`:
-
-The custom store owns ETL runtime state. `Pipeline::start()` still prepares the
-source database with ETL's schema snapshot helpers and schema-change event
-trigger before replication begins.
+Create `src/main.rs`. Even with this in-memory store, `Pipeline::start()`
+installs the [source helpers](/guides/configure-postgres/#replication-user).
 
 ```rust title="src/main.rs" lineNumbers
 mod custom_store;
 mod http_destination;
 
-use custom_store::CustomStore;
-use etl::config::{
-    BatchConfig, InvalidatedSlotBehavior, MemoryBackpressureConfig, PgConnectionConfig,
-    PipelineConfig, TableSyncCopyConfig, TcpKeepaliveConfig, TlsConfig,
-};
-use etl::pipeline::Pipeline;
-use http_destination::HttpDestination;
 use std::error::Error;
+
+use etl::{
+    config::{
+        PgConnectionConfig, PipelineConfig, ReplicationSlotPersistence, TcpKeepaliveConfig,
+        TlsConfig,
+    },
+    pipeline::Pipeline,
+};
+
+use custom_store::CustomStore;
+use http_destination::HttpDestination;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt::init();
 
     let pg_config = PgConnectionConfig {
-        host: "localhost".to_string(),
+        host: std::env::var("PGHOST").unwrap_or_else(|_| "localhost".to_string()),
         hostaddr: None,
-        port: 5432,
-        name: "your_database".to_string(),
-        username: "postgres".to_string(),
-        password: Some("your_password".to_string().into()),
-        tls: TlsConfig {
-            enabled: false,
-            trusted_root_certs: String::new(),
-        },
+        port: std::env::var("PGPORT").unwrap_or_else(|_| "5432".into()).parse()?,
+        name: std::env::var("PGDATABASE").unwrap_or_else(|_| "etl_tutorial".to_string()),
+        username: std::env::var("PGUSER").unwrap_or_else(|_| "postgres".to_string()),
+        password: std::env::var("PGPASSWORD").ok().map(Into::into),
+        tls: TlsConfig::disabled(),
         keepalive: TcpKeepaliveConfig::default(),
     };
 
     let store = CustomStore::new();
-    let destination = HttpDestination::new("https://your-endpoint.example.com".to_string())?;
+    let destination = HttpDestination::new("http://127.0.0.1:8080".to_string())?;
 
-    let config = PipelineConfig {
-        id: "03dg2o5teb2eucxr9ggh3uie6".into(),
-        publication_name: "my_publication".to_string(),
-        pg_connection: pg_config,
-        store_pg_connection: None,
-        replication_slot: Default::default(),
-        run_source_migrations: true,
-        drain_on_shutdown: true,
-        shutdown_drain_timeout_ms: PipelineConfig::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
-        emit_egress_metrics: PipelineConfig::DEFAULT_EMIT_EGRESS_METRICS,
-        batch: BatchConfig {
-            max_fill_ms: 5000,
-            memory_budget_ratio: 0.2,
-            max_bytes: BatchConfig::DEFAULT_MAX_BYTES,
-        },
-        table_error_retry_delay_ms: 10_000,
-        table_error_retry_max_attempts: PipelineConfig::DEFAULT_TABLE_ERROR_RETRY_MAX_ATTEMPTS,
-        max_table_sync_workers: PipelineConfig::DEFAULT_MAX_TABLE_SYNC_WORKERS,
-        max_copy_connections_per_table: PipelineConfig::DEFAULT_MAX_COPY_CONNECTIONS_PER_TABLE,
-        memory_refresh_interval_ms: PipelineConfig::DEFAULT_MEMORY_REFRESH_INTERVAL_MS,
-        table_sync_monitor_refresh_interval_ms:
-            PipelineConfig::DEFAULT_TABLE_SYNC_MONITOR_REFRESH_INTERVAL_MS,
-        replication_lag_refresh_interval_ms:
-            PipelineConfig::DEFAULT_REPLICATION_LAG_REFRESH_INTERVAL_MS,
-        settle_durable_interval_ms: None,
-        memory_backpressure: Some(MemoryBackpressureConfig::default()),
-        table_sync_copy: TableSyncCopyConfig::default(),
-        invalidated_slot_behavior: InvalidatedSlotBehavior::default(),
-    };
+    let mut config = PipelineConfig::new("tutorial_http", "my_publication", pg_config);
+    config.replication_slot.persistence = ReplicationSlotPersistence::Temporary;
+    config.batch.max_fill_ms = 1_000;
 
-    println!("Starting pipeline...");
     let mut pipeline = Pipeline::new(config, store, destination);
     pipeline.start().await?;
 
@@ -635,41 +506,60 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-<Callout className="etl-callout" type="info" title="Note">
-  Update the database name, password, and HTTP endpoint to match your setup. The
-  20% batch-memory ratio is a global advisory target divided across positions
-  that can simultaneously hold an accumulating or in-flight decoded batch. The
-  32 MiB value is the preferred ceiling for one batch, not a reservation.
-  Emergency backpressure independently pauses new source polling at 85% usage
-  and resumes below 75%, while already-owned destination work continues to
-  drain. A single decoded row can exceed the target because rows are indivisible.
-</Callout>
+The in-memory store loses its checkpoints on exit. The example uses
+[temporary slots](/guides/configure-postgres/#temporary-slots) to start each
+run with a fresh copy.
 
 ## Test the pipeline [#test-the-pipeline] [step]
 
-First, compile the complete example:
+Use the disposable `etl_tutorial` database and `my_publication` from
+[First Pipeline](/guides/first-pipeline/#set-up-postgres). Stop the logging
+pipeline. In a separate terminal, start this local Python 3 receiver. It logs
+request paths and event types, then discards the data.
 
 ```bash title="Terminal"
-cargo check
+python3 - <<'PYTHON'
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Receiver(BaseHTTPRequestHandler):
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/events":
+            print(*payload["events"], flush=True)
+        self.send_response(204)
+        self.end_headers()
+
+with HTTPServer(("127.0.0.1", 8080), Receiver) as server:
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+PYTHON
 ```
 
-Before running, create `my_publication` in your database following
-[Configure Postgres](/guides/configure-postgres/#publications), and replace the
-placeholder endpoint with an HTTP service that implements the example's
-`rows`, `events`, and `tables/{table_name}/drop-for-copy` routes.
-
-This HTTP example demonstrates the destination contract, not a complete
-replication format: row values use debug strings, and change events include
-only their type and table name. A production implementation needs typed row
-payloads, event positions, schema handling, and idempotent writes. The service
-must acknowledge success only after the submitted work is durable, because
-this adapter treats a successful HTTP response as `Durable`.
+From `etl-custom`, run the pipeline against the local development stack.
 
 ```bash title="Terminal"
-cargo run
+PGHOST=localhost PGPORT=5430 PGUSER=postgres PGPASSWORD=postgres cargo run
 ```
 
-The pipeline logs state transitions and sends HTTP requests to your service.
+Look for `POST /rows` during the initial copy. In `psql` connected to
+`etl_tutorial`, correct a customer’s name. Look for `Update` and `POST /events`
+in the receiver terminal.
+
+```sql title="psql"
+update public.users set name = 'Alice Lee' where email = 'alice@example.com';
+```
+
+Stop the pipeline with Ctrl+C before stopping the receiver. Then
+[remove the test database](/guides/first-pipeline/#cleanup).
+
+The adapter treats any successful response as `Durable`. The test receiver
+discards requests, so use it only with disposable data. A real service must
+persist writes before acknowledging them, deduplicate retries, and support
+`/tables/{table_name}/drop-for-copy` when a copy restarts. Replace the debug
+strings and event summaries with typed values, positions, and schema information.
 
 ## Next Steps
 

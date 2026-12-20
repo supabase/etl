@@ -702,17 +702,13 @@ mod tests {
     /// A rejected token is refreshed, and the request is resent once.
     #[tokio::test]
     async fn rejected_token_is_refreshed_and_resent_once() {
-        // GIVEN: Snowflake rejects the first token and accepts the next
-        // request.
         let (url, server) = serve_responses(vec![(401, "{}"), (200, "{}")]).await;
         let auth = CountingTokenProvider::default();
         let http = Client::builder().no_proxy().build().unwrap();
 
-        // WHEN: one request is sent.
         let response =
             send_authenticated(&auth, |token| http.get(&url).bearer_auth(token)).await.unwrap();
 
-        // THEN: it succeeds with the refreshed token.
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(server.await.unwrap(), vec!["token-0", "token-1"]);
     }
@@ -721,17 +717,14 @@ mod tests {
     /// status, is a permanent error.
     #[tokio::test]
     async fn token_rejected_after_refresh_is_permanent() {
-        // GIVEN: Snowflake reports an expired token, then rejects the refreshed
-        // one.
+        // Snowflake's response body uses status code 3 for expired tokens.
         let (url, server) = serve_responses(vec![(400, r#"{"status_code":3}"#), (401, "{}")]).await;
         let auth = CountingTokenProvider::default();
         let http = Client::builder().no_proxy().build().unwrap();
 
-        // WHEN: one request is sent.
         let error =
             send_authenticated(&auth, |token| http.get(&url).bearer_auth(token)).await.unwrap_err();
 
-        // THEN: the request was resent once, and the error is permanent.
         assert_eq!(error.retryability(), Retryability::Permanent);
         assert_eq!(server.await.unwrap(), vec!["token-0", "token-1"]);
         assert_eq!(auth.invalidations(), 2);
@@ -742,8 +735,6 @@ mod tests {
     #[tokio::test]
     async fn hostname_discovery_refreshes_rejected_token_once() {
         for (second_status, second_body) in [(200, "ingest.example.com"), (401, "{}")] {
-            // GIVEN: Snowflake rejects the cached token, then answers the
-            // resent request.
             let (url, server) =
                 serve_responses(vec![(401, "{}"), (second_status, second_body)]).await;
             let auth = Arc::new(CountingTokenProvider::default());
@@ -753,10 +744,8 @@ mod tests {
                 Client::builder().no_proxy().build().unwrap(),
             );
 
-            // WHEN: the ingest host is discovered.
             let discovered = stream.discover_ingest_host().await;
 
-            // THEN: the request was resent once with a fresh token.
             match second_status {
                 200 => assert_eq!(discovered.unwrap(), "https://ingest.example.com"),
                 _ => assert!(matches!(

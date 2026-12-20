@@ -1,7 +1,9 @@
+//! Snowflake fixtures for authentication, cleanup, and durable-offset checks.
+
 use std::{sync::Arc, time::Duration};
 
 use etl::{
-    schema::{PgLsn, TableName},
+    schema::PgLsn,
     store::{DestinationStore, StateStore, WorkerType},
 };
 use etl_destinations::snowflake::{
@@ -13,9 +15,9 @@ use sha2::{Digest, Sha256};
 
 /// Returns the physical Snowflake table name of a source table whose name
 /// components neither start nor end with `_`.
-pub fn snowflake_table_name(src_table: &TableName) -> String {
-    let escaped_schema = src_table.schema.replace('_', "__");
-    let escaped_table = src_table.name.replace('_', "__");
+pub fn snowflake_table_name(src_schema: &str, src_table: &str) -> String {
+    let escaped_schema = src_schema.replace('_', "__");
+    let escaped_table = src_table.replace('_', "__");
     format!("{escaped_schema}_{escaped_table}").to_uppercase()
 }
 
@@ -40,6 +42,7 @@ pub async fn drop_table_and_views(sql: &SqlClient<AuthManager<HttpExchanger>>, t
     let _ = sql.drop_table(table).await;
 }
 
+/// Drops the test tables and their managed views before propagating a panic.
 pub async fn with_table_cleanup<F, Fut>(
     sql: &SqlClient<AuthManager<HttpExchanger>>,
     tables: &[&str],
@@ -75,6 +78,7 @@ pub async fn wait_for_replication_checkpoint(store: &impl StateStore, commit_lsn
     }
 }
 
+/// Polls for the exact offset through the destination, retrying status errors.
 pub async fn poll_destination_offset<S, T, C>(
     destination: &Destination<S, T, C>,
     table_id: etl::schema::TableId,
@@ -101,6 +105,7 @@ where
     None
 }
 
+/// Polls for the exact channel offset, treating status errors as test failures.
 pub async fn poll_stream_offset(
     stream: &RestStreamClient<AuthManager<HttpExchanger>>,
     config: &Config,

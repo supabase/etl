@@ -18,28 +18,25 @@ use tokio::{
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::{
-    recovery::warn_unsupported_column_type_change,
-    snowflake::{
-        Config, Error, Result, SNOWFLAKE_COLUMN_NAME_MAPPING, SnowpipeError,
-        auth::{AuthManager, HttpExchanger, TokenProvider},
-        config::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT},
-        identity::{LegacyCompatiblePipelineId, legacy_compatible_pipeline_id},
-        metrics::{
-            ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_FAILURES_TOTAL,
-            ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_SECONDS, ETL_SNOWFLAKE_STREAMING_PENDING_BYTES,
-            ETL_SNOWFLAKE_STREAMING_PENDING_CHANNELS, ETL_SNOWFLAKE_STREAMING_PENDING_ROW_BATCHES,
-        },
-        schema,
-        sql::{quote_identifier, quote_string_literal},
-        sql_client::SqlClient,
-        streaming::{
-            AcceptedRowBatch, ChannelHandle, DEFAULT_COMMIT_POLL_INTERVAL,
-            DEFAULT_COMMIT_WAIT_TIMEOUT, OffsetToken, PendingDurabilityTarget, RestStreamClient,
-            RowBatch, StreamClient,
-        },
-        view::CompanionView,
+use crate::snowflake::{
+    Config, Error, Result, SNOWFLAKE_COLUMN_NAME_MAPPING, SnowpipeError,
+    auth::{AuthManager, HttpExchanger, TokenProvider},
+    config::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT},
+    identity::{LegacyCompatiblePipelineId, legacy_compatible_pipeline_id},
+    metrics::{
+        ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_FAILURES_TOTAL,
+        ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_SECONDS, ETL_SNOWFLAKE_STREAMING_PENDING_BYTES,
+        ETL_SNOWFLAKE_STREAMING_PENDING_CHANNELS, ETL_SNOWFLAKE_STREAMING_PENDING_ROW_BATCHES,
     },
+    private_key::KeyUse,
+    schema,
+    sql::{quote_identifier, quote_string_literal},
+    sql_client::SqlClient,
+    streaming::{
+        AcceptedRowBatch, ChannelHandle, DEFAULT_COMMIT_POLL_INTERVAL, DEFAULT_COMMIT_WAIT_TIMEOUT,
+        OffsetToken, PendingDurabilityTarget, RestStreamClient, RowBatch, StreamClient,
+    },
+    view::CompanionView,
 };
 
 /// Cached, successfully opened channels shared by client clones.
@@ -343,7 +340,7 @@ impl Client<AuthManager<HttpExchanger>> {
     /// Check that credentials are valid and the target database and schema
     /// exist.
     pub async fn validate_connectivity(config: Config) -> Result<()> {
-        let auth = Arc::new(AuthManager::new(config)?);
+        let auth = Arc::new(AuthManager::with_key_use(config, KeyUse::Validation)?);
 
         let http = reqwest::Client::builder()
             .https_only(true)
@@ -456,8 +453,8 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
         if self.prepared_views.read().await.contains(&table.table_id) {
             return Ok(());
         }
-        CompanionView::new(self.pipeline_id.clone(), table.table_id, name)
-            .prepare(&self.sql_client, name, schema)
+        CompanionView::new(&self.pipeline_id, table.table_id, name)
+            .prepare(&self.sql_client, schema)
             .await?;
         self.prepared_views.write().await.insert(table.table_id);
         Ok(())
@@ -472,9 +469,7 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
     /// Invalidates cached readiness before making the public view unavailable.
     pub(super) async fn park_view(&self, table: &TableLifecycleGuard, name: &str) -> Result<()> {
         self.prepared_views.write().await.remove(&table.table_id);
-        CompanionView::new(self.pipeline_id.clone(), table.table_id, name)
-            .park(&self.sql_client)
-            .await
+        CompanionView::new(&self.pipeline_id, table.table_id, name).park(&self.sql_client).await
     }
 
     /// Checks whether a table exists in the configured Snowflake namespace.
@@ -528,7 +523,6 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
         }
         self.prepare_existing_schema(table_name, columns).await?;
 
-        // Obtain table channel.
         let mut handle = ChannelHandle::new(
             Arc::clone(&self.stream_client),
             self.pipeline_id.clone(),
@@ -538,7 +532,6 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
         );
         handle.open().await?;
 
-        // Persist table-channel mapping.
         self.channels.write().await.insert(table.table_id, Arc::new(Mutex::new(handle)));
         Ok(())
     }
@@ -580,12 +573,15 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
             .await
     }
 
-    /// Checks existing columns becoming scalar JSON before transition effects.
-    pub(super) async fn validate_json_type_changes(
+    /// Validates the plan before table setup, view changes, or DDL.
+    pub(super) async fn validate_type_changes(
         &self,
         table_name: &str,
         plan: &SchemaPlan,
     ) -> Result<()> {
+        schema::validate_type_changes(table_name, plan)?;
+
+        // Streaming requires VARIANT for scalar JSON columns.
         // The endpoint diff retains pre-DDL names, unlike ordered alterations
         // whose names already reflect earlier renames in the same plan.
         let column_names: Vec<_> = plan
@@ -607,9 +603,19 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
         self.sql_client.validate_json_columns(table_name, &column_names).await
     }
 
-    /// Translates a validated schema plan into Snowflake DDL in the supplied
-    /// order.
+    /// Validates type changes before executing the plan in the supplied order.
     pub async fn apply_schema_plan(&self, table_name: &str, plan: &SchemaPlan) -> Result<()> {
+        self.validate_type_changes(table_name, plan).await?;
+
+        self.apply_validated_schema_plan(table_name, plan).await
+    }
+
+    /// Executes a plan whose type changes were validated before schema effects.
+    pub(super) async fn apply_validated_schema_plan(
+        &self,
+        table_name: &str,
+        plan: &SchemaPlan,
+    ) -> Result<()> {
         if plan.is_empty() {
             return Ok(());
         }
@@ -665,13 +671,8 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
                                 .rename_column(table_name, &before.name, &after.name)
                                 .await?;
                         }
-                        ColumnAlterationKind::Type => {
-                            warn_unsupported_column_type_change(
-                                "snowflake",
-                                table_name,
-                                alteration,
-                            );
-                        }
+                        // Compatible changes already use the target storage.
+                        ColumnAlterationKind::Type => {}
                         ColumnAlterationKind::Nullability => {
                             if after.nullable {
                                 debug!(
@@ -828,7 +829,7 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
                 self.park_view(&table, &table_name).await?;
             } else {
                 self.invalidate_view(&table).await;
-                CompanionView::new(self.pipeline_id.clone(), table.table_id, &table_name)
+                CompanionView::new(&self.pipeline_id, table.table_id, &table_name)
                     .remove(&self.sql_client)
                     .await?;
             }
@@ -1042,7 +1043,7 @@ mod tests {
             IdentityMask, ReplicatedTableSchema, ReplicationMask, TableName, TableSchema, Type,
         },
         store::StateStore,
-        test_utils::{destination::write_events, notifying_store::NotifyingStore},
+        test_utils::{destination::write_events, store::TestStore},
     };
     use serde_json::{Value, json};
 
@@ -1330,7 +1331,7 @@ mod tests {
     /// Replaces only SQL setup with applied metadata and an empty open channel.
     async fn prepare_recording_table(
         client: &Client<UnusedTokenProvider, RecordingStreamClient>,
-        store: &NotifyingStore,
+        store: &TestStore,
         schema: &ReplicatedTableSchema,
         name: String,
     ) {
@@ -1358,14 +1359,14 @@ mod tests {
         tables: u32,
         fail_append: bool,
     ) -> (
-        Destination<NotifyingStore, UnusedTokenProvider, RecordingStreamClient>,
+        Destination<TestStore, UnusedTokenProvider, RecordingStreamClient>,
         Arc<RecordingStreamClient>,
         Vec<ReplicatedTableSchema>,
         Client<UnusedTokenProvider, RecordingStreamClient>,
     ) {
         let stream = Arc::new(RecordingStreamClient { fail_append, ..Default::default() });
         let client = recording_client(Arc::clone(&stream));
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let mut schemas = Vec::new();
         for id in 1..=tables {
             let name = format!("table_{id}");
@@ -1603,7 +1604,7 @@ mod tests {
             // copied into the restarted destination.
             *stream.blocked_status_table.lock().unwrap() = None;
             let restarted_client = recording_client(Arc::clone(&stream));
-            let store = NotifyingStore::new();
+            let store = TestStore::new();
             prepare_recording_table(&restarted_client, &store, schema, "table_1".to_owned()).await;
             let restarted = Destination::new(restarted_client.clone(), store);
             assert_eq!(
@@ -1697,11 +1698,11 @@ mod tests {
     #[derive(Clone)]
     struct ReplayPipelineDestination {
         /// Production Snowflake destination using the controlled transport.
-        destination: Destination<NotifyingStore, UnusedTokenProvider, RecordingStreamClient>,
+        destination: Destination<TestStore, UnusedTokenProvider, RecordingStreamClient>,
         /// Shared channel state for empty-copy setup.
         client: Client<UnusedTokenProvider, RecordingStreamClient>,
         /// Pipeline metadata store.
-        store: NotifyingStore,
+        store: TestStore,
     }
 
     impl etl::destination::Destination for ReplayPipelineDestination {
@@ -1780,7 +1781,7 @@ mod tests {
             .unwrap();
         let publication = "replay_recovery_publication";
         database.create_publication(publication, std::slice::from_ref(&table_name)).await.unwrap();
-        let store = NotifyingStore::new();
+        let store = TestStore::new();
         let stream = Arc::new(RecordingStreamClient::default());
         let client = recording_client(Arc::clone(&stream));
         let raw = Destination::new(client.clone(), store.clone());
@@ -2431,5 +2432,83 @@ mod tests {
         assert!(matches!(error, Error::Auth(_)));
         let mut next_setup = Box::pin(client.lock_table(table_id));
         assert!(poll_once(next_setup.as_mut()).is_ready());
+    }
+
+    /// A full update that changes a materializable primary key fails closed
+    /// before any stream request is sent.
+    #[tokio::test]
+    async fn full_update_primary_key_change_fails_closed_before_append() {
+        let (destination, stream, schemas, _) = recording_destination(1, false).await;
+        let schema = &schemas[0];
+        let error = write_events(
+            &destination,
+            WriteEventsDurability::RequireDurable,
+            vec![
+                insert_event(schema, 0),
+                Event::Update(UpdateEvent {
+                    commit_lsn: 10.into(),
+                    tx_ordinal: 1,
+                    replicated_table_schema: schema.clone(),
+                    old_table_row: Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(1)]))),
+                    updated_table_row: UpdatedTableRow::Full(TableRow::new(vec![
+                        Cell::I32(2),
+                        Cell::String("updated".to_owned()),
+                    ])),
+                }),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), etl::error::ErrorKind::SourceReplicaIdentityError);
+        assert!(stream.requests.lock().unwrap().is_empty());
+        destination.shutdown().await.unwrap();
+    }
+
+    /// Replaying an already-committed key-changing update must skip it during
+    /// offset reconciliation before normalization runs, while still appending
+    /// subsequent new events.
+    #[tokio::test]
+    async fn replaying_committed_key_changing_update_skips_before_normalization() {
+        let (destination, stream, schemas, _) = recording_destination(1, false).await;
+        let schema = &schemas[0];
+        let committed_offset = OffsetToken::new(10.into(), 1);
+        destination.shutdown().await.unwrap();
+
+        // Simulate an upgraded ETL restart where an earlier version already
+        // committed the key-changing update at `10/1` to Snowflake.
+        stream.statuses.lock().unwrap().get_mut("table_1").unwrap().offset_token =
+            Some(committed_offset);
+        let restarted_client = recording_client(Arc::clone(&stream));
+        let store = TestStore::new();
+        prepare_recording_table(&restarted_client, &store, schema, "table_1".to_owned()).await;
+        let restarted = Destination::new(restarted_client, store);
+
+        let status = write_events(
+            &restarted,
+            WriteEventsDurability::RequireDurable,
+            vec![
+                Event::Update(UpdateEvent {
+                    commit_lsn: 10.into(),
+                    tx_ordinal: 1,
+                    replicated_table_schema: schema.clone(),
+                    old_table_row: Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(1)]))),
+                    updated_table_row: UpdatedTableRow::Full(TableRow::new(vec![
+                        Cell::I32(2),
+                        Cell::String("updated".to_owned()),
+                    ])),
+                }),
+                insert_event(schema, 2),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, DestinationWriteStatus::Durable);
+        restarted.shutdown().await.unwrap();
+
+        let requests = stream.requests.lock().unwrap();
+        let rows: Vec<_> = requests.iter().flat_map(|request| &request.rows).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["_cdc_operation"], "insert");
+        assert_eq!(rows[0]["_cdc_sequence_number"], OffsetToken::new(10.into(), 2).to_string());
     }
 }

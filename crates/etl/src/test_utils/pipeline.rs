@@ -7,26 +7,14 @@ use etl_config::shared::{
     BatchConfig, InvalidatedSlotBehavior, MemoryBackpressureConfig, PgConnectionConfig,
     PipelineConfig, ReplicationSlotConfig, ReplicationSlotPersistence, TableSyncCopyConfig,
 };
-use etl_postgres::tokio::test_utils::PgDatabase;
-use rand::{
-    distr::{Alphanumeric, SampleString},
-    random,
-};
-use tokio_postgres::Client;
+use rand::distr::{Alphanumeric, SampleString};
 use uuid::Uuid;
 
 use crate::{
     destination::PipelineDestination,
     error::EtlError,
     pipeline::{Pipeline, PipelineId},
-    schema::{TableId, TableName},
     store::PipelineStore,
-    test_utils::{
-        database::{spawn_source_database, test_table_name},
-        memory_destination::MemoryDestination,
-        notifying_store::NotifyingStore,
-        test_destination_wrapper::TestDestinationWrapper,
-    },
 };
 
 /// Maximum time for an expected terminal failure to finish the pipeline.
@@ -66,29 +54,37 @@ pub fn random_pipeline_id() -> String {
     Alphanumeric.sample_string(&mut rand::rng(), 25).to_ascii_lowercase()
 }
 
-/// Builder for creating test pipelines with configurable options.
+/// Builds a test pipeline with the defaults in [`PipelineBuilder::new`].
 ///
-/// This builder provides a fluent interface for constructing `Pipeline`
-/// instances with custom configurations. All configuration options have
-/// sensible defaults, allowing you to only specify the options you need to
-/// customize.
+/// Use [`create_pipeline`] when the defaults already suit the test.
 ///
 /// # Examples
 ///
-/// ```ignore
-/// // Create a pipeline with default settings
-/// let pipeline = PipelineBuilder::new(pg_config, id, pub_name, store, dest)
-///     .build();
+/// ```no_run
+/// use etl::test_utils::{
+///     database::spawn_source_database,
+///     memory_destination::MemoryDestination,
+///     pipeline::{PipelineBuilder, random_pipeline_id},
+///     store::TestStore,
+///     test_schema::{TableSelection, setup_test_database_schema},
+/// };
 ///
-/// // Create a pipeline with custom batch and retry configurations
-/// let pipeline = PipelineBuilder::new(pg_config, id, pub_name, store, dest)
-///     .with_batch_config(BatchConfig {
-///         max_fill_ms: 5000,
-///         memory_budget_ratio: 0.2,
-///         max_bytes: BatchConfig::DEFAULT_MAX_BYTES,
-///     })
-///     .with_retry_config(2000, 10)
-///     .build();
+/// # async fn example() {
+/// let database = spawn_source_database().await;
+/// let schema = setup_test_database_schema(&database, TableSelection::Both).await;
+/// let store = TestStore::new();
+/// let destination = MemoryDestination::new(store.clone());
+///
+/// let pipeline = PipelineBuilder::new(
+///     database.config.clone(),
+///     random_pipeline_id(),
+///     schema.publication_name(),
+///     store,
+///     destination,
+/// )
+/// .with_retry_config(2_000, 10)
+/// .build();
+/// # }
 /// ```
 pub struct PipelineBuilder<S, D> {
     /// Complete pipeline configuration with test-specific defaults.
@@ -286,11 +282,7 @@ where
     }
 }
 
-/// Creates a pipeline with default test configuration.
-///
-/// This is a convenience wrapper around `PipelineBuilder` that creates a
-/// pipeline with standard test defaults: small batch size (1), short timeouts
-/// (1000ms), and minimal retry attempts (2).
+/// Creates a pipeline with the defaults from [`PipelineBuilder::new`].
 pub fn create_pipeline<S, D>(
     pg_connection_config: &PgConnectionConfig,
     pipeline_id: impl Into<PipelineId>,
@@ -366,51 +358,4 @@ where
     )
     .with_table_sync_copy_config(table_sync_copy)
     .build()
-}
-
-/// Creates an empty published table and waits for its pipeline to reach
-/// [`crate::replication::state::TableStateType::SyncDone`].
-pub async fn create_database_and_sync_done_pipeline_with_table(
-    table_suffix: &str,
-    columns: &[(&str, &str)],
-) -> (
-    PgDatabase<Client>,
-    TableName,
-    TableId,
-    NotifyingStore,
-    TestDestinationWrapper<MemoryDestination<NotifyingStore>>,
-    Pipeline<NotifyingStore, TestDestinationWrapper<MemoryDestination<NotifyingStore>>>,
-    PipelineId,
-    String,
-) {
-    let database = spawn_source_database().await;
-
-    let table_name = test_table_name(table_suffix);
-    let table_id = database.create_table(table_name.clone(), true, columns).await.unwrap();
-
-    let publication_name = format!("pub_{}", random::<u32>());
-    database
-        .create_publication(&publication_name, std::slice::from_ref(&table_name))
-        .await
-        .unwrap();
-
-    let store = NotifyingStore::new();
-    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
-
-    let pipeline_id: PipelineId = random_pipeline_id().into();
-    let mut pipeline = create_pipeline(
-        &database.config,
-        pipeline_id.clone(),
-        publication_name.clone(),
-        store.clone(),
-        destination.clone(),
-    );
-
-    let table_sync_complete_notify = store.notify_on_table_sync_complete(table_id).await;
-
-    pipeline.start().await.unwrap();
-
-    table_sync_complete_notify.notified().await;
-
-    (database, table_name, table_id, store, destination, pipeline, pipeline_id, publication_name)
 }

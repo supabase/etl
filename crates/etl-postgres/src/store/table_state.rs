@@ -157,39 +157,27 @@ where
     Ok(())
 }
 
-/// Rolls back table state to the previous entry in the history chain.
-///
-/// Restores the previous state by updating the current flags in the database,
-/// returning the restored state if successful.
-pub async fn rollback_table_state<'c, E>(
+/// Deletes all table state entries for a specific table in a pipeline.
+pub async fn delete_table_state<'c, E>(
     executor: E,
     pipeline_id: &str,
     table_id: TableId,
-) -> sqlx::Result<Option<StoredTableStateRow>>
+) -> sqlx::Result<u64>
 where
     E: PgExecutor<'c>,
 {
-    // Delete the rolled-back row to bound retry history. Depending on its
-    // RETURNING output ensures deletion precedes restoring the unique current
-    // row. A state without a predecessor is left unchanged.
-    sqlx::query_as(
+    let result = sqlx::query(
         r#"
-        with removed as (
-            delete from etl.replication_state
-            where pipeline_id_v2 = $1 and table_id = $2 and is_current = true
-              and prev is not null
-            returning prev
-        )
-        update etl.replication_state
-        set is_current = true, updated_at = now()
-        where id = (select prev from removed)
-        returning id, pipeline_id_v2 as pipeline_id, table_id, state, metadata, prev, is_current
+        delete from etl.replication_state
+        where pipeline_id_v2 = $1 and table_id = $2
         "#,
     )
     .bind(pipeline_id)
     .bind(SqlxTableId(table_id.into_inner()))
-    .fetch_optional(executor)
-    .await
+    .execute(executor)
+    .await?;
+
+    Ok(result.rows_affected())
 }
 
 /// Replaces table state history with one fresh state within a transaction.
@@ -205,16 +193,7 @@ pub async fn replace_table_state_raw(
     state: StoredTableStateType,
     metadata: serde_json::Value,
 ) -> sqlx::Result<StoredTableStateRow> {
-    sqlx::query(
-        r#"
-        delete from etl.replication_state
-        where pipeline_id_v2 = $1 and table_id = $2
-        "#,
-    )
-    .bind(pipeline_id)
-    .bind(SqlxTableId(table_id.into_inner()))
-    .execute(&mut **txn)
-    .await?;
+    delete_table_state(&mut **txn, pipeline_id, table_id).await?;
 
     sqlx::query_as(
         r#"
@@ -247,29 +226,6 @@ where
         "#,
     )
     .bind(pipeline_id)
-    .execute(executor)
-    .await?;
-
-    Ok(result.rows_affected())
-}
-
-/// Deletes all table state entries for a specific table in a pipeline.
-pub async fn delete_table_state<'c, E>(
-    executor: E,
-    pipeline_id: &str,
-    table_id: TableId,
-) -> sqlx::Result<u64>
-where
-    E: PgExecutor<'c>,
-{
-    let result = sqlx::query(
-        r#"
-        delete from etl.replication_state
-        where pipeline_id_v2 = $1 and table_id = $2
-        "#,
-    )
-    .bind(pipeline_id)
-    .bind(SqlxTableId(table_id.into_inner()))
     .execute(executor)
     .await?;
 

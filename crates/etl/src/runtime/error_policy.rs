@@ -140,7 +140,7 @@ fn manual_solution(kind: ErrorKind) -> &'static str {
         _ => {
             "There is no single prescribed solution for this error. The issue may still be \
              recoverable with manual intervention based on the specific context. If it persists \
-             after rollback and targeted fixes, please contact support."
+             after targeted fixes, please contact support."
         }
     }
 }

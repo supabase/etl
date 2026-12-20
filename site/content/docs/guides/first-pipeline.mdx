@@ -4,23 +4,25 @@ description: Learn Supabase ETL by building a working Postgres replication pipel
 icon: Rocket
 ---
 
-Build a pipeline that performs an initial sync of a Postgres table, then
-replicates row changes through a small custom `Destination`.
+Copy a small customer list, then watch the pipeline report each insert,
+update, and delete. The example prints operation names without exposing
+customer data.
 
-To try a built-in destination with local ClickHouse, see
-[Standalone Replicator](/guides/standalone-replicator/#fastest-local-start).
+To see an order update in ClickHouse, try the
+[local example](https://github.com/supabase/etl#quickstart).
 
 <Callout className="etl-callout" type="info" title="Active development">
-  Supabase ETL is under active development. We are holding the first versioned
-  release while breaking changes to APIs and setup are still frequent.
+  Supabase ETL is under active development. We’re refining the API and setup
+  before the first versioned release.
 </Callout>
 
 ## Prerequisites
 
 - Rust toolchain 1.95.0, matching `rust-toolchain.toml`
-- PostgreSQL 14 through 19 with `wal_level = logical`
-- A Postgres user with `LOGIN` and `REPLICATION`. A local superuser such as
-  `postgres` is enough for this tutorial.
+- PostgreSQL 15 through 19 with `wal_level = logical`
+- A disposable local database server and a superuser such as `postgres`.
+  This tutorial creates a database and installs an event trigger.
+- `psql` for running the SQL examples
 - Basic familiarity with Rust and SQL
 
 New to Postgres logical replication? Read
@@ -36,7 +38,8 @@ cd etl-tutorial
 rustup override set 1.95.0
 ```
 
-Add dependencies to `Cargo.toml`:
+Replace the empty `[dependencies]` section in `Cargo.toml` with the following.
+Keep the `[package]` section that Cargo generated.
 
 ```toml title="Cargo.toml"
 [dependencies]
@@ -54,7 +57,16 @@ sqlx-postgres = { git = "https://github.com/supabase/sqlx", rev = "ed1c63355ad74
 
 ## Set up Postgres [#set-up-postgres] [step]
 
-Connect to Postgres and create a **test database, table, seed rows, and publication**:
+Use a local Postgres server with logical replication enabled. The
+[ClickHouse quickstart](https://github.com/supabase/etl#quickstart) starts
+one on port 5430. Adjust the settings if you use your own server.
+
+```bash title="Terminal"
+export PGHOST=localhost PGPORT=5430 PGUSER=postgres PGPASSWORD=postgres
+psql -d postgres
+```
+
+Create a disposable database and publish one table.
 
 ```sql title="psql"
 CREATE DATABASE etl_tutorial;
@@ -74,19 +86,20 @@ INSERT INTO users (name, email) VALUES
 CREATE PUBLICATION my_publication FOR TABLE users;
 ```
 
-**Check:** `SHOW wal_level;` returns `logical`, and
-`SELECT * FROM pg_publication WHERE pubname = 'my_publication';` returns one
-row.
+Run `SHOW wal_level;` and confirm it returns `logical`. Exit `psql` with
+`\q` and return to the `etl-tutorial` directory.
 
 ## Write the pipeline [#write-the-pipeline] [step]
 
 Replace `src/main.rs`:
 
 ```rust title="src/main.rs" lineNumbers
+use std::error::Error;
+
 use etl::{
     config::{
-        BatchConfig, InvalidatedSlotBehavior, PgConnectionConfig, PipelineConfig,
-        TableSyncCopyConfig, TcpKeepaliveConfig, TlsConfig,
+        PgConnectionConfig, PipelineConfig, ReplicationSlotPersistence, TcpKeepaliveConfig,
+        TlsConfig,
     },
     data::TableRow,
     destination::{
@@ -99,7 +112,6 @@ use etl::{
     schema::ReplicatedTableSchema,
     store::MemoryStore,
 };
-use std::error::Error;
 
 #[derive(Clone)]
 struct LoggingDestination;
@@ -137,7 +149,9 @@ impl Destination for LoggingDestination {
         _durability: WriteEventsDurability,
         async_result: WriteEventsResult,
     ) -> EtlResult<()> {
-        println!("received {} ongoing replication events", events.len());
+        for event in events {
+            println!("received {}", event.event_type());
+        }
         async_result.send(Ok(DestinationWriteStatus::Durable));
         Ok(())
     }
@@ -150,55 +164,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let pg_config = PgConnectionConfig {
         host: std::env::var("PGHOST").unwrap_or_else(|_| "localhost".to_string()),
         hostaddr: None,
-        port: std::env::var("PGPORT")
-            .ok()
-            .and_then(|port| port.parse().ok())
-            .unwrap_or(5432),
+        port: std::env::var("PGPORT").unwrap_or_else(|_| "5432".into()).parse()?,
         name: std::env::var("PGDATABASE").unwrap_or_else(|_| "etl_tutorial".to_string()),
         username: std::env::var("PGUSER").unwrap_or_else(|_| "postgres".to_string()),
         password: std::env::var("PGPASSWORD").ok().map(Into::into),
-        tls: TlsConfig {
-            enabled: false,
-            trusted_root_certs: String::new(),
-        },
+        tls: TlsConfig::disabled(),
         keepalive: TcpKeepaliveConfig::default(),
     };
 
-    let config = PipelineConfig {
-        id: "03dg2o5teb2eucxr9ggh3uie6".into(),
-        publication_name: "my_publication".to_string(),
-        pg_connection: pg_config,
-        store_pg_connection: None,
-        replication_slot: Default::default(),
-        run_source_migrations: true,
-        drain_on_shutdown: true,
-        shutdown_drain_timeout_ms: PipelineConfig::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,
-        emit_egress_metrics: PipelineConfig::DEFAULT_EMIT_EGRESS_METRICS,
-        batch: BatchConfig {
-            max_fill_ms: 5000,
-            memory_budget_ratio: 0.2,
-            max_bytes: BatchConfig::DEFAULT_MAX_BYTES,
-        },
-        table_error_retry_delay_ms: 10_000,
-        table_error_retry_max_attempts: PipelineConfig::DEFAULT_TABLE_ERROR_RETRY_MAX_ATTEMPTS,
-        max_table_sync_workers: PipelineConfig::DEFAULT_MAX_TABLE_SYNC_WORKERS,
-        max_copy_connections_per_table: PipelineConfig::DEFAULT_MAX_COPY_CONNECTIONS_PER_TABLE,
-        memory_refresh_interval_ms: PipelineConfig::DEFAULT_MEMORY_REFRESH_INTERVAL_MS,
-        table_sync_monitor_refresh_interval_ms:
-            PipelineConfig::DEFAULT_TABLE_SYNC_MONITOR_REFRESH_INTERVAL_MS,
-        replication_lag_refresh_interval_ms:
-            PipelineConfig::DEFAULT_REPLICATION_LAG_REFRESH_INTERVAL_MS,
-        settle_durable_interval_ms: None,
-        memory_backpressure: None,
-        table_sync_copy: TableSyncCopyConfig::default(),
-        invalidated_slot_behavior: InvalidatedSlotBehavior::default(),
-    };
+    let mut config = PipelineConfig::new("tutorial_logging", "my_publication", pg_config);
+    config.replication_slot.persistence = ReplicationSlotPersistence::Temporary;
+    config.batch.max_fill_ms = 1_000;
 
-    let store = MemoryStore::new();
-    let destination = LoggingDestination;
-
-    println!("Starting pipeline...");
-    let mut pipeline = Pipeline::new(config, store, destination);
+    let mut pipeline = Pipeline::new(config, MemoryStore::new(), LoggingDestination);
     pipeline.start().await?;
 
     // Keep the same completion future alive while requesting shutdown.
@@ -218,60 +196,58 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-<Callout className="etl-callout" type="info" title="Note">
+<Callout className="etl-callout" type="info" title="Local connections">
   The example reads the standard `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`,
-  and `PGPASSWORD` environment variables, with local defaults where possible.
-  `Pipeline::start()` installs the ETL **source-side schema helpers** before
-  replication begins, even when the tutorial keeps runtime state in
-  `MemoryStore`. The 20% batch-memory ratio is one global advisory target that
-  ETL divides across positions that can simultaneously hold an accumulating or
-  in-flight decoded batch. The 32 MiB value is the preferred ceiling for each
-  batch, not a reservation. This example disables emergency memory backpressure,
-  but dynamic batch sizing remains active. A single row can exceed the target
-  because ETL checks its decoded size afterward. `MemoryStore` is for this
-  tutorial only: it does not survive process restart. Production pipelines
-  should use `PostgresStore` or another durable
-  [store](/guides/custom-implementations/).
+  and `PGPASSWORD` variables. It defaults to `etl_tutorial` and port `5432`.
+  Keep `PGPORT=5430` for the local stack. TLS is disabled for this demo.
 </Callout>
+
+The example uses `MemoryStore` and
+[temporary slots](/guides/configure-postgres/#temporary-slots). Each run
+starts with a fresh copy. Postgres releases the slots when the sessions end.
+To resume after a restart, use a durable store such as `PostgresStore` and
+the default permanent slots.
+
+The logging destination reports `Durable` after printing the row count or
+event types. A destination that stores data must wait for
+[durable writes](/explanation/traits/#destination) before reporting that status.
 
 ## Run the pipeline [#run-the-pipeline] [step]
 
-Ctrl+C requests shutdown and then awaits the original `Pipeline::wait()` future
-to finish draining and destination cleanup. Keep that future alive: cancelling
-it aborts the apply worker and skips the remaining asynchronous teardown. If you
-have not already called `wait()`, `shutdown_and_wait()` combines the shutdown
-request and completion wait. A worker or teardown error returns immediately
-and requests cancellation of remaining owned tasks without awaiting them;
-destination-owned resources may still require explicit cleanup.
+Run the pipeline in the shell where you set the Postgres variables.
 
 ```bash title="Terminal"
-PGPASSWORD=your_password RUST_LOG=info cargo run
+cargo run
 ```
 
-You should see ETL startup logs plus messages from `LoggingDestination` during
-the initial sync. The running pipeline then prints each ongoing replication
-batch size.
+Look for `copied 2 rows` on the first run. Leave the pipeline running.
 
 ## Test ongoing replication [#test-ongoing-replication] [step]
 
-In another terminal, make changes to the database:
+In another terminal, connect to the same server. For the local stack, run
+`PGPASSWORD=postgres psql -h localhost -p 5430 -U postgres -d etl_tutorial`.
+Add a customer, correct their name, and delete the test record.
 
 ```sql title="psql"
-\c etl_tutorial
-
-INSERT INTO users (name, email) VALUES ('Charlie Brown', 'charlie@example.com');
-UPDATE users SET name = 'Alice Cooper' WHERE email = 'alice@example.com';
-DELETE FROM users WHERE email = 'bob@example.com';
+insert into users (name, email) values ('Sam Lee', 'sam@example.com');
+update users set name = 'Sam Li' where email = 'sam@example.com';
+delete from users where email = 'sam@example.com';
 ```
 
-Your pipeline terminal should show new **ongoing replication batches**.
+Look for `received Insert`, `received Update`, and `received Delete`.
+You’ll also see transaction boundaries (`Begin` and `Commit`) and may see
+`Relation` when Postgres sends the table definition.
 
 ## Cleanup
 
-Stop the pipeline with `Ctrl+C`, then clean up the database:
+Press Ctrl+C and wait for the pipeline to exit. The signal branch calls
+`shutdown()` and awaits the same `wait()` future. Dropping that future can
+abort workers before destination cleanup.
+
+If you plan to try [Custom Implementations](/guides/custom-implementations/),
+keep the database. Otherwise, remove only the database you created here.
 
 ```sql title="psql"
--- Connect to a different database first (e.g., postgres)
 \c postgres
 DROP DATABASE etl_tutorial;
 ```

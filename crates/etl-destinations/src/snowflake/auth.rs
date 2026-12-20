@@ -29,6 +29,7 @@ use tracing::warn;
 use crate::snowflake::{
     Config, Error, Result,
     config::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT},
+    private_key::{KeyUse, load_private_key},
 };
 
 /// Self-signed JWT validity window (Snowflake rejects JWTs older than this).
@@ -156,7 +157,12 @@ impl AuthManager<HttpExchanger> {
     ///
     /// Creates its own internal `reqwest::Client` via `HttpExchanger`.
     pub fn new(config: Config) -> Result<Self> {
-        Self::with_exchanger(
+        Self::with_key_use(config, KeyUse::Configured)
+    }
+
+    /// Builds the HTTP token exchanger for the selected credential path.
+    pub(super) fn with_key_use(config: Config, key_use: KeyUse) -> Result<Self> {
+        Self::with_exchanger_and_key_use(
             config,
             HttpExchanger::new(
                 reqwest::Client::builder()
@@ -166,6 +172,7 @@ impl AuthManager<HttpExchanger> {
                     .build()
                     .expect("failed to build HTTP client"),
             ),
+            key_use,
         )
     }
 }
@@ -175,12 +182,20 @@ impl<E: TokenExchanger> AuthManager<E> {
     ///
     /// The public-key fingerprint is derived and reused for every JWT. Accepts
     /// PKCS#8 (encrypted or plain) and PKCS#1 PEM formats.
-    pub fn with_exchanger(mut config: Config, exchanger: E) -> Result<Self> {
+    pub fn with_exchanger(config: Config, exchanger: E) -> Result<Self> {
+        Self::with_exchanger_and_key_use(config, exchanger, KeyUse::Configured)
+    }
+
+    fn with_exchanger_and_key_use(
+        mut config: Config,
+        exchanger: E,
+        key_use: KeyUse,
+    ) -> Result<Self> {
         let account = config.account_id.to_uppercase();
         let user = config.username.to_uppercase();
         let (private_key, passphrase) = config.take_credentials()?;
-        let (pkcs1_der, key_pair) =
-            decode_and_load_rsa_key(private_key.expose_secret(), passphrase.as_ref())?;
+        let (pkcs1_der, key_pair) = load_private_key(&private_key, passphrase.as_ref(), key_use)
+            .map_err(|e| Error::Auth(e.to_string()))?;
 
         // Snowflake identifies keys by SHA-256(DER-encoded public key).
         let pub_der = key_pair
@@ -264,46 +279,6 @@ impl<E: TokenExchanger> TokenProvider for AuthManager<E> {
     async fn invalidate_token(&self) {
         *self.cached_token.lock().await = None;
     }
-}
-
-/// Decode a PEM-encoded RSA private key, returning the PKCS#1 DER bytes (for
-/// jsonwebtoken) and a loaded `KeyPair` (for fingerprint derivation).
-///
-/// Supports encrypted PKCS#8, plain PKCS#8, and PKCS#1 PEM formats.
-fn decode_and_load_rsa_key(
-    pem_text: &str,
-    passphrase: Option<&secrecy::SecretString>,
-) -> Result<(Zeroizing<Vec<u8>>, aws_lc_rs::rsa::KeyPair)> {
-    use pkcs8::der::{Decode as _, SecretDocument};
-
-    let der_bytes = Zeroizing::new(if let Some(pass) = passphrase {
-        let (_, doc) = SecretDocument::from_pem(pem_text)
-            .map_err(|e| Error::Auth(format!("failed to parse encrypted PEM: {e}")))?;
-        let enc = pkcs8::EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes())
-            .map_err(|e| Error::Auth(format!("failed to parse encrypted key: {e}")))?;
-        enc.decrypt(pass.expose_secret())
-            .map_err(|e| Error::Auth(format!("failed to decrypt private key: {e}")))?
-            .as_bytes()
-            .to_vec()
-    } else {
-        let (_, doc) = SecretDocument::from_pem(pem_text)
-            .map_err(|e| Error::Auth(format!("failed to parse private key PEM: {e}")))?;
-        doc.as_bytes().to_vec()
-    });
-
-    // Try PKCS#8: extract the inner RSA key for jsonwebtoken, load via
-    // from_pkcs8.
-    if let Ok(pki) = pkcs8::PrivateKeyInfoRef::from_der(&der_bytes) {
-        let key_pair = aws_lc_rs::rsa::KeyPair::from_pkcs8(&der_bytes)
-            .map_err(|e| Error::Auth(format!("failed to load RSA key: {e}")))?;
-
-        return Ok((Zeroizing::new(pki.private_key.as_bytes().to_vec()), key_pair));
-    }
-
-    // Raw PKCS#1 DER: use directly.
-    let key_pair = aws_lc_rs::rsa::KeyPair::from_der(&der_bytes)
-        .map_err(|e| Error::Auth(format!("failed to load RSA key: {e}")))?;
-    Ok((der_bytes, key_pair))
 }
 
 /// Converts a Unix timestamp to a monotonic deadline for token refresh.

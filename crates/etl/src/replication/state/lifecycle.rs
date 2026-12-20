@@ -8,7 +8,7 @@ use crate::{
     bail,
     error::{ErrorKind, EtlError, EtlResult},
     etl_error,
-    replication::state::{TableError, TableRetryPolicy},
+    replication::state::TableRetryPolicy,
     schema::{IdentityMask, ReplicatedTableSchema, ReplicationMask, SnapshotId, TableSchema},
 };
 
@@ -121,8 +121,8 @@ impl StoredTableDecodingState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TableState {
-    /// Set by the pipeline when it first starts and encounters a table for the
-    /// first time.
+    /// A table is waiting to copy from a fresh snapshot after discovery,
+    /// reset, or a timed retry.
     Init,
     /// Set by table-sync worker just before starting initial table copy.
     DataSync,
@@ -132,8 +132,8 @@ pub enum TableState {
     ///
     /// The apply worker checks for `SyncWait` at transaction boundaries and
     /// while idle before reading more WAL. When found, it moves the worker to
-    /// `Catchup` and waits for the table-sync worker to reach `SyncDone` or
-    /// `Errored`.
+    /// `Catchup` and pauses intake until that attempt leaves `Catchup`, the
+    /// task exits, or shutdown interrupts the wait.
     ///
     /// This state is stored in memory only and not persisted to the state
     /// store.
@@ -163,8 +163,7 @@ pub enum TableState {
     /// Set by the table-sync worker when catch-up work is completed and the
     /// table-sync worker has caught up with the apply worker's LSN position.
     ///
-    /// The apply worker waits for this state before continuing to process
-    /// events for the table.
+    /// The apply worker can process table changes at or beyond this handoff.
     SyncDone {
         /// The exclusive LSN up to which the table-sync worker has caught up.
         ///
@@ -206,9 +205,12 @@ pub enum TableState {
     /// metadata before its first row change, allowing it to resolve the newest
     /// stored schema committed strictly before the restart position.
     Ready,
-    /// Set by either the table-sync worker or the apply worker when a table
-    /// encounters an error during replication. Contains diagnostic information
-    /// and retry policy.
+    /// A table replication failure with diagnostics and retry policy.
+    ///
+    /// The table-sync task owns the timed retry and stores [`Self::Init`]
+    /// before starting a fresh attempt. On a restart that reuses the Apply
+    /// slot, a table still in `Errored` stays skipped until its state is
+    /// reset.
     Errored {
         /// Human-readable description of what went wrong.
         reason: String,
@@ -321,17 +323,6 @@ impl fmt::Display for TableState {
     }
 }
 
-impl From<TableError> for TableState {
-    fn from(value: TableError) -> Self {
-        Self::Errored {
-            reason: value.reason,
-            solution: value.solution,
-            retry_policy: value.retry_policy,
-            source_err: value.source_err,
-        }
-    }
-}
-
 /// A variant of [`TableState`] that can be used to determine the current state
 /// of a table without having to pattern match on the data fields.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
@@ -375,8 +366,8 @@ impl TableStateType {
     ///
     /// Tables in these states keep their existing destination data when the
     /// pipeline restarts. Earlier non-error syncing states restart the table
-    /// copy from a fresh snapshot. Errored tables are neither completed nor
-    /// automatically recopied.
+    /// copy from a fresh snapshot. A retry of an errored table starts by
+    /// setting it to [`TableState::Init`].
     ///
     /// [`TableStateType::FinishedCopy`] is deliberately excluded because the
     /// bulk copy completed without a durable catchup handoff, so restart

@@ -1,23 +1,12 @@
-//! Integration tests for the DuckLake destination.
+//! DuckLake destination tests for copy, CDC, schema recovery, and maintenance.
 //!
-//! These tests use a PostgreSQL-backed DuckLake catalog with a local Parquet
-//! data directory.
+//! The cases verify durable rows, catalog metadata, and Parquet files directly.
+//! The fixture owns the PostgreSQL catalog and removes the printed data path
+//! during teardown.
 //!
-//! Run with `-- --nocapture` to see the paths printed for each test:
-//!
-//! ```
-//! cargo test -p etl-destinations --features ducklake --test ducklake_destination -- --nocapture
-//! ```
-//!
-//! After the tests finish you can query the lake directly with the DuckDB CLI:
-//!
-//! ```
-//! duckdb :memory: -c "
-//!   LOAD '/absolute/path/to/ducklake.duckdb_extension';
-//!   ATTACH 'ducklake:postgres:host=... dbname=... user=...' AS lake
-//!     (DATA_PATH 'file:///path/printed/data');
-//!   SELECT * FROM lake.public.users;
-//! "
+//! ```bash
+//! cargo nextest run --locked -p etl-destinations --features ducklake,test-utils \
+//!   --test main -E 'test(/^ducklake::destination::/)' --success-output immediate
 //! ```
 
 use std::{
@@ -40,23 +29,29 @@ use std::{
 use chrono::NaiveDate;
 #[cfg(feature = "test-utils")]
 use chrono::{TimeDelta, Utc};
-use duckdb::Connection;
+use duckdb::{Connection, types::Value};
 use etl::{
-    data::{Cell, Date, OldTableRow, PartialTableRow, SizeHint, TableRow, UpdatedTableRow},
+    data::{
+        ArrayCell, Cell, Date, OldTableRow, PartialTableRow, PgNumeric, SizeHint, TableRow,
+        Timestamp, UpdatedTableRow,
+    },
     destination::{
         Destination, DestinationTableMetadata, DestinationTableSchema, DestinationWriteStatus,
         TableCopyAttemptId, TableCopyBatchId,
     },
     error::{ErrorKind, EtlResult, Retryability},
-    event::{DeleteEvent, Event},
+    event::{DeleteEvent, Event, InsertEvent, RelationEvent},
     schema::{
         ColumnSchema, IdentityMask, PgLsn, ReplicatedTableSchema, ReplicationMask, SnapshotId,
         TableId, TableName, TableSchema, Type as PgType,
     },
     store::{DestinationStore, MemoryStore, SchemaStore, StateStore, TableStateLifecycleStore},
-    test_utils::destination::{
-        drop_table_for_copy as drop_table_for_copy_with_result,
-        write_table_rows as write_table_rows_with_status, write_table_rows_with_batch_id,
+    test_utils::{
+        destination::{
+            drop_table_for_copy as drop_table_for_copy_with_result,
+            write_table_rows as write_table_rows_with_status, write_table_rows_with_batch_id,
+        },
+        store::TestStore,
     },
 };
 use etl_config::shared::{
@@ -103,15 +98,17 @@ use sqlx::{postgres::PgPoolOptions, types::Json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use url::Url;
 
-use crate::support::ducklake::{
-    catalog_attach_target, create_test_lake, ducklake_load_sql, open_verification_connection,
-    path_to_file_url,
-};
+#[cfg(feature = "test-utils")]
+use crate::support::ducklake::run_lake_test_on_current_thread;
 #[cfg(feature = "test-utils")]
 use crate::support::transaction_pooler::TransactionPoolerGuard;
-
-// ── helpers
-// ───────────────────────────────────────────────────────────────────
+use crate::support::{
+    ducklake::{
+        catalog_attach_target, create_test_lake, ducklake_load_sql, open_verification_connection,
+        path_to_file_url,
+    },
+    schema::{relation_and_insert, write_varchar_changes},
+};
 
 #[cfg(feature = "test-utils")]
 static DUCKLAKE_TEST_HOOKS_GUARD: LazyLock<Arc<Semaphore>> =
@@ -347,9 +344,7 @@ async fn open_lake_conn_when_tables_visible(
         let data = data.clone();
         let owned_table_names =
             table_names.iter().map(|table_name| (*table_name).clone()).collect::<Vec<_>>();
-        // The attach can fail transiently (e.g. DuckDB WAL checkpoint mismatch
-        // while the destination connection is still flushing). Retry instead of
-        // panicking.
+        // A concurrent flush can briefly prevent DuckDB from attaching.
         let connection = tokio::task::spawn_blocking(move || {
             let conn = try_open_lake_conn(&catalog, &data).ok()?;
             owned_table_names
@@ -415,25 +410,6 @@ async fn wait_for_replicator_maintenance_state(
     }
 }
 
-async fn new_test_destination(
-    catalog_url: &Url,
-    data_url: &Url,
-    store: MemoryStore,
-) -> DuckLakeDestination<MemoryStore> {
-    new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap()
-}
-
 /// Creates a destination with the legacy immediate-copy policy used by tests
 /// that do not exercise deferred buffering.
 #[expect(clippy::too_many_arguments)]
@@ -465,11 +441,11 @@ where
 
 /// Creates a test destination whose COPY calls are durable without a terminal
 /// barrier.
-async fn new_unbuffered_test_destination(
+async fn new_test_destination<S: DestinationStore>(
     catalog_url: &Url,
     data_url: &Url,
-    store: MemoryStore,
-) -> DuckLakeDestination<MemoryStore> {
+    store: S,
+) -> DuckLakeDestination<S> {
     new_unbuffered_destination(
         catalog_url.clone(),
         data_url.clone(),
@@ -772,21 +748,101 @@ fn flush_inlined_rows(conn: &Connection, table_name: &DuckLakeTableName) -> i64 
     .unwrap()
 }
 
-/// Forces DuckLake to checkpoint catalog metadata before cross-connection
-/// verification.
-///
-/// Some tests shut the destination down and then open a brand-new DuckDB
-/// connection to verify the resulting lake state. Without an explicit
-/// checkpoint here, that fresh connection can temporarily observe stale catalog
-/// metadata even after shutdown has finished, which makes the assertions flaky.
-/// Running `CHECKPOINT` makes the final durable state visible
-/// deterministically.
+/// Makes committed catalog metadata visible to a fresh DuckDB connection.
 fn checkpoint_lake(catalog: &Url, data: &Url) {
     let conn = open_lake_conn(catalog, data);
     conn.execute_batch("CHECKPOINT").map_err(RedactedDuckDbError::from).unwrap();
 }
 
-// ── tests ─────────────────────────────────────────────────────────────────────
+/// Times each CDC write separately on a fresh Postgres catalog. Only the
+/// destination call is timed. Zero files selects inline data.
+async fn measure_delete_writes(sample: usize, files: i32, sizes: impl IntoIterator<Item = u64>) {
+    use std::time::Instant;
+
+    const ROWS: i32 = 100_000;
+
+    let lake = create_test_lake("bulk_deletes").await;
+    let schema = make_schema(1, "public", "bulk_deletes");
+    let replicated = make_replicated_table_schema(&schema);
+    let name = table_name_to_ducklake_table_name(&schema.name).unwrap();
+    let table = qualified_lake_table_name(&name);
+    let store = MemoryStore::new();
+    store.store_table_schema(schema).await.unwrap();
+    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store).await;
+    destination.write_table_rows_for_tests(&replicated, Vec::new()).await.unwrap();
+
+    {
+        let conn =
+            open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&name]).await;
+        let limit = if files == 0 { ROWS + 1 } else { 0 };
+        conn.execute_batch(&format!(
+            "call lake.set_option('data_inlining_row_limit', {limit}, schema => 'public', \
+             table_name => 'bulk_deletes')"
+        ))
+        .map_err(RedactedDuckDbError::from)
+        .unwrap();
+        // Separate commits force one file per range when inlining is off.
+        let chunks = files.max(1);
+        for chunk in 0..chunks {
+            let start = chunk * ROWS / chunks;
+            let end = (chunk + 1) * ROWS / chunks;
+            conn.execute_batch(&format!(
+                "insert into {table} select i, 'payload' from range({start}, {end}) r(i)"
+            ))
+            .map_err(RedactedDuckDbError::from)
+            .unwrap();
+        }
+        assert_eq!(count_rows(&conn, &name), i64::from(ROWS));
+        assert_eq!(count_table_files(&lake.data_dir, &name), usize::try_from(files).unwrap());
+    }
+
+    // A stride coprime to ROWS gives disjoint keys even across writes.
+    let mut expected = vec![true; usize::try_from(ROWS).unwrap()];
+    let mut key = i32::try_from(sample).unwrap();
+    let mut progress = None;
+    for (index, count) in sizes.into_iter().enumerate() {
+        let lsn = 200 + u64::try_from(index).unwrap();
+        let events = (0..count)
+            .map(|tx_ordinal| {
+                key = (key + 7919) % ROWS;
+                assert!(std::mem::take(&mut expected[usize::try_from(key).unwrap()]));
+                Event::Delete(DeleteEvent {
+                    commit_lsn: PgLsn::from(lsn),
+                    tx_ordinal,
+                    replicated_table_schema: replicated.clone(),
+                    old_table_row: Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(key)]))),
+                })
+            })
+            .collect();
+
+        let start = Instant::now();
+        destination.write_events(events).await.unwrap();
+        let elapsed = start.elapsed();
+        progress = Some((lsn, count - 1));
+        println!(
+            "sample={sample} files={files} write={index} keys={count} us={}",
+            elapsed.as_micros()
+        );
+    }
+    destination.shutdown().await.unwrap();
+
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    assert_eq!(read_streaming_progress(&conn, &name), progress);
+    let mut statement = conn
+        .prepare(&format!("select id from {table} order by id"))
+        .map_err(RedactedDuckDbError::from)
+        .unwrap();
+    let remaining = statement
+        .query_map([], |row| row.get::<_, usize>(0))
+        .map_err(RedactedDuckDbError::from)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(RedactedDuckDbError::from)
+        .unwrap();
+    assert!(remaining.into_iter().eq((0..expected.len()).filter(|&i| expected[i])));
+    let commits = count_streaming_progress_rows(&conn, &name);
+    println!("sample={sample} files={files} commits={commits}");
+}
 
 /// Connection setup stores the Parquet writer options in the catalog, so files
 /// written by the destination use them.
@@ -854,18 +910,7 @@ async fn write_table_rows_basic() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store.clone(),
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store.clone()).await;
     destination
         .write_table_rows_for_tests(
             &replicated_table_schema,
@@ -1410,18 +1455,7 @@ async fn write_table_rows_small_batch_writes_parquet_before_return() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     destination
         .write_table_rows_for_tests(
@@ -1925,14 +1959,11 @@ async fn buffered_copy_continues_while_maintenance_waits_for_session() {
     assert_eq!(row_count, 2);
 }
 
-/// An external maintenance pause that expires while a buffered copy is active
-/// must cancel its queued exclusive lock request.
 #[cfg(feature = "test-utils")]
-#[tokio::test]
-async fn buffered_copy_expired_maintenance_pause_resumes_watcher() {
-    let lake = create_test_lake("buffered_copy_expired_maintenance_pause_resumes_watcher").await;
-    let catalog_url = lake.catalog_url.clone();
-    let data_url = lake.data_url.clone();
+async fn check_buffered_copy_expired_maintenance_pause_resumes_watcher(
+    catalog_url: Url,
+    data_url: Url,
+) {
     let run_id = "pipe-1164-buffered-copy-pause";
 
     let schema = make_schema(165, "public", "buffered_copy_expired_pause");
@@ -2034,10 +2065,18 @@ async fn buffered_copy_expired_maintenance_pause_resumes_watcher() {
     let row_count = count_rows_when_visible(&catalog_url, &data_url, &table_name).await;
     assert_eq!(row_count, 2);
     drop(destination);
+}
 
-    // Database cleanup uses block_in_place, which requires a blocking thread
-    // when the test runs on a current-thread executor.
-    tokio::task::spawn_blocking(move || drop(lake)).await.unwrap();
+/// An external maintenance pause that expires while a buffered copy is active
+/// must cancel its queued exclusive lock request.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn buffered_copy_expired_maintenance_pause_resumes_watcher() {
+    run_lake_test_on_current_thread(
+        "buffered_copy_expired_maintenance_pause_resumes_watcher",
+        check_buffered_copy_expired_maintenance_pause_resumes_watcher,
+    )
+    .await;
 }
 
 /// Reaching the configured byte target should flush one window while leaving
@@ -2276,18 +2315,10 @@ async fn buffered_copy_ambiguous_commit_requires_full_recopy() {
 /// Non-Postgres DuckLake catalogs should be rejected up front.
 #[tokio::test(flavor = "multi_thread")]
 async fn ducklake_rejects_non_postgres_catalog_url() {
-    let file_catalog = tempfile::Builder::new()
-        .prefix("etl_ducklake_file_catalog_")
-        .tempdir()
-        .unwrap()
-        .keep()
-        .join("catalog.ducklake");
-    let data_dir = tempfile::Builder::new()
-        .prefix("etl_ducklake_non_postgres_catalog_")
-        .tempdir()
-        .unwrap()
-        .keep()
-        .join("data");
+    let directory =
+        tempfile::Builder::new().prefix("etl_ducklake_non_postgres_catalog_").tempdir().unwrap();
+    let file_catalog = directory.path().join("catalog.ducklake");
+    let data_dir = directory.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
 
     let err = new_unbuffered_destination(
@@ -2381,18 +2412,7 @@ async fn write_table_rows_reuses_warm_pooled_connection() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     assert_eq!(destination.copy_connection_open_count_for_tests(), 1);
 
@@ -2438,7 +2458,7 @@ async fn write_table_rows_replaces_broken_pooled_connection_after_retry() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_test_destination(&catalog_url, &data_url, store).await;
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     assert_eq!(destination.copy_connection_open_count_for_tests(), 1);
 
@@ -2486,7 +2506,7 @@ async fn write_table_rows_retry_after_post_commit_failure_is_idempotent() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_test_destination(&catalog_url, &data_url, store).await;
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     arm_fail_after_copy_batch_commit_once_for_tests(&table_name.id());
     destination
@@ -2521,18 +2541,7 @@ async fn write_table_rows_preserves_distinct_identical_batches() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     for _ in 0..2 {
         destination
@@ -2563,18 +2572,7 @@ async fn write_table_rows_deduplicates_redelivered_batch_id() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
     let batch_id = TableCopyBatchId::new(TableCopyAttemptId::from_u128(1), 0);
 
     for _ in 0..2 {
@@ -2611,20 +2609,7 @@ async fn concurrent_same_table_copy_batches_complete() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = Arc::new(
-        new_unbuffered_destination(
-            catalog_url.clone(),
-            data_url.clone(),
-            1,
-            None,
-            None,
-            None,
-            None,
-            store,
-        )
-        .await
-        .unwrap(),
-    );
+    let destination = Arc::new(new_test_destination(&catalog_url, &data_url, store).await);
 
     // Create the replay marker table ahead of the concurrent scenario so this
     // test isolates same-table serialization behavior rather than first-use
@@ -2668,10 +2653,8 @@ async fn concurrent_same_table_copy_batches_complete() {
 
     let conn = open_lake_conn_when_tables_visible(&catalog_url, &data_url, &[&table_name]).await;
 
-    // Diagnostic block: capture both counts plus direct-parquet and marker
-    // detail so the failure message distinguishes between a silent rollback
-    // (one missing marker) and a catalog snapshot clobber (markers present but
-    // catalog reports fewer rows than the parquet files on disk).
+    // Compare the replay markers and Parquet files to distinguish a rolled-back
+    // batch from a catalog snapshot that lost rows.
     let rows = count_rows(&conn, &table_name);
     let markers = count_applied_batches(&conn, &table_name, "copy");
 
@@ -2763,22 +2746,72 @@ async fn write_table_rows_empty_creates_table() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
     destination.write_table_rows_for_tests(&replicated_table_schema, vec![]).await.unwrap();
 
     let conn = open_lake_conn_when_tables_visible(&catalog_url, &data_url, &[&table_name]).await;
     assert_eq!(count_rows(&conn, &table_name), 0, "table should exist but be empty");
+}
+
+/// Fresh COPY and stored mappings cannot modify or drop shared replay helpers.
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_helpers_reject_copy_and_reset() {
+    let lake = create_test_lake("replay_helpers_reject_copy_and_reset").await;
+    let store = MemoryStore::new();
+    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+    let unrelated_table = DuckLakeTableName::new("public", "example");
+
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    conn.execute_batch(
+        "insert into lake.main.__etl_streaming_progress values ('public.example', '__legacy__', \
+         10, 1, current_timestamp); insert into lake.main.__etl_applied_table_batches values \
+         ('public.example', '__legacy__', 'example-batch', 'copy', 1, 10, current_timestamp);",
+    )
+    .map_err(RedactedDuckDbError::from)
+    .unwrap();
+    drop(conn);
+
+    for (id, table) in [(1, "__etl_streaming_progress"), (2, "__etl_applied_table_batches")] {
+        let source = make_schema(id, "main", table);
+        let replicated = make_replicated_table_schema(&source);
+
+        let error = destination.write_table_rows(&replicated, None, vec![]).await.unwrap_err();
+
+        assert_eq!(error.kind(), ErrorKind::DestinationTableNameInvalid);
+        assert_eq!(error.retryability(), Retryability::Permanent);
+        assert!(store.get_destination_table_metadata(source.id).await.unwrap().is_none());
+
+        // A safe source name does not make the stored target safe.
+        let source = make_schema(id, "public", "ordinary_source");
+        let replicated = make_replicated_table_schema(&source);
+        store.store_table_schema(source.clone()).await.unwrap();
+        let metadata = DestinationTableMetadata::new_creating(
+            DuckLakeTableName::new("main", table).to_metadata_id().unwrap(),
+            source.snapshot_id,
+            replicated.replication_mask().clone(),
+        );
+        store.store_destination_table_metadata(source.id, metadata.clone()).await.unwrap();
+
+        let reset = drop_table_for_copy_with_result(&destination, &replicated).await;
+
+        // Check helper rows first so deletion is the primary failure.
+        let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+        assert_eq!(count_applied_batches(&conn, &unrelated_table, "copy"), 1);
+        assert_eq!(read_streaming_progress(&conn, &unrelated_table), Some((10, 1)));
+        drop(conn);
+
+        let error = reset.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::DestinationTableNameInvalid);
+        assert_eq!(error.retryability(), Retryability::Permanent);
+        assert_eq!(store.get_destination_table_metadata(source.id).await.unwrap(), Some(metadata));
+    }
+
+    let error = destination.startup().await.unwrap_err();
+
+    assert_eq!(error.kind(), ErrorKind::DestinationTableNameInvalid);
+    assert_eq!(error.retryability(), Retryability::Permanent);
+
+    destination.shutdown().await.unwrap();
 }
 
 /// `truncate_table` deletes all rows while leaving the table schema intact.
@@ -2796,18 +2829,7 @@ async fn truncate_clears_rows() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
     destination
         .write_table_rows_for_tests(
             &replicated_table_schema,
@@ -2823,7 +2845,6 @@ async fn truncate_clears_rows() {
     let conn = open_lake_conn_when_tables_visible(&catalog_url, &data_url, &[&table_name]).await;
     assert_eq!(count_rows(&conn, &table_name), 0, "table should be empty after truncate");
 
-    // Confirm the schema is still intact.
     let col_count: i64 = conn
         .query_row(
             &format!(
@@ -2856,18 +2877,7 @@ async fn truncate_rotates_replay_state_for_recopy() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     let rows = vec![
         TableRow::new(vec![Cell::I32(1), Cell::String("first".to_owned())]),
@@ -2986,18 +2996,7 @@ async fn write_events_splits_same_table_batch_by_replicated_schema() {
     store.store_table_schema(old_schema).await.unwrap();
     store.store_table_schema(new_schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     destination
         .write_events(vec![
@@ -3077,18 +3076,7 @@ async fn write_events_recovers_applying_metadata_before_relation_event() {
     store.store_table_schema(old_schema.clone()).await.unwrap();
     store.store_table_schema(new_schema.clone()).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store.clone(),
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store.clone()).await;
 
     destination
         .write_table_rows_for_tests(
@@ -3181,18 +3169,7 @@ async fn write_events_rejects_mismatched_relation_before_applying_recovery() {
     store.store_table_schema(old_schema.clone()).await.unwrap();
     store.store_table_schema(target_schema.clone()).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store.clone(),
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store.clone()).await;
 
     destination
         .write_table_rows_for_tests(
@@ -3252,18 +3229,7 @@ async fn write_events_skips_applied_stale_prefix_and_rejects_pending_stale_row()
     store.store_table_schema(old_schema.clone()).await.unwrap();
     store.store_table_schema(new_schema.clone()).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store.clone(),
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store.clone()).await;
 
     destination
         .write_table_rows_for_tests(
@@ -3353,6 +3319,155 @@ async fn write_events_skips_applied_stale_prefix_and_rejects_pending_stale_row()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn varchar_type_change_applies_widening_and_rejects_narrowing() {
+    let lake = create_test_lake("varchar_type_change").await;
+    let table = TableName::new("public".into(), "orders".into());
+    let store = TestStore::new();
+    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+
+    write_varchar_changes(&destination, &store, &table).await;
+
+    let table = table_name_to_ducklake_table_name(&table).unwrap();
+    let conn =
+        open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table]).await;
+    let rows = conn
+        .prepare(&format!(
+            "select id, description from {} order by id",
+            qualified_lake_table_name(&table)
+        ))
+        .map_err(RedactedDuckDbError::from)
+        .unwrap()
+        .query_map([], |row| Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?)))
+        .map_err(RedactedDuckDbError::from)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(RedactedDuckDbError::from)
+        .unwrap();
+
+    assert_eq!(rows, vec![(1, "old".into()), (2, "longer".into())]);
+}
+
+/// Existing rows are read through the wider types and later writes can use
+/// their full range, including after a rename in the same schema change.
+#[tokio::test(flavor = "multi_thread")]
+async fn write_events_promotes_numeric_columns_without_backfill() {
+    let lake = create_test_lake("promote_numeric_columns").await;
+    let schema = |snapshot, columns| {
+        TableSchema::with_snapshot_id(
+            TableId::new(1),
+            TableName::new("public".to_owned(), "payments".to_owned()),
+            columns,
+            test_snapshot_id(snapshot, snapshot),
+        )
+    };
+    let decimal = |name: &str, position, precision, scale| {
+        ColumnSchema::new(
+            name.to_owned(),
+            PgType::NUMERIC,
+            numeric_typmod(precision, scale),
+            position,
+            true,
+        )
+    };
+    let before = schema(
+        1,
+        vec![
+            ColumnSchema::new("id".into(), PgType::INT4, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("scores".into(), PgType::FLOAT4_ARRAY, -1, 2, true),
+            decimal("amount", 3, 6, 2),
+            ColumnSchema::new("balance".into(), PgType::INT8, -1, 4, true),
+        ],
+    );
+    let after = schema(
+        2,
+        vec![
+            ColumnSchema::new("id".into(), PgType::INT8, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("ratings".into(), PgType::FLOAT8_ARRAY, -1, 2, true),
+            decimal("amount", 3, 20, 3),
+            decimal("balance", 4, 38, 19),
+        ],
+    );
+    let table = table_name_to_ducklake_table_name(&before.name).unwrap();
+    let store = TestStore::new();
+    store.store_table_schema(before.clone()).await.unwrap();
+    store.store_table_schema(after.clone()).await.unwrap();
+
+    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+    destination
+        .write_table_rows_for_tests(
+            &make_replicated_table_schema(&before),
+            vec![TableRow::new(vec![
+                Cell::I32(1),
+                Cell::Array(ArrayCell::F32(vec![Some(0.1), None])),
+                Cell::Numeric("99.50".parse().unwrap()),
+                Cell::I64(i64::MIN),
+            ])],
+        )
+        .await
+        .unwrap();
+
+    let row = TableRow::new(vec![
+        Cell::I64(5_000_000_000),
+        Cell::Array(ArrayCell::F64(vec![Some(0.125), None])),
+        Cell::Numeric("123456789012.345".parse().unwrap()),
+        Cell::Numeric("0.0000000000000000001".parse().unwrap()),
+    ]);
+    let events = relation_and_insert(make_replicated_table_schema(&after), 3, row);
+
+    destination.write_events(events).await.unwrap();
+    destination.shutdown().await.unwrap();
+
+    let metadata = store.get_destination_table_metadata(before.id).await.unwrap().unwrap();
+    assert!(metadata.is_applied());
+    assert_eq!(metadata.snapshot_id(), after.snapshot_id);
+    let conn =
+        open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table]).await;
+    let sql = format!(
+        "select id, ratings[1], ratings[2] is null, amount::varchar, balance::varchar from {} \
+         where typeof(id) = 'BIGINT' and typeof(ratings) = 'DOUBLE[]' and typeof(amount) = \
+         'DECIMAL(20,3)' and typeof(balance) = 'DECIMAL(38,19)' order by id",
+        qualified_lake_table_name(&table),
+    );
+    let rows = conn
+        .prepare(&sql)
+        .map_err(RedactedDuckDbError::from)
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, f64>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(RedactedDuckDbError::from)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(RedactedDuckDbError::from)
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                1,
+                f64::from(0.1_f32),
+                true,
+                "99.500".to_owned(),
+                "-9223372036854775808.0000000000000000000".to_owned()
+            ),
+            (
+                5_000_000_000,
+                0.125,
+                true,
+                "123456789012.345".to_owned(),
+                "0.0000000000000000001".to_owned()
+            ),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn write_events_applies_defaulted_schema_change() {
     use etl::event::{InsertEvent, RelationEvent};
 
@@ -3384,18 +3499,7 @@ async fn write_events_applies_defaulted_schema_change() {
     store.store_table_schema(old_schema.clone()).await.unwrap();
     store.store_table_schema(new_schema.clone()).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store.clone(),
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store.clone()).await;
 
     destination
         .write_table_rows_for_tests(
@@ -3511,18 +3615,7 @@ async fn write_events_reveals_publication_column_nullable_without_default() {
     store.store_table_schema(old_schema.clone()).await.unwrap();
     store.store_table_schema(new_schema.clone()).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store.clone(),
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store.clone()).await;
     destination
         .write_table_rows_for_tests(
             &old_replicated_table_schema,
@@ -3629,18 +3722,7 @@ async fn write_events_does_not_reconcile_missing_columns_after_applied_metadata(
     store.store_table_schema(old_schema.clone()).await.unwrap();
     store.store_table_schema(new_schema.clone()).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store.clone(),
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store.clone()).await;
 
     destination
         .write_table_rows_for_tests(
@@ -3696,210 +3778,90 @@ async fn write_events_does_not_reconcile_missing_columns_after_applied_metadata(
     assert_eq!(row_count, 1);
 }
 
-/// Drop-plus-add with the same column name should behave like a type-changing
-/// replacement while preserving replay safety.
-#[tokio::test(flavor = "multi_thread")]
-async fn write_events_supports_drop_and_add_same_column_name() {
-    use etl::event::{InsertEvent, RelationEvent};
-
-    let lake = create_test_lake("write_events_supports_drop_and_add_same_column_name").await;
-    let catalog_url = lake.catalog_url.clone();
-    let data_url = lake.data_url.clone();
-
-    let old_schema = TableSchema::new(
-        TableId::new(47),
-        TableName::new("public".to_owned(), "replace_column_type".to_owned()),
-        vec![
-            ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false).with_primary_key(1),
-            ColumnSchema::new("name".to_owned(), PgType::TEXT, -1, 2, true),
-            ColumnSchema::new("status".to_owned(), PgType::TEXT, -1, 3, true),
-        ],
-    );
-    let new_schema = TableSchema::with_snapshot_id(
-        old_schema.id,
-        old_schema.name.clone(),
-        vec![
-            ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false).with_primary_key(1),
-            ColumnSchema::new("name".to_owned(), PgType::TEXT, -1, 2, true),
-            ColumnSchema::new("status".to_owned(), PgType::INT4, -1, 4, true),
-        ],
-        test_snapshot_id(48_u64, 48_u64),
-    );
-    let old_replicated_table_schema = make_replicated_table_schema(&old_schema);
-    let new_replicated_table_schema = make_replicated_table_schema(&new_schema);
-    let table_name = table_name_to_ducklake_table_name(&old_schema.name).unwrap();
-
-    let store = MemoryStore::new();
-    store.store_table_schema(old_schema.clone()).await.unwrap();
-    store.store_table_schema(new_schema.clone()).await.unwrap();
-
-    let destination = new_test_destination(&catalog_url, &data_url, store.clone()).await;
-    destination
-        .write_table_rows_for_tests(
-            &old_replicated_table_schema,
-            vec![TableRow::new(vec![
-                Cell::I32(1),
-                Cell::String("Alice".to_owned()),
-                Cell::String("old-status".to_owned()),
-            ])],
-        )
-        .await
-        .unwrap();
-
-    let lsn = PgLsn::from(48_u64);
-    destination
-        .write_events(vec![
-            Event::Relation(RelationEvent {
-                replicated_table_schema: new_replicated_table_schema.clone(),
-            }),
-            Event::Insert(InsertEvent {
-                commit_lsn: lsn,
-                tx_ordinal: 1,
-                replicated_table_schema: new_replicated_table_schema.clone(),
-                table_row: TableRow::new(vec![
-                    Cell::I32(2),
-                    Cell::String("Bob".to_owned()),
-                    Cell::I32(7),
-                ]),
-            }),
-        ])
-        .await
-        .unwrap();
-
-    let conn = open_lake_conn_when_tables_visible(&catalog_url, &data_url, &[&table_name]).await;
-    let columns = table_column_names(&conn, &table_name);
-    assert!(!columns.iter().any(|column| column.starts_with("supabase_etl_ducklake_dropped_")));
-    assert!(columns.contains(&"status".to_owned()));
-
-    let mut statement = conn
-        .prepare(&format!(
-            "select id, name, status from {} order by id",
-            qualified_lake_table_name(&table_name)
-        ))
-        .map_err(RedactedDuckDbError::from)
-        .unwrap();
-    let rows = statement
-        .query_map([], |row| {
-            Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<i32>>(2)?))
-        })
-        .map_err(RedactedDuckDbError::from)
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(RedactedDuckDbError::from)
-        .unwrap();
-
-    assert_eq!(rows, vec![(1, "Alice".to_owned(), None), (2, "Bob".to_owned(), Some(7))]);
-}
-
-/// Replacing the same column name multiple times should not leave physical
-/// tombstones or block later replacements.
+/// Reusing a name with a new ordinal creates a fresh column each time. Check
+/// both replacements so a later drop cannot hide a failed first transition.
 #[tokio::test(flavor = "multi_thread")]
 async fn write_events_supports_repeated_drop_and_add_same_column_name() {
-    use etl::event::{InsertEvent, RelationEvent};
+    let lake = create_test_lake("replace_column_twice").await;
+    let store = TestStore::new();
+    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+    let schema = |lsn, position, typ| {
+        let mut schema = make_schema(49, "public", "replace_column_twice");
+        schema.snapshot_id = test_snapshot_id(lsn, lsn);
+        schema.column_schemas.push(ColumnSchema::new("status".into(), typ, -1, position, true));
 
-    let lake =
-        create_test_lake("write_events_supports_repeated_drop_and_add_same_column_name").await;
-    let catalog_url = lake.catalog_url.clone();
-    let data_url = lake.data_url.clone();
+        schema
+    };
+    let row = |id, name: &str, status| {
+        TableRow::new(vec![Cell::I32(id), Cell::String(name.into()), status])
+    };
 
-    let text_schema = TableSchema::new(
-        TableId::new(49),
-        TableName::new("public".to_owned(), "replace_column_twice".to_owned()),
-        vec![
-            ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false).with_primary_key(1),
-            ColumnSchema::new("status".to_owned(), PgType::TEXT, -1, 2, true),
-        ],
-    );
-    let int_schema = TableSchema::with_snapshot_id(
-        text_schema.id,
-        text_schema.name.clone(),
-        vec![
-            ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false).with_primary_key(1),
-            ColumnSchema::new("status".to_owned(), PgType::INT4, -1, 3, true),
-        ],
-        test_snapshot_id(50_u64, 50_u64),
-    );
-    let final_text_schema = TableSchema::with_snapshot_id(
-        text_schema.id,
-        text_schema.name.clone(),
-        vec![
-            ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false).with_primary_key(1),
-            ColumnSchema::new("status".to_owned(), PgType::TEXT, -1, 4, true),
-        ],
-        test_snapshot_id(51_u64, 51_u64),
-    );
-    let text_replicated_table_schema = make_replicated_table_schema(&text_schema);
-    let int_replicated_table_schema = make_replicated_table_schema(&int_schema);
-    let final_text_replicated_table_schema = make_replicated_table_schema(&final_text_schema);
-    let table_name = table_name_to_ducklake_table_name(&text_schema.name).unwrap();
+    let initial = store.store_table_schema(schema(10, 3, PgType::TEXT)).await.unwrap();
+    let table = table_name_to_ducklake_table_name(&initial.name).unwrap();
+    let initial = ReplicatedTableSchema::all(initial);
 
-    let store = MemoryStore::new();
-    store.store_table_schema(text_schema.clone()).await.unwrap();
-    store.store_table_schema(int_schema.clone()).await.unwrap();
-    store.store_table_schema(final_text_schema.clone()).await.unwrap();
+    let read_rows = |conn: &Connection| {
+        let sql = format!(
+            "select id, name, status from {} order by id",
+            qualified_lake_table_name(&table)
+        );
+        let rows = conn
+            .prepare(&sql)
+            .map_err(RedactedDuckDbError::from)
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?, row.get::<_, Value>(2)?))
+            })
+            .map_err(RedactedDuckDbError::from)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(RedactedDuckDbError::from)
+            .unwrap();
 
-    let destination = new_test_destination(&catalog_url, &data_url, store.clone()).await;
+        assert_eq!(table_column_names(conn, &table), ["id", "name", "status"]);
+
+        rows
+    };
+
     destination
-        .write_table_rows_for_tests(
-            &text_replicated_table_schema,
-            vec![TableRow::new(vec![Cell::I32(1), Cell::String("old".to_owned())])],
-        )
+        .write_table_rows_for_tests(&initial, vec![row(1, "Alice", Cell::String("old".into()))])
         .await
         .unwrap();
 
-    let int_lsn = PgLsn::from(50_u64);
-    destination
-        .write_events(vec![
-            Event::Relation(RelationEvent {
-                replicated_table_schema: int_replicated_table_schema.clone(),
-            }),
-            Event::Insert(InsertEvent {
-                commit_lsn: int_lsn,
-                tx_ordinal: 1,
-                replicated_table_schema: int_replicated_table_schema.clone(),
-                table_row: TableRow::new(vec![Cell::I32(2), Cell::I32(7)]),
-            }),
-        ])
-        .await
-        .unwrap();
+    let integer = store.store_table_schema(schema(20, 4, PgType::INT4)).await.unwrap();
+    let events =
+        relation_and_insert(ReplicatedTableSchema::all(integer), 21, row(2, "Bob", Cell::I32(7)));
+    destination.write_events(events).await.unwrap();
 
-    let text_lsn = PgLsn::from(51_u64);
-    destination
-        .write_events(vec![
-            Event::Relation(RelationEvent {
-                replicated_table_schema: final_text_replicated_table_schema.clone(),
-            }),
-            Event::Insert(InsertEvent {
-                commit_lsn: text_lsn,
-                tx_ordinal: 1,
-                replicated_table_schema: final_text_replicated_table_schema.clone(),
-                table_row: TableRow::new(vec![Cell::I32(3), Cell::String("ready".to_owned())]),
-            }),
-        ])
-        .await
-        .unwrap();
+    let conn =
+        open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table]).await;
 
-    let conn = open_lake_conn_when_tables_visible(&catalog_url, &data_url, &[&table_name]).await;
-    let columns = table_column_names(&conn, &table_name);
-    assert!(!columns.iter().any(|column| column.starts_with("supabase_etl_ducklake_dropped_")));
-    assert_eq!(columns, vec!["id", "status"]);
+    assert_eq!(
+        read_rows(&conn),
+        [(1, "Alice".into(), Value::Null), (2, "Bob".into(), Value::Int(7))]
+    );
+    drop(conn);
 
-    let mut statement = conn
-        .prepare(&format!(
-            "select id, status from {} order by id",
-            qualified_lake_table_name(&table_name)
-        ))
-        .map_err(RedactedDuckDbError::from)
-        .unwrap();
-    let rows = statement
-        .query_map([], |row| Ok((row.get::<_, i32>(0)?, row.get::<_, Option<String>>(1)?)))
-        .map_err(RedactedDuckDbError::from)
-        .unwrap()
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(RedactedDuckDbError::from)
-        .unwrap();
+    let text = store.store_table_schema(schema(30, 5, PgType::TEXT)).await.unwrap();
+    let events = relation_and_insert(
+        ReplicatedTableSchema::all(text),
+        31,
+        row(3, "Cara", Cell::String("ready".into())),
+    );
+    destination.write_events(events).await.unwrap();
+    destination.shutdown().await.unwrap();
 
-    assert_eq!(rows, vec![(1, None), (2, None), (3, Some("ready".to_owned()))]);
+    let conn =
+        open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table]).await;
+
+    assert_eq!(
+        read_rows(&conn),
+        [
+            (1, "Alice".into(), Value::Null),
+            (2, "Bob".into(), Value::Null),
+            (3, "Cara".into(), Value::Text("ready".into())),
+        ]
+    );
 }
 
 /// Active source columns that happen to use the tombstone prefix must still be
@@ -3994,8 +3956,7 @@ async fn startup_after_restart_does_not_reconcile_applied_metadata_missing_colum
     destination.shutdown().await.unwrap();
     drop(destination);
 
-    let restarted_destination =
-        new_unbuffered_test_destination(&catalog_url, &data_url, store.clone()).await;
+    let restarted_destination = new_test_destination(&catalog_url, &data_url, store.clone()).await;
     restarted_destination.startup().await.unwrap();
     let error = restarted_destination
         .write_table_rows_for_tests(
@@ -4416,7 +4377,7 @@ async fn startup_after_restart_does_not_recreate_missing_applied_table() {
         .await
         .unwrap();
 
-    let destination = new_unbuffered_test_destination(&catalog_url, &data_url, store).await;
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
     destination.startup().await.unwrap();
     let error = destination
         .write_table_rows_for_tests(
@@ -4446,18 +4407,7 @@ async fn write_events_small_batch_stays_inlined_after_return() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     let lsn = PgLsn::from(700u64);
     destination
@@ -4500,18 +4450,7 @@ async fn write_events_with_old_row_update() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     let lsn = PgLsn::from(200u64);
     destination
@@ -4571,18 +4510,7 @@ async fn write_events_with_partial_updates() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     destination
         .write_table_rows_for_tests(
@@ -4658,18 +4586,7 @@ async fn write_events_without_replica_identity_rejects_mutations() {
     let store = MemoryStore::new();
     store.store_table_schema(table_schema.as_ref().clone()).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     destination
         .write_table_rows_for_tests(
@@ -4722,6 +4639,103 @@ async fn write_events_without_replica_identity_rejects_mutations() {
     assert_eq!(name, "seed");
 }
 
+/// Measures cold writes just above the mixed cap, then steady-state writes
+/// on three layouts. Discard write zero in the warm runs. Rotating the sizes
+/// varies which writes encounter the most existing delete files.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "manual DuckLake throughput comparison"]
+async fn benchmark_bulk_deletes() {
+    println!("cold writes");
+    for sample in 0..9 {
+        measure_delete_writes(sample, 16, [17]).await;
+    }
+
+    println!("warm writes");
+    for sample in 0..5 {
+        let mut sizes = [16, 17, 32, 64, 128, 512, 2048];
+        let offset = 2 * sample % sizes.len();
+        sizes.rotate_left(offset);
+        for files in [0, 1, 16] {
+            measure_delete_writes(sample, files, [16].into_iter().chain(sizes)).await;
+        }
+    }
+}
+
+/// Times one source transaction deleting the full table.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "manual DuckLake large transaction comparison"]
+async fn benchmark_large_deletes() {
+    for files in [0, 1] {
+        measure_delete_writes(0, files, [100_000]).await;
+    }
+}
+
+/// A replay can arrive with different batch boundaries after a smaller
+/// prefix was committed. Retry a lost acknowledgement of the larger suffix.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_delete_replays_only_uncommitted_keys() {
+    use etl::event::InsertEvent;
+
+    let _guard = acquire_ducklake_test_hook_guard().await;
+    reset_ducklake_test_hooks();
+    let lake = create_test_lake("bulk_delete_replay").await;
+    let schema = make_schema(1, "public", "bulk_delete_replay");
+    let replicated = make_replicated_table_schema(&schema);
+    let name = table_name_to_ducklake_table_name(&schema.name).unwrap();
+    let store = MemoryStore::new();
+    store.store_table_schema(schema).await.unwrap();
+    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+    let rows = (0..65)
+        .map(|key| TableRow::new(vec![Cell::I32(key), Cell::String("payload".to_owned())]))
+        .collect();
+    destination.write_table_rows_for_tests(&replicated, rows).await.unwrap();
+
+    let deletes = |count: i32| {
+        (0..count)
+            .map(|key| {
+                Event::Delete(DeleteEvent {
+                    commit_lsn: PgLsn::from(200_u64),
+                    tx_ordinal: u64::try_from(key).unwrap(),
+                    replicated_table_schema: replicated.clone(),
+                    old_table_row: Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(key)]))),
+                })
+            })
+            .collect()
+    };
+    destination.write_events(deletes(16)).await.unwrap();
+    destination.shutdown().await.unwrap();
+
+    // Reusing a deleted key must leave the later insert intact, even on replay.
+    let mut replay = deletes(65);
+    replay.push(Event::Insert(InsertEvent {
+        commit_lsn: PgLsn::from(200_u64),
+        tx_ordinal: 65,
+        replicated_table_schema: replicated.clone(),
+        table_row: TableRow::new(vec![Cell::I32(42), Cell::String("new".to_owned())]),
+    }));
+    let restarted = new_test_destination(&lake.catalog_url, &lake.data_url, store).await;
+    arm_fail_after_atomic_batch_commit_once_for_tests(&name.id());
+    restarted.write_events(replay.clone()).await.unwrap();
+    restarted.write_events(replay).await.unwrap();
+    restarted.shutdown().await.unwrap();
+    reset_ducklake_test_hooks();
+
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    assert_eq!(count_streaming_progress_rows(&conn, &name), 3);
+    assert_eq!(read_streaming_progress(&conn, &name), Some((200, 65)));
+    assert_eq!(count_rows(&conn, &name), 1);
+    let survivor: (i32, String) = conn
+        .query_row(
+            &format!("select id, name from {}", qualified_lake_table_name(&name)),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(RedactedDuckDbError::from)
+        .unwrap();
+    assert_eq!(survivor, (42, "new".to_owned()));
+}
+
 /// Replaying the same CDC batch should be a no-op after the progress row is
 /// committed.
 #[tokio::test(flavor = "multi_thread")]
@@ -4743,18 +4757,7 @@ async fn write_events_replay_is_idempotent() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     let lsn = PgLsn::from(300u64);
     let batch = vec![
@@ -4831,18 +4834,7 @@ async fn write_events_same_commit_lsn_higher_tx_ordinal_still_applies() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     let lsn = PgLsn::from(350u64);
     destination
@@ -4903,18 +4895,7 @@ async fn write_events_restart_overlap_rebatches_only_pending_suffix() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store.clone(),
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store.clone()).await;
 
     destination
         .write_events(
@@ -4943,18 +4924,7 @@ async fn write_events_restart_overlap_rebatches_only_pending_suffix() {
     drop(destination);
     checkpoint_lake(&catalog_url, &data_url);
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     destination
         .write_events(
@@ -5344,18 +5314,7 @@ async fn write_events_reuses_one_staging_table_per_atomic_batch() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     let lsn = PgLsn::from(360u64);
     destination
@@ -5428,18 +5387,7 @@ async fn copy_writes_table_parquet_and_inlines_applied_batch() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     destination
         .write_table_rows_for_tests(
@@ -5462,7 +5410,6 @@ async fn copy_writes_table_parquet_and_inlines_applied_batch() {
 /// Parquet readback.
 #[tokio::test(flavor = "multi_thread")]
 async fn copy_persists_primitive_arrays_across_arrow_chunks() {
-    use duckdb::types::Value;
     use etl::data::ArrayCell;
 
     // Exceed two vectors of the pinned DuckDB build (2048 rows each).
@@ -5721,18 +5668,7 @@ async fn write_events_truncate_retry_after_post_commit_failure_is_idempotent() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     destination
         .write_table_rows_for_tests(
@@ -5813,18 +5749,7 @@ async fn write_events_retry_after_post_commit_failure_is_idempotent() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
 
     arm_fail_after_atomic_batch_commit_once_for_tests(&table_name.id());
 
@@ -5908,20 +5833,7 @@ async fn concurrent_writes_with_single_slot_complete() {
     store.store_table_schema(schema_a).await.unwrap();
     store.store_table_schema(schema_b).await.unwrap();
 
-    let destination = Arc::new(
-        new_unbuffered_destination(
-            catalog_url.clone(),
-            data_url.clone(),
-            1,
-            None,
-            None,
-            None,
-            None,
-            store,
-        )
-        .await
-        .unwrap(),
-    );
+    let destination = Arc::new(new_test_destination(&catalog_url, &data_url, store).await);
 
     let rows_a: Vec<TableRow> = (0..50)
         .map(|i| TableRow::new(vec![Cell::I32(i), Cell::String(format!("alpha-{i}"))]))
@@ -6106,18 +6018,7 @@ async fn type_mapping_round_trip() {
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
 
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(&catalog_url, &data_url, store).await;
     destination
         .write_table_rows_for_tests(
             &replicated_table_schema,
@@ -6219,18 +6120,7 @@ async fn surviving_full_identity_deletes(
     );
     let store = MemoryStore::new();
     store.store_table_schema(schema).await.unwrap();
-    let destination = new_unbuffered_destination(
-        catalog_url.clone(),
-        data_url.clone(),
-        1,
-        None,
-        None,
-        None,
-        None,
-        store,
-    )
-    .await
-    .unwrap();
+    let destination = new_test_destination(catalog_url, data_url, store).await;
 
     let row = |path: usize, case: usize| {
         let mut values = vec![Cell::Null; cases.len() + 1];
@@ -6299,6 +6189,138 @@ fn numeric_typmod(precision: i32, scale: i32) -> i32 {
     ((precision << 16) | scale) + 4
 }
 
+fn numeric_schema(modifier: i32) -> TableSchema {
+    TableSchema::with_snapshot_id(
+        TableId::new(42),
+        TableName::new("public".to_owned(), "payments".to_owned()),
+        vec![
+            ColumnSchema::new("id".to_owned(), PgType::INT4, -1, 1, false).with_primary_key(1),
+            ColumnSchema::new("note".to_owned(), PgType::TEXT, -1, 2, true),
+            ColumnSchema::new("amount".to_owned(), PgType::NUMERIC, modifier, 3, true),
+        ],
+        test_snapshot_id(1, 1),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn numeric_nan_in_decimal_reports_column_on_copy_and_streaming() {
+    use etl::{
+        data::PgNumeric,
+        event::{InsertEvent, UpdateEvent},
+    };
+
+    let lake = create_test_lake("numeric_nan_decimal").await;
+    let schema = numeric_schema(numeric_typmod(10, 2));
+    let table = table_name_to_ducklake_table_name(&schema.name).unwrap();
+    let replicated = make_replicated_table_schema(&schema);
+    let store = TestStore::new();
+    store.store_table_schema(schema).await.unwrap();
+    let row = || TableRow::new(vec![Cell::I32(1), Cell::Null, Cell::Numeric(PgNumeric::NaN)]);
+    let buffered = DuckLakeDestination::builder(
+        lake.catalog_url.clone(),
+        lake.data_url.clone(),
+        NonZeroU16::MIN,
+        store.clone(),
+    )
+    .copy_buffer(DuckLakeCopyBufferConfig { enabled: true, ..Default::default() })
+    .build()
+    .await
+    .unwrap();
+    let buffered_error =
+        buffered.write_table_rows_for_tests(&replicated, vec![row()]).await.unwrap_err();
+    buffered.shutdown().await.unwrap();
+    drop(buffered);
+
+    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store).await;
+    let copy_error =
+        destination.write_table_rows_for_tests(&replicated, vec![row()]).await.unwrap_err();
+    let streaming_error = destination
+        .write_events(vec![Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(2_u64),
+            tx_ordinal: 0,
+            replicated_table_schema: replicated.clone(),
+            table_row: row(),
+        })])
+        .await
+        .unwrap_err();
+    // The unchanged TOAST column is absent from the new row image.
+    let update_error = destination
+        .write_events(vec![Event::Update(UpdateEvent {
+            commit_lsn: PgLsn::from(2_u64),
+            tx_ordinal: 0,
+            replicated_table_schema: replicated,
+            old_table_row: None,
+            updated_table_row: UpdatedTableRow::Partial(PartialTableRow::new(
+                3,
+                TableRow::new(vec![Cell::I32(1), Cell::Numeric(PgNumeric::NaN)]),
+                vec![1],
+            )),
+        })])
+        .await
+        .unwrap_err();
+    destination.shutdown().await.unwrap();
+
+    for error in [buffered_error, copy_error, streaming_error, update_error] {
+        assert_eq!(error.kind(), ErrorKind::UnsupportedValueInDestination);
+        assert_eq!(error.retryability(), Retryability::Permanent);
+        let detail = error.detail().unwrap();
+        assert!(detail.contains("received NaN"));
+        assert!(detail.contains("payments"));
+        assert!(detail.contains("amount"));
+        assert!(detail.contains("DECIMAL(10,2)"));
+        assert!(detail.contains("initial sync"));
+    }
+    let conn =
+        open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table]).await;
+    assert_eq!(count_rows(&conn, &table), 0);
+    assert_eq!(count_applied_batches(&conn, &table, "copy"), 0);
+    assert_eq!(read_streaming_progress(&conn, &table), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unconstrained_numeric_preserves_non_finite_values_on_copy_and_streaming() {
+    let lake = create_test_lake("numeric_varchar").await;
+    let schema = numeric_schema(-1);
+    let table = table_name_to_ducklake_table_name(&schema.name).unwrap();
+    let replicated = make_replicated_table_schema(&schema);
+    let store = TestStore::new();
+    store.store_table_schema(schema).await.unwrap();
+    let destination = new_test_destination(&lake.catalog_url, &lake.data_url, store).await;
+    let row = |id, value| TableRow::new(vec![Cell::I32(id), Cell::Null, Cell::Numeric(value)]);
+
+    destination
+        .write_table_rows_for_tests(
+            &replicated,
+            vec![row(1, PgNumeric::NaN), row(2, PgNumeric::PositiveInfinity)],
+        )
+        .await
+        .unwrap();
+
+    destination
+        .write_events(vec![Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(2_u64),
+            tx_ordinal: 0,
+            replicated_table_schema: replicated,
+            table_row: row(3, PgNumeric::NegativeInfinity),
+        })])
+        .await
+        .unwrap();
+    destination.shutdown().await.unwrap();
+
+    let conn =
+        open_lake_conn_when_tables_visible(&lake.catalog_url, &lake.data_url, &[&table]).await;
+    let sql = format!("select amount from {} order by id", qualified_lake_table_name(&table));
+    let amounts = conn
+        .prepare(&sql)
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+
+    assert_eq!(amounts, ["NaN", "Infinity", "-Infinity"]);
+}
+
 /// FULL-identity deletes compare every column with a SQL literal, while rows
 /// are stored by Arrow (copy), the DuckDB appender (streaming), or SQL
 /// literals (fallback cases such as infinities and `24:00`). DuckLake does not
@@ -6346,6 +6368,10 @@ async fn full_identity_delete_matches_stored_value_on_every_write_path() {
         ("f8_max", PgType::FLOAT8, -1, Cell::F64(f64::MAX)),
         ("f8_subnormal", PgType::FLOAT8, -1, Cell::F64(5e-324)),
         ("f8_small", PgType::FLOAT8, -1, Cell::F64(1.2345e-25)),
+        ("numeric_nan", PgType::NUMERIC, -1, numeric("NaN")),
+        ("numeric_infinity", PgType::NUMERIC, -1, numeric("Infinity")),
+        ("numeric_negative_infinity", PgType::NUMERIC, -1, numeric("-Infinity")),
+        ("wide_numeric_nan", PgType::NUMERIC, numeric_typmod(39, 2), numeric("NaN")),
         ("numeric_10_2", PgType::NUMERIC, numeric_typmod(10, 2), numeric("1.10")),
         ("numeric_10_2_min", PgType::NUMERIC, numeric_typmod(10, 2), numeric("-99999999.99")),
         ("numeric_5_5", PgType::NUMERIC, numeric_typmod(5, 5), numeric("0.12345")),
@@ -6831,12 +6857,10 @@ async fn partition_layout_timestamptz_preserves_copied_rows_during_cdc() {
     );
 }
 
-/// Stale rules preserve active partitions after renames and type changes,
-/// while native errors such as dropping a partition key still propagate.
+/// Stale rules preserve active partitions after renames. Unsupported type
+/// changes and native errors such as dropping a partition key still propagate.
 #[tokio::test(flavor = "multi_thread")]
 async fn partition_layout_handles_source_schema_changes() {
-    use etl::event::{InsertEvent, RelationEvent};
-
     for (change, recover_pending) in [
         ("rename", false),
         ("rename", true),
@@ -6865,6 +6889,11 @@ async fn partition_layout_handles_source_schema_changes() {
                 2,
                 true,
             ));
+        }
+        if change == "retype" {
+            // Even additions ordered before an unsupported type change must not
+            // run.
+            columns.push(ColumnSchema::new("note".to_owned(), PgType::TEXT, -1, 3, true));
         }
         let new_schema = TableSchema::with_snapshot_id(
             old_schema.id,
@@ -6905,7 +6934,7 @@ async fn partition_layout_handles_source_schema_changes() {
                 &old_replicated,
                 vec![TableRow::new(vec![
                     Cell::I32(1),
-                    Cell::Timestamp(etl::data::Timestamp::Value(timestamp)),
+                    Cell::Timestamp(Timestamp::Value(timestamp)),
                 ])],
             )
             .await
@@ -6937,6 +6966,26 @@ async fn partition_layout_handles_source_schema_changes() {
                 })])
                 .await
         };
+        if change == "retype" {
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::SourceSchemaError);
+            assert_eq!(error.retryability(), Retryability::Permanent);
+
+            let metadata =
+                store.get_destination_table_metadata(old_schema.id).await.unwrap().unwrap();
+            assert_eq!(metadata.is_applying(), recover_pending);
+            if !recover_pending {
+                assert!(metadata.is_applied());
+                assert_eq!(metadata.snapshot_id(), old_schema.snapshot_id);
+            }
+            destination.shutdown().await.unwrap();
+            drop(destination);
+
+            let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+            assert_eq!(table_column_names(&conn, &table_name), ["id", "name"]);
+            assert_eq!(count_rows(&conn, &table_name), 1);
+            continue;
+        }
         if change == "drop" {
             // DuckLake itself rejects dropping an active partition key. The
             // stale-rule fallback must not swallow this physical DDL error.
@@ -6956,12 +7005,7 @@ async fn partition_layout_handles_source_schema_changes() {
 
         let restarted = build().await.unwrap();
         restarted.startup().await.unwrap();
-        let mut row = vec![Cell::I32(2)];
-        match change {
-            "rename" => row.push(Cell::Timestamp(etl::data::Timestamp::Value(timestamp))),
-            "retype" => row.push(Cell::String("2026-11-04 15:30:00".to_owned())),
-            _ => {}
-        }
+        let row = vec![Cell::I32(2), Cell::Timestamp(Timestamp::Value(timestamp))];
         restarted
             .write_events(vec![Event::Insert(InsertEvent {
                 commit_lsn: PgLsn::from(101_u64),
@@ -6975,13 +7019,7 @@ async fn partition_layout_handles_source_schema_changes() {
         drop(restarted);
         let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
         assert_eq!(count_rows(&conn, &table_name), 2);
-        assert_eq!(
-            table_column_names(&conn, &table_name),
-            match change {
-                "rename" => vec!["id", "label"],
-                _ => vec!["id", "name"],
-            }
-        );
+        assert_eq!(table_column_names(&conn, &table_name), ["id", "label"]);
         let partition_columns: Vec<String> = conn
             .prepare(
                 "select c.column_name from __ducklake_metadata_lake.ducklake_partition_column p \
@@ -6994,13 +7032,7 @@ async fn partition_layout_handles_source_schema_changes() {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(
-            partition_columns,
-            match change {
-                "rename" => vec!["label"],
-                _ => vec!["name"],
-            }
-        );
+        assert_eq!(partition_columns, ["label"]);
     }
 }
 
@@ -7133,13 +7165,8 @@ async fn startup_layout_failure_is_isolated_and_retried() {
     }
 }
 
-/// The hourly task repairs both layouts without writes or resets, isolates a
-/// broken table, preserves unmanaged layouts, and leaves matching catalogs
-/// alone.
 #[cfg(feature = "test-utils")]
-#[tokio::test]
-async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables() {
-    let lake = create_test_lake("periodic_layout_reconciliation").await;
+async fn check_periodic_layout_reconciliation(catalog_url: Url, data_url: Url) {
     let store = MemoryStore::new();
     let mut schemas = Vec::new();
     for (id, name) in [(1, "events"), (2, "broken"), (3, "unmanaged")] {
@@ -7147,7 +7174,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
         schemas.push(make_replicated_table_schema(&schema));
         store.store_table_schema(schema).await.unwrap();
     }
-    let initial = new_test_destination(&lake.catalog_url, &lake.data_url, store.clone()).await;
+    let initial = new_test_destination(&catalog_url, &data_url, store.clone()).await;
     for schema in &schemas {
         initial
             .write_table_rows_for_tests(
@@ -7160,7 +7187,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
     initial.shutdown().await.unwrap();
     drop(initial);
     {
-        let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+        let conn = open_lake_conn(&catalog_url, &data_url);
         conn.execute_batch(
             "alter table lake.public.broken rename id to other; alter table lake.public.unmanaged \
              set partitioned by (id)",
@@ -7168,8 +7195,8 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
         .unwrap();
     }
     let destination = DuckLakeDestination::builder(
-        lake.catalog_url.clone(),
-        lake.data_url.clone(),
+        catalog_url.clone(),
+        data_url.clone(),
         NonZeroU16::MIN,
         store.clone(),
     )
@@ -7216,7 +7243,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
         .await
         .unwrap();
     {
-        let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+        let conn = open_lake_conn(&catalog_url, &data_url);
         conn.execute_batch(
             "alter table lake.public.events reset partitioned by; alter table lake.public.events \
              reset sorted by",
@@ -7228,7 +7255,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
     tokio::time::advance(Duration::from_secs(60 * 60 + 61)).await;
     tokio::time::resume();
 
-    let metadata = sqlx::PgPool::connect(lake.catalog_url.as_str()).await.unwrap();
+    let metadata = sqlx::PgPool::connect(catalog_url.as_str()).await.unwrap();
     let metadata_schema: String = sqlx::query_scalar(
         "select table_schema from information_schema.tables where table_name = \
          'ducklake_partition_info'",
@@ -7259,7 +7286,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
     .await
     .unwrap();
     {
-        let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+        let conn = open_lake_conn(&catalog_url, &data_url);
         conn.execute_batch("alter table lake.public.broken rename other to id").unwrap();
     }
     destination.reconcile_table_layouts_for_tests().await.unwrap();
@@ -7292,7 +7319,7 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
             ("unmanaged".to_owned(), "identity".to_owned()),
         ]
     );
-    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    let conn = open_lake_conn(&catalog_url, &data_url);
     assert!(
         store
             .get_destination_table_metadata(pending_schema.id)
@@ -7320,51 +7347,15 @@ async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables()
     metadata.close().await;
 }
 
-/// Exercises catalog metadata routing, replay, checkpointing, and maintenance
-/// against a real transaction pooler. Both URLs must name one disposable
-/// catalog.
+/// The hourly task repairs both layouts without writes or resets, isolates a
+/// broken table, preserves unmanaged layouts, and leaves matching catalogs
+/// alone.
 #[cfg(feature = "test-utils")]
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires TESTS_DUCKLAKE_DIRECT_URL and TESTS_DUCKLAKE_POOLER_URL"]
-async fn transaction_pooler_catalog_roundtrip() {
-    let direct = Url::parse(&std::env::var("TESTS_DUCKLAKE_DIRECT_URL").unwrap()).unwrap();
-    let pooler = Url::parse(&std::env::var("TESTS_DUCKLAKE_POOLER_URL").unwrap()).unwrap();
-    let writer = if std::env::var_os("TESTS_DUCKLAKE_POOLED_WRITER").is_some() {
-        pooler.clone()
-    } else {
-        direct.clone()
-    };
-    // The pooled-writer experiment changes catalog_url itself; its
-    // session-dependent coordination path remains outside this experiment.
-    let test_coordination = writer == direct;
-    catalog_pooler_roundtrip(direct, writer, pooler, test_coordination).await;
-}
-
-/// Covers transaction-pooler protocol safety in the regular Postgres suite.
-#[cfg(feature = "test-utils")]
-#[tokio::test(flavor = "multi_thread")]
-async fn catalog_metadata_pins_backend_and_keeps_replay_and_coordination_direct() {
-    let lake = create_test_lake("catalog_pooler_protocol").await;
-    catalog_pooler_roundtrip(
-        lake.catalog_url.clone(),
-        lake.catalog_url.clone(),
-        lake.catalog_url.clone(),
-        true,
-    )
-    .await;
-}
-
-/// Covers the pooled-writer experiment's metrics-only metadata path without
-/// requiring a real pooler for the writer.
-#[cfg(feature = "test-utils")]
-#[tokio::test(flavor = "multi_thread")]
-async fn catalog_metadata_without_coordination_samples_metrics_through_pooler() {
-    let lake = create_test_lake("catalog_pooler_metrics").await;
-    catalog_pooler_roundtrip(
-        lake.catalog_url.clone(),
-        lake.catalog_url.clone(),
-        lake.catalog_url.clone(),
-        false,
+async fn periodic_layout_reconciliation_repairs_drift_without_resetting_tables() {
+    run_lake_test_on_current_thread(
+        "periodic_layout_reconciliation",
+        check_periodic_layout_reconciliation,
     )
     .await;
 }
@@ -7559,4 +7550,53 @@ async fn catalog_pooler_roundtrip(direct: Url, writer: Url, pooler: Url, test_co
     drop(conn);
     coordination_pool.close().await;
     guard.shutdown().await;
+}
+
+/// Exercises catalog metadata routing, replay, checkpointing, and maintenance
+/// against a real transaction pooler. Both URLs must name one disposable
+/// catalog.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TESTS_DUCKLAKE_DIRECT_URL and TESTS_DUCKLAKE_POOLER_URL"]
+async fn transaction_pooler_catalog_roundtrip() {
+    let direct = Url::parse(&std::env::var("TESTS_DUCKLAKE_DIRECT_URL").unwrap()).unwrap();
+    let pooler = Url::parse(&std::env::var("TESTS_DUCKLAKE_POOLER_URL").unwrap()).unwrap();
+    let writer = if std::env::var_os("TESTS_DUCKLAKE_POOLED_WRITER").is_some() {
+        pooler.clone()
+    } else {
+        direct.clone()
+    };
+    // The pooled-writer experiment changes catalog_url itself; its
+    // session-dependent coordination path remains outside this experiment.
+    let test_coordination = writer == direct;
+    catalog_pooler_roundtrip(direct, writer, pooler, test_coordination).await;
+}
+
+/// Covers transaction-pooler protocol safety in the regular Postgres suite.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_metadata_pins_backend_and_keeps_replay_and_coordination_direct() {
+    let lake = create_test_lake("catalog_pooler_protocol").await;
+    catalog_pooler_roundtrip(
+        lake.catalog_url.clone(),
+        lake.catalog_url.clone(),
+        lake.catalog_url.clone(),
+        true,
+    )
+    .await;
+}
+
+/// Covers the pooled-writer experiment's metrics-only metadata path without
+/// requiring a real pooler for the writer.
+#[cfg(feature = "test-utils")]
+#[tokio::test(flavor = "multi_thread")]
+async fn catalog_metadata_without_coordination_samples_metrics_through_pooler() {
+    let lake = create_test_lake("catalog_pooler_metrics").await;
+    catalog_pooler_roundtrip(
+        lake.catalog_url.clone(),
+        lake.catalog_url.clone(),
+        lake.catalog_url.clone(),
+        false,
+    )
+    .await;
 }

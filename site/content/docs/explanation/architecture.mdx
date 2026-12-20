@@ -29,6 +29,7 @@ flowchart LR
     end
 
     WAL --> Apply
+    WAL --> Sync
     Apply --> Sync
     Apply --> Dest
     Sync --> Dest
@@ -38,12 +39,14 @@ flowchart LR
 
 ## How It Works
 
-ETL operates in **two phases**:
+Each table moves through two phases independently. One table can stream
+changes while another is still copying. On restart, ETL uses the
+[persisted table state](#table-states) to decide which tables need a copy.
 
 ### Phase 1: Initial Sync
 
-When a pipeline starts, it copies existing rows from each table in the
-publication, then catches up changes that occurred while the copy was running.
+For a new table, ETL copies existing rows and catches up changes committed
+during the copy.
 Multiple **Table Sync Workers** run in parallel. Each worker:
 
 1. Locks the table and its existing descendants in `ACCESS SHARE` mode
@@ -84,94 +87,36 @@ Postgres WAL.
 
 ### Buffering and replay
 
-ETL sends batches directly to the destination from one Rust process. It
-buffers pending changes in memory and slows or pauses reads from Postgres
-when those buffers are under pressure. This keeps deployment simple because
-ETL needs no disk spool. Postgres WAL supplies the durable replay history,
-and a durable state store lets ETL resume from saved checkpoints and schemas.
-
-If a destination falls behind or goes offline, ETL can take longer to
-acknowledge progress. Replication slots can then retain more WAL on the
-source, where it uses disk space until the pipeline catches up or Postgres
-enforces a configured retention limit. Long initial copies can also increase
-[WAL retention on the source](/guides/configure-postgres/#wal-buildup-and-disk-usage).
+ETL buffers batches in memory and slows or pauses source reads under
+pressure. Postgres retains WAL for replay. A slow destination or a long
+copy can increase [source disk usage](/guides/configure-postgres/#wal-buildup-and-disk-usage).
 
 ### Schema Changes
 
-Schema-change handling is in **public beta**. A source-side event trigger
-captures table-schema snapshots for supported `ALTER TABLE` and publication
-column-list changes. Each pipeline combines the stored snapshot with its
-`RELATION` column metadata to select the columns it actually replicates.
-Destinations observe the resulting logical schema through an ordered
-`Relation` event before following rows.
-
-Initial-copy locks protect table layout while copying; they do not resolve
-the known catalog-helper visibility, outdated transaction snapshots, separate
-capture-query races, or relation-mask ambiguity in schema-change capture and replay. See
-[Schema Changes](/explanation/schema-changes/) for the design, capture behavior,
-and operating guidance.
+A source event trigger captures supported schema changes. ETL combines
+the snapshot with the publication's column metadata and sends a `Relation`
+event before rows that use the new schema. Review [schema change limitations](/explanation/schema-changes/)
+before running DDL during replication.
 
 ## Core Components
 
-### Pipeline
-
-The **central orchestrator** manages the entire replication process. It spawns
-workers, coordinates state transitions, and handles shutdown. During controlled
-shutdown, it joins the apply worker before table-sync workers, then shuts down
-the destination. Lag and memory samplers remain alive through destination
-cleanup. See [Shutdown](/guides/standalone-replicator/#shutdown) for failure and
-recovery behavior.
-
-### Destination
-
-The `Destination` trait receives bulk rows during initial sync and event batches
-during catch-up and ongoing replication. Result handles let a destination distinguish
-accepted work from durable work without blocking dispatch. See [Extension
-Points](/explanation/traits/#destination) for the method contract and [Custom
-Implementations](/guides/custom-implementations/) for an example.
-
-### Store
-
-Three store traits persist the state needed to resume after restarts:
-
-- **StateStore**: Tracks table state, persisted replication checkpoints, and destination table metadata
-- **SchemaStore**: Stores versioned table schema information (columns, types, primary keys, snapshot IDs) and prunes obsolete schema versions behind persisted checkpoints while preserving the retained boundary schema and newer versions
-- **TableStateLifecycleStore**: Prepares table-copy state, resets table states for resync, and deletes all ETL-owned state when a table leaves the publication
-
-Use one store and its clones per pipeline to share cached state. External
-changes to ETL state or destination data are unsupported.
-
-Each store trait requires `CachedStore`, which loads all cache domains together
-during startup, before workers run. See [Extension Points](/explanation/traits/#cachedstore)
-for the cache and durability contracts.
+| Component | Responsibility |
+| --- | --- |
+| Pipeline | Coordinate workers, table handoff, and [shutdown](/guides/standalone-replicator/#shutdown). |
+| [Destination](/explanation/traits/#destination) | Receive snapshot rows and change events. Confirm when writes are durable. |
+| [Store](/explanation/traits/#cachedstore) | Load schemas, checkpoints, table states, and destination metadata before workers start. Share one store across workers. |
 
 ## Delivery Guarantees
 
-ETL provides **at-least-once delivery**. If restarts occur, some events may be delivered more than once. This is a deliberate design choice.
-
-### Why Not Exactly-Once?
-
-ETL does not promise exactly-once delivery across its source, store, and
-destinations. A failure can occur after the destination commits a write but
-before ETL saves the corresponding checkpoint. Destinations can use idempotent
-writes or deduplication to keep replay from changing the final result.
-ETL also limits replay through:
-
-- **Controlled shutdown**: The pipeline stops intake and drains apply work within `shutdown_drain_timeout_ms` (30 seconds by default), then cancels and joins remaining workers before destination cleanup. Disabling `drain_on_shutdown` skips the apply drain and leaves unacknowledged work for replay. Interrupted initial copies restart from a fresh snapshot. Failures return immediately and request abort of remaining owned tasks; persisted checkpoints still govern recovery
-- **Frequent status updates**: Progress is reported to Postgres regularly, reducing the replay window after restarts
+ETL provides **at-least-once delivery**. A destination can commit a write
+before ETL saves the checkpoint. After a failure that write can replay.
 
 ### Handling Duplicates
 
-Destinations should make writes **idempotent** using the source table's replica
-identity or primary key plus ETL's event ordering metadata. For append-style CDC
-tables, persist an event position derived from `commit_lsn` and `tx_ordinal`. For
-current-state tables, upsert by the destination's chosen row key so replayed
-events converge to the same state.
-
-The `commit_lsn` and `tx_ordinal` fields on sequenced events provide stable
-**ordering and replay detection**. Destinations such as ClickHouse and BigQuery
-use the pair to keep replayed events ordered. See [Event
-Types](/explanation/events/#understanding-event-positions) for details.
+For append-only history, deduplicate within each table using the
+[event position](/explanation/events/#understanding-event-positions).
+For current-state tables, upsert by row key and prevent older events
+from overwriting newer values.
 
 ## Table States
 
@@ -181,11 +126,28 @@ persisted across restarts.
 
 | State | Set By | Description |
 |-------|--------|-------------|
-| **Init** | Pipeline | Table discovered, ready for initial sync |
+| **Init** | Pipeline or Table Sync Worker | Eligible for a fresh snapshot after discovery, reset, or a timed retry |
 | **DataSync** | Table Sync Worker | Initial table copy in progress |
-| **FinishedCopy** | Table Sync Worker | Copy complete, waiting for catch-up coordination |
+| **FinishedCopy** | Table Sync Worker | Bulk copy complete. A restart in this state starts a fresh copy |
 | **SyncWait** | Table Sync Worker | Waiting for Apply Worker to pause (in-memory only) |
 | **Catchup** | Apply Worker | Apply Worker paused; Table Sync Worker catching up to its LSN (in-memory only) |
-| **SyncDone** | Table Sync Worker | Catch-up complete; awaiting a persisted apply checkpoint and local decoder before handover |
-| **Ready** | Apply Worker | Apply Worker now handles this table exclusively |
-| **Errored** | Either | Error occurred; contains reason, solution hint, and retry policy |
+| **SyncDone** | Table Sync Worker | Durable handoff. Apply Worker can process changes from the handoff LSN onward |
+| **Ready** | Apply Worker | Apply Worker persisted a checkpoint covering the handoff and materialized the table decoder |
+| **Errored** | Table Sync Worker | Table sync failed. The state records the error and retry policy |
+
+### Retries and recovery
+
+While retries remain, the table-sync worker stores a retryable copy or catch-up
+failure as `Errored` with the next retry time. Apply can continue processing
+other tables during backoff. When the delay expires, the worker stores `Init`
+and starts a fresh snapshot, replacing any incomplete destination copy. If the
+retry budget is exhausted, the table stays `Errored` until an explicit reset.
+
+If a table-sync worker exits while the table is still in `Catchup`, Apply
+fails the pipeline. A restart uses the last durable state to decide whether
+to recopy, resume streaming after a completed handoff, or skip an errored
+table. See [Restarting table sync](/guides/standalone-replicator/#restarting-table-sync).
+
+On a retryable Apply Worker failure, a new connection can resume from the
+stored checkpoint and the existing valid slot. See
+[Replication checkpoints](/explanation/traits/#replication-checkpoint-methods).

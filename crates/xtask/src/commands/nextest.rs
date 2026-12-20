@@ -19,12 +19,14 @@ use crate::{
 ///
 /// This must stay in sync with the `shared-pg` test group in
 /// `.config/nextest.toml`.
-const SHARED_PG_FILTER: &str =
-    "\
-    test(exclusive_) | binary_id(etl::main) | (binary_id(etl-destinations::main) & \
-     test(/^(bigquery|ducklake)::/) & not test(/^bigquery::destination::/)) | \
-     (binary_id(etl-destinations::main) & test(/^clickhouse::pipeline/)) | \
-     (binary_id(etl-destinations) & test(/ducklake::core::tests::postgres_backed::/))";
+const SHARED_PG_FILTER: &str = r"
+test(/(?:^|::)exclusive_[^:]*$/) |
+(binary_id(=etl::pipeline) & not test(/^configuration::/)) |
+binary_id(=etl::postgres) | binary_id(=etl::properties) |
+(binary_id(etl-destinations::main) & test(/^(bigquery|ducklake)::/) & not test(/^bigquery::destination::/)) |
+(binary_id(etl-destinations::main) & test(/^clickhouse::pipeline/)) |
+(binary_id(etl-destinations) & test(/ducklake::core::tests::postgres_backed::/))
+";
 
 /// Nextest profile that runs [`SHARED_PG_FILTER`] tests concurrently, one per
 /// Postgres cluster.

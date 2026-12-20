@@ -1,9 +1,7 @@
-//! Credentialed tests for request packing and large rows (PIPE-1170).
+//! Snowflake request limits, multi-frame packing, and large-row replication.
 //!
-//! These run through the production encoder and destination. They pin the
-//! measured Snowflake request limit, prove that multi-frame request bodies
-//! land every row, carry rows far above the old 2 MiB cap through copy and
-//! CDC, and show that a rejected row never acknowledges unsent data.
+//! Production writes verify that all packed rows reach Snowflake and that
+//! a rejected row leaves the committed offset at the durable prefix.
 
 use std::{
     error::Error as _,
@@ -27,8 +25,8 @@ use etl::{
         database::{spawn_source_database, test_table_name},
         destination::{write_events, write_table_rows},
         event::EventCondition,
-        notifying_store::NotifyingStore,
         pipeline::{create_pipeline, random_pipeline_id},
+        store::TestStore,
         test_destination_wrapper::TestDestinationWrapper,
     },
 };
@@ -41,8 +39,8 @@ use etl_destinations::snowflake::{
 use sha2::{Digest, Sha256};
 
 use crate::snowflake::common::{
-    build_auth, poll_destination_offset, poll_stream_offset, wait_for_replication_checkpoint,
-    with_table_cleanup,
+    build_auth, poll_destination_offset, poll_stream_offset, snowflake_table_name,
+    wait_for_replication_checkpoint, with_table_cleanup,
 };
 
 /// Measured Snowflake request limit, in bytes.
@@ -112,8 +110,7 @@ impl StreamClient for CountingStreamClient {
     }
 }
 
-type LargeRowDestination =
-    Destination<NotifyingStore, AuthManager<HttpExchanger>, CountingStreamClient>;
+type LargeRowDestination = Destination<TestStore, AuthManager<HttpExchanger>, CountingStreamClient>;
 
 /// Destination wired through the counting stream client, plus the pieces the
 /// assertions need.
@@ -121,19 +118,19 @@ struct Harness {
     destination: LargeRowDestination,
     stream: Arc<CountingStreamClient>,
     sql: SqlClient<AuthManager<HttpExchanger>>,
-    store: NotifyingStore,
+    store: TestStore,
     database: String,
     schema: String,
 }
 
 impl Harness {
-    fn new(store: NotifyingStore) -> Self {
+    fn new(store: TestStore) -> Self {
         Self::with_pipeline_id(store, "1".into())
     }
 
     /// Constructs a harness with a distinct identity for a real source
     /// pipeline.
-    fn with_pipeline_id(store: NotifyingStore, pipeline_id: PipelineId) -> Self {
+    fn with_pipeline_id(store: TestStore, pipeline_id: PipelineId) -> Self {
         let config = load_test_config().clone_without_credentials();
         let auth = build_auth();
         let http = reqwest::Client::new();
@@ -196,12 +193,6 @@ impl Harness {
         .await
         .unwrap()
     }
-}
-
-fn snowflake_table_name(src_schema: &str, src_table: &str) -> String {
-    let escaped_schema = src_schema.replace('_', "__");
-    let escaped_table = src_table.replace('_', "__");
-    format!("{escaped_schema}_{escaped_table}").to_uppercase()
 }
 
 fn unique_source_table() -> String {
@@ -360,7 +351,7 @@ async fn request_limit_accepts_exactly_four_mebibytes_and_rejects_one_more_byte(
 #[tokio::test]
 #[ignore = "requires Snowflake credentials"]
 async fn multi_frame_request_lands_every_row_in_one_append() {
-    let harness = Harness::new(NotifyingStore::new());
+    let harness = Harness::new(TestStore::new());
     let src_table = unique_source_table();
     let sf_table = snowflake_table_name("public", &src_table);
     let table_id = TableId::new(1301);
@@ -433,7 +424,7 @@ async fn large_rows_survive_copy_insert_and_full_replica_identity_update() {
     .unwrap();
 
     let pipeline_id: PipelineId = random_pipeline_id().into();
-    let harness = Harness::with_pipeline_id(NotifyingStore::new(), pipeline_id.clone());
+    let harness = Harness::with_pipeline_id(TestStore::new(), pipeline_id.clone());
     let sf_table = snowflake_table_name(&name.schema, &name.name);
     with_table_cleanup(&harness.sql, &[&sf_table], || async {
         let destination = TestDestinationWrapper::wrap(harness.destination.clone());
@@ -512,7 +503,7 @@ async fn large_rows_survive_copy_insert_and_full_replica_identity_update() {
 #[tokio::test]
 #[ignore = "requires Snowflake credentials"]
 async fn rejected_row_keeps_the_accepted_prefix_and_replay_skips_committed_rows() {
-    let store = NotifyingStore::new();
+    let store = TestStore::new();
     let harness = Harness::new(store.clone());
     let src_table = unique_source_table();
     let sf_table = snowflake_table_name("public", &src_table);

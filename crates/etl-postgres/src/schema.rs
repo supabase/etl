@@ -684,7 +684,18 @@ impl TableSchema {
 
 #[cfg(test)]
 mod tests {
+    //! PostgreSQL column metadata and numeric type modifier decoding.
+
     use super::*;
+
+    /// Encodes `numeric(precision, scale)` exactly like Postgres 15+.
+    ///
+    /// Copied from `make_numeric_typmod` in `src/backend/utils/adt/numeric.c`
+    /// so the decoder is checked against Postgres's encoding, not its own
+    /// inverse.
+    fn make_numeric_typmod(precision: i32, scale: i32) -> i32 {
+        ((precision << 16) | (scale & 0x7ff)) + VARHDRSZ
+    }
 
     #[test]
     fn column_schema_builder_sets_optional_fields() {
@@ -701,15 +712,6 @@ mod tests {
         assert_eq!(schema.primary_key_ordinal_position, Some(1));
         assert!(!schema.nullable);
         assert_eq!(schema.default_expression.as_deref(), Some("'new'::text"));
-    }
-
-    /// Encodes `numeric(precision, scale)` exactly like Postgres 15+.
-    ///
-    /// Copied from `make_numeric_typmod` in `src/backend/utils/adt/numeric.c`
-    /// so the decoder is checked against Postgres's encoding, not its own
-    /// inverse.
-    fn make_numeric_typmod(precision: i32, scale: i32) -> i32 {
-        ((precision << 16) | (scale & 0x7ff)) + VARHDRSZ
     }
 
     #[test]

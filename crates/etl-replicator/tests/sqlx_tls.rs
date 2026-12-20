@@ -1,4 +1,4 @@
-//! SQLx handshake checks for the replicator package in the network fixture.
+//! SQLx handshake and checkpoint persistence checks in the isolated TLS lab.
 
 use std::{env, error::Error, net::IpAddr};
 

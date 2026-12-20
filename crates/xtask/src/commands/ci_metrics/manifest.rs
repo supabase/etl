@@ -538,6 +538,9 @@ fn is_commit_sha(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    //! Artifact discovery and the benchmark, test, and audit manifest
+    //! contracts.
+
     use super::*;
 
     const REPO: &str = "supabase/etl";
@@ -571,6 +574,58 @@ mod tests {
 
     fn parse(value: &Value) -> Result<BenchmarkManifest, Rejection> {
         parse_benchmark_manifest(&serde_json::to_vec(value).unwrap(), REPO, RUN_ID)
+    }
+
+    /// A test manifest as `cargo x nextest --test-manifest` writes it.
+    fn test_manifest_json() -> Value {
+        json!({
+            "schema_version": 1,
+            "kind": "test",
+            "coverage": false,
+            "property_budget_secs": 300,
+            "github": { "repository": REPO, "run_id": RUN_ID, "run_attempt": 1, "job_id": JOB_ID },
+            "tests": [
+                { "binary": "etl::main", "name": "replication::copy", "status": "passed", "duration_ms": 1200 },
+                { "binary": "xtask::bin/xtask", "name": "tests::plan", "status": "failed", "duration_ms": 3 },
+            ],
+        })
+    }
+
+    fn parse_tests(value: &Value) -> Result<TestManifest, Rejection> {
+        parse_test_manifest(&serde_json::to_vec(value).unwrap(), REPO, RUN_ID, JOB_ID)
+    }
+
+    /// An audit manifest as `.github/ci-metrics/audit-manifest.jq` writes it.
+    fn audit_manifest_json() -> Value {
+        json!({
+            "schema_version": 1,
+            "kind": "audit",
+            "github": { "repository": REPO, "run_id": RUN_ID, "run_attempt": 1, "job_id": JOB_ID },
+            "tool": { "name": "cargo-deny", "version": "0.19.0" },
+            "summary": { "errors": 2, "warnings": 0, "notes": 3, "helps": 0 },
+            "findings": [
+                {
+                    "advisory_id": "RUSTSEC-2026-0435",
+                    "kind": "vulnerability",
+                    "severity": "error",
+                    "package": "thrift",
+                    "version": "0.17.0",
+                    "title": "Unbounded memory allocation in `thrift` binary protocol `read_bytes`",
+                },
+                {
+                    "advisory_id": "RUSTSEC-2026-0403",
+                    "kind": "vulnerability",
+                    "severity": "error",
+                    "package": "zstd-safe",
+                    "version": "7.2.4+zstd.1.5.7",
+                    "title": "Uninitialized memory exposed when streaming decompression",
+                },
+            ],
+        })
+    }
+
+    fn parse_audit(value: &Value) -> Result<AuditManifest, Rejection> {
+        parse_audit_manifest(&serde_json::to_vec(value).unwrap(), REPO, RUN_ID, JOB_ID)
     }
 
     #[test]
@@ -653,25 +708,6 @@ mod tests {
         }
     }
 
-    /// A test manifest as `cargo x nextest --test-manifest` writes it.
-    fn test_manifest_json() -> Value {
-        json!({
-            "schema_version": 1,
-            "kind": "test",
-            "coverage": false,
-            "property_budget_secs": 300,
-            "github": { "repository": REPO, "run_id": RUN_ID, "run_attempt": 1, "job_id": JOB_ID },
-            "tests": [
-                { "binary": "etl::main", "name": "replication::copy", "status": "passed", "duration_ms": 1200 },
-                { "binary": "xtask::bin/xtask", "name": "tests::plan", "status": "failed", "duration_ms": 3 },
-            ],
-        })
-    }
-
-    fn parse_tests(value: &Value) -> Result<TestManifest, Rejection> {
-        parse_test_manifest(&serde_json::to_vec(value).unwrap(), REPO, RUN_ID, JOB_ID)
-    }
-
     #[test]
     fn parses_producer_test_manifest() {
         let manifest = parse_tests(&test_manifest_json()).unwrap();
@@ -745,39 +781,6 @@ mod tests {
             parse_test_manifest(b"{\"kind\": \"te", REPO, RUN_ID, JOB_ID).unwrap_err(),
             Rejection::Invalid
         );
-    }
-
-    /// An audit manifest as `.github/ci-metrics/audit-manifest.jq` writes it.
-    fn audit_manifest_json() -> Value {
-        json!({
-            "schema_version": 1,
-            "kind": "audit",
-            "github": { "repository": REPO, "run_id": RUN_ID, "run_attempt": 1, "job_id": JOB_ID },
-            "tool": { "name": "cargo-deny", "version": "0.19.0" },
-            "summary": { "errors": 2, "warnings": 0, "notes": 3, "helps": 0 },
-            "findings": [
-                {
-                    "advisory_id": "RUSTSEC-2026-0435",
-                    "kind": "vulnerability",
-                    "severity": "error",
-                    "package": "thrift",
-                    "version": "0.17.0",
-                    "title": "Unbounded memory allocation in `thrift` binary protocol `read_bytes`",
-                },
-                {
-                    "advisory_id": "RUSTSEC-2026-0403",
-                    "kind": "vulnerability",
-                    "severity": "error",
-                    "package": "zstd-safe",
-                    "version": "7.2.4+zstd.1.5.7",
-                    "title": "Uninitialized memory exposed when streaming decompression",
-                },
-            ],
-        })
-    }
-
-    fn parse_audit(value: &Value) -> Result<AuditManifest, Rejection> {
-        parse_audit_manifest(&serde_json::to_vec(value).unwrap(), REPO, RUN_ID, JOB_ID)
     }
 
     #[test]

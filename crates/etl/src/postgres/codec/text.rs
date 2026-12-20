@@ -130,11 +130,9 @@ pub(crate) fn parse_cell_from_postgres_text(typ: &Type, str: &str) -> EtlResult<
             let val = parse_postgres_date(str)?;
             Ok(Cell::Date(val))
         }
-        Type::DATE_ARRAY => parse_cell_from_postgres_text_array(
-            str,
-            |str| Ok(parse_postgres_date(str)?),
-            ArrayCell::Date,
-        ),
+        Type::DATE_ARRAY => {
+            parse_cell_from_postgres_text_array(str, parse_postgres_date, ArrayCell::Date)
+        }
         Type::TIME => {
             let val = parse_postgres_time(str)?;
             Ok(Cell::Time(val))
@@ -157,18 +155,16 @@ pub(crate) fn parse_cell_from_postgres_text(typ: &Type, str: &str) -> EtlResult<
             let val = parse_postgres_timestamp(str)?;
             Ok(Cell::Timestamp(val))
         }
-        Type::TIMESTAMP_ARRAY => parse_cell_from_postgres_text_array(
-            str,
-            |str| Ok(parse_postgres_timestamp(str)?),
-            ArrayCell::Timestamp,
-        ),
+        Type::TIMESTAMP_ARRAY => {
+            parse_cell_from_postgres_text_array(str, parse_postgres_timestamp, ArrayCell::Timestamp)
+        }
         Type::TIMESTAMPTZ => {
             let val = parse_postgres_timestamptz(str)?;
             Ok(Cell::TimestampTz(val))
         }
         Type::TIMESTAMPTZ_ARRAY => parse_cell_from_postgres_text_array(
             str,
-            |str| Ok(parse_postgres_timestamptz(str)?),
+            parse_postgres_timestamptz,
             ArrayCell::TimestampTz,
         ),
         Type::UUID => {
@@ -464,11 +460,9 @@ mod tests {
 
     #[test]
     fn parse_numeric_array_with_parsing_error() {
-        // This should return an error because "invalid" cannot be parsed as a
-        // number
         let result = parse_cell_from_postgres_text(&Type::INT4_ARRAY, "{1,invalid,3}");
         assert!(result.is_err());
-        // The error should be a parsing error, not related to NULL handling
+
         let error = result.unwrap_err();
         assert!(!error.to_string().contains("NULL"));
     }
@@ -968,6 +962,53 @@ mod tests {
         }
     }
 
+    /// Chrono's last year decodes and the next one is an unsupported source
+    /// value. Postgres accepts dates up to 5874897 AD and timestamps up to
+    /// 294276 AD.
+    #[test]
+    fn calendar_value_past_chrono_range_is_an_unsupported_source_value() {
+        let last_day = chrono::NaiveDate::from_ymd_opt(262_142, 12, 31).unwrap();
+        assert_eq!(
+            parse_cell_from_postgres_text(&Type::DATE, "262142-12-31").unwrap(),
+            Cell::Date(Date::Value(last_day))
+        );
+        assert_eq!(
+            parse_cell_from_postgres_text(&Type::TIMESTAMP, "262142-12-31 23:59:59.999999")
+                .unwrap(),
+            Cell::Timestamp(Timestamp::Value(
+                last_day.and_hms_micro_opt(23, 59, 59, 999_999).unwrap()
+            ))
+        );
+
+        for (typ, input) in [
+            (Type::DATE, "262143-01-01"),
+            (Type::DATE, "5874897-12-31"),
+            (Type::TIMESTAMP, "262143-01-01 00:00:00"),
+            (Type::TIMESTAMPTZ, "262143-01-01 00:00:00+00"),
+            (Type::DATE_ARRAY, "{2026-01-01,262143-01-01}"),
+            (Type::TIMESTAMP_ARRAY, "{\"262143-01-01 00:00:00\"}"),
+            (Type::TIMESTAMPTZ_ARRAY, "{\"262143-01-01 00:00:00+00\"}"),
+        ] {
+            let error = parse_cell_from_postgres_text(&typ, input).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnsupportedSourceValue, "{typ} {input}");
+        }
+    }
+
+    /// Malformed values, including a year Postgres cannot produce, stay
+    /// conversion errors.
+    #[test]
+    fn malformed_calendar_value_stays_a_conversion_error() {
+        for (typ, input) in [
+            (Type::DATE, "2026-13-01"),
+            (Type::DATE, "2147483648-01-01"),
+            (Type::TIMESTAMP, "2026-01-01 25:00:00"),
+            (Type::TIMESTAMPTZ, "not a timestamp"),
+        ] {
+            let error = parse_cell_from_postgres_text(&typ, input).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ConversionError, "{typ} {input}");
+        }
+    }
+
     /// An escaped backslash ends its escape, so the closing quote after it
     /// ends the string and the containers that follow count as nesting.
     #[test]
@@ -1135,13 +1176,8 @@ mod tests {
 
     #[test]
     fn parse_array_invalid_format() {
-        // Missing opening brace
         assert!(parse_cell_from_postgres_text(&Type::INT4_ARRAY, "1,2,3}").is_err());
-
-        // Missing closing brace
         assert!(parse_cell_from_postgres_text(&Type::INT4_ARRAY, "{1,2,3").is_err());
-
-        // Too short
         assert!(parse_cell_from_postgres_text(&Type::INT4_ARRAY, "{").is_err());
         assert!(parse_cell_from_postgres_text(&Type::INT4_ARRAY, "}").is_err());
         assert!(parse_cell_from_postgres_text(&Type::INT4_ARRAY, "").is_err());
@@ -1153,16 +1189,12 @@ mod tests {
 
     #[test]
     fn parse_array_escape_sequences() {
-        // The array parser doesn't process escape sequences in the same way as
-        // the table row parser It expects literal characters in the array
-        // string
+        // In array literals, a doubled backslash yields one literal backslash.
         let cell =
             parse_cell_from_postgres_text(&Type::TEXT_ARRAY, r#"{"line1\\nline2","tab\\there"}"#)
                 .unwrap();
         match cell {
             Cell::Array(ArrayCell::String(v)) => {
-                // These should be literal strings since array parser doesn't
-                // decode escapes like table parser
                 assert_eq!(
                     v,
                     vec![Some("line1\\nline2".to_owned()), Some("tab\\there".to_owned())]
@@ -1192,7 +1224,7 @@ mod tests {
     #[test]
     fn unknown_types_to_string() {
         use tokio_postgres::types::Type;
-        // Create a custom type that's not normally supported
+
         let custom_type = Type::new(
             "custom".to_owned(),
             99999,

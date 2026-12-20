@@ -2,14 +2,17 @@ use etl::{
     error::{ErrorKind, EtlResult},
     etl_error,
     schema::{
-        ColumnSchema, DefaultExpression, Type, is_array_type, parse_default_expression,
+        ColumnSchema, DefaultExpression, SchemaPlan, Type, is_array_type, parse_default_expression,
         unquote_postgres_string_literal,
     },
 };
 use etl_config::shared::ClickHouseEngine;
 use tracing::warn;
 
-use crate::clickhouse::sql::{quote_identifier, quote_string_literal};
+use crate::{
+    clickhouse::sql::{quote_identifier, quote_string_literal},
+    type_change::{ensure_supported_type_changes, is_compatible_source_type_change},
+};
 
 /// (For MergeTree engine) CDC operation column.
 pub(crate) const CDC_OPERATION_COLUMN_NAME: &str = "cdc_operation";
@@ -96,6 +99,24 @@ pub(super) fn clickhouse_type(typ: &Type, nullable: bool, force_nullable: bool) 
         let base = postgres_column_type_to_clickhouse_sql(typ);
         if nullable || force_nullable { format!("Nullable({base})") } else { base.to_owned() }
     }
+}
+/// ClickHouse MODIFY COLUMN can rewrite parts, and RowBinary requires the
+/// exact physical type. Even equal types can differ in meaning, as with
+/// wall-clock timestamps and instants stored as DateTime64 in UTC.
+fn supports_type_change(before: &ColumnSchema, after: &ColumnSchema) -> bool {
+    // Nullability is a separate alteration.
+    is_compatible_source_type_change(before, after)
+        && clickhouse_type(&before.typ, false, false) == clickhouse_type(&after.typ, false, false)
+}
+
+/// Rejects unsupported changes before either metadata or DDL can advance.
+pub(super) fn validate_type_changes(table_name: &str, plan: &SchemaPlan) -> EtlResult<()> {
+    ensure_supported_type_changes(
+        table_name,
+        plan,
+        "ClickHouse cannot apply a source column type change",
+        supports_type_change,
+    )
 }
 
 /// Returns the ClickHouse default clause for a column, if supported.
@@ -646,7 +667,6 @@ mod tests {
 
     #[test]
     fn create_replacing_merge_tree_sql_single_pk() {
-        // GIVEN: a single-column PK with a nullable non-PK column.
         let schemas = vec![
             ColumnSchema {
                 missing_value_expression: None,
@@ -670,10 +690,8 @@ mod tests {
             },
         ];
 
-        // WHEN: the ReplacingMergeTree DDL is built.
         let sql = create_replacing_merge_tree_sql("public_users", &schemas).unwrap();
 
-        // THEN: the trailing ETL columns, engine, and ORDER BY are correct.
         assert!(sql.contains("\"id\" Int32"));
         assert!(sql.contains("\"name\" Nullable(String)"));
         assert!(sql.contains("\"_etl_version\" UInt128"));
@@ -684,7 +702,6 @@ mod tests {
 
     #[test]
     fn create_replacing_merge_tree_sql_composite_pk_orders_by_ordinal() {
-        // GIVEN: a composite PK whose ordinal order differs from table order.
         let schemas = vec![
             ColumnSchema {
                 missing_value_expression: None,
@@ -718,10 +735,8 @@ mod tests {
             },
         ];
 
-        // WHEN: the ReplacingMergeTree DDL is built.
         let sql = create_replacing_merge_tree_sql("public_users", &schemas).unwrap();
 
-        // THEN: ORDER BY follows the PK ordinal, not the table ordinal.
         assert!(
             sql.contains("ORDER BY (\"tenant_id\", \"id\")"),
             "ORDER BY must follow PK ordinal: {sql}"
@@ -730,7 +745,6 @@ mod tests {
 
     #[test]
     fn create_replacing_merge_tree_sql_rejects_pkless_schema() {
-        // GIVEN: a schema with no PK columns.
         let schemas = vec![ColumnSchema {
             missing_value_expression: None,
             name: "value".to_owned(),
@@ -742,16 +756,13 @@ mod tests {
             default_expression: None,
         }];
 
-        // WHEN: the ReplacingMergeTree DDL is built.
         let err = create_replacing_merge_tree_sql("public_events", &schemas).unwrap_err();
 
-        // THEN: the builder rejects it with SourceSchemaError.
         assert_eq!(err.kind(), ErrorKind::SourceSchemaError);
     }
 
     #[test]
     fn create_table_sql_dispatches_on_engine() {
-        // GIVEN: a schema with a single PK column.
         let schemas = vec![ColumnSchema {
             missing_value_expression: None,
             name: "id".to_owned(),
@@ -763,8 +774,6 @@ mod tests {
             default_expression: None,
         }];
 
-        // WHEN: the DDL is built for each engine.
-        // THEN: the dispatcher selects the matching engine branch.
         let merge_tree =
             create_table_sql(ClickHouseEngine::MergeTree, "public_t", &schemas).unwrap();
         assert!(merge_tree.contains("ENGINE = MergeTree()"));
@@ -775,7 +784,6 @@ mod tests {
 
     #[test]
     fn create_current_view_sql_selects_user_columns_only() {
-        // GIVEN: a two-column schema.
         let schemas = vec![
             ColumnSchema {
                 missing_value_expression: None,
@@ -799,11 +807,8 @@ mod tests {
             },
         ];
 
-        // WHEN: the current-state view DDL is built.
         let sql = create_current_view_sql("public_users", &schemas);
 
-        // THEN: the view uses the __current suffix, reads FINAL, filters
-        // tombstones, and omits ETL columns.
         assert!(sql.contains("CREATE VIEW IF NOT EXISTS \"public_users__current\""));
         assert!(sql.contains("SELECT \"id\", \"name\""));
         assert!(sql.contains("FROM \"public_users\" FINAL"));

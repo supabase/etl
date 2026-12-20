@@ -1,12 +1,18 @@
-use etl::schema::{
-    ColumnSchema, DefaultExpression, IdentityType, ReplicatedTableSchema, Type, is_array_type,
-    parse_default_expression, unquote_postgres_string_literal,
+use etl::{
+    error::EtlResult,
+    schema::{
+        ColumnSchema, DefaultExpression, IdentityType, ReplicatedTableSchema, SchemaPlan, Type,
+        is_array_type, parse_default_expression, unquote_postgres_string_literal,
+    },
 };
 use tracing::warn;
 
-use crate::snowflake::{
-    Error, Result,
-    sql::{quote_identifier, quote_string_literal},
+use crate::{
+    snowflake::{
+        Error, Result,
+        sql::{quote_identifier, quote_string_literal},
+    },
+    type_change::{ensure_supported_type_changes, is_compatible_source_type_change},
 };
 
 /// Name of the column storing the CDC operation.
@@ -41,6 +47,35 @@ pub(crate) fn type_name(typ: &Type) -> &'static str {
         &Type::OID => "BIGINT",
         _ => "VARCHAR",
     }
+}
+
+/// Checks that both historical and incoming rows keep the same representation.
+///
+/// Snowflake integer aliases all denote `NUMBER(38,0)`. Its semi-structured
+/// `ARRAY` and fallback `VARCHAR` mappings alone cannot prove compatibility,
+/// so check the source types and modifiers too. Although FLOAT and DOUBLE are
+/// aliases, Snowpipe receives the shortest JSON number for each float width.
+/// For example, widening 0.1f32 would send 0.10000000149011612 instead of 0.1.
+fn supports_type_change(before: &ColumnSchema, after: &ColumnSchema) -> bool {
+    if !is_compatible_source_type_change(before, after) {
+        return false;
+    }
+
+    match (&before.typ, &after.typ) {
+        (&Type::INT2, &Type::INT4 | &Type::INT8) | (&Type::INT4, &Type::INT8) => true,
+        (&Type::FLOAT4, &Type::FLOAT8) | (&Type::FLOAT4_ARRAY, &Type::FLOAT8_ARRAY) => false,
+        (before, after) => type_name(before) == type_name(after),
+    }
+}
+
+/// Rejects the entire plan before any changes to the raw table or its view.
+pub(super) fn validate_type_changes(table_name: &str, plan: &SchemaPlan) -> EtlResult<()> {
+    ensure_supported_type_changes(
+        table_name,
+        plan,
+        "Snowflake cannot apply a source column type change",
+        supports_type_change,
+    )
 }
 
 /// Checks that no source column collides with the reserved CDC column names.
@@ -98,6 +133,21 @@ pub(super) fn validate_primary_key_identity(schema: &ReplicatedTableSchema) -> R
                 column.name
             )));
         }
+    }
+    Ok(())
+}
+
+/// Checks whether `schema` supports companion-view materialization.
+///
+/// Materialization requires a complete nondeferrable primary-key identity and
+/// source column names outside the reserved `_cdc_` prefix.
+pub(super) fn validate_materialization_eligibility(schema: &ReplicatedTableSchema) -> Result<()> {
+    validate_primary_key_identity(schema)?;
+    if schema.column_schemas().any(|column| column.name.starts_with("_cdc_")) {
+        return Err(Error::Config(
+            "Source column names beginning with _cdc_ are reserved by the materialization query"
+                .to_owned(),
+        ));
     }
     Ok(())
 }
@@ -534,17 +584,12 @@ mod tests {
     #[test]
     fn add_column_default_clause_uses_missing_value_hint() {
         for (missing, expected) in [(Some("1"), Some(" DEFAULT 1")), (None, Some(" DEFAULT 2"))] {
-            // GIVEN: a column with a future default and an optional captured
-            // add-time value.
             let column = ColumnSchema::new("score".to_owned(), Type::INT4, -1, 1, true)
                 .with_default_expression("2".to_owned())
                 .with_missing_value_expression(missing.map(ToOwned::to_owned));
 
-            // WHEN: Snowflake renders the ADD COLUMN default clause.
             let clause = add_column_default_clause(&column);
 
-            // THEN: it uses the add-time value when present and falls back to
-            // the current default.
             assert_eq!(clause.as_deref(), expected);
         }
     }

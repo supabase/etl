@@ -89,11 +89,11 @@ def main(compose):
             subprocess.run(
                 [*compose, "exec", "-T", "-w", "/work/etl", "-e", "CARGO_TARGET_DIR=/targets/etl",
                  "-e", "NETWORK_WAL_TLS=1", "tester", "cargo", "nextest", "run", "--locked",
-                 "-p", "etl", "-p", "etl-replicator", "--no-default-features", "--test", "main",
+                 "-p", "etl", "-p", "etl-replicator", "--no-default-features", "--test", "network",
                  "--features", "etl/test-utils,etl/failpoints", "--tool-config-file",
                  "network:/work/etl/scripts/network-tests/nextest.toml", "--run-ignored", "only",
                  "--no-tests", "fail", "--success-output", "immediate", "--failure-output", "immediate",
-                 "-E", "test(=hostname_connections::ipv6_pipeline_and_dns_change)"],
+                 "-E", "test(=hostname_connections::ipv6_pipeline_reconnects_after_dns_change)"],
                 check=True,
             )
         finally:

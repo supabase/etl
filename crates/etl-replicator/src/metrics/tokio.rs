@@ -12,8 +12,8 @@
 
 use std::time::Duration;
 
+use etl::task::TaskGroup;
 use metrics::{Unit, describe_gauge, gauge};
-use tokio_util::task::AbortOnDropHandle;
 use tracing::debug;
 
 use crate::metrics::{APP_TYPE_LABEL, APP_TYPE_VALUE};
@@ -177,12 +177,12 @@ fn register_metrics() {
 /// Stable metrics are always exported. Additional metrics guarded by
 /// `tokio_unstable` are exported only when the binary is compiled with that cfg
 /// enabled.
-pub(super) fn spawn_tokio_metrics_task() -> AbortOnDropHandle<()> {
+pub(super) fn spawn_tokio_metrics_task(tasks: &mut TaskGroup<()>) {
     register_metrics();
 
     let handle = tokio::runtime::Handle::current();
 
-    AbortOnDropHandle::new(tokio::spawn(async move {
+    tasks.spawn(async move {
         loop {
             let runtime_metrics = handle.metrics();
             let num_workers = runtime_metrics.num_workers();
@@ -303,5 +303,5 @@ pub(super) fn spawn_tokio_metrics_task() -> AbortOnDropHandle<()> {
 
             tokio::time::sleep(POLL_INTERVAL).await;
         }
-    }))
+    });
 }

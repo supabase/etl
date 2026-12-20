@@ -19,8 +19,9 @@ use crate::{
         ERROR_TYPE_LABEL, ETL_SLOT_INVALIDATIONS_TOTAL, ETL_WORKER_ERRORS_TOTAL, WORKER_TYPE_LABEL,
     },
     pipeline::PipelineId,
-    postgres::client::{
-        GetOrCreateSlotResult, PgReplicationClient, SlotCreationMonitor, SlotState,
+    postgres::{
+        OutOfBandSourcePool,
+        client::{GetOrCreateSlotResult, PgReplicationClient, SlotCreationMonitor, SlotState},
     },
     replication::{
         ApplyLoop, ApplyLoopResult, ApplyWorkerContext, DurabilityMonitor, ReplicationLagMonitor,
@@ -310,6 +311,7 @@ where
                 let start_lsn = get_start_lsn(
                     self.pipeline_id.clone(),
                     &mut replication_client,
+                    self.replication_lag_monitor.source_pool(),
                     &self.store,
                     &self.config.invalidated_slot_behavior,
                     &self.config.replication_slot,
@@ -407,6 +409,7 @@ where
 async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
     pipeline_id: PipelineId,
     replication_client: &mut PgReplicationClient,
+    source_pool: &OutOfBandSourcePool,
     store: &S,
     invalidated_slot_behavior: &InvalidatedSlotBehavior,
     replication_slot: &ReplicationSlotConfig,
@@ -493,7 +496,7 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
         }
     }
 
-    if let GetOrCreateSlotResult::GetSlot(_) = &slot {
+    if let GetOrCreateSlotResult::GetSlot(existing) = &slot {
         let slot_state = replication_client.get_slot_state(&slot_name).await?;
 
         // If the slot was invalidated, we need to handle its invalidation based
@@ -510,6 +513,16 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
             .await;
         }
 
+        // A previous walsender can outlive the pipeline. Retry before entering
+        // the apply loop so startup cleanup still runs once the slot is idle.
+        if !entered_apply_loop && existing.active {
+            bail!(
+                ErrorKind::ReplicationSlotInUse,
+                "Replication slot is active for another session",
+                format!("Waiting for replication slot '{slot_name}' to be released")
+            );
+        }
+
         // An apply slot may predate this setting. Reconcile a valid slot before
         // reuse so enabling failover does not leave it ineligible for standby
         // synchronization. Invalidated slots are handled above instead of
@@ -524,6 +537,16 @@ async fn get_start_lsn<S: StateStore + TableStateLifecycleStore>(
     // replication can start directly from the new slot's consistent point.
     if matches!(slot, GetOrCreateSlotResult::CreateSlot(_)) {
         return Ok(slot_start_lsn);
+    }
+
+    // A worker can exit after persisting SyncDone but before dropping its
+    // slot. Only startup precedes all table-sync workers. On reconnect a
+    // worker may already be replacing a slot for a new copy.
+    if !entered_apply_loop
+        && let Err(error) =
+            reclaim_retired_table_sync_slots(&pipeline_id, &slot_name, store, source_pool).await
+    {
+        warn!(%pipeline_id, error = %error, "could not reclaim retired table sync slots");
     }
 
     // A persisted checkpoint is an independent durable resume frontier. If none
@@ -598,7 +621,6 @@ async fn handle_invalidated_slot<S: TableStateLifecycleStore>(
                  invalidated slot recovery"
             );
 
-            // We delete and recreate the main apply worker slot.
             replication_client.delete_slot_if_exists(slot_name).await?;
             let create_result = replication_client.create_slot(slot_name, replication_slot).await?;
 
@@ -611,6 +633,30 @@ async fn handle_invalidated_slot<S: TableStateLifecycleStore>(
             Ok(create_result.consistent_point)
         }
     }
+}
+
+/// Only a durable handoff makes a table's slot disposable, even if the
+/// worker has already stopped and the slot is inactive.
+async fn reclaim_retired_table_sync_slots<S: StateStore>(
+    pipeline_id: &PipelineId,
+    apply_slot: &str,
+    store: &S,
+    source_pool: &OutOfBandSourcePool,
+) -> EtlResult<()> {
+    let table_states = store.get_table_states().await?;
+    let slots = table_states
+        .iter()
+        .filter(|(_, state)| state.as_type().has_completed_table_sync())
+        .map(|(id, _)| {
+            String::try_from(EtlReplicationSlot::for_table_sync_worker(pipeline_id, *id))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if slots.is_empty() {
+        return Ok(());
+    }
+
+    source_pool.drop_inactive_table_sync_slots(apply_slot, &slots).await
 }
 
 /// Warns when a new permanent slot may skip changes for synchronized tables.

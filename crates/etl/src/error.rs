@@ -15,6 +15,7 @@ use std::{
 };
 
 use etl_postgres::{numeric::ParseNumericError, time::ParseTimeError};
+use serde::Serialize;
 
 use crate::schema::{SchemaError, SchemaPlanError};
 
@@ -110,7 +111,10 @@ pub enum Retryability {
 /// This enum provides granular error classification to enable appropriate error
 /// handling strategies. Error kinds are organized by functional area and
 /// failure mode.
-#[derive(PartialEq, Eq, Copy, Clone, Debug, Hash)]
+///
+/// The replicator uses serialized variant names to deduplicate notifications
+/// across releases. Preserve the serialized name when renaming a variant.
+#[derive(PartialEq, Eq, Copy, Clone, Debug, Hash, Serialize)]
 #[non_exhaustive]
 pub enum ErrorKind {
     // Connection Errors
@@ -213,8 +217,6 @@ pub enum ErrorKind {
     TableSyncWorkerPanic,
     /// A table sync worker task was canceled.
     TableSyncWorkerCancelled,
-    /// Table state rollback failed.
-    StateRollbackError,
 
     // Replication Errors
     /// Replication feedback is unavailable because its sender has stopped.
@@ -323,7 +325,6 @@ impl ErrorKind {
             | ErrorKind::ApplyWorkerCancelled
             | ErrorKind::TableSyncWorkerPanic
             | ErrorKind::TableSyncWorkerCancelled
-            | ErrorKind::StateRollbackError
             | ErrorKind::ReplicationSlotNotFound
             | ErrorKind::ReplicationSlotAlreadyExists
             | ErrorKind::ReplicationSlotNotCreated
@@ -542,8 +543,8 @@ impl Hash for EtlError {
     /// - Source errors
     /// - Backtrace
     ///
-    /// This ensures that errors of the same category produce the same hash,
-    /// enabling stable grouping and deduplication across multiple occurrences.
+    /// The hash is suitable for grouping within a process. Enum discriminants
+    /// can change across releases.
     fn hash<H: Hasher>(&self, state: &mut H) {
         match &self.repr {
             ErrorRepr::Single(payload) => {
@@ -1470,7 +1471,6 @@ mod tests {
         let errors = vec![error];
         let result = EtlError::from(errors);
 
-        // Single error should not be wrapped in Many variant.
         assert_eq!(result.kinds().len(), 1);
         assert_eq!(result.kind(), ErrorKind::ValidationError);
     }
@@ -1668,14 +1668,12 @@ mod tests {
 
     #[test]
     fn json_error_classification() {
-        // Test syntax error during deserialization
         let json_err = serde_json::from_str::<serde_json::Value>("invalid json").unwrap_err();
         let etl_err = EtlError::from(json_err);
         assert_eq!(etl_err.kind(), ErrorKind::DeserializationError);
         assert_eq!(etl_err.detail(), None);
         assert!(etl_err.source().unwrap().to_string().contains("expected"));
 
-        // Test data error during deserialization
         let json_err = serde_json::from_str::<bool>("\"not_a_bool\"").unwrap_err();
         let etl_err = EtlError::from(json_err);
         assert_eq!(etl_err.kind(), ErrorKind::DeserializationError);
@@ -1690,7 +1688,6 @@ mod tests {
             hash::{Hash, Hasher},
         };
 
-        // Same error kind and description should produce same hash.
         let err1 =
             EtlError::from((ErrorKind::SourceConnectionFailed, "Database connection failed"));
         let err2 =
@@ -1714,8 +1711,6 @@ mod tests {
             hash::{Hash, Hasher},
         };
 
-        // Same kind and description with different details should produce same
-        // hash.
         let err1 = EtlError::from((
             ErrorKind::SourceQueryFailed,
             "Query failed",
@@ -1745,7 +1740,6 @@ mod tests {
             hash::{Hash, Hasher},
         };
 
-        // Different error kinds should produce different hashes.
         let err1 = EtlError::from((ErrorKind::SourceConnectionFailed, "Connection failed"));
         let err2 = EtlError::from((ErrorKind::SourceQueryFailed, "Query failed"));
 
@@ -1767,7 +1761,6 @@ mod tests {
             hash::{Hash, Hasher},
         };
 
-        // Aggregated errors should hash all contained errors.
         let errors1 = vec![
             EtlError::from((ErrorKind::ValidationError, "Invalid schema")),
             EtlError::from((ErrorKind::ConversionError, "Type mismatch")),
@@ -1790,7 +1783,6 @@ mod tests {
 
         assert_eq!(hash1, hash2, "Same aggregated errors should have same hash");
 
-        // Different order or different errors should produce different hash.
         let errors3 = vec![
             EtlError::from((ErrorKind::ConversionError, "Type mismatch")),
             EtlError::from((ErrorKind::ValidationError, "Invalid schema")),

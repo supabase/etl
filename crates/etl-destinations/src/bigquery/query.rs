@@ -5,7 +5,7 @@
 //! deadline. The SQL callers must never interpret HTTP acceptance as
 //! completion.
 
-use std::{error::Error as _, future::Future};
+use std::future::Future;
 
 use etl::{
     error::{ErrorKind, EtlError, EtlResult},
@@ -25,8 +25,11 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
-    bigquery::client::{REST_REQUEST_TIMEOUT, bq_error_to_etl_error},
-    retry::{RetryPolicy, retry_with_backoff},
+    bigquery::{
+        client::REST_REQUEST_TIMEOUT,
+        error::{provider_error, query_retry_requires_new_request_id, requires_new_job},
+    },
+    retry::{RetryAttempt, RetryPolicy, retry_with_backoff},
 };
 
 /// Total budget for query submission, transient retries, and completion.
@@ -59,12 +62,12 @@ const QUERY_MAX_RETRY_DELAY: Duration = Duration::from_secs(32);
 
 /// Request retries absorb brief outages without starting another query job.
 ///
-/// Twenty retries allow about eight and a half minutes of backoff for an
-/// immediately failing request. The shared ten-minute deadline also includes
-/// network time, polling, and any job retries. The attempt count is an ETL
-/// bound, not a BigQuery requirement.
+/// The shared deadline must expire before the request retries run out.
+/// Otherwise the worker could replay unconfirmed DDL with a fresh request ID.
+/// Even without jitter, 24 sleeps take 1 + 2 + 4 + 8 + 16 + 19 × 32 = 639
+/// seconds.
 const QUERY_REQUEST_RETRY_POLICY: RetryPolicy = RetryPolicy {
-    max_retries: 20,
+    max_retries: 24,
     initial_delay: Duration::from_secs(1),
     max_delay: QUERY_MAX_RETRY_DELAY,
 };
@@ -80,29 +83,10 @@ const QUERY_JOB_RETRY_POLICY: RetryPolicy = RetryPolicy {
     max_delay: QUERY_MAX_RETRY_DELAY,
 };
 
-/// BigQuery response reasons documented as identifying a created, failed query
-/// job that should be retried as a new job.
-/// See <https://cloud.google.com/bigquery/docs/error-messages#jobBackendError>.
-const FAILED_BIGQUERY_QUERY_JOB_REASONS: &[&str] =
-    &["jobBackendError", "jobInternalError", "jobRateLimitExceeded"];
-
 /// Adds up to one second of jitter without shortening Google's base delay.
 fn query_retry_delay(delay: Duration) -> Duration {
     let jitter = Duration::from_millis(random_range(0..=1000));
     delay.saturating_add(jitter).min(QUERY_MAX_RETRY_DELAY)
-}
-
-/// Returns whether retrying a query error requires creating a new query job.
-fn query_retry_requires_new_request_id(error: &BQError) -> bool {
-    let BQError::ResponseError { error } = error else {
-        return false;
-    };
-
-    error.error.errors.iter().any(|nested_error| {
-        nested_error
-            .get("reason")
-            .is_some_and(|reason| FAILED_BIGQUERY_QUERY_JOB_REASONS.contains(&reason.as_str()))
-    })
 }
 
 /// Generates an idempotency key accepted by BigQuery request-ID fields.
@@ -111,7 +95,7 @@ fn generate_bigquery_request_id() -> String {
 }
 
 /// Logs a transient BigQuery query retry.
-fn log_query_retry(attempt: crate::retry::RetryAttempt<'_, BQError>) {
+fn log_query_retry(attempt: RetryAttempt<'_, BQError>) {
     warn!(
         retry_index = attempt.retry_index,
         max_retries = attempt.max_retries,
@@ -121,21 +105,53 @@ fn log_query_retry(attempt: crate::retry::RetryAttempt<'_, BQError>) {
     );
 }
 
-/// Reports an ambiguous query outcome without authorizing automatic replay.
-///
-/// A local deadline does not cancel remote DDL. `DestinationTimeout` would
-/// trigger a worker retry that could race a still-running view replacement.
-fn query_timeout_error(request_id: &str, reference: Option<&JobReference>) -> EtlError {
-    let job_id = reference.and_then(|reference| reference.job_id.as_deref()).unwrap_or("unknown");
-    let location =
-        reference.and_then(|reference| reference.location.as_deref()).unwrap_or("unknown");
+/// Retry one submission or result poll under the caller's shared deadline.
+async fn retry_query_request<T, F, Fut>(request: F) -> Result<T, BQError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, BQError>>,
+{
+    retry_with_backoff(
+        QUERY_REQUEST_RETRY_POLICY,
+        query_retry_requires_new_request_id,
+        query_retry_delay,
+        log_query_retry,
+        request,
+    )
+    .await
+}
+
+/// Exclude URLs and unbounded provider text from job diagnostics.
+fn diagnostic_id(id: Option<&str>) -> &str {
+    id.filter(|value| {
+        !value.is_empty()
+            && value.len() <= 1024
+            && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
+    .unwrap_or("unknown")
+}
+
+fn job_identity(request_id: &str, reference: Option<&JobReference>) -> String {
+    let request_id = diagnostic_id(Some(request_id));
+    let job_id = diagnostic_id(reference.and_then(|reference| reference.job_id.as_deref()));
+    let location = diagnostic_id(reference.and_then(|reference| reference.location.as_deref()));
+    format!("request_id={request_id}, job_id={job_id}, location={location}")
+}
+
+/// A local deadline does not cancel remote DDL. Keep the job identity and
+/// avoid automatic replay of an operation that could still be running.
+fn query_timeout_error(
+    context: &str,
+    request_id: &str,
+    reference: Option<&JobReference>,
+) -> EtlError {
+    let identity = job_identity(request_id, reference);
     etl_error!(
         ErrorKind::DestinationQueryFailed,
         "BigQuery query completion timed out",
         format!(
-            "Completion was not confirmed within {} seconds; request_id={request_id}, \
-             job_id={job_id}, location={location}. The remote job may still be running. Verify \
-             its outcome before manually retrying.",
+            "{context}, {identity}. Completion was not confirmed within {} seconds. The remote \
+             job may still be running. Verify its outcome before manually retrying.",
             QUERY_TIMEOUT.as_secs()
         )
     )
@@ -150,6 +166,7 @@ async fn complete_query<F, Fut>(
     mut response: QueryResponse,
     deadline: Instant,
     request_id: &str,
+    context: &str,
     mut poll: F,
 ) -> EtlResult<QueryResponse>
 where
@@ -170,7 +187,9 @@ where
             etl_error!(
                 ErrorKind::DestinationQueryFailed,
                 "BigQuery query response has no job identity",
-                "Cannot complete the query or retrieve the remaining result pages"
+                format!(
+                    "{context}. Cannot complete the query or retrieve the remaining result pages."
+                )
             )
         })?;
 
@@ -189,7 +208,8 @@ where
             if page.job_complete != Some(true) {
                 return Err(etl_error!(
                     ErrorKind::DestinationQueryFailed,
-                    "BigQuery returned an incomplete result page for a completed job"
+                    "BigQuery returned an incomplete result page for a completed job",
+                    context.to_owned()
                 ));
             }
 
@@ -200,7 +220,7 @@ where
         Ok(response)
     })
     .await
-    .map_err(|_| query_timeout_error(request_id, Some(&reference)))??;
+    .map_err(|_| query_timeout_error(context, request_id, Some(&reference)))??;
 
     response.job_reference = Some(reference);
     Ok(response)
@@ -212,27 +232,24 @@ async fn execute_query_attempt(
     project_id: &str,
     request: QueryRequest,
     deadline: Instant,
+    context: &str,
 ) -> EtlResult<QueryResponse> {
     let request_id = request.request_id.as_deref().unwrap_or("unknown");
     // Tokio can poll an immediately-ready future before observing expiry.
     // Never start another remote job after the shared budget has elapsed.
     if Instant::now() >= deadline {
-        return Err(query_timeout_error(request_id, None));
+        return Err(query_timeout_error(context, request_id, None));
     }
 
     let response = timeout_at(
         deadline,
-        retry_with_backoff(
-            QUERY_REQUEST_RETRY_POLICY,
-            query_retry_requires_new_request_id,
-            query_retry_delay,
-            log_query_retry,
-            || client.job().query(project_id, request.clone()),
-        ),
+        retry_query_request(|| client.job().query(project_id, request.clone())),
     )
     .await
-    .map_err(|_| query_timeout_error(request_id, None))?
-    .map_err(bq_error_to_etl_error)?;
+    .map_err(|_| query_timeout_error(context, request_id, None))?
+    .map_err(|error| {
+        provider_error(error, &format!("{context}, request_id={}", diagnostic_id(Some(request_id))))
+    })?;
 
     // Dry runs validate without creating an executable job to poll.
     if request.dry_run == Some(true) {
@@ -240,7 +257,7 @@ async fn execute_query_attempt(
     }
 
     let max_results = request.max_results;
-    complete_query(response, deadline, request_id, |reference, page_token| async move {
+    complete_query(response, deadline, request_id, context, |reference, page_token| async move {
         let job_id = reference.job_id.as_deref().ok_or_else(|| {
             etl_error!(
                 ErrorKind::DestinationQueryFailed,
@@ -248,28 +265,25 @@ async fn execute_query_attempt(
             )
         })?;
 
-        retry_with_backoff(
-            QUERY_REQUEST_RETRY_POLICY,
-            query_retry_requires_new_request_id,
-            query_retry_delay,
-            log_query_retry,
-            || {
-                client.job().get_query_results(
-                    project_id,
-                    job_id,
-                    GetQueryResultsParameters {
-                        location: reference.location.clone(),
-                        max_results,
-                        page_token: page_token.clone(),
-                        timeout_ms: Some(QUERY_WAIT_TIMEOUT_MS),
-                        ..Default::default()
-                    },
-                )
-            },
-        )
+        retry_query_request(|| {
+            client.job().get_query_results(
+                project_id,
+                job_id,
+                GetQueryResultsParameters {
+                    location: reference.location.clone(),
+                    max_results,
+                    page_token: page_token.clone(),
+                    timeout_ms: Some(QUERY_WAIT_TIMEOUT_MS),
+                    ..Default::default()
+                },
+            )
+        })
         .await
         .map(QueryResponse::from)
-        .map_err(bq_error_to_etl_error)
+        .map_err(|error| {
+            let identity = job_identity(request_id, Some(&reference));
+            provider_error(error, &format!("{context}, phase=get_results, {identity}"))
+        })
     })
     .await
 }
@@ -289,12 +303,7 @@ where
 
     retry_with_backoff(
         QUERY_JOB_RETRY_POLICY,
-        |error: &EtlError| {
-            !error
-                .source()
-                .and_then(|source| source.downcast_ref::<BQError>())
-                .is_some_and(query_retry_requires_new_request_id)
-        },
+        |error: &EtlError| !requires_new_job(error),
         |delay| query_retry_delay(delay).min(deadline.saturating_duration_since(Instant::now())),
         |attempt| {
             warn!(
@@ -326,8 +335,18 @@ pub(super) async fn execute_query(
     project_id: &str,
     request: QueryRequest,
 ) -> EtlResult<QueryResponse> {
+    execute_query_with_context(client, project_id, request, "operation=query").await
+}
+
+/// Includes only local operation and identifier context, never the SQL text.
+pub(super) async fn execute_query_with_context(
+    client: &Client,
+    project_id: &str,
+    request: QueryRequest,
+    context: &str,
+) -> EtlResult<QueryResponse> {
     retry_query_jobs(request, |request, deadline| {
-        execute_query_attempt(client, project_id, request, deadline)
+        execute_query_attempt(client, project_id, request, deadline, context)
     })
     .await
 }
@@ -367,11 +386,12 @@ mod tests {
 
     use crate::{
         bigquery::{
-            client::bq_error_to_etl_error,
+            BigQueryClient,
+            error::bq_error_to_etl_error,
             query::{
                 QUERY_MAX_RETRY_DELAY, QUERY_POLL_INTERVAL, QUERY_TIMEOUT, QUERY_WAIT_TIMEOUT_MS,
                 complete_query, execute_query, execute_query_attempt, query_retry_delay,
-                query_retry_requires_new_request_id, retry_query_jobs,
+                query_retry_requires_new_request_id, retry_query_jobs, retry_query_request,
             },
         },
         retry::ClassifiedError,
@@ -451,16 +471,134 @@ mod tests {
         (client, server)
     }
 
-    /// Verifies the composed executor preserves request identity across
-    /// transient errors, replaces failed jobs, and retries the same result
-    /// page.
+    /// Returns a structured BigQuery failure for the HTTP fixture.
+    fn query_http_error(code: u16, reason: &str) -> (u16, Value) {
+        let body = json!({
+            "error": {"code": code, "message": "untrusted", "errors": [{"reason": reason}]}
+        });
+        (code, body)
+    }
+
+    /// Verifies redaction after the SDK receives the complete DDL statement.
+    #[tokio::test]
+    async fn default_expression_is_excluded_from_ddl_diagnostics() {
+        let (client, server) =
+            query_http_fixture(vec![query_http_error(400, "invalidQuery")]).await;
+        let client = BigQueryClient::from_test_client(client);
+        let expression = "'private-literal'";
+
+        let error = client
+            .set_column_default(&"sample".into(), &"events".into(), "status", expression)
+            .await
+            .unwrap_err();
+        let requests = server.await.unwrap();
+        let detail = error.detail().unwrap();
+        let diagnostics = format!("{error} {error:?} {detail}");
+
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].1["query"].as_str().unwrap().contains(expression));
+        assert_eq!(error.retryability(), Retryability::Permanent);
+        assert!(detail.contains("operation=set_default, table=events, column=`status`"));
+        assert!(detail.contains("reason=invalidQuery"));
+        for sensitive in ["private-literal", "untrusted", "alter table"] {
+            assert!(!diagnostics.contains(sensitive));
+        }
+    }
+
+    /// Confirmed failures reading streamed data replace the job. Quota,
+    /// storage and concurrency backoff must keep the original request or poll.
+    #[tokio::test]
+    async fn streamed_data_failures_replace_jobs_and_transient_requests_keep_their_identity() {
+        let (client, server) = query_http_fixture(vec![
+            query_http_error(403, "apiLimitExceeded"),
+            query_http_error(400, "streamingDataUnavailable"),
+            query_http_error(409, "abortd"),
+            (200, json!({"jobComplete":false, "jobReference":{"jobId":"reading"}})),
+            query_http_error(400, "storageUnusable"),
+            query_http_error(400, "vortexDataUnavailable"),
+            (200, json!({"jobComplete":true})),
+        ])
+        .await;
+
+        let result = timeout(
+            Duration::from_secs(30),
+            execute_query(&client, "test-project", QueryRequest::new("select 1")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.job_complete, Some(true));
+
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 7);
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(requests[2], requests[3]);
+        assert!(requests[4].0.contains("/queries/reading?"));
+        assert_eq!(requests[4], requests[5]);
+        for index in [0, 2, 6] {
+            assert!(requests[index].1["requestId"].is_string());
+        }
+        assert_ne!(requests[0].1["requestId"], requests[2].1["requestId"]);
+        assert_ne!(requests[2].1["requestId"], requests[6].1["requestId"]);
+    }
+
+    /// Gateway errors with no BigQuery details used to fail during JSON
+    /// decoding. Recover with the original request identity, even for 4xx.
+    #[tokio::test]
+    async fn unstructured_http_errors_retry_the_original_request() {
+        let (client, server) = query_http_fixture(vec![
+            (408, json!("gateway timeout")),
+            (200, json!({"jobComplete": true})),
+        ])
+        .await;
+
+        timeout(
+            Duration::from_secs(10),
+            execute_query(&client, "test-project", QueryRequest::new("select 1")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let requests = server.await.unwrap();
+
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].1["requestId"].is_string());
+        assert_eq!(requests[0], requests[1]);
+    }
+
+    /// A proxy's 404 must not end the stale-stream recovery check.
+    #[tokio::test]
+    async fn unstructured_http_errors_do_not_signal_missing_resources() {
+        let (client, server) = query_http_fixture(vec![
+            (404, json!("untrusted")),
+            (404, json!({"error":{"code":404, "message":"untrusted", "status":"NOT_FOUND"}})),
+            (404, json!({"error":{"code":404, "message":"untrusted", "errors":[]}})),
+            (404, json!({"error":{"code":404, "message":"", "errors":[{"reason":"notFound"}]}})),
+        ])
+        .await;
+        let client = BigQueryClient::from_test_client(client);
+        let dataset = "sample".to_owned();
+        let table = "events".to_owned();
+
+        for error in [
+            client.table_exists(&dataset, &table).await.unwrap_err(),
+            client.dataset_exists(&dataset).await.unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), ErrorKind::DestinationIoError);
+            assert_eq!(error.retryability(), Retryability::Retryable);
+            assert!(error.detail().unwrap().contains("http_status=404"));
+            assert!(!format!("{error} {error:?}").contains("untrusted"));
+        }
+
+        assert!(!client.table_exists(&dataset, &table).await.unwrap());
+        assert!(!client.dataset_exists(&dataset).await.unwrap());
+        assert_eq!(server.await.unwrap().len(), 4);
+    }
+
+    /// A successful response may include warnings. Only a failed job
+    /// permits replacement, including when a result page needs a retry.
     #[tokio::test]
     async fn query_http_retries_preserve_job_and_page_boundaries() {
-        let error = |code, reason| {
-            json!({
-                "error": {"code": code, "message": "Temporary query failure", "errors": [{"reason": reason}]}
-            })
-        };
         let pending = |job_id| {
             json!({
                 "jobComplete": false,
@@ -468,20 +606,21 @@ mod tests {
             })
         };
         let (client, server) = query_http_fixture(vec![
-            (503, error(503, "backendError")),
+            query_http_error(503, "backendError"),
             (200, pending("first_job")),
-            (400, error(400, "jobRateLimitExceeded")),
+            query_http_error(400, "jobRateLimitExceeded"),
             (200, pending("replacement_job")),
-            (503, error(503, "backendError")),
+            query_http_error(503, "backendError"),
             (
                 200,
                 json!({
                     "jobComplete": true,
+                    "errors": [{"reason": "jobInternalError"}],
                     "schema": {"fields": [{"name": "value", "type": "INTEGER"}]},
                     "rows": [{"f": [{"v": "1"}]}], "pageToken": "next-page"
                 }),
             ),
-            (429, error(429, "rateLimitExceeded")),
+            query_http_error(429, "rateLimitExceeded"),
             (200, json!({"jobComplete": true, "rows": [{"f": [{"v": "2"}]}], "pageToken": ""})),
         ])
         .await;
@@ -516,6 +655,48 @@ mod tests {
             assert_eq!(rows.get_i64(0).unwrap(), Some(expected));
         }
         assert!(!rows.next_row());
+    }
+
+    /// A stopped job must stay stopped even when its diagnostics include a
+    /// transient cause. Keep its identity for manual investigation.
+    #[tokio::test]
+    async fn stopped_job_preserves_identity_without_resubmitting() {
+        let (client, server) = query_http_fixture(vec![
+            (
+                200,
+                json!({
+                    "jobComplete": false,
+                    "jobReference": {"jobId": "cancelled_job", "location": "asia-southeast1"}
+                }),
+            ),
+            (
+                499,
+                json!({"error": {
+                    "code": 499,
+                    "message": "untrusted",
+                    "errors": [{"reason": "stopped"}, {"reason": "jobBackendError"}]
+                }}),
+            ),
+        ])
+        .await;
+        let mut request = QueryRequest::new("select 1");
+        request.request_id = Some("original".to_owned());
+
+        let result =
+            timeout(Duration::from_secs(5), execute_query(&client, "test-project", request))
+                .await
+                .unwrap()
+                .unwrap_err();
+
+        assert_eq!(result.retryability(), Retryability::Permanent);
+        let detail = result.detail().unwrap();
+        for field in
+            ["request_id=original", "job_id=cancelled_job", "location=asia-southeast1", "stopped"]
+        {
+            assert!(detail.contains(field));
+        }
+        assert!(!detail.contains("untrusted"));
+        assert_eq!(server.await.unwrap().len(), 2);
     }
 
     /// Invalid requests and rejected queries stop without replay; dry runs
@@ -581,6 +762,7 @@ mod tests {
             "test-project",
             QueryRequest::new("select 1"),
             Instant::now(),
+            "operation=query",
         )
         .await
         .unwrap_err();
@@ -608,6 +790,7 @@ mod tests {
                 response,
                 started + QUERY_TIMEOUT,
                 "test-request",
+                "operation=query",
                 |reference, page_token| {
                     assert!(page_token.is_none());
                     assert_eq!(reference.job_id.as_deref(), Some("pending_job"));
@@ -648,6 +831,7 @@ mod tests {
             response,
             Instant::now() + QUERY_TIMEOUT,
             "test-request",
+            "operation=query",
             |reference, page_token| {
                 assert_eq!(reference.job_id.as_deref(), Some("completed_job"));
                 assert_eq!(reference.location.as_deref(), Some("europe-west1"));
@@ -696,6 +880,7 @@ mod tests {
                 response,
                 Instant::now() + QUERY_TIMEOUT,
                 "test-request",
+                "operation=query",
                 |_, _| async { panic!("invalid job identity must be rejected before polling") },
             )
             .await
@@ -719,6 +904,7 @@ mod tests {
             response,
             Instant::now() + QUERY_TIMEOUT,
             "test-request",
+            "operation=query",
             |_, _| async {
                 Err(etl_error!(ErrorKind::DestinationQueryFailed, "Injected query failure"))
             },
@@ -726,6 +912,46 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::DestinationQueryFailed);
+    }
+
+    #[test]
+    fn job_diagnostics_exclude_malformed_identifiers() {
+        for value in ["", "https://example.invalid", "job\nname", "雪", &"a".repeat(1025)] {
+            assert_eq!(super::diagnostic_id(Some(value)), "unknown");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_poll_throttling_keeps_the_job_until_the_deadline() {
+        let response = QueryResponse {
+            job_complete: Some(false),
+            job_reference: Some(JobReference {
+                job_id: Some("pending_job".to_owned()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let started = Instant::now();
+
+        let error = complete_query(
+            response,
+            started + QUERY_TIMEOUT,
+            "test-request",
+            "operation=create_or_replace_view",
+            |_, _| async {
+                retry_query_request(|| async { Err(query_response_error(403, "apiLimitExceeded")) })
+                    .await
+                    .map_err(bq_error_to_etl_error)
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(started.elapsed(), QUERY_TIMEOUT);
+        assert_eq!(error.retryability(), Retryability::Permanent);
+        let detail = error.detail().unwrap();
+        assert!(detail.contains("job_id=pending_job"));
+        assert!(detail.contains("request_id=test-request"));
     }
 
     /// Pending responses and stalled requests share one non-renewable budget.
@@ -743,18 +969,25 @@ mod tests {
                 }),
                 ..Default::default()
             };
-            let error = complete_query(response, deadline, "test-request", |_, _| async move {
-                if stalled {
-                    std::future::pending::<()>().await;
-                }
-                Ok(QueryResponse { job_complete: Some(false), ..Default::default() })
-            })
+            let error = complete_query(
+                response,
+                deadline,
+                "test-request",
+                "operation=create_table, table=events",
+                |_, _| async move {
+                    if stalled {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(QueryResponse { job_complete: Some(false), ..Default::default() })
+                },
+            )
             .await
             .unwrap_err();
             assert_eq!(Instant::now() - start, Duration::from_secs(5));
             // DestinationTimeout would authorize unsafe automatic DDL replay.
             assert_eq!(error.kind(), ErrorKind::DestinationQueryFailed);
             let detail = error.detail().unwrap();
+            assert!(detail.contains("operation=create_table, table=events"));
             assert!(detail.contains("request_id=test-request"));
             assert!(detail.contains("job_id=pending_job"));
             assert!(detail.contains("location=europe-west1"));
@@ -781,6 +1014,18 @@ mod tests {
             ("jobBackendError", 400, Retryability::Retryable, true),
             ("jobInternalError", 400, Retryability::Retryable, true),
             ("jobRateLimitExceeded", 400, Retryability::Retryable, true),
+            ("streamingDataUnavailable", 400, Retryability::Retryable, true),
+            ("vortexDataUnavailable", 400, Retryability::Retryable, true),
+            ("storageUnusable", 400, Retryability::Retryable, false),
+            ("apiLimitExceeded", 403, Retryability::Retryable, false),
+            ("abortd", 409, Retryability::Retryable, false),
+            ("streamingDataUnavailable", 503, Retryability::Retryable, false),
+            ("vortexDataUnavailable", 403, Retryability::Permanent, false),
+            ("duplicate", 409, Retryability::Permanent, false),
+            ("stopped", 499, Retryability::Permanent, false),
+            ("jobBackendError", 503, Retryability::Retryable, false),
+            ("jobRateLimitExceeded", 403, Retryability::Permanent, false),
+            ("tableUnavailable", 400, Retryability::Permanent, false),
             ("backendError", 500, Retryability::Retryable, false),
             ("internalError", 500, Retryability::Retryable, false),
             ("rateLimitExceeded", 403, Retryability::Retryable, false),
@@ -807,7 +1052,7 @@ mod tests {
         }
     }
 
-    /// Converting provider errors must preserve their types without making
+    /// Sanitizing provider errors must preserve classification without making
     /// permanent data, configuration, or authentication failures retryable.
     #[tokio::test(start_paused = true)]
     async fn typed_query_errors_preserve_classification_without_replay() {
@@ -833,7 +1078,7 @@ mod tests {
             ),
         ] {
             assert_eq!(provider_error.retryability(), Retryability::Permanent);
-            let provider_type = std::mem::discriminant(&provider_error);
+            let safe_summary = provider_error.to_string();
             let error = bq_error_to_etl_error(provider_error);
             let mut attempts = 0;
 
@@ -846,12 +1091,7 @@ mod tests {
 
             assert_eq!(attempts, 1);
             assert_eq!(returned.kind(), kind);
-            assert_eq!(
-                std::mem::discriminant(
-                    returned.source().unwrap().downcast_ref::<BQError>().unwrap()
-                ),
-                provider_type
-            );
+            assert_eq!(returned.source().unwrap().to_string(), safe_summary);
         }
     }
 
@@ -863,6 +1103,8 @@ mod tests {
             ("jobBackendError", 1, 2),
             ("jobInternalError", 1, 2),
             ("jobRateLimitExceeded", 10, 5),
+            ("streamingDataUnavailable", 1, 2),
+            ("vortexDataUnavailable", 10, 5),
             ("invalidQuery", 1, 1),
             ("backendError", 1, 1),
         ] {
