@@ -74,17 +74,6 @@ fn nesting_is_bounded_for_arrays_and_objects() {
     }
 }
 
-#[cfg(feature = "serde-json-arbitrary-precision")]
-#[test]
-fn conversion_to_value_preserves_postgres_numbers() {
-    let input = r#"{"price":19.90,"quantity":18446744073709551616,"scale":1e+5}"#;
-    let document: Json = input.parse().unwrap();
-
-    let value = Value::try_from(document).unwrap();
-
-    assert_eq!(value.to_string(), input);
-}
-
 #[test]
 fn both_writers_preserve_json_numbers() {
     let input = "[-0,1.00,1E309,0.1000000000000000000001,18446744073709551616]";

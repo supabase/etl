@@ -72,9 +72,6 @@
 //!   for SQLx connections
 //! - `tls-rustls-aws-lc-rs`: Use `aws-lc-rs` as the rustls cryptography backend
 //!   for SQLx connections
-//! - `serde-json-arbitrary-precision` (default) preserves numeric tokens when
-//!   converting [`data::Json`] to [`serde_json::Value`]. To avoid enabling this
-//!   behavior for other Serde users, disable defaults and select a TLS backend.
 //! - `egress`: Log source bytes acknowledged by the destination
 //! - `test-utils`: Enable testing utilities and mock implementations
 //! - `failpoints`: Enable fault injection for testing error scenarios

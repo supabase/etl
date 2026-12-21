@@ -9,10 +9,6 @@ rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
-[features]
-default = ["serde-json-arbitrary-precision"]
-serde-json-arbitrary-precision = ["serde_json/arbitrary_precision"]
-
 [dependencies]
 jiter = { workspace = true }
 serde_core = { workspace = true }

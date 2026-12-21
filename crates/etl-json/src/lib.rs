@@ -43,10 +43,9 @@ const MAX_SCRATCH_BYTES: usize = 64 * 1024;
 /// output reports the heap estimate and omits the contents.
 ///
 /// Import a [`serde_json::Value`] with [`From`]. Use [`TryFrom`] to recover an
-/// editable tree. The default `serde-json-arbitrary-precision` feature lets
-/// that tree preserve numeric tokens such as `19.90`. If disabled, conversion
-/// fails when the tree would change a token. Direct serialization preserves
-/// the same numbers with either setting.
+/// editable tree. The conversion fails if it would change a numeric token,
+/// for example by turning `19.90` into `19.9`. Serialize the document directly
+/// to preserve the original scale.
 #[derive(Clone, Default)]
 pub struct Json(Storage);
 

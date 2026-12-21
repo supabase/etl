@@ -210,11 +210,6 @@ jobs:
         uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-nextest@0.9.148
-      - name: Check JSON compatibility in isolation
-        # Workspace tests unify serde_json features with other crates' test dependencies.
-        run: |
-          cargo test --locked -p etl-json --test compatibility
-          cargo test --locked -p etl-json --no-default-features --test compatibility
       - name: Build test archive
         run: |
           mkdir -p target/ci
