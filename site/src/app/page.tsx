@@ -127,6 +127,7 @@ export default function HomePage() {
             <Link href="/guides/first-pipeline/">Docs</Link>
             <a href={siteConfig.supabaseDocs}>Supabase Pipelines (managed)</a>
             <a href={siteConfig.repository}>GitHub</a>
+            <a href={`${siteConfig.repository}/blob/main/CONTRIBUTING.md`}>Contributing</a>
             <a href={withBasePath('/llms.txt')}>llms.txt</a>
           </nav>
         </div>
