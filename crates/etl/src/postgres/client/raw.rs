@@ -409,11 +409,6 @@ impl PgReplicationClient {
         self.connection_updates_rx.clone()
     }
 
-    /// Returns the server version reported by this connection.
-    pub(super) fn server_version(&self) -> Option<NonZeroI32> {
-        self.server_version
-    }
-
     /// Returns the configured `wal_sender_timeout`, if PostgreSQL has it
     /// enabled.
     pub async fn get_wal_sender_timeout(&self) -> EtlResult<Option<Duration>> {
@@ -514,7 +509,6 @@ impl PgReplicationClient {
         })?;
 
         let connection_config = self.connection_config.clone();
-        let server_version = self.server_version;
         let connection_updates_rx = self.connection_updates_rx();
         let slot_creation_monitor = self.slot_creation_monitor.clone();
         let transaction = self.begin_tx().await?;
@@ -539,12 +533,8 @@ impl PgReplicationClient {
             .await
             .map_err(classify_table_copy_error)?;
 
-        let transaction = PgReplicationTransaction::new(
-            transaction,
-            connection_config,
-            server_version,
-            connection_updates_rx,
-        );
+        let transaction =
+            PgReplicationTransaction::new(transaction, connection_config, connection_updates_rx);
         // A rename/replacement can race name resolution, and ATTACH can add a
         // descendant without conflicting with ACCESS SHARE. Reject any snapshot
         // relation not already protected before the snapshot.

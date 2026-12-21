@@ -14,7 +14,6 @@ use etl::{
         pipeline::test_slot_name,
     },
 };
-use etl_postgres::{below_version, version::POSTGRES_15};
 use etl_telemetry::tracing::init_test_tracing;
 use futures::StreamExt;
 use pg_escape::quote_identifier;
@@ -263,11 +262,6 @@ async fn table_copy_stream_quotes_names_and_respects_row_filter() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
-    // Publication row filters require PostgreSQL 15+.
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for row filters");
-        return;
-    }
     let publication_name = r#"pub'"; select 1; --\"#;
     let column_name = r#"age'"; select 1; --\"#;
     let quoted_column = quote_identifier(column_name);

@@ -1,10 +1,8 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
-    num::NonZeroI32,
 };
 
-use etl_postgres::{below_version, version::POSTGRES_15};
 use pg_escape::{quote_identifier, quote_literal};
 use tokio::sync::watch;
 use tokio_postgres::{CopyOutStream, SimpleQueryMessage, Transaction};
@@ -229,8 +227,6 @@ impl PlannedCtidPartition {
 struct PgReplicationTransactionCore<'a> {
     /// The underlying PostgreSQL transaction.
     transaction: Transaction<'a>,
-    /// The server version observed on the owning connection.
-    server_version: Option<NonZeroI32>,
     /// Updates emitted by the owning connection task.
     connection_updates_rx: watch::Receiver<PostgresConnectionUpdate>,
 }
@@ -239,10 +235,9 @@ impl<'a> PgReplicationTransactionCore<'a> {
     /// Wraps a transaction and its connection metadata.
     fn new(
         transaction: Transaction<'a>,
-        server_version: Option<NonZeroI32>,
         connection_updates_rx: watch::Receiver<PostgresConnectionUpdate>,
     ) -> Self {
-        Self { transaction, server_version, connection_updates_rx }
+        Self { transaction, connection_updates_rx }
     }
 
     /// Returns this transaction as a query target.
@@ -508,7 +503,7 @@ impl<'a> PgReplicationTransactionCore<'a> {
         publication_name: Option<&str>,
     ) -> EtlResult<(TableName, Option<String>)> {
         let row_filter = match publication_name {
-            Some(publication_name) if !below_version!(self.server_version, POSTGRES_15) => {
+            Some(publication_name) => {
                 format!(
                     "(select pg_catalog.pg_get_expr(pr.prqual, pr.prrelid)
                       from pg_catalog.pg_publication p
@@ -523,8 +518,7 @@ impl<'a> PgReplicationTransactionCore<'a> {
                     quote_literal(publication_name),
                 )
             }
-            // PostgreSQL 14 has no publication row filters or rowfilter column.
-            _ => "null::text".to_owned(),
+            None => "null::text".to_owned(),
         };
         let query = format!(
             "select n.nspname as schema_name, c.relname as table_name,
@@ -687,9 +681,7 @@ impl<'a> PgReplicationTransactionCore<'a> {
 
 impl fmt::Debug for PgReplicationTransactionCore<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PgReplicationTransactionCore")
-            .field("server_version", &self.server_version)
-            .finish_non_exhaustive()
+        f.debug_struct("PgReplicationTransactionCore").finish_non_exhaustive()
     }
 }
 
@@ -714,11 +706,9 @@ impl<'a> PgReplicationTransaction<'a> {
     pub(super) fn new(
         transaction: Transaction<'a>,
         connection_config: PgReplicationConnectionConfig,
-        server_version: Option<NonZeroI32>,
         connection_updates_rx: watch::Receiver<PostgresConnectionUpdate>,
     ) -> Self {
-        let core =
-            PgReplicationTransactionCore::new(transaction, server_version, connection_updates_rx);
+        let core = PgReplicationTransactionCore::new(transaction, connection_updates_rx);
 
         Self { core, connection_config }
     }
@@ -850,11 +840,9 @@ impl<'a> PgChildReplicationTransaction<'a> {
     /// Creates a new transaction for an already pinned child connection.
     pub(super) fn new(
         transaction: Transaction<'a>,
-        server_version: Option<NonZeroI32>,
         connection_updates_rx: watch::Receiver<PostgresConnectionUpdate>,
     ) -> Self {
-        let core =
-            PgReplicationTransactionCore::new(transaction, server_version, connection_updates_rx);
+        let core = PgReplicationTransactionCore::new(transaction, connection_updates_rx);
 
         Self { core, locked_relations: HashSet::new() }
     }

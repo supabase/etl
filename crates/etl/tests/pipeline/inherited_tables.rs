@@ -16,7 +16,6 @@ use etl::{
         test_destination_wrapper::TestDestinationWrapper,
     },
 };
-use etl_postgres::{below_version, version::POSTGRES_15};
 use etl_telemetry::tracing::init_test_tracing;
 
 /// Extracts the fixture's integer key and text value.
@@ -44,9 +43,6 @@ async fn assert_inheritance_copy_scope(
 ) {
     init_test_tracing();
     let database = spawn_source_database().await;
-    if row_filter.is_some() && below_version!(database.server_version(), POSTGRES_15) {
-        return;
-    }
     let client = database.client.as_ref().unwrap();
     client
         .batch_execute(

@@ -33,7 +33,6 @@ impl ChildPgReplicationClient {
         &mut self,
         snapshot_id: &str,
     ) -> EtlResult<PgChildReplicationTransaction<'_>> {
-        let server_version = self.client.server_version();
         let connection_updates_rx = self.client.connection_updates_rx();
         let transaction = self.client.begin_tx().await?;
 
@@ -41,6 +40,6 @@ impl ChildPgReplicationClient {
             .simple_query(&format!("set transaction snapshot {};", quote_literal(snapshot_id)))
             .await?;
 
-        Ok(PgChildReplicationTransaction::new(transaction, server_version, connection_updates_rx))
+        Ok(PgChildReplicationTransaction::new(transaction, connection_updates_rx))
     }
 }

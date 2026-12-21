@@ -23,7 +23,6 @@ use etl::{
     },
 };
 use etl_config::shared::TableSyncCopyConfig;
-use etl_postgres::{below_version, version::POSTGRES_15};
 use etl_telemetry::tracing::init_test_tracing;
 use pg_escape::quote_identifier;
 use tokio_postgres::types::Type;
@@ -310,40 +309,51 @@ async fn assert_nested_partition_pipeline_row_filter_case(
     init_test_tracing();
     let database = spawn_source_database().await;
 
-    if below_version!(database.server_version(), POSTGRES_15) {
-        return;
-    }
-
     let hierarchy = create_nested_partition_hierarchy(&database, test_table_name(test_name)).await;
 
+    // The January leaf already satisfies the month filter. Add excluded rows
+    // in that same leaf and spread it across heap blocks for parallel COPY.
     database
         .run_sql(&format!(
-            "insert into {} (data, partition_year, partition_month) values
-             ('initial_2025_01', 2025, 1),
-             ('initial_2025_02', 2025, 2),
-             ('initial_2026_01', 2026, 1),
-             ('initial_2026_02', 2026, 2)",
+            "insert into {} (id, data, partition_year, partition_month) values
+             (1, 'initial_2025_01', 2025, 1),
+             (2, 'initial_2025_02', 2025, 2),
+             (3, 'initial_2026_01', 2026, 1),
+             (4, 'initial_2026_02', 2026, 2)
+             union all
+             select id, 'excluded', 2026, 1 from generate_series(5, 260) as id",
             hierarchy.root_table_name.as_quoted_identifier()
         ))
         .await
         .unwrap();
 
-    let (publication_table_name, expected_copy_counts) = match published_partition_target {
-        PublishedPartitionTarget::Top => {
-            (hierarchy.root_table_name.clone(), vec![(hierarchy.root_table_id, 2)])
-        }
+    let january_row = |id, year| {
+        TableRow::new(vec![
+            Cell::I64(id),
+            Cell::String(format!("initial_{year}_01")),
+            Cell::I32(year),
+            Cell::I32(1),
+        ])
+    };
+    let (publication_table_name, table_id, expected_rows) = match published_partition_target {
+        PublishedPartitionTarget::Top => (
+            hierarchy.root_table_name,
+            hierarchy.root_table_id,
+            vec![january_row(1, 2025), january_row(3, 2026)],
+        ),
         PublishedPartitionTarget::Middle => {
-            (hierarchy.p_2026_table_name.clone(), vec![(hierarchy.p_2026_table_id, 1)])
+            (hierarchy.p_2026_table_name, hierarchy.p_2026_table_id, vec![january_row(3, 2026)])
         }
         PublishedPartitionTarget::Leaf => (
             partition_table_name(&hierarchy.p_2026_table_name, "01"),
-            vec![(hierarchy.p_2026_01_table_id, 1)],
+            hierarchy.p_2026_01_table_id,
+            vec![january_row(3, 2026)],
         ),
     };
     let publication_name = format!("pub_{test_name}");
     database
         .run_sql(&format!(
-            "create publication {} for table {} where (partition_month = 1) with \
+            "create publication {} for table {} where (partition_month = 1 and id < 5) with \
              (publish_via_partition_root = true)",
             quote_identifier(&publication_name),
             publication_table_name.as_quoted_identifier()
@@ -365,20 +375,22 @@ async fn assert_nested_partition_pipeline_row_filter_case(
     .with_max_copy_connections_per_table(table_copy_mode.max_copy_connections_per_table())
     .build();
 
-    let mut sync_complete_notifies = Vec::new();
-    for (table_id, _) in &expected_copy_counts {
-        sync_complete_notifies.push(state_store.notify_on_table_sync_complete(*table_id).await);
-    }
+    let sync_complete = state_store.notify_on_table_sync_complete(table_id).await;
 
     pipeline.start().await.unwrap();
-    for notify in &sync_complete_notifies {
-        notify.notified().await;
-    }
+    sync_complete.notified().await;
 
-    let _ = pipeline.shutdown_and_wait().await;
+    pipeline.shutdown_and_wait().await.unwrap();
 
-    let table_rows = destination.get_table_rows().await;
-    assert_table_row_counts(&table_rows, &expected_copy_counts);
+    let mut table_rows = destination.get_table_rows().await;
+    assert_eq!(table_rows.len(), 1);
+    let mut copied_rows = table_rows.remove(&table_id).unwrap();
+    // Parallel workers can finish copying the leaf partitions in either order.
+    copied_rows.sort_unstable_by_key(|row| match row.values()[0] {
+        Cell::I64(id) => id,
+        _ => panic!("Expected a bigint id"),
+    });
+    assert_eq!(copied_rows, expected_rows);
 }
 
 /// Checks that COPY and CDC use the row filter and columns of the published
@@ -388,9 +400,6 @@ async fn assert_partition_identity_filters(publish_via_partition_root: bool) {
 
     let database = spawn_source_database().await;
     let client = database.client.as_ref().unwrap();
-    if below_version!(database.server_version(), POSTGRES_15) {
-        return;
-    }
 
     let table_name = test_table_name("filtered_partitions");
     let (root_id, leaf_ids) =
@@ -1365,11 +1374,6 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
     init_test_tracing();
     let database = spawn_source_database().await;
 
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for FOR TABLES IN SCHEMA");
-        return;
-    }
-
     let table_name = test_table_name("partitioned_events_schema_detach");
     let partition_specs = [("p1", "from (1) to (100)"), ("p2", "from (100) to (200)")];
 
@@ -1480,16 +1484,10 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
 /// Tests that a detached partition is discovered as a new table after pipeline
 /// restart with FOR TABLES IN SCHEMA publication. After restart, the detached
 /// partition in the same schema should be discovered and its data replicated.
-/// Requires PostgreSQL 15+ for FOR TABLES IN SCHEMA support.
 #[tokio::test(flavor = "multi_thread")]
 async fn schema_publication_copies_detached_partition_after_restart() {
     init_test_tracing();
     let database = spawn_source_database().await;
-
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for FOR TABLES IN SCHEMA");
-        return;
-    }
 
     let table_name = test_table_name("partitioned_events_schema_restart");
     let partition_specs = [("p1", "from (1) to (100)"), ("p2", "from (100) to (200)")];

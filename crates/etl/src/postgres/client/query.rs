@@ -42,34 +42,16 @@ fn create_slot_query(
         ReplicationSlotPersistence::Temporary => " TEMPORARY",
     };
 
-    if config.failover {
-        // PostgreSQL's legacy syntax accepts the snapshot action but has no
-        // place for FAILOVER. The parenthesized PostgreSQL 17+ syntax combines
-        // both.
-        let snapshot_option = match snapshot_action {
-            SnapshotAction::Use => "'use'",
-            SnapshotAction::NoExport => "'nothing'",
-        };
-        format!(
-            r#"CREATE_REPLICATION_SLOT {}{} LOGICAL pgoutput (SNAPSHOT {}, FAILOVER)"#,
-            quote_identifier(slot_name),
-            temporary,
-            snapshot_option
-        )
-    } else {
-        // Retain the legacy form for compatibility with PostgreSQL 14 through
-        // 16.
-        let snapshot_option = match snapshot_action {
-            SnapshotAction::Use => "USE_SNAPSHOT",
-            SnapshotAction::NoExport => "NOEXPORT_SNAPSHOT",
-        };
-        format!(
-            r#"CREATE_REPLICATION_SLOT {}{} LOGICAL pgoutput {}"#,
-            quote_identifier(slot_name),
-            temporary,
-            snapshot_option
-        )
-    }
+    let snapshot = match snapshot_action {
+        SnapshotAction::Use => "'use'",
+        SnapshotAction::NoExport => "'nothing'",
+    };
+    let failover = if config.failover { ", FAILOVER" } else { "" };
+
+    format!(
+        "CREATE_REPLICATION_SLOT {}{temporary} LOGICAL pgoutput (SNAPSHOT {snapshot}{failover})",
+        quote_identifier(slot_name),
+    )
 }
 
 /// Private executor for query helpers shared by replication transactions.

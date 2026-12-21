@@ -16,11 +16,7 @@ use etl::{
         test_schema::create_partitioned_table,
     },
 };
-use etl_postgres::{
-    below_version,
-    tokio::test_utils::{PgDatabase, id_column_schema},
-    version::POSTGRES_15,
-};
+use etl_postgres::tokio::test_utils::{PgDatabase, id_column_schema};
 use etl_telemetry::tracing::init_test_tracing;
 use pg_escape::quote_identifier;
 use tokio_postgres::{Client, types::Type};
@@ -138,12 +134,6 @@ async fn assert_publication_table_ids_for_expanded_publication(
     init_test_tracing();
     let database = spawn_source_database().await;
 
-    if matches!(expansion, PublicationExpansion::Schema)
-        && below_version!(database.server_version(), POSTGRES_15)
-    {
-        return;
-    }
-
     let client = PgReplicationClient::connect(database.config.clone()).await.unwrap();
     let table_name = test_table_name(test_name);
     let (parent_table_id, partition_table_ids) = create_partitioned_table(
@@ -220,11 +210,6 @@ async fn assert_publication_replicates_all_columns(table_specification: &str) {
     init_test_tracing();
     let database = spawn_source_database().await;
 
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for publication column metadata");
-        return;
-    }
-
     let table_name = test_table_name("table_1");
     let table_id = database
         .create_table(
@@ -263,11 +248,6 @@ async fn assert_publication_replicates_all_columns(table_specification: &str) {
 async fn get_replicated_column_names_respects_column_filter() {
     init_test_tracing();
     let database = spawn_source_database().await;
-
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for column filters");
-        return;
-    }
 
     let test_table_name = test_table_name("table_1");
     let test_table_id = database
@@ -362,11 +342,6 @@ async fn get_replicated_column_names_for_tables_in_schema_publication() {
 async fn get_replicated_column_names_errors_when_table_not_in_publication() {
     init_test_tracing();
     let database = spawn_source_database().await;
-
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for column filters");
-        return;
-    }
 
     let table_1_name = test_table_name("table_1");
     let table_1_id = database

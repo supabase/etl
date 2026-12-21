@@ -249,9 +249,7 @@ async fn table_sync_handover_preserves_decoder_across_post_handoff_noop_ddl() {
     // the table-owned messages but still writes each transaction's commit.
     // Acknowledging the apply commits proves that its pgoutput connection has
     // already sent and cached the table's Relation before handoff. Wait for
-    // these transactions by xid: PostgreSQL 14 also streams empty transactions
-    // such as autovacuum's catalog ANALYZE, so a global commit count can skip
-    // past its target within one batch.
+    // each transaction by xid so the barrier covers every catchup row.
     let mut catchup_commit_notifies = Vec::with_capacity(catchup_rows);
     for i in copied_rows + 1..=copied_rows + catchup_rows {
         let transaction = database.begin_transaction().await;
