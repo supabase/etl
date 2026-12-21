@@ -9,7 +9,7 @@ pipeline managed by Supabase, see the [Supabase Pipelines setup guide](https://s
 
 ## Prerequisites
 
-- PostgreSQL 14 through 19. See [version compatibility](#version-compatibility).
+- PostgreSQL 15 through 19. See [version compatibility](#version-compatibility).
 - Permission to configure logical WAL and restart Postgres if needed.
 - An administrator who can install the ETL source migrations.
 
@@ -409,8 +409,8 @@ pipeline until you choose to add them.
 create publication my_publication for table public.users, public.orders;
 ```
 
-On PostgreSQL 15 or later, `FOR TABLES IN SCHEMA public, analytics` also
-includes future tables in those schemas. ETL discovers membership changes
+`FOR TABLES IN SCHEMA public, analytics` also includes future tables in
+those schemas. ETL discovers membership changes
 [at startup](#managing-publications). To stream only inserts, add
 `WITH (publish = 'insert')` to the statement. This still copies existing rows
 during initial sync.
@@ -433,8 +433,8 @@ with `FOR TABLES IN SCHEMA etl` can include future tables even when the
 schema is empty. Database-wide publications, including PostgreSQL 19's
 `FOR ALL TABLES EXCEPT`, can also pick up new state tables.
 
-On PostgreSQL 15 or later, run this query in the source database before
-starting ETL and after changing the publication:
+Run this query in the source database before starting ETL and after
+changing the publication.
 
 ```sql
 select p.puballtables as all_tables,
@@ -452,10 +452,9 @@ where p.pubname = 'my_publication';
 ```
 
 Expect one row with all three values `false`. An empty result means the
-publication does not exist in this database. On PostgreSQL 14, omit the
-`publishes_etl_schema` expression because schema publications aren't
-available. If any value is `true`, use an [explicit list of application
-tables](#creating-publications) and [verify membership](#complete-configuration-example).
+publication does not exist in this database. If any value is `true`, use an
+[explicit list of application tables](#creating-publications) and
+[verify membership](#complete-configuration-example).
 
 ### Partitioned Tables
 
@@ -463,7 +462,7 @@ At startup, ETL follows the table identities returned by
 `pg_get_publication_tables()`. For a partitioned table or subtree such as
 `orders_2026`, choose the layout with `publish_via_partition_root`.
 
-| Setting | Destination tables | Row filters on PostgreSQL 15+ |
+| Setting | Destination tables | Row filters |
 | --- | --- | --- |
 | `true` | One table for the published root, such as `orders_2026` | Root filter |
 | `false` | One per leaf, such as `orders_2026_01` and `orders_2026_02` | Each leaf's filter |
@@ -505,11 +504,11 @@ order by schemaname, tablename;
 
 ## Version Compatibility
 
-ETL supports PostgreSQL 14 through 19.
+ETL supports PostgreSQL 15 through 19.
 
-| Feature | Minimum PostgreSQL version |
+| Feature | Minimum PostgreSQL version supported by ETL |
 | --- | --- |
-| Table and partition publications | 14 |
+| Table and partition publications | 15 |
 | Column lists, row filters, and `FOR TABLES IN SCHEMA` | 15 |
 | Logical decoding on physical read replicas | 16 |
 | Failover logical slots | 17 |

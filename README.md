@@ -36,7 +36,7 @@ is the managed version of Supabase ETL.
 
 ## Supported destinations
 
-You’ll need [PostgreSQL 14–19 with logical replication enabled](https://supabase.github.io/etl/guides/configure-postgres/).
+You’ll need [PostgreSQL 15–19 with logical replication enabled](https://supabase.github.io/etl/guides/configure-postgres/).
 The standalone replicator and Rust library support the same destinations.
 
 | Destination | How it works |

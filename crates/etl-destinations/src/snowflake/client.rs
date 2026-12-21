@@ -2433,4 +2433,82 @@ mod tests {
         let mut next_setup = Box::pin(client.lock_table(table_id));
         assert!(poll_once(next_setup.as_mut()).is_ready());
     }
+
+    /// A full update that changes a materializable primary key fails closed
+    /// before any stream request is sent.
+    #[tokio::test]
+    async fn full_update_primary_key_change_fails_closed_before_append() {
+        let (destination, stream, schemas, _) = recording_destination(1, false).await;
+        let schema = &schemas[0];
+        let error = write_events(
+            &destination,
+            WriteEventsDurability::RequireDurable,
+            vec![
+                insert_event(schema, 0),
+                Event::Update(UpdateEvent {
+                    commit_lsn: 10.into(),
+                    tx_ordinal: 1,
+                    replicated_table_schema: schema.clone(),
+                    old_table_row: Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(1)]))),
+                    updated_table_row: UpdatedTableRow::Full(TableRow::new(vec![
+                        Cell::I32(2),
+                        Cell::String("updated".to_owned()),
+                    ])),
+                }),
+            ],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), etl::error::ErrorKind::SourceReplicaIdentityError);
+        assert!(stream.requests.lock().unwrap().is_empty());
+        destination.shutdown().await.unwrap();
+    }
+
+    /// Replaying an already-committed key-changing update must skip it during
+    /// offset reconciliation before normalization runs, while still appending
+    /// subsequent new events.
+    #[tokio::test]
+    async fn replaying_committed_key_changing_update_skips_before_normalization() {
+        let (destination, stream, schemas, _) = recording_destination(1, false).await;
+        let schema = &schemas[0];
+        let committed_offset = OffsetToken::new(10.into(), 1);
+        destination.shutdown().await.unwrap();
+
+        // Simulate an upgraded ETL restart where an earlier version already
+        // committed the key-changing update at `10/1` to Snowflake.
+        stream.statuses.lock().unwrap().get_mut("table_1").unwrap().offset_token =
+            Some(committed_offset);
+        let restarted_client = recording_client(Arc::clone(&stream));
+        let store = TestStore::new();
+        prepare_recording_table(&restarted_client, &store, schema, "table_1".to_owned()).await;
+        let restarted = Destination::new(restarted_client, store);
+
+        let status = write_events(
+            &restarted,
+            WriteEventsDurability::RequireDurable,
+            vec![
+                Event::Update(UpdateEvent {
+                    commit_lsn: 10.into(),
+                    tx_ordinal: 1,
+                    replicated_table_schema: schema.clone(),
+                    old_table_row: Some(OldTableRow::Key(TableRow::new(vec![Cell::I32(1)]))),
+                    updated_table_row: UpdatedTableRow::Full(TableRow::new(vec![
+                        Cell::I32(2),
+                        Cell::String("updated".to_owned()),
+                    ])),
+                }),
+                insert_event(schema, 2),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(status, DestinationWriteStatus::Durable);
+        restarted.shutdown().await.unwrap();
+
+        let requests = stream.requests.lock().unwrap();
+        let rows: Vec<_> = requests.iter().flat_map(|request| &request.rows).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["_cdc_operation"], "insert");
+        assert_eq!(rows[0]["_cdc_sequence_number"], OffsetToken::new(10.into(), 2).to_string());
+    }
 }

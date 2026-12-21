@@ -29,6 +29,7 @@ egress = ["etl/egress"]
 
 [dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
+base64 = { workspace = true, features = ["alloc"] }
 configcat = { workspace = true }
 etl = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
 etl-config = { workspace = true }
@@ -44,6 +45,7 @@ secrecy = { workspace = true }
 sentry = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "migrate"] }
 
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
