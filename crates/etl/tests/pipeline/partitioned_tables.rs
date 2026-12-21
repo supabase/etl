@@ -313,26 +313,37 @@ async fn assert_nested_partition_pipeline_row_filter_case(
 
     database
         .run_sql(&format!(
-            "insert into {} (data, partition_year, partition_month) values
-             ('initial_2025_01', 2025, 1),
-             ('initial_2025_02', 2025, 2),
-             ('initial_2026_01', 2026, 1),
-             ('initial_2026_02', 2026, 2)",
+            "insert into {} (id, data, partition_year, partition_month) values
+             (1, 'initial_2025_01', 2025, 1),
+             (2, 'initial_2025_02', 2025, 2),
+             (3, 'initial_2026_01', 2026, 1),
+             (4, 'initial_2026_02', 2026, 2)",
             hierarchy.root_table_name.as_quoted_identifier()
         ))
         .await
         .unwrap();
 
-    let (publication_table_name, expected_copy_counts) = match published_partition_target {
-        PublishedPartitionTarget::Top => {
-            (hierarchy.root_table_name.clone(), vec![(hierarchy.root_table_id, 2)])
-        }
+    let january_row = |id, year| {
+        TableRow::new(vec![
+            Cell::I64(id),
+            Cell::String(format!("initial_{year}_01")),
+            Cell::I32(year),
+            Cell::I32(1),
+        ])
+    };
+    let (publication_table_name, table_id, expected_rows) = match published_partition_target {
+        PublishedPartitionTarget::Top => (
+            hierarchy.root_table_name,
+            hierarchy.root_table_id,
+            vec![january_row(1, 2025), january_row(3, 2026)],
+        ),
         PublishedPartitionTarget::Middle => {
-            (hierarchy.p_2026_table_name.clone(), vec![(hierarchy.p_2026_table_id, 1)])
+            (hierarchy.p_2026_table_name, hierarchy.p_2026_table_id, vec![january_row(3, 2026)])
         }
         PublishedPartitionTarget::Leaf => (
             partition_table_name(&hierarchy.p_2026_table_name, "01"),
-            vec![(hierarchy.p_2026_01_table_id, 1)],
+            hierarchy.p_2026_01_table_id,
+            vec![january_row(3, 2026)],
         ),
     };
     let publication_name = format!("pub_{test_name}");
@@ -360,20 +371,22 @@ async fn assert_nested_partition_pipeline_row_filter_case(
     .with_max_copy_connections_per_table(table_copy_mode.max_copy_connections_per_table())
     .build();
 
-    let mut sync_complete_notifies = Vec::new();
-    for (table_id, _) in &expected_copy_counts {
-        sync_complete_notifies.push(state_store.notify_on_table_sync_complete(*table_id).await);
-    }
+    let sync_complete = state_store.notify_on_table_sync_complete(table_id).await;
 
     pipeline.start().await.unwrap();
-    for notify in &sync_complete_notifies {
-        notify.notified().await;
-    }
+    sync_complete.notified().await;
 
-    let _ = pipeline.shutdown_and_wait().await;
+    pipeline.shutdown_and_wait().await.unwrap();
 
-    let table_rows = destination.get_table_rows().await;
-    assert_table_row_counts(&table_rows, &expected_copy_counts);
+    let mut table_rows = destination.get_table_rows().await;
+    assert_eq!(table_rows.len(), 1);
+    let mut copied_rows = table_rows.remove(&table_id).unwrap();
+    // Parallel workers can finish copying the leaf partitions in either order.
+    copied_rows.sort_unstable_by_key(|row| match row.values()[0] {
+        Cell::I64(id) => id,
+        _ => panic!("Expected a bigint id"),
+    });
+    assert_eq!(copied_rows, expected_rows);
 }
 
 /// Checks that COPY and CDC use the row filter and columns of the published

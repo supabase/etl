@@ -43,9 +43,9 @@ impl fmt::Display for PostgresConnectionUpdate {
 /// Internal snapshot action for `CREATE_REPLICATION_SLOT`.
 #[derive(Debug)]
 pub(super) enum SnapshotAction {
-    /// `USE_SNAPSHOT` - uses the snapshot in the current transaction.
+    /// Uses the snapshot in the current transaction.
     Use,
-    /// `NOEXPORT_SNAPSHOT` - neither exports nor uses the snapshot.
+    /// Neither exports nor uses the snapshot.
     NoExport,
 }
 
