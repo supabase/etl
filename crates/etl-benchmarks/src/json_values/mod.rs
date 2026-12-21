@@ -10,9 +10,7 @@ use std::{
 use etl::data::Json;
 use serde_json::Value;
 
-use crate::measure::{compare, compare_with_writer};
-
-etl_benchmarks::replicator_allocator!();
+use crate::json_values::measure::{compare, compare_with_writer};
 
 /// Match the destination path that formats values into a reusable string.
 fn display(output: &mut Vec<u8>, value: &impl Display) -> io::Result<()> {
@@ -99,7 +97,12 @@ fn fixtures() -> Vec<(&'static str, Vec<String>)> {
     ]
 }
 
-fn main() -> anyhow::Result<()> {
+/// Compares the two JSON representations on synthetic batches.
+///
+/// # Errors
+///
+/// Returns an error if allocation counters, parsing or serialization fail.
+pub fn main() -> anyhow::Result<()> {
     println!(
         "fixture     representation    parse ns    encode ns    drop ns    total ns    allocated \
          B    retained B    cold B   bytes match"
