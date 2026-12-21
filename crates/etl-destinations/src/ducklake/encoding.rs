@@ -1028,7 +1028,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             array_cell_to_sql_literal(&ArrayCell::Json(vec![
-                Some(serde_json::json!({"a": 1})),
+                Some(serde_json::json!({"a": 1}).into()),
                 None,
             ])),
             "[CAST('{\"a\":1}' AS JSON), NULL]"
@@ -1480,7 +1480,7 @@ pub(super) mod tests {
             1,
             false,
         )]);
-        let rows = vec![TableRow::new(vec![Cell::Json(serde_json::json!({"id": 1}))])];
+        let rows = vec![TableRow::new(vec![Cell::Json(serde_json::json!({"id": 1}).into())])];
 
         let (prepared, _) = prepare_copy_rows(&schema, rows).unwrap();
 
@@ -1569,7 +1569,7 @@ pub(super) mod tests {
 
         use chrono::{DateTime, FixedOffset, NaiveDateTime, Utc};
         use etl::{
-            data::{PgNumeric, PgTimeTz},
+            data::{Json, PgNumeric, PgTimeTz},
             test_utils::property::{
                 any_f32, any_f64, f32_matches, f64_matches, pg_text, pg_time, run_property,
             },
@@ -1819,7 +1819,7 @@ pub(super) mod tests {
         }
 
         /// Nested JSON documents with escaped strings and wide numbers.
-        pub(in crate::ducklake) fn json_value() -> impl Strategy<Value = serde_json::Value> {
+        pub(in crate::ducklake) fn json_value() -> impl Strategy<Value = Json> {
             let leaf = prop_oneof![
                 Just(serde_json::Value::Null),
                 any::<bool>().prop_map(serde_json::Value::Bool),
@@ -1833,6 +1833,7 @@ pub(super) mod tests {
                         .prop_map(|map| serde_json::Value::Object(map.into_iter().collect())),
                 ]
             })
+            .prop_map(Json::from)
         }
 
         /// Renders `digits` as a decimal integer without leading zeros.

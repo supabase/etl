@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio_postgres::types::{PgLsn, Type};
 
 use crate::{
-    data::{Cell, OldTableRow, TableRow, UpdatedTableRow},
+    data::{Cell, Json, OldTableRow, TableRow, UpdatedTableRow},
     error::EtlResult,
     postgres::codec::{self, RelationSchemaMismatchKind, SchemaChangeMessage},
     schema::{
@@ -157,6 +157,25 @@ pub fn parse_copy_row(data: &[u8]) -> EtlResult<TableRow> {
 /// differently; that panic is the fuzz target's finding signal.
 pub fn check_time_fast_paths(value: &str) {
     codec::check_fast_paths_match_chrono(value);
+}
+
+/// Checks that both JSON writers agree and preserve the document.
+///
+/// # Panics
+///
+/// Panics if a valid document fails to serialize, the writers disagree, or
+/// parsing the output fails to reproduce the original document.
+pub fn check_json_document(value: &str) {
+    let Ok(document) = value.parse::<Json>() else {
+        return;
+    };
+
+    let text = document.to_string();
+    let serialized = serde_json::to_string(&document).expect("Failed to serialize JSON");
+    let reparsed = text.parse::<Json>().expect("Failed to reparse JSON");
+
+    assert_eq!(serialized, text);
+    assert_eq!(reparsed, document);
 }
 
 /// Checks the parse, print, parse stability of a numeric text value.

@@ -1,7 +1,7 @@
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use uuid::Uuid;
 
-use crate::data::{Date, PgNumeric, PgTime, PgTimeTz, Timestamp};
+use crate::data::{Date, Json, PgNumeric, PgTime, PgTimeTz, Timestamp};
 
 /// Represents a single database cell value with support for Postgres types.
 ///
@@ -52,8 +52,9 @@ pub enum Cell {
     TimestampTz(Timestamp<DateTime<Utc>>),
     /// UUID (Universally Unique Identifier)
     Uuid(Uuid),
-    /// JSON data as parsed value
-    Json(serde_json::Value),
+    /// Parsed [`crate::data::Json`] document. JSON null is distinct from
+    /// [`Cell::Null`].
+    Json(Json),
     /// Raw byte data
     Bytes(Vec<u8>),
     /// Array of values with nullable elements
@@ -79,7 +80,7 @@ impl Cell {
             Cell::Timestamp(t) => *t = Timestamp::Value(NaiveDateTime::default()),
             Cell::TimestampTz(t) => *t = Timestamp::Value(DateTime::<Utc>::default()),
             Cell::Uuid(u) => *u = Uuid::default(),
-            Cell::Json(j) => *j = serde_json::Value::default(),
+            Cell::Json(j) => *j = Json::default(),
             Cell::U32(u) => *u = 0,
             Cell::Bytes(b) => b.clear(),
             Cell::Array(vec) => {
@@ -130,8 +131,9 @@ pub enum ArrayCell {
     TimestampTz(Vec<Option<Timestamp<DateTime<Utc>>>>),
     /// Array of nullable UUIDs
     Uuid(Vec<Option<Uuid>>),
-    /// Array of nullable JSON values
-    Json(Vec<Option<serde_json::Value>>),
+    /// Parsed [`crate::data::Json`] documents. A missing element represents SQL
+    /// NULL.
+    Json(Vec<Option<Json>>),
     /// Array of nullable byte arrays
     Bytes(Vec<Option<Vec<u8>>>),
 }

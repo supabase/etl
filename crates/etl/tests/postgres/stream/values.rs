@@ -736,10 +736,13 @@ fn assert_type_matrix_row(row: &TableRow, column_schemas: &[ColumnSchema]) {
         ))
     );
     assert_eq!(cell(row, column_schemas, "uuid_col"), &Cell::Uuid(MATRIX_UUID.parse().unwrap()));
-    assert_eq!(cell(row, column_schemas, "json_col"), &Cell::Json(json!({"kind": "json", "n": 1})));
+    assert_eq!(
+        cell(row, column_schemas, "json_col"),
+        &Cell::Json(json!({"kind": "json", "n": 1}).into())
+    );
     assert_eq!(
         cell(row, column_schemas, "jsonb_col"),
-        &Cell::Json(json!({"kind": "jsonb", "nested": {"n": 2}}))
+        &Cell::Json(json!({"kind": "jsonb", "nested": {"n": 2}}).into())
     );
 
     assert_eq!(
@@ -863,11 +866,19 @@ fn assert_type_matrix_row(row: &TableRow, column_schemas: &[ColumnSchema]) {
     );
     assert_eq!(
         cell(row, column_schemas, "json_arr"),
-        &Cell::Array(ArrayCell::Json(vec![Some(json!({"a": 1})), None, Some(json!({"b": 2}))]))
+        &Cell::Array(ArrayCell::Json(vec![
+            Some(json!({"a": 1}).into()),
+            None,
+            Some(json!({"b": 2}).into())
+        ]))
     );
     assert_eq!(
         cell(row, column_schemas, "jsonb_arr"),
-        &Cell::Array(ArrayCell::Json(vec![Some(json!({"a": 1})), None, Some(json!({"b": 2}))]))
+        &Cell::Array(ArrayCell::Json(vec![
+            Some(json!({"a": 1}).into()),
+            None,
+            Some(json!({"b": 2}).into())
+        ]))
     );
 
     assert_string_cell(row, column_schemas, "interval_col", "1 day 02:03:04");

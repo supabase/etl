@@ -6333,7 +6333,7 @@ async fn full_identity_delete_matches_stored_value_on_every_write_path() {
 
     let lake = create_test_lake("full_identity_delete_matches_stored_value").await;
 
-    let json = |text: &str| Cell::Json(serde_json::from_str(text).unwrap());
+    let json = |text: &str| Cell::Json(text.parse().unwrap());
     let numeric = |text: &str| Cell::Numeric(text.parse::<PgNumeric>().unwrap());
     let date = |year, month, day| NaiveDate::from_ymd_opt(year, month, day).unwrap();
     let time = |hour, minute, second, micros| {

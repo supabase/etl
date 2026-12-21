@@ -11,7 +11,7 @@
 
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 use etl::{
-    data::{ArrayCell, Cell, Date, PgTime, Timestamp},
+    data::{ArrayCell, Cell, Date, Json, PgTime, Timestamp},
     error::ErrorKind,
     schema::ColumnSchema,
     test_utils::{
@@ -23,10 +23,12 @@ use etl::{
         replication_stream::{parse_copy_row, parse_text_cell},
     },
 };
+use etl_json::MAX_JSON_NESTING_DEPTH;
 use etl_postgres::time::PgTimeTz;
 use etl_telemetry::tracing::init_test_tracing;
 use futures::StreamExt;
 use proptest::{option, prelude::*};
+use serde_json::Value as JsonValue;
 use tokio_postgres::{
     Client, Statement,
     types::{Kind, ToSql, Type},
@@ -38,10 +40,6 @@ use crate::pg_literals::{
     json_literal, money_literal, numeric_literal, timetz_literal, timetz_text_literal,
     uuid_literal, varchar_literal,
 };
-
-/// Deepest container nesting `serde_json` decodes under its default recursion
-/// limit of 128.
-const SERDE_JSON_MAX_DEPTH: usize = 127;
 
 /// Fetches all text columns of the single row the statement returns.
 fn query_texts(
@@ -98,19 +96,19 @@ fn pg_date() -> impl Strategy<Value = NaiveDate> {
 /// JSON documents whose text form is stable through jsonb normalization: no
 /// floats (jsonb canonicalizes numeric text) and no NUL escapes (jsonb rejects
 /// them).
-fn jsonb_value() -> impl Strategy<Value = serde_json::Value> {
+fn jsonb_value() -> impl Strategy<Value = JsonValue> {
     let leaf = prop_oneof![
-        Just(serde_json::Value::Null),
-        any::<bool>().prop_map(serde_json::Value::from),
-        any::<i64>().prop_map(serde_json::Value::from),
-        pg_text().prop_map(serde_json::Value::from),
+        Just(JsonValue::Null),
+        any::<bool>().prop_map(JsonValue::from),
+        any::<i64>().prop_map(JsonValue::from),
+        pg_text().prop_map(JsonValue::from),
     ];
 
     leaf.prop_recursive(3, 24, 6, |inner| {
         prop_oneof![
-            proptest::collection::vec(inner.clone(), 0..=6).prop_map(serde_json::Value::from),
+            proptest::collection::vec(inner.clone(), 0..=6).prop_map(JsonValue::from),
             proptest::collection::btree_map(pg_text(), inner, 0..=6)
-                .prop_map(|map| serde_json::Value::Object(map.into_iter().collect())),
+                .prop_map(|map| JsonValue::Object(map.into_iter().collect())),
         ]
     })
 }
@@ -179,7 +177,12 @@ fn assert_json_decodes(
         return Err(TestCaseError::fail(format!("expected json cell, got {cell:?}")));
     };
 
-    prop_assert!(document.matches(value), "{typ} {rendered:?} decoded to {value}");
+    let reference = rendered.parse::<JsonValue>().unwrap();
+    let decoded = JsonValue::try_from(value.clone()).unwrap();
+
+    prop_assert_eq!(value.to_string(), reference.to_string());
+    prop_assert!(document.matches(&decoded), "{typ} {rendered:?} decoded to {value}");
+
     Ok(())
 }
 
@@ -603,6 +606,27 @@ async fn timetz_values_roundtrip_through_text_codec() {
     });
 }
 
+#[test]
+fn parsed_json_preserves_destination_bytes() {
+    let strategy = json_document(true, 0..=MAX_JSON_NESTING_DEPTH - JSON_TREE_MAX_DEPTH);
+
+    run_property("parsed JSON wire compatibility", &strategy, |(document, whitespace)| {
+        let text = document.to_text(whitespace);
+        let reference: JsonValue = text.parse().unwrap();
+        let parsed: Json = text.parse().unwrap();
+
+        prop_assert_eq!(parsed.to_string(), reference.to_string());
+        prop_assert_eq!(
+            serde_json::to_vec(&parsed).unwrap(),
+            serde_json::to_vec(&reference).unwrap()
+        );
+        prop_assert_eq!(&parsed, &Json::from(reference.clone()));
+        prop_assert_eq!(JsonValue::try_from(parsed).unwrap(), reference);
+
+        Ok(())
+    });
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn jsonb_values_roundtrip_through_text_codec() {
     init_test_tracing();
@@ -613,7 +637,7 @@ async fn jsonb_values_roundtrip_through_text_codec() {
 
     run_property("jsonb text roundtrip", &jsonb_value(), |value| {
         let rendered = query_text(client, &render, &[value])?;
-        assert_parses_to(&Type::JSONB, &rendered, &Cell::Json(value.clone()))
+        assert_parses_to(&Type::JSONB, &rendered, &Cell::Json(value.clone().into()))
     });
 }
 
@@ -825,7 +849,7 @@ async fn json_and_jsonb_values_decode_to_their_jsonb_meaning() {
     // `json_nested_past_serde_recursion_limit_is_an_unsupported_source_value`.
     // Decoding them is covered by
     // `deep_json_values_decode_to_their_jsonb_meaning`.
-    let strategy = json_document(true, 0..=SERDE_JSON_MAX_DEPTH - JSON_TREE_MAX_DEPTH);
+    let strategy = json_document(true, 0..=MAX_JSON_NESTING_DEPTH - JSON_TREE_MAX_DEPTH);
     run_property("json/jsonb decode", &strategy, |(document, whitespace)| {
         check_json_document(client, &statements, document, whitespace)
     });
@@ -841,7 +865,7 @@ async fn deep_json_values_decode_to_their_jsonb_meaning() {
     let client = database.client.as_ref().unwrap();
     let statements = JsonRenderStatements::prepare(client).await;
 
-    let strategy = json_document(true, SERDE_JSON_MAX_DEPTH + 1..=300);
+    let strategy = json_document(true, MAX_JSON_NESTING_DEPTH + 1..=300);
     run_property("deep json/jsonb decode", &strategy, |(document, whitespace)| {
         check_json_document(client, &statements, document, whitespace)
     });
@@ -856,7 +880,7 @@ async fn json_nested_past_serde_recursion_limit_is_an_unsupported_source_value()
     let database = spawn_source_database().await;
     let client = database.client.as_ref().unwrap();
 
-    let depth = SERDE_JSON_MAX_DEPTH + 1;
+    let depth = MAX_JSON_NESTING_DEPTH + 1;
     let document = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
     for typ in [Type::JSON, Type::JSONB] {
         let rendered: String = client

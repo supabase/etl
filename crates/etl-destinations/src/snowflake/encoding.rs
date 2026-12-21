@@ -580,6 +580,22 @@ mod tests {
         document
     }
 
+    #[test]
+    fn json_documents_stay_native_on_the_wire() {
+        let input = r#"{"z":0,"a":1.00,"z":[null,18446744073709551616]}"#;
+        let expected = input.parse::<Value>().unwrap();
+
+        for operation in [CdcOperation::Insert, CdcOperation::Update] {
+            let scalar =
+                serialize_json_cell(Type::JSONB, Cell::Json(input.parse().unwrap()), operation);
+            assert_eq!(scalar["v"], expected);
+
+            let array = Cell::Array(ArrayCell::Json(vec![Some(input.parse().unwrap())]));
+            let encoded = serialize_json_cell(Type::JSON_ARRAY, array, operation);
+            assert_eq!(encoded["v"], json!([expected]));
+        }
+    }
+
     /// SQL NULL omits a scalar JSON field; JSON null remains an explicit token.
     #[test]
     fn scalar_json_null_kinds_are_distinct() {
@@ -597,8 +613,11 @@ mod tests {
                     json!(42),
                     json!(true),
                 ] {
-                    let actual =
-                        serialize_json_cell(typ.clone(), Cell::Json(expected.clone()), operation);
+                    let actual = serialize_json_cell(
+                        typ.clone(),
+                        Cell::Json(expected.clone().into()),
+                        operation,
+                    );
                     assert_eq!(actual.get("v"), Some(&expected));
                 }
             }
@@ -630,9 +649,9 @@ mod tests {
                 (Cell::Array(ArrayCell::Json(vec![])), json!([])),
                 (
                     Cell::Array(ArrayCell::Json(vec![
-                        Some(Value::Null),
-                        Some(json!("null")),
-                        Some(json!({"nested": null})),
+                        Some(Value::Null.into()),
+                        Some(json!("null").into()),
+                        Some(json!({"nested": null}).into()),
                     ])),
                     json!([null, "null", {"nested": null}]),
                 ),
@@ -648,7 +667,7 @@ mod tests {
     fn json_arrays_reject_sql_null_elements() {
         for typ in [Type::JSON_ARRAY, Type::JSONB_ARRAY] {
             for operation in [CdcOperation::Insert, CdcOperation::Update, CdcOperation::Delete] {
-                for elements in [vec![None], vec![Some(Value::Null), None]] {
+                for elements in [vec![None], vec![Some(Value::Null.into()), None]] {
                     let element_index = elements.len() - 1;
                     let cols = [ColumnSchema::new("payload".to_owned(), typ.clone(), -1, 1, true)];
                     let row = TableRow::new(vec![Cell::Array(ArrayCell::Json(elements))]);
@@ -707,7 +726,7 @@ mod tests {
                 ),
             ),
             (Cell::Uuid(Uuid::nil()), json!("00000000-0000-0000-0000-000000000000")),
-            (Cell::Json(json!({"key": [1, 2, 3]})), json!({"key": [1, 2, 3]})),
+            (Cell::Json(json!({"key": [1, 2, 3]}).into()), json!({"key": [1, 2, 3]})),
             (Cell::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]), json!("deadbeef")),
         ];
         for (cell, expected) in cases {
@@ -769,7 +788,7 @@ mod tests {
                 json!(["00000000-0000-0000-0000-000000000000"]),
             ),
             (
-                Cell::Array(ArrayCell::Json(vec![Some(json!(1)), Some(Value::Null)])),
+                Cell::Array(ArrayCell::Json(vec![Some(json!(1).into()), Some(Value::Null.into())])),
                 json!([1, null]),
             ),
             (
@@ -1360,13 +1379,16 @@ mod tests {
             ),
             Type::BYTEA => Cell::Bytes(vec![seed; usize::from(seed % 4)]),
             Type::NUMERIC => Cell::Numeric(format!("{seed}.{}", seed % 3).parse().unwrap()),
-            Type::JSON | Type::JSONB => Cell::Json(match seed {
-                1 => Value::Null,
-                2 => json!("null"),
-                3 => json!({"nested": null}),
-                4 => json!([null]),
-                _ => json!(seed),
-            }),
+            Type::JSON | Type::JSONB => Cell::Json(
+                match seed {
+                    1 => Value::Null,
+                    2 => json!("null"),
+                    3 => json!({"nested": null}),
+                    4 => json!([null]),
+                    _ => json!(seed),
+                }
+                .into(),
+            ),
             Type::TEXT_ARRAY => Cell::Array(ArrayCell::String(match seed % 3 {
                 0 => vec![],
                 1 => vec![None],

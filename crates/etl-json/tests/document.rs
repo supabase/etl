@@ -1,0 +1,153 @@
+//! Owned storage, size accounting and document lifetime.
+
+use etl_json::Json;
+use serde_json::Value;
+
+#[test]
+fn heap_estimate_counts_only_owned_storage() {
+    let document: Json = r#"{"a":[1,true,"text",123456789012345678901234567890]}"#.parse().unwrap();
+
+    // The pair, four array elements and root use seven eight-byte slots.
+    // Only the string and exact number need separate text storage.
+    let text_bytes = "text".len() + "123456789012345678901234567890".len();
+
+    assert_eq!(document.heap_bytes(), 7 * 8 + text_bytes);
+    assert_eq!("null".parse::<Json>().unwrap().heap_bytes(), 0);
+}
+
+#[test]
+fn scalar_roots_and_empty_containers_need_no_node_buffer() {
+    for input in ["true", "false", "null", "0", "-42", "[]", "{}"] {
+        let doc: Json = input.parse().unwrap();
+
+        assert_eq!(doc.heap_bytes(), 0);
+        assert_eq!(doc, format!(" {input} ").parse().unwrap());
+        assert_eq!(doc.to_string(), input);
+        assert_eq!(serde_json::to_string(&doc).unwrap(), input);
+    }
+
+    for (input, expected, bytes) in [
+        (r#""雪""#, r#""雪""#, 3),
+        ("-0", "-0", 2),
+        ("3.1415000", "3.1415000", 9),
+        ("1E309", "1e+309", 6),
+    ] {
+        let doc: Json = input.parse().unwrap();
+
+        assert_eq!(doc.heap_bytes(), bytes);
+        assert_eq!(doc.to_string(), expected);
+    }
+}
+
+#[test]
+fn multibyte_keys_cross_the_inline_boundary_without_changing_order_or_equality() {
+    let short = "雪雪";
+    let long = "雪雪a";
+    let inline: Json = format!(r#"{{"{short}":0}}"#).parse().unwrap();
+    let stored: Json = format!(r#"{{"{long}":0}}"#).parse().unwrap();
+
+    // Adding one byte makes the entire UTF-8 key move to the text buffer.
+    assert_eq!(stored.heap_bytes(), inline.heap_bytes() + long.len());
+
+    let input = format!(r#"{{"{long}":"first","{short}":"second"}}"#);
+    let sorted = format!(r#"{{"{short}":"second","{long}":"first"}}"#);
+    let document: Json = input.parse().unwrap();
+
+    assert_eq!(document, sorted.parse().unwrap());
+    assert_eq!(document.to_string(), sorted);
+    assert_eq!(serde_json::to_string(&document).unwrap(), sorted);
+}
+
+#[test]
+fn long_ranges_do_not_truncate_or_alias_other_nodes() {
+    let indirect = usize::from(u16::MAX);
+
+    for n in [indirect - 1, indirect, indirect + 1] {
+        let text = "a".repeat(n);
+        let array = format!("[{}0]", "0,".repeat(n - 1));
+        let input = format!(
+            r#"{{"z":"雪","{text}":["{text}",{array},{text_number}],"a":true}}"#,
+            text_number = "9".repeat(n)
+        );
+        let expected = format!(
+            r#"{{"a":true,"{text}":["{text}",{array},{number}],"z":"雪"}}"#,
+            number = "9".repeat(n)
+        );
+
+        let document: Json = input.parse().unwrap();
+
+        assert_eq!(document.to_string(), expected);
+        assert_eq!(serde_json::to_string(&document).unwrap(), expected);
+        assert_eq!(document, expected.parse().unwrap());
+    }
+}
+
+#[test]
+fn full_width_object_bounds_keep_key_value_pairs_aligned() {
+    // Two slots per entry push the object past the inline range length.
+    let count = usize::from(u16::MAX) / 2 + 1;
+    let entries = (0..count).map(|i| format!(r#""k{i}":{i}"#)).collect::<Vec<_>>();
+    let input = format!("{{{}}}", entries.join(","));
+    let expected: Value = input.parse().unwrap();
+
+    let doc: Json = input.parse().unwrap();
+
+    assert_eq!(doc.to_string(), expected.to_string());
+    assert_eq!(serde_json::to_string(&doc).unwrap(), expected.to_string());
+    assert_eq!(Value::try_from(doc).unwrap(), expected);
+}
+
+#[test]
+fn discarded_values_are_validated_and_released() {
+    let huge = "x".repeat(128 * 1024);
+
+    for extra in ["", r#""b":true,"#] {
+        let text = format!(r#"{{"a":["{huge}"],{extra}"\u0061":1}}"#);
+        let document: Json = text.parse().unwrap();
+        let surviving = format!(r#"{{{extra}"a":1}}"#);
+        let expected: Json = surviving.parse().unwrap();
+
+        assert_eq!(document, expected);
+        assert_eq!(document.heap_bytes(), expected.heap_bytes());
+
+        let malformed = text.replace(&huge, r#"\ud800"#);
+        assert!(malformed.parse::<Json>().is_err());
+    }
+}
+
+#[test]
+fn cyclic_overwrites_preserve_only_surviving_subtrees() {
+    let repeated = "a".repeat(4096);
+    let entries =
+        (0..100).map(|i| format!(r#""k{}":[{i},"{repeated}"]"#, i % 17)).collect::<Vec<_>>();
+    let input = format!("{{{}}}", entries.join(","));
+    let expected: Value = input.parse().unwrap();
+
+    let doc: Json = input.parse().unwrap();
+
+    assert_eq!(doc.to_string(), expected.to_string());
+    assert_eq!(doc.heap_bytes(), Json::from(expected).heap_bytes());
+}
+
+#[test]
+fn documents_outlive_the_input_and_parser_scratch() {
+    let input = String::from(r#"{"a":[1,true,"text"]}"#);
+    let document: Json = input.parse().unwrap();
+    drop(input);
+
+    assert!(r#"{"a":[1,2,"b"#.parse::<Json>().is_err());
+    let other: Json = r#"{"b":2}"#.parse().unwrap();
+
+    assert_eq!(document.to_string(), r#"{"a":[1,true,"text"]}"#);
+    assert_eq!(other.to_string(), r#"{"b":2}"#);
+}
+
+#[test]
+fn debug_output_omits_document_contents() {
+    let document: Json = r#"{"example_key":"example_value"}"#.parse().unwrap();
+    let debug = format!("{document:?}");
+
+    assert!(debug.contains("heap_bytes"));
+    assert!(!debug.contains("example_key"));
+    assert!(!debug.contains("example_value"));
+}

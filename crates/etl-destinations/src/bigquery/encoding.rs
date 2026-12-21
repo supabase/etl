@@ -456,8 +456,8 @@ mod tests {
         data::{Cell, Date, PgNumeric, PgTime, Timestamp},
         error::ErrorKind,
     };
-    use prost::Message;
-    use serde_json::from_str;
+    use prost::{Message, encoding::string};
+    use serde_json::Value;
 
     use super::*;
 
@@ -522,9 +522,32 @@ mod tests {
     }
 
     #[test]
+    fn json_wire_bytes_preserve_documents_and_json_null() {
+        let input = r#"{"z":0,"a":1.00,"z":[null,18446744073709551616]}"#;
+        let row = TableRow::new(vec![
+            Cell::Json(input.parse().unwrap()),
+            Cell::Null,
+            Cell::Array(ArrayCell::Json(vec![
+                Some("null".parse().unwrap()),
+                Some(input.parse().unwrap()),
+            ])),
+        ]);
+
+        let encoded = BigQueryTableRow::try_from(row).unwrap().encode_to_vec();
+
+        let document = input.parse::<Value>().unwrap().to_string();
+        let mut expected = Vec::new();
+        string::encode(1, &document, &mut expected);
+        string::encode(3, &"null".to_owned(), &mut expected);
+        string::encode(3, &document, &mut expected);
+
+        assert_eq!(encoded, expected);
+    }
+
+    #[test]
     fn delegates_out_of_range_json_numbers_to_bigquery() {
         for literal in [r#"{"value":1e309}"#, r#"{"value":18446744073709551616}"#] {
-            let row = TableRow::new(vec![Cell::Json(from_str(literal).unwrap())]);
+            let row = TableRow::new(vec![Cell::Json(literal.parse().unwrap())]);
 
             BigQueryTableRow::try_from(row).unwrap();
         }

@@ -25,6 +25,7 @@ fuzzing = []
 bytes = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 etl-config = { workspace = true }
+etl-json = { workspace = true }
 etl-postgres = { workspace = true, features = ["tokio", "store"] }
 fail = { workspace = true }
 futures = { workspace = true }
@@ -37,13 +38,13 @@ proptest = { workspace = true, optional = true }
 rand = { workspace = true, features = ["thread_rng"] }
 rustls = { workspace = true, features = ["aws-lc-rs", "logging"] }
 serde = { workspace = true, features = ["derive", "alloc", "rc"] }
-serde_json = { workspace = true, features = ["arbitrary_precision", "std"] }
+serde_json = { workspace = true, features = ["std"] }
 simdutf8 = { workspace = true }
 sqlx = { workspace = true, features = ["runtime-tokio", "postgres", "migrate"] }
 sysinfo = { workspace = true, features = ["system"] }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
-tokio-postgres = { workspace = true, features = ["runtime", "with-chrono-0_4", "with-uuid-1", "with-serde_json-1"] }
+tokio-postgres = { workspace = true, features = ["runtime", "with-chrono-0_4", "with-uuid-1"] }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true, features = ["default"] }
@@ -52,6 +53,7 @@ uuid = { workspace = true, features = ["v4"] }
 [dev-dependencies]
 etl-postgres = { workspace = true, features = ["tokio", "store", "test-utils"] }
 etl-telemetry = { workspace = true }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [[test]]

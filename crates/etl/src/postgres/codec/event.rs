@@ -12,6 +12,7 @@ use etl_postgres::{
 };
 use postgres_replication::protocol;
 use serde::Deserialize;
+use simdutf8::basic::from_utf8;
 use tokio_postgres::types::{PgLsn, Type};
 use tracing::warn;
 
@@ -1303,8 +1304,9 @@ fn convert_tuple_data_to_cell(
             }
         }
         protocol::TupleData::Text(bytes) => {
-            let str = str::from_utf8(&bytes[..])?;
-            parse_cell_from_postgres_text(&column_schema.typ, str).map(ConvertedTupleCell::Present)
+            // Keep the original error offset for malformed fields.
+            let text = from_utf8(bytes).or_else(|_| str::from_utf8(bytes))?;
+            parse_cell_from_postgres_text(&column_schema.typ, text).map(ConvertedTupleCell::Present)
         }
         protocol::TupleData::Binary(_) => {
             bail!(ErrorKind::ConversionError, "Binary format not supported in tuple data");
@@ -1314,7 +1316,7 @@ fn convert_tuple_data_to_cell(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{error::Error, str::Utf8Error, sync::Arc};
 
     use bytes::Bytes;
     use postgres_replication::protocol::{
@@ -1953,6 +1955,24 @@ mod tests {
         let identity_mask = identity.build_identity_mask(&table_schema, &replication_mask).unwrap();
 
         assert_eq!(identity_mask.as_slice(), &[0, 0]);
+    }
+
+    #[test]
+    fn tuple_text_preserves_multibyte_values_and_utf8_error_offsets() {
+        let columns = [ColumnSchema::new("payload".to_owned(), Type::TEXT, -1, 1, false)];
+        let text = format!("{}🚀", "a".repeat(63));
+        let tuple = [TupleData::Text(Bytes::copy_from_slice(text.as_bytes()))];
+
+        let row = convert_tuple_to_row(columns.iter(), &tuple).unwrap();
+        assert_eq!(row, TableRow::new(vec![Cell::String(text.clone())]));
+
+        let truncated = &text.as_bytes()[..text.len() - 1];
+        let tuple = [TupleData::Text(Bytes::copy_from_slice(truncated))];
+        let err = convert_tuple_to_row(columns.iter(), &tuple).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConversionError);
+        let source = err.source().unwrap().downcast_ref::<Utf8Error>().unwrap();
+        assert_eq!(source.valid_up_to(), 63);
+        assert_eq!(source.error_len(), None);
     }
 
     #[test]

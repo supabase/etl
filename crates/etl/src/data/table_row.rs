@@ -1,7 +1,8 @@
 use std::mem::size_of;
 
 use crate::data::{
-    ArrayCell, Cell, Date, PgNumeric, PgTime, PgTimeTz, SizeHint, Timestamp, owned_heap_size_hint,
+    ArrayCell, Cell, Date, Json, PgNumeric, PgTime, PgTimeTz, SizeHint, Timestamp,
+    owned_heap_size_hint,
 };
 
 /// Represents a complete row of data from a database table.
@@ -269,7 +270,7 @@ fn estimate_cell_allocated_bytes(cell: &Cell) -> usize {
         Cell::Numeric(value) => estimated_pg_numeric_allocated_bytes(value),
         Cell::String(value) => value.capacity(),
         Cell::Bytes(value) => value.capacity(),
-        Cell::Json(value) => estimate_json_allocated_bytes(value),
+        Cell::Json(value) => value.heap_bytes(),
         Cell::Array(value) => estimate_array_allocated_bytes(value),
     }
 }
@@ -279,42 +280,6 @@ fn estimated_pg_numeric_allocated_bytes(value: &PgNumeric) -> usize {
     match &value {
         PgNumeric::Value { digits, .. } => digits.capacity().saturating_mul(size_of::<i16>()),
         PgNumeric::NaN | PgNumeric::PositiveInfinity | PgNumeric::NegativeInfinity => 0,
-    }
-}
-
-/// Returns the owned text bytes of an arbitrary-precision JSON number.
-fn estimate_json_number_allocated_bytes(value: &serde_json::Number) -> usize {
-    value.as_str().len()
-}
-
-/// Returns an estimate of additional heap bytes owned by a JSON value.
-fn estimate_json_allocated_bytes(value: &serde_json::Value) -> usize {
-    match value {
-        serde_json::Value::Null | serde_json::Value::Bool(_) => 0,
-        serde_json::Value::Number(value) => estimate_json_number_allocated_bytes(value),
-        serde_json::Value::String(value) => value.capacity(),
-        serde_json::Value::Array(values) => {
-            let mut total = values.capacity().saturating_mul(size_of::<serde_json::Value>());
-            for value in values {
-                total = total.saturating_add(estimate_json_allocated_bytes(value));
-            }
-            total
-        }
-        serde_json::Value::Object(values) => {
-            // Count stable key/value storage without depending on serde_json's
-            // private map-node layout or allocation strategy.
-            let mut total = values
-                .len()
-                .saturating_mul(size_of::<String>().saturating_add(size_of::<serde_json::Value>()));
-
-            for (key, value) in values {
-                total = total
-                    .saturating_add(key.capacity())
-                    .saturating_add(estimate_json_allocated_bytes(value));
-            }
-
-            total
-        }
     }
 }
 
@@ -359,10 +324,9 @@ fn estimate_array_allocated_bytes(value: &ArrayCell) -> usize {
             total
         }
         ArrayCell::Json(values) => {
-            let mut total =
-                values.capacity().saturating_mul(size_of::<Option<serde_json::Value>>());
+            let mut total = values.capacity().saturating_mul(size_of::<Option<Json>>());
             for value in values.iter().flatten() {
-                total = total.saturating_add(estimate_json_allocated_bytes(value));
+                total = total.saturating_add(value.heap_bytes());
             }
             total
         }
@@ -406,7 +370,11 @@ mod tests {
         strings.push(None);
         let strings_bytes = strings.capacity() * size_of::<Option<String>>() + nested_text_capacity;
 
+        let document: Json = r#"{"nested":[1,true,"text"]}"#.parse().unwrap();
+        let document_bytes = document.heap_bytes();
+
         let mut values = Vec::with_capacity(8);
+        values.push(Cell::Json(document));
         values.push(Cell::String(text));
         values.push(Cell::Bytes(bytes));
         values.push(Cell::Numeric(numeric));
@@ -419,6 +387,7 @@ mod tests {
             + text_capacity
             + bytes_capacity
             + numeric_bytes
+            + document_bytes
             + strings_bytes;
 
         assert_eq!(row.size_hint(), expected);
@@ -471,35 +440,6 @@ mod tests {
     }
 
     #[test]
-    fn json_size_hint_covers_owned_numbers_arrays_and_objects() {
-        let number: serde_json::Value =
-            serde_json::from_str("123456789012345678901234567890").unwrap();
-        assert_eq!(estimate_json_allocated_bytes(&number), 30);
-
-        let array: serde_json::Value =
-            serde_json::from_str(r#"[1,2,3,4,5,"a string payload that owns heap memory"]"#)
-                .unwrap();
-        let serde_json::Value::Array(array_values) = &array else {
-            unreachable!();
-        };
-        let expected_array_bytes = array_values.capacity() * size_of::<serde_json::Value>()
-            + array_values.iter().map(estimate_json_allocated_bytes).sum::<usize>();
-        assert_eq!(estimate_json_allocated_bytes(&array), expected_array_bytes);
-
-        let object: serde_json::Value =
-            serde_json::from_str(r#"{"key":"nested string payload"}"#).unwrap();
-        let serde_json::Value::Object(object_values) = &object else {
-            unreachable!();
-        };
-        let (key, value) = object_values.iter().next().unwrap();
-        let expected_object_bytes = size_of::<String>()
-            + size_of::<serde_json::Value>()
-            + key.capacity()
-            + estimate_json_allocated_bytes(value);
-        assert_eq!(estimate_json_allocated_bytes(&object), expected_object_bytes);
-    }
-
-    #[test]
     fn array_size_hints_cover_scalar_and_nested_allocations() {
         let mut integers = Vec::with_capacity(7);
         integers.push(Some(1));
@@ -526,14 +466,13 @@ mod tests {
             3 * size_of::<Option<Vec<u8>>>() + 257
         );
 
-        let json: serde_json::Value =
-            serde_json::from_str(r#"{"object":[1,2,3],"text":"payload"}"#).unwrap();
-        let json_heap_bytes = estimate_json_allocated_bytes(&json);
+        let json: Json = r#"{"object":[1,2,3],"text":"payload"}"#.parse().unwrap();
+        let json_heap_bytes = json.heap_bytes();
         let mut json_values = Vec::with_capacity(4);
         json_values.push(Some(json));
         assert_eq!(
             estimate_array_allocated_bytes(&ArrayCell::Json(json_values)),
-            4 * size_of::<Option<serde_json::Value>>() + json_heap_bytes
+            4 * size_of::<Option<Json>>() + json_heap_bytes
         );
     }
 

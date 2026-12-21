@@ -135,6 +135,26 @@ Instruction counts use `proc_pid_rusage` on macOS. Elsewhere, use `perf stat`
 or Cachegrind on one scenario and subtract a single-pass run for setup.
 Confirm improvements with a pipeline benchmark.
 
+## Parsed JSON comparison
+
+```bash
+cargo run --locked --release -p etl-benchmarks --features json-values --bin json_values
+```
+
+Set `CARGO_PROFILE_RELEASE_STRIP=none` on macOS if the linker reports a
+mis-aligned LINKEDIT string pool. All fixtures are synthetic and local.
+
+Compare `etl::data::Json` and `serde_json::Value` with both text formatting
+and embedded JSON serialization. Each run parses a batch, writes each value
+into a reusable buffer, then drops the batch. The benchmark checks the bytes
+against serde_json and reports median nanoseconds per value over nine warm
+batches. The total is the median of the sums.
+
+Jemalloc counters measure heap bytes per document during parsing. Retained
+bytes exclude the input, preallocated root vector, and output buffer. Cold
+bytes include the inline root. These figures exclude network I/O, batching
+decisions and process RSS. Allocation counters are unavailable on MSVC.
+
 ## Snowflake encoder micro-benchmark
 
 ```bash

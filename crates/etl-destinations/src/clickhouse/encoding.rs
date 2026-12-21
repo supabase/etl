@@ -425,6 +425,7 @@ mod verification;
 mod tests {
     use chrono::NaiveDate;
     use etl::data::{Cell, Date, Timestamp};
+    use serde_json::Value;
     use uuid::Uuid;
 
     use super::*;
@@ -459,6 +460,28 @@ mod tests {
         bytes.extend_from_slice(&9u64.to_le_bytes());
 
         bytes
+    }
+
+    #[test]
+    fn json_arrays_preserve_sql_null_and_json_null_on_the_wire() {
+        let input = r#"{"z":1,"a":"雪","z":123456789012345678901234567890}"#;
+        let array = Cell::Array(ArrayCell::Json(vec![
+            None,
+            Some("null".parse().unwrap()),
+            Some(input.parse().unwrap()),
+        ]));
+
+        let encoded = encode(&array, ColumnEncoding::Array).unwrap();
+
+        let document = input.parse::<Value>().unwrap().to_string();
+
+        // The array length is followed by a null flag before each element.
+        let mut expected = vec![3, 1, 0];
+        expected.extend(row_binary_string("null"));
+        expected.push(0);
+        expected.extend(row_binary_string(&document));
+
+        assert_eq!(encoded, expected);
     }
 
     #[test]

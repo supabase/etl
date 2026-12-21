@@ -613,7 +613,7 @@ mod tests {
             // The size hint counts text cells, but deliberately ignores JSON.
             let row = TableRow::new(vec![
                 Cell::String("x".repeat(padding)),
-                Cell::Array(etl::data::ArrayCell::Json(vec![Some(Value::Null), None])),
+                Cell::Array(etl::data::ArrayCell::Json(vec![Some(Value::Null.into()), None])),
             ]);
             let rejected_offset = offset(2);
             let error = builder
@@ -691,7 +691,7 @@ mod tests {
         let payload = random_text(3 * 1024 * 1024, 71).repeat(5);
         for (ty, cell) in [
             (Type::TEXT, Cell::String(payload.clone())),
-            (Type::JSONB, Cell::Json(serde_json::json!({"text": payload}))),
+            (Type::JSONB, Cell::Json(serde_json::json!({"text": payload}).into())),
         ] {
             let cols = [ColumnSchema::new("payload".into(), ty, -1, 1, false)];
             let row = TableRow::new(vec![cell]);
@@ -792,14 +792,14 @@ mod tests {
         };
         let last_element = match generated.defect {
             Defect::NullJsonElement => None,
-            _ => Some(Value::Null),
+            _ => Some(Value::Null.into()),
         };
         TableRow::new(vec![
             Cell::I32(ordinal as i32),
             Cell::String(payload),
             Cell::F64(ratio),
             Cell::Array(ArrayCell::Json(vec![
-                Some(Value::from(generated.seed % 1000)),
+                Some(Value::from(generated.seed % 1000).into()),
                 last_element,
             ])),
         ])

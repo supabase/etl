@@ -7,10 +7,8 @@
 //! asserts the stored value equals the written one. ClickHouse itself is the
 //! storage oracle. Expected values are computed independently of the production
 //! encoder where practical (hex for `bytea`, clock components for `time`,
-//! `Date32` day offsets and raw microsecond ticks for temporals). For `numeric`
-//! and `jsonb` the format pin shares the production `to_string` path, so those
-//! properties additionally parse the stored text back and compare values,
-//! failing on any rendering that changes information.
+//! `Date32` day offsets and raw microsecond ticks for temporals). Numeric and
+//! JSON properties also parse the stored text back and compare values.
 //!
 //! Every property runs new random cases until a wall-clock budget elapses,
 //! using the shared runner in `etl::test_utils::property`. See that module for
@@ -437,9 +435,7 @@ fn assert_numeric_reparses(stored: &str, written: &PgNumeric) -> Result<(), Test
 
 /// Asserts stored json text parses back to the document that was written.
 ///
-/// `serde_json`'s parser is an independent inverse of the production rendering,
-/// so a `to_string` that changes a value fails here even though the format pin
-/// cannot see it.
+/// Check both the stored text and the parsed value against serde_json.
 fn assert_json_parses_back(stored: &str, written: &serde_json::Value) -> Result<(), TestCaseError> {
     let parsed: serde_json::Value = serde_json::from_str(stored)
         .map_err(|err| TestCaseError::fail(format!("stored json does not parse: {err}")))?;
@@ -684,8 +680,8 @@ async fn string_mapped_values_roundtrip_through_destination() {
                     .write(vec![
                         opt_cell(vn.clone(), Cell::Numeric),
                         Cell::Numeric(wn.clone()),
-                        opt_cell(vj.clone(), Cell::Json),
-                        Cell::Json(wj.clone()),
+                        opt_cell(vj.clone().map(Into::into), Cell::Json),
+                        Cell::Json(wj.clone().into()),
                         opt_cell(*vtime, |value| Cell::Time(PgTime::Value(value))),
                         Cell::Time(PgTime::Value(*wtime)),
                         opt_cell(vbytes.clone(), Cell::Bytes),
@@ -705,9 +701,7 @@ async fn string_mapped_values_roundtrip_through_destination() {
             prop_assert_eq!(&row.vbytes, &vbytes.as_deref().map(expected_hex));
             prop_assert_eq!(&row.wbytes, &expected_hex(wbytes));
 
-            // Value oracles for the columns whose format pins share production
-            // code: the stored text must parse back to the value that was
-            // written.
+            // The stored text must parse back to the value that was written.
             if let (Some(stored), Some(written)) = (&row.vn, vn) {
                 assert_numeric_reparses(stored, written)?;
             }
