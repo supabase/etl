@@ -45,8 +45,9 @@ const MAX_SCRATCH_BYTES: usize = 64 * 1024;
 ///
 /// Use [`Json::write_compact`] to reuse a destination buffer,
 /// [`std::fmt::Display`] for text or [`serde_json::to_writer`] to embed the
-/// document in a JSON payload. All three preserve numeric values. Debug output
-/// omits the contents.
+/// document in a JSON payload. All three preserve numeric values. Converting
+/// to an intermediate [`serde_json::Value`] can round numbers or reject them
+/// if they exceed its range. Debug output omits the contents.
 ///
 /// Import an existing [`serde_json::Value`] with [`From`]. Cloning a document
 /// copies its owned buffers. Borrow the document to serialize it repeatedly.

@@ -13,7 +13,7 @@ use std::{cell::RefCell, mem, str::FromStr};
 
 use jiter::{Jiter, JiterError, JiterErrorType, JiterResult, JsonError, JsonErrorType, Peek};
 use memchr::memchr2;
-use serde_json::{Value, value::RawValue};
+use serde_json::Value;
 
 use crate::{
     Document, Json, MAX_JSON_NESTING_DEPTH, MAX_SCRATCH_BYTES, RootValue, Storage,
@@ -31,7 +31,7 @@ thread_local! {
 
 /// The token reader and its source slice always start at the same byte.
 struct Cursor<'a> {
-    /// Original input or the suffix after the last oversized number.
+    /// Original input or the suffix where the token reader restarted.
     input: &'a str,
     /// Token reader whose byte offsets are relative to `input`.
     tokens: Jiter<'a>,
@@ -60,22 +60,29 @@ impl<'a> Cursor<'a> {
                 if error.error_type
                     == JiterErrorType::JsonError(JsonErrorType::NumberOutOfRange) =>
             {
-                self.read_long_number(start).ok_or(error)
+                self.read_long_number(start, error)
             }
             Err(error) => Err(error),
         }
     }
 
-    /// Reads one token beyond jiter’s integer digit limit and resumes at
-    /// the next delimiter in the same container.
-    fn read_long_number(&mut self, start: usize) -> Option<&'a str> {
-        let suffix = self.input.get(start..)?;
-        let mut stream = serde_json::Deserializer::from_str(suffix).into_iter::<&RawValue>();
-        let token = stream.next()?.ok()?.get();
+    /// Jiter limits the integer part of a number. It already checked the sign
+    /// and leading digit. Resume on the last integer digit so jiter validates
+    /// the fraction and exponent and reports errors at the offending byte.
+    #[cold]
+    fn read_long_number(&mut self, start: usize, error: JiterError) -> JiterResult<&'a str> {
+        let Some(number) = self.input.get(start..) else {
+            return Err(error);
+        };
+        let sign = usize::from(number.starts_with('-'));
+        let digits = number.bytes().skip(sign).take_while(u8::is_ascii_digit).count();
+        let last = sign + digits.checked_sub(1).ok_or(error)?;
 
-        self.input = suffix.get(stream.byte_offset()..)?;
+        self.input = &number[last..];
         self.tokens = Jiter::new(self.input.as_bytes());
-        Some(token)
+        self.tokens.next_number_bytes()?;
+
+        Ok(&number[..last + self.tokens.current_index()])
     }
 }
 
@@ -102,9 +109,6 @@ struct DocumentBuilder {
     shared_bytes: usize,
     /// Whether overwritten entries may have left unreachable slots or text.
     needs_compaction: bool,
-    /// Storage threshold in bytes for the next duplicate check on an open
-    /// object.
-    next_check: usize,
 }
 
 impl DocumentBuilder {
@@ -289,32 +293,51 @@ impl DocumentBuilder {
         let start = self.object_entries.len();
         let node_start = self.nodes.len();
         let text_start = self.text.len();
+
+        // A child must not postpone its parent's duplicate check. Otherwise
+        // alternating keys with nested values can retain every overwritten
+        // subtree until the outer object closes.
+        let base_bytes = self.storage_bytes();
+        let mut next_check = MAX_SCRATCH_BYTES;
         let mut next = parser.tokens.known_object()?;
 
         while let Some(key) = next {
-            // A separated duplicate needs at least three fields. Check
-            // large objects as they grow so cyclic overwrites stay bounded.
-            if self.object_entries.len() - start >= 3
-                && self.storage_bytes() >= self.next_check
-                && self.check_object(start, node_start, text_start).is_none()
-            {
-                return Err(parser.too_large());
-            }
-
+            let previous_bytes = self.storage_bytes() - base_bytes;
             let nodes = self.nodes.len();
             let text = self.text.len();
+            let needs_compaction = self.needs_compaction;
+
             let key = self.key(key).ok_or_else(|| parser.too_large())?;
             let peek = parser.tokens.peek()?;
             let child = self.read_value(parser, peek, depth_left)?;
 
-            // If the next key replaces this one, all bytes and nodes we
-            // just wrote are still at the ends of their buffers.
+            // Rewind the whole field, including any request to compact
+            // duplicates inside its discarded subtree.
             next = parser.tokens.next_key()?;
             if next.is_some_and(|k| k.as_bytes() == key.key_bytes(&self.text, &self.nodes)) {
                 self.nodes.truncate(nodes);
                 self.text.truncate(text);
-            } else {
-                self.object_entries.push([key, child]);
+                self.needs_compaction = needs_compaction;
+                continue;
+            }
+
+            self.object_entries.push([key, child]);
+
+            let bytes = self.storage_bytes() - base_bytes;
+            if bytes >= next_check && next.is_some() {
+                // A separated duplicate needs three fields. If one field more
+                // than doubled the object, wait for further growth so ancestors
+                // don't each copy the same large child.
+                let field_bytes = bytes - previous_bytes;
+                if self.object_entries.len() - start >= 3
+                    && field_bytes <= previous_bytes
+                    && self.check_object(start, node_start, text_start).is_none()
+                {
+                    return Err(parser.too_large());
+                }
+
+                let retained = self.storage_bytes() - base_bytes;
+                next_check = MAX_SCRATCH_BYTES.max(retained.saturating_mul(2));
             }
         }
 
@@ -436,8 +459,6 @@ impl DocumentBuilder {
 
     /// Decodes one complete document and resets scratch on either outcome.
     fn parse(&mut self, input: &str) -> JiterResult<Json> {
-        self.next_check = MAX_SCRATCH_BYTES;
-
         let tokens = Jiter::with_tape(input.as_bytes(), mem::take(&mut self.string_tape));
         let mut parser = Cursor { input, tokens };
         let result = self.read_document(&mut parser).map_err(|mut error| {

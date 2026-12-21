@@ -133,6 +133,35 @@ fn cyclic_overwrites_preserve_only_surviving_subtrees() {
 }
 
 #[test]
+fn nested_objects_keep_the_last_values_across_duplicate_checks() {
+    // Alternate two keys across several checks. Each child has enough
+    // fields to trigger a check of its own if it counts its parent's bytes.
+    let fields = (0..4096)
+        .map(|i| format!(r#""{}":{{"a":{i},"b":1,"c":2,"d":3}}"#, i % 2))
+        .collect::<Vec<_>>();
+    let input = format!("{{{}}}", fields.join(","));
+    let expected: Json =
+        r#"{"0":{"a":4094,"b":1,"c":2,"d":3},"1":{"a":4095,"b":1,"c":2,"d":3}}"#.parse().unwrap();
+
+    let document: Json = input.parse().unwrap();
+
+    assert_eq!(document, expected);
+    assert_eq!(document.heap_bytes(), expected.heap_bytes());
+}
+
+#[test]
+fn discarding_a_field_preserves_compaction_of_earlier_siblings() {
+    let child = r#"{"a":"discarded","b":1,"a":2}"#;
+    let input = format!(r#"{{"left":{child},"right":{child},"right":0}}"#);
+    let expected: Json = r#"{"left":{"a":2,"b":1},"right":0}"#.parse().unwrap();
+
+    let document: Json = input.parse().unwrap();
+
+    assert_eq!(document, expected);
+    assert_eq!(document.heap_bytes(), expected.heap_bytes());
+}
+
+#[test]
 fn documents_outlive_the_input_and_parser_scratch() {
     let input = String::from(r#"{"a":[1,true,"text"]}"#);
     let document: Json = input.parse().unwrap();

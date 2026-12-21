@@ -101,6 +101,28 @@ fn errors_use_the_original_byte_index_after_long_numbers() {
 }
 
 #[test]
+fn long_integers_use_the_same_fraction_and_exponent_rules_as_short_ones() {
+    // The last integer digit can be zero, including just before an exponent.
+    let number = format!("-{}0", "9".repeat(5000));
+    let input = format!(r#"["雪",{number}.00E7,{number}e-3]"#);
+    let expected = format!(r#"["雪",{number}.00e+7,{number}e-3]"#);
+
+    let document: Json = input.parse().unwrap();
+
+    assert_eq!(document.to_string(), expected);
+    assert_eq!(serde_json::to_string(&document).unwrap(), expected);
+
+    let prefix = format!(r#"["雪",{number},"#);
+    for suffix in [".]", "e+]", "e", ".0e-雪]", "!]"] {
+        let short = format!("{prefix}0{suffix}").parse::<Json>().unwrap_err();
+        let long = format!("{prefix}{number}{suffix}").parse::<Json>().unwrap_err();
+
+        assert_eq!(long.error_type, short.error_type);
+        assert_eq!(long.index, short.index + number.len() - 1);
+    }
+}
+
+#[test]
 fn nesting_is_bounded_for_arrays_and_objects() {
     for (open, close) in [("[", "]"), (r#"{"key":"#, "}"), (r#"{"key":1,"other":0,"key":"#, "}")] {
         let input = format!(

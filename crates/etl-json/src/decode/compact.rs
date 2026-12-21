@@ -4,7 +4,6 @@
 use std::mem;
 
 use crate::{
-    MAX_SCRATCH_BYTES,
     decode::DocumentBuilder,
     node::{Node, Span},
 };
@@ -50,9 +49,7 @@ impl DocumentBuilder {
         Some(())
     }
 
-    /// Drops overwritten fields before a large object closes. The next
-    /// check requires the live storage to double, so nested objects cannot
-    /// repeatedly copy the same large child as they close.
+    /// Drops overwritten fields before a large object closes.
     #[cold]
     pub(super) fn check_object(&mut self, start: usize, nodes: usize, text: usize) -> Option<()> {
         if self.sort_keys(start) {
@@ -61,9 +58,12 @@ impl DocumentBuilder {
             saved.copy_entries(self, &mut entries[start..])?;
 
             if nodes == 0 && text == 0 {
+                // We replaced both buffers, so no earlier garbage remains.
                 self.nodes = saved.nodes;
                 self.text = saved.text;
+                self.recent = saved.recent;
                 self.shared_bytes = saved.shared_bytes;
+                self.needs_compaction = false;
             } else {
                 // Earlier slots belong to enclosing containers. Keep their
                 // offsets intact and rebase only the current object's fields.
@@ -75,7 +75,6 @@ impl DocumentBuilder {
             self.object_entries = entries;
         }
 
-        self.next_check = MAX_SCRATCH_BYTES.max(self.storage_bytes().saturating_mul(2));
         Some(())
     }
 }
