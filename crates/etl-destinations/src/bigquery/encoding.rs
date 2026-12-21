@@ -1,10 +1,11 @@
 use std::{
     cell::RefCell,
-    fmt::{self, Display, Write},
+    fmt::{self, Display},
+    io::Write,
 };
 
 use etl::{
-    data::{ArrayCell, Cell, TableRow, Timestamp, format_date, format_timestamp},
+    data::{ArrayCell, Cell, Json, TableRow, Timestamp, format_date, format_timestamp},
     error::{ErrorKind, EtlError, EtlResult},
     etl_error,
     schema::ReplicatedTableSchema,
@@ -28,8 +29,8 @@ const MAX_RETAINED_SCRATCH_BYTES: usize = 1024 * 1024;
 struct EncodeScratch {
     /// Encoding of the row in progress.
     row: Vec<u8>,
-    /// Display text of the formatted cell in progress.
-    text: String,
+    /// UTF-8 bytes of the formatted cell in progress.
+    text: Vec<u8>,
 }
 
 impl EncodeScratch {
@@ -39,7 +40,7 @@ impl EncodeScratch {
             self.row = Vec::new();
         }
         if self.text.capacity() > MAX_RETAINED_SCRATCH_BYTES {
-            self.text = String::new();
+            self.text = Vec::new();
         }
     }
 }
@@ -50,18 +51,32 @@ thread_local! {
     /// Rows are encoded synchronously, so a borrow never spans an await or
     /// another row.
     static ENCODE_SCRATCH: RefCell<EncodeScratch> =
-        const { RefCell::new(EncodeScratch { row: Vec::new(), text: String::new() }) };
+        const { RefCell::new(EncodeScratch { row: Vec::new(), text: Vec::new() }) };
 }
 
 /// Encodes a value's display text as a string field.
 ///
-/// The value is formatted into `text`, which is reused, instead of a new
-/// `String` per cell.
-fn encode_display(value: impl Display, tag: u32, text: &mut String, buf: &mut impl bytes::BufMut) {
+/// Protobuf strings and bytes have identical length-prefixed wire encodings.
+/// Both formatted text and compact JSON already contain valid UTF-8.
+fn encode_display(value: impl Display, tag: u32, text: &mut Vec<u8>, buf: &mut impl bytes::BufMut) {
     text.clear();
-    write!(text, "{value}").expect("formatting into a String cannot fail");
+    write!(text, "{value}").expect("formatting into a Vec cannot fail");
 
-    prost::encoding::string::encode(tag, text, buf);
+    prost::encoding::bytes::encode(tag, text, buf);
+}
+
+/// Encodes compact JSON using the same scratch buffer as other text fields.
+fn encode_json(
+    value: &Json,
+    tag: u32,
+    text: &mut Vec<u8>,
+    buf: &mut impl bytes::BufMut,
+) -> EtlResult<()> {
+    text.clear();
+    value.write_compact(text)?;
+    prost::encoding::bytes::encode(tag, text, buf);
+
+    Ok(())
 }
 
 /// Encodes a finite timestamp in BigQuery's integer wire representation.
@@ -251,7 +266,7 @@ impl prost::Message for BigQueryTableRow {
 fn cell_encode_prost(
     cell: &Cell,
     tag: u32,
-    text: &mut String,
+    text: &mut Vec<u8>,
     buf: &mut impl bytes::BufMut,
 ) -> Result<(), EtlError> {
     match cell {
@@ -288,7 +303,7 @@ fn cell_encode_prost(
             prost::encoding::int64::encode(tag, &micros, buf);
         }
         Cell::Uuid(u) => encode_display(u, tag, text, buf),
-        Cell::Json(j) => encode_display(j, tag, text, buf),
+        Cell::Json(j) => encode_json(j, tag, text, buf)?,
         Cell::U32(i) => {
             prost::encoding::uint32::encode(tag, i, buf);
         }
@@ -318,7 +333,7 @@ fn cell_encode_prost(
 fn array_cell_encode_prost(
     array_cell: &ArrayCell,
     tag: u32,
-    text: &mut String,
+    text: &mut Vec<u8>,
     buf: &mut impl bytes::BufMut,
 ) -> Result<(), EtlError> {
     /// Returns an array element or an encoding error for a NULL element.
@@ -434,7 +449,7 @@ fn array_cell_encode_prost(
         }
         ArrayCell::Json(vec) => {
             for (index, value) in vec.iter().enumerate() {
-                encode_display(element(value, index)?, tag, text, buf);
+                encode_json(element(value, index)?, tag, text, buf)?;
             }
         }
         ArrayCell::Bytes(vec) => {
@@ -471,12 +486,18 @@ mod tests {
     #[test]
     fn oversized_encoding_releases_scratch_and_preserves_wire_bytes() {
         let payload = vec![7; MAX_RETAINED_SCRATCH_BYTES + 1];
+        let json = format!(r#"{{"body":"{}"}}"#, "x".repeat(MAX_RETAINED_SCRATCH_BYTES));
         let mut expected = Vec::new();
         prost::encoding::bytes::encode(1, &payload, &mut expected);
-        let mut row =
-            BigQueryTableRow::try_from(TableRow::new(vec![Cell::Bytes(payload)])).unwrap();
+        string::encode(2, &json, &mut expected);
 
-        ENCODE_SCRATCH.with_borrow(|scratch| assert_eq!(scratch.row.capacity(), 0));
+        let cells = vec![Cell::Bytes(payload), Cell::Json(json.parse().unwrap())];
+        let mut row = BigQueryTableRow::try_from(TableRow::new(cells)).unwrap();
+
+        ENCODE_SCRATCH.with_borrow(|scratch| {
+            assert_eq!(scratch.row.capacity(), 0);
+            assert_eq!(scratch.text.capacity(), 0);
+        });
         assert_eq!(row.encode_to_vec(), expected);
         row.clear();
         assert_eq!(row.encoded_len(), 0);

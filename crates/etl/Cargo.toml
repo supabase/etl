@@ -29,6 +29,7 @@ etl-json = { workspace = true }
 etl-postgres = { workspace = true, features = ["tokio", "store"] }
 fail = { workspace = true }
 futures = { workspace = true }
+jiter = { workspace = true }
 memchr = { workspace = true }
 metrics = { workspace = true }
 pg_escape = { workspace = true }

@@ -302,6 +302,13 @@ Copy workers can send requests inline. Cancellation can leave a request
 running on the server, so `drop-for-copy` must prevent earlier requests
 from changing the replacement table. See the [destination contract](/explanation/traits/#destination).
 
+This example sends debug summaries of copied cells and event names for
+ongoing changes. For Postgres `json` and `jsonb`, the debug summary omits
+the document contents. To send the document, borrow the `etl::data::Json`
+inside `Cell::Json` or each present element of `ArrayCell::Json`. Use
+`write_compact` for a reusable byte buffer, `Display` for text or
+`serde_json::to_writer` to embed the value in a JSON payload.
+
 ```rust title="src/http_destination.rs" lineNumbers
 use std::time::Duration;
 

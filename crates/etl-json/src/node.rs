@@ -13,7 +13,9 @@ const INLINE_KEY_BYTES: usize = size_of::<Span>();
 #[derive(Clone, Copy, PartialEq)]
 #[repr(C, packed(2))]
 pub(super) struct Span {
+    /// Byte or slot offset, or the index of the first indirect bound.
     start: u32,
+    /// Byte or slot count, or [`Self::INDIRECT`] for a full-width range.
     len: u16,
 }
 
@@ -69,21 +71,34 @@ impl Span {
 /// numbers, or child slots for arrays and objects.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Node {
+    /// JSON null inside an array or object.
     Null,
+    /// A boolean stored inline.
     Bool(bool),
+    /// An integer whose decimal spelling can be recovered from an `i32`.
     Integer(i32),
+    /// Decoded UTF-8 bytes of a string value or a key too long to inline.
     String(Span),
+    /// Bytes of a numeric token whose digits, scale or sign require text
+    /// storage.
     Number(Span),
+    /// A contiguous range of element slots in source order.
     Array(Span),
+    /// Alternating key and value slots sorted by decoded key.
     Object(Span),
+    /// A zero-padded UTF-8 key and its byte length, including any embedded NUL.
     ShortKey([u8; INLINE_KEY_BYTES], u8),
-
-    /// One half of an indirect range. These slots never appear among the
-    /// children.
+    /// Start or length of an indirect range, stored outside child slots.
     Bound(u32),
 }
 
 impl Node {
+    /// Returns whether this slot contains an offset into a document buffer.
+    /// Even an empty range must be rebased when its buffer moves.
+    pub(super) fn has_span(self) -> bool {
+        matches!(self, Self::String(_) | Self::Number(_) | Self::Object(_) | Self::Array(_))
+    }
+
     /// Packs a complete UTF-8 key into a slot when it fits.
     pub(super) fn inline_key(key: &str) -> Option<Self> {
         if key.len() > INLINE_KEY_BYTES {

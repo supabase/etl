@@ -982,7 +982,7 @@ impl ClickHouseClient {
     ) -> Result<(), InsertRowsError> {
         let sql = build_insert_rows_sql(table_name, layout);
         // Formatted text of the current cell, reused for every row.
-        let mut scratch = String::new();
+        let mut scratch = Vec::new();
         let mut statements = 0u64;
 
         while rows.len() > 0 {
@@ -1061,7 +1061,7 @@ impl ClickHouseClient {
         rows: &mut impl ExactSizeIterator<Item = ClickHouseRow>,
         layout: &RowBinaryLayout,
         max_bytes_per_insert: u64,
-        scratch: &mut String,
+        scratch: &mut Vec<u8>,
         table_name: &str,
         replication_path: &'static str,
         query_id: Uuid,

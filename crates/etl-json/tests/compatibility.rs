@@ -1,7 +1,24 @@
 //! Parsing and destination encoding compatibility.
 
 use etl_json::{Json, MAX_JSON_NESTING_DEPTH};
+use jiter::{JiterErrorType, JsonErrorType};
 use serde_json::Value;
+
+#[test]
+fn compact_output_appends_to_a_reusable_buffer() {
+    let mut output = vec![0xff];
+    let document: Json = r#"{ "b": "雪", "a": [1.00, null] }"#.parse().unwrap();
+
+    document.write_compact(&mut output).unwrap();
+
+    assert_eq!(output[0], 0xff);
+    assert_eq!(&output[1..], r#"{"a":[1.00,null],"b":"雪"}"#.as_bytes());
+
+    output.clear();
+    "true".parse::<Json>().unwrap().write_compact(&mut output).unwrap();
+
+    assert_eq!(output, b"true");
+}
 
 #[test]
 fn text_and_embedded_json_match_serde_json() {
@@ -16,9 +33,7 @@ fn text_and_embedded_json_match_serde_json() {
         assert_eq!(parsed.to_string(), expected.to_string());
         assert_eq!(format!("{parsed:#}"), format!("{expected:#}"));
         assert_eq!(serde_json::to_vec(&parsed).unwrap(), serde_json::to_vec(&expected).unwrap());
-        assert_eq!(parsed, serde_json::from_str::<Json>(input).unwrap());
-        assert_eq!(parsed, Json::from(expected.clone()));
-        assert_eq!(Value::try_from(parsed).unwrap(), expected);
+        assert_eq!(parsed, Json::from(expected));
     }
 }
 
@@ -31,9 +46,22 @@ fn duplicate_keys_keep_the_last_value_in_wide_objects() {
         let document: Json = input.parse().unwrap();
 
         assert_eq!(document.to_string(), expected.to_string());
-        assert_eq!(document, Json::from(expected.clone()));
-        assert_eq!(Value::try_from(document).unwrap(), expected);
+        assert_eq!(document, Json::from(expected));
     }
+}
+
+#[test]
+fn nested_duplicates_preserve_surrounding_values() {
+    let number = "9".repeat(5000);
+    let input = format!(
+        r#"{{"b":0,"a":"first","b":[true,{{"n":0,"x":1,"n":{number}}},false],"c":"last"}}"#
+    );
+    let expected = format!(r#"{{"a":"first","b":[true,{{"n":{number},"x":1}},false],"c":"last"}}"#);
+
+    let document: Json = input.parse().unwrap();
+
+    assert_eq!(document.to_string(), expected);
+    assert_eq!(serde_json::to_string(&document).unwrap(), expected);
 }
 
 #[test]
@@ -54,22 +82,36 @@ fn rejects_invalid_and_incomplete_documents() {
         r#""\u雪""#,
         r#""\q""#,
         r#"{"a":"雪"#,
+        "[1,2,\n3,",
+        r#"{"x":[1,{"bad":"\ud800"}],"x":2}"#,
     ] {
         assert!(input.parse::<Json>().is_err(), "{input}");
     }
 }
 
 #[test]
+fn errors_use_the_original_byte_index_after_long_numbers() {
+    let number = "9".repeat(5000);
+    let input = format!(r#"["雪",{number},{number}]!"#);
+
+    let error = input.parse::<Json>().unwrap_err();
+
+    assert_eq!(error.error_type, JiterErrorType::JsonError(JsonErrorType::TrailingCharacters));
+    assert_eq!(error.index, input.find('!').unwrap());
+}
+
+#[test]
 fn nesting_is_bounded_for_arrays_and_objects() {
-    for (open, close) in [("[", "]"), (r#"{"key":"#, "}")] {
+    for (open, close) in [("[", "]"), (r#"{"key":"#, "}"), (r#"{"key":1,"other":0,"key":"#, "}")] {
         let input = format!(
             "{}0{}",
             open.repeat(MAX_JSON_NESTING_DEPTH),
             close.repeat(MAX_JSON_NESTING_DEPTH)
         );
+        let expected: Value = input.parse().unwrap();
         let document: Json = input.parse().unwrap();
 
-        assert_eq!(document.to_string(), input);
+        assert_eq!(document.to_string(), expected.to_string());
         assert!(format!("{open}{input}{close}").parse::<Json>().is_err());
     }
 }

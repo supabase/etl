@@ -7,11 +7,15 @@
 //! # Document lifecycle
 //!
 //! 1. Parse a Postgres field with [`str::parse`]. The parser validates the
-//!    document and decodes strings once.
+//!    document and decodes strings once. Large documents can share storage for
+//!    repeated keys and string values within the same document. Sharing is
+//!    bounded because destinations expand each occurrence when encoding a
+//!    batch.
 //! 2. Keep the owned document in a batch. [`Json::heap_bytes`] estimates its
 //!    retained storage without walking the children.
-//! 3. Use [`std::fmt::Display`] for a text column or [`serde_json::to_writer`]
-//!    for a native JSON field. Both walk the same parsed values.
+//! 3. Append compact UTF-8 bytes with [`Json::write_compact`], format text with
+//!    [`std::fmt::Display`] or embed the document with
+//!    [`serde_json::to_writer`].
 
 mod decode;
 mod encode;
@@ -23,37 +27,39 @@ use serde_json::Value;
 
 use crate::node::{Node, Span};
 
-/// Maximum number of nested arrays and objects accepted by [`Json`].
+/// Maximum number of nested arrays and objects when parsing [`Json`] from text.
 ///
 /// Retains the existing replication limit. Scalar values consume no levels.
 pub const MAX_JSON_NESTING_DEPTH: usize = 127;
 
-/// Bound idle memory after a large row. The parser and writer each keep at
-/// most this much scratch space per thread. Document size is independent.
+/// The parser and display formatter each retain at most this many bytes per
+/// idle thread. Callers of [`Json::write_compact`] manage their own buffers.
 const MAX_SCRATCH_BYTES: usize = 64 * 1024;
 
 /// A parsed Postgres JSON or JSONB document.
 ///
 /// Parse a field with [`str::parse`]. Objects use sorted keys and keep the last
-/// value for each key. Parsing accepts up to [`MAX_JSON_NESTING_DEPTH`] nested
-/// containers. [`Json::default`] represents JSON null, distinct from SQL NULL.
+/// value for each decoded key. Parsing accepts up to [`MAX_JSON_NESTING_DEPTH`]
+/// nested containers. [`Json::default`] represents JSON null, distinct from SQL
+/// NULL.
 ///
-/// Use [`std::fmt::Display`] for compact text or [`serde_json::to_writer`] to
-/// embed a document in a JSON payload. Both preserve numeric values. Debug
-/// output reports the heap estimate and omits the contents.
+/// Use [`Json::write_compact`] to reuse a destination buffer,
+/// [`std::fmt::Display`] for text or [`serde_json::to_writer`] to embed the
+/// document in a JSON payload. All three preserve numeric values. Debug output
+/// omits the contents.
 ///
-/// Import a [`serde_json::Value`] with [`From`]. Use [`TryFrom`] to recover an
-/// editable tree. The conversion fails if it would change a numeric token,
-/// for example by turning `19.90` into `19.9`. Serialize the document directly
-/// to preserve the original scale.
+/// Import an existing [`serde_json::Value`] with [`From`]. Cloning a document
+/// copies its owned buffers. Borrow the document to serialize it repeatedly.
 #[derive(Clone, Default)]
 pub struct Json(Storage);
 
-/// Group standalone variants so the enum fits in the space of the two
+/// Groups standalone variants so the enum fits in the space of the two
 /// buffer handles. A separate discriminant would enlarge every row cell.
 #[derive(Clone)]
 enum Storage {
+    /// A nonempty array or object whose children share two buffers.
     Flat(Document),
+    /// A standalone value stored without a node buffer.
     Single(RootValue),
 }
 
@@ -63,19 +69,25 @@ impl Default for Storage {
     }
 }
 
-/// A single value needs no child offsets. Strings and large numbers own
-/// their text directly, and common literals require no heap allocation.
+/// A root stored independently of the compact node buffer. Strings and
+/// numeric tokens own their text directly. Common literals need no allocation.
 #[derive(Clone, PartialEq)]
 enum RootValue {
+    /// JSON null, also the default document.
     Null,
+    /// A boolean stored inline.
     Bool(bool),
+    /// An integer whose decimal spelling can be recovered from an `i32`.
     Integer(i32),
+    /// Decoded UTF-8 without surrounding quotes.
     String(Box<str>),
+    /// A numeric token whose digits, scale or sign require text storage.
     Number(Box<str>),
+    /// An array with no elements or backing allocation.
     EmptyArray,
+    /// An object with no entries or backing allocation.
     EmptyObject,
-
-    /// Preserve infallible imports of values larger than our offset domain.
+    /// An imported tree whose offsets or lengths exceed the compact format.
     Oversized(Box<Value>),
 }
 
@@ -87,9 +99,13 @@ impl Json {
 
     /// Estimates the heap bytes owned by this document in constant time.
     ///
-    /// Counts the node and text buffers. The row accounts for the inline
-    /// [`Json`] separately. Allocator rounding, scratch space and serialized
-    /// output are excluded.
+    /// Each occurrence of a repeated string has its own node. When nodes
+    /// share text, the estimate counts those text bytes once. The row
+    /// accounts for the inline [`Json`] separately.
+    ///
+    /// This estimate excludes allocator rounding, parser scratch space and
+    /// serialized output. For an imported tree that exceeds the compact
+    /// format's offset range, the estimate is capped at [`u32::MAX`] bytes.
     pub fn heap_bytes(&self) -> usize {
         match &self.0 {
             Storage::Flat(doc) => size_of_val(doc.nodes.as_ref()) + doc.text.len(),
@@ -111,17 +127,21 @@ impl fmt::Debug for Json {
 }
 
 /// Each container has a contiguous range of direct children. Object ranges
-/// alternate keys and values. Descendants precede parents, so the final slot
-/// holds the root regardless of how deeply the document is nested.
+/// alternate keys and values. The final slot holds the root regardless
+/// of how deeply the document is nested.
 #[derive(Clone)]
 struct Document {
+    /// Child ranges, indirect bounds and the root slot, which comes last.
     nodes: Box<[Node]>,
+    /// UTF-8 storage shared by decoded strings, long keys and numeric tokens.
     text: Box<str>,
 }
 
 /// A node paired with the document that owns its offsets.
 struct NodeRef<'a> {
+    /// Owns the buffers used to resolve the slot's ranges.
     document: &'a Document,
+    /// A copy of the slot being visited, without copying its children.
     node: Node,
 }
 
@@ -154,10 +174,9 @@ impl Document {
     }
 }
 
+/// Compares resolved values even when their storage offsets differ.
 impl PartialEq for NodeRef<'_> {
     fn eq(&self, other: &Self) -> bool {
-        // Equal documents can store their string bytes in different orders.
-        // Compare resolved children to ignore offsets into those buffers.
         match (self.node, other.node) {
             (Node::String(x), Node::String(y)) | (Node::Number(x), Node::Number(y)) => {
                 self.document.text(x) == other.document.text(y)
@@ -170,6 +189,8 @@ impl PartialEq for NodeRef<'_> {
     }
 }
 
+/// Compares parsed values in array order and sorted object key order.
+/// Numbers compare by their stored spelling, so `1` and `1.0` are distinct.
 impl PartialEq for Json {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {

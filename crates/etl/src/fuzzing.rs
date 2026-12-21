@@ -159,7 +159,8 @@ pub fn check_time_fast_paths(value: &str) {
     codec::check_fast_paths_match_chrono(value);
 }
 
-/// Checks that both JSON writers agree and preserve the document.
+/// Checks that compact bytes, display text and embedded JSON agree and
+/// preserve the parsed document.
 ///
 /// # Panics
 ///
@@ -170,11 +171,14 @@ pub fn check_json_document(value: &str) {
         return;
     };
 
+    let mut compact = Vec::new();
+    document.write_compact(&mut compact).expect("Failed to write compact JSON");
     let text = document.to_string();
-    let serialized = serde_json::to_string(&document).expect("Failed to serialize JSON");
+    let serialized = serde_json::to_vec(&document).expect("Failed to serialize JSON");
     let reparsed = text.parse::<Json>().expect("Failed to reparse JSON");
 
-    assert_eq!(serialized, text);
+    assert!(compact == text.as_bytes(), "Compact JSON differs from display text");
+    assert!(compact == serialized, "Compact JSON differs from embedded JSON");
     assert_eq!(reparsed, document);
 }
 

@@ -94,7 +94,6 @@ fn full_width_object_bounds_keep_key_value_pairs_aligned() {
 
     assert_eq!(doc.to_string(), expected.to_string());
     assert_eq!(serde_json::to_string(&doc).unwrap(), expected.to_string());
-    assert_eq!(Value::try_from(doc).unwrap(), expected);
 }
 
 #[test]
@@ -119,14 +118,18 @@ fn discarded_values_are_validated_and_released() {
 fn cyclic_overwrites_preserve_only_surviving_subtrees() {
     let repeated = "a".repeat(4096);
     let entries =
-        (0..100).map(|i| format!(r#""k{}":[{i},"{repeated}"]"#, i % 17)).collect::<Vec<_>>();
-    let input = format!("{{{}}}", entries.join(","));
-    let expected: Value = input.parse().unwrap();
+        (0..100).map(|i| format!(r#""k{}":[{i},"{repeated}{i:02}"]"#, i % 17)).collect::<Vec<_>>();
+    let object = format!("{{{}}}", entries.join(","));
 
-    let doc: Json = input.parse().unwrap();
+    // The nested object has to preserve earlier nodes and text when it
+    // reclaims overwritten fields.
+    for input in [&object, &format!(r#"[["left"],{object},"right"]"#)] {
+        let expected: Value = input.parse().unwrap();
+        let doc: Json = input.parse().unwrap();
 
-    assert_eq!(doc.to_string(), expected.to_string());
-    assert_eq!(doc.heap_bytes(), Json::from(expected).heap_bytes());
+        assert_eq!(doc.to_string(), expected.to_string());
+        assert_eq!(doc.heap_bytes(), Json::from(expected).heap_bytes());
+    }
 }
 
 #[test]
@@ -150,4 +153,45 @@ fn debug_output_omits_document_contents() {
     assert!(debug.contains("heap_bytes"));
     assert!(!debug.contains("example_key"));
     assert!(!debug.contains("example_value"));
+}
+
+#[test]
+fn compaction_rebases_empty_values_and_long_ranges() {
+    let large = "x".repeat(usize::from(u16::MAX));
+    let input = format!(r#"{{"a":["{large}","gone",1,2,3,4,5],"b":["",[],{{}},"{large}"],"a":0}}"#);
+    let expected = format!(r#"{{"a":0,"b":["",[],{{}},"{large}"]}}"#);
+
+    let document: Json = input.parse().unwrap();
+
+    assert_eq!(document.to_string(), expected);
+    assert_eq!(document.heap_bytes(), expected.parse::<Json>().unwrap().heap_bytes());
+}
+
+#[test]
+fn repeated_strings_keep_batch_size_estimates_proportional_to_output() {
+    let item = format!(r#""{}""#, "x".repeat(64 * 1024));
+    let input = format!("[{}]", [item.as_str(); 16].join(","));
+
+    let document: Json = input.parse().unwrap();
+
+    assert_eq!(document.to_string(), input);
+    assert!(document.heap_bytes() >= input.len() / 2);
+    assert!(document.heap_bytes() < input.len());
+}
+
+#[test]
+fn large_documents_share_strings_and_verify_matches_after_overwrites() {
+    let padding = "x".repeat(128 * 1024);
+    let repeated = "abc".repeat(1024);
+    let different = "abd".repeat(1024);
+    let input = format!(
+        r#"["{padding}",{{"a":"{repeated}","a":"{different}"}},"{repeated}","{repeated}"]"#
+    );
+    let expected = format!(r#"["{padding}",{{"a":"{different}"}},"{repeated}","{repeated}"]"#);
+
+    let document: Json = input.parse().unwrap();
+
+    assert_eq!(document.to_string(), expected);
+    assert_eq!(serde_json::to_string(&document).unwrap(), expected);
+    assert!(document.heap_bytes() < padding.len() + different.len() + repeated.len() * 2);
 }

@@ -23,7 +23,7 @@ pub fn encode_copy_rows(
     let column_encodings: Vec<ColumnEncoding> =
         column_types.iter().map(|type_name| ColumnEncoding::from_type_name(type_name)).collect();
     let mut row_buf = Vec::new();
-    let mut scratch = String::new();
+    let mut scratch = Vec::new();
 
     let cdc = copy_cdc_columns(engine);
     for table_row in table_rows {

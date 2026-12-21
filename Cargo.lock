@@ -1336,6 +1336,7 @@ dependencies = [
  "etl-telemetry",
  "fail",
  "futures",
+ "jiter",
  "memchr",
  "metrics",
  "pg_escape",
@@ -1478,6 +1479,7 @@ name = "etl-json"
 version = "0.1.0"
 dependencies = [
  "jiter",
+ "memchr",
  "serde_core",
  "serde_json",
  "simdutf8",

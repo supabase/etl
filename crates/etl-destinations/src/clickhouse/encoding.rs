@@ -1,8 +1,8 @@
-use std::fmt::{self, Write};
+use std::{fmt, io::Write};
 
 use chrono::{DateTime, NaiveDate};
 use etl::{
-    data::{ArrayCell, Cell, Date, Timestamp},
+    data::{ArrayCell, Cell, Date, Json, Timestamp},
     error::{ErrorKind, EtlError, EtlResult},
     etl_error,
 };
@@ -17,8 +17,8 @@ use uuid::Uuid;
 //   elements and overflowing the compiler recursion limit.
 //
 // Direct byte-writing has no generics and no type-level recursion. Cells are
-// encoded straight into the row buffer; text-formatted values go through one
-// reused scratch string, so encoding a row allocates nothing.
+// encoded straight into the row buffer. Formatted text and JSON share one
+// scratch buffer because RowBinary needs the length before the payload.
 
 /// Lowercase hex digits, indexed by nibble.
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -160,10 +160,19 @@ fn rb_string(value: &[u8], buf: &mut Vec<u8>) {
 
 /// Encodes a value's display text as a RowBinary string, formatting it into
 /// `scratch` first because the length prefix comes before the text.
-fn rb_display(value: impl fmt::Display, scratch: &mut String, buf: &mut Vec<u8>) {
+fn rb_display(value: impl fmt::Display, scratch: &mut Vec<u8>, buf: &mut Vec<u8>) {
     scratch.clear();
-    write!(scratch, "{value}").expect("formatting into a String cannot fail");
-    rb_string(scratch.as_bytes(), buf);
+    write!(scratch, "{value}").expect("formatting into a Vec cannot fail");
+    rb_string(scratch, buf);
+}
+
+/// Encodes compact JSON as a length-prefixed RowBinary string.
+fn rb_json(value: &Json, scratch: &mut Vec<u8>, buf: &mut Vec<u8>) -> EtlResult<()> {
+    scratch.clear();
+    value.write_compact(scratch)?;
+    rb_string(scratch, buf);
+
+    Ok(())
 }
 
 /// Encodes bytes as a RowBinary string of lowercase hex digits.
@@ -241,7 +250,7 @@ fn rb_elements<T>(
 }
 
 /// Encodes an array cell.
-fn rb_array(array: &ArrayCell, scratch: &mut String, buf: &mut Vec<u8>) -> EtlResult<()> {
+fn rb_array(array: &ArrayCell, scratch: &mut Vec<u8>, buf: &mut Vec<u8>) -> EtlResult<()> {
     /// Encodes a fixed-width little-endian element.
     fn le<const N: usize>(bytes: [u8; N], buf: &mut Vec<u8>) -> EtlResult<()> {
         buf.extend_from_slice(&bytes);
@@ -283,10 +292,7 @@ fn rb_array(array: &ArrayCell, scratch: &mut String, buf: &mut Vec<u8>) -> EtlRe
             rb_uuid(v, buf);
             Ok(())
         }),
-        ArrayCell::Json(values) => rb_elements(values, buf, |v, buf| {
-            rb_display(v, scratch, buf);
-            Ok(())
-        }),
+        ArrayCell::Json(values) => rb_elements(values, buf, |v, buf| rb_json(v, scratch, buf)),
         ArrayCell::Bytes(values) => rb_elements(values, buf, |v, buf| {
             rb_hex(v, buf);
             Ok(())
@@ -298,7 +304,7 @@ fn rb_array(array: &ArrayCell, scratch: &mut String, buf: &mut Vec<u8>) -> EtlRe
 ///
 /// TEXT, NUMERIC, TIME, TIMETZ, and JSON are written as strings, BYTEA as hex
 /// text, dates as `Date32`, and timestamps as `DateTime64(6)`.
-fn rb_value(cell: &Cell, scratch: &mut String, buf: &mut Vec<u8>) -> EtlResult<()> {
+fn rb_value(cell: &Cell, scratch: &mut Vec<u8>, buf: &mut Vec<u8>) -> EtlResult<()> {
     match cell {
         Cell::Null => {
             // The physical ClickHouse column is non-nullable, so encoding NULL
@@ -323,7 +329,7 @@ fn rb_value(cell: &Cell, scratch: &mut String, buf: &mut Vec<u8>) -> EtlResult<(
         Cell::Timestamp(value) => rb_micros(value, |t| t.and_utc().timestamp_micros(), buf)?,
         Cell::TimestampTz(value) => rb_micros(value, DateTime::timestamp_micros, buf)?,
         Cell::Uuid(value) => rb_uuid(value, buf),
-        Cell::Json(value) => rb_display(value, scratch, buf),
+        Cell::Json(value) => rb_json(value, scratch, buf)?,
         Cell::Bytes(value) => rb_hex(value, buf),
         Cell::Array(array) => rb_array(array, scratch, buf)?,
     }
@@ -335,7 +341,7 @@ fn rb_value(cell: &Cell, scratch: &mut String, buf: &mut Vec<u8>) -> EtlResult<(
 pub(crate) fn encode_cell(
     cell: &Cell,
     encoding: ColumnEncoding,
-    scratch: &mut String,
+    scratch: &mut Vec<u8>,
     buf: &mut Vec<u8>,
 ) -> EtlResult<()> {
     match (encoding, cell) {
@@ -388,12 +394,12 @@ fn encode_cdc_columns(cdc: CdcColumns, encodings: &[ColumnEncoding], buf: &mut V
 
 /// Encodes a complete row into `buf`, selecting the encoding per column.
 ///
-/// `scratch` holds formatted text between calls; pass the same string for
+/// `scratch` holds formatted text between calls; pass the same buffer for
 /// every row of a statement so formatting stops allocating once it has grown.
 pub(crate) fn encode_row(
     row: &ClickHouseRow,
     column_encodings: &[ColumnEncoding],
-    scratch: &mut String,
+    scratch: &mut Vec<u8>,
     buf: &mut Vec<u8>,
 ) -> EtlResult<()> {
     let value_count = row.cells.len() + row.cdc.len();
@@ -440,7 +446,7 @@ mod tests {
     /// Encodes one cell with a fresh buffer.
     fn encode(cell: &Cell, encoding: ColumnEncoding) -> EtlResult<Vec<u8>> {
         let mut buf = Vec::new();
-        encode_cell(cell, encoding, &mut String::new(), &mut buf)?;
+        encode_cell(cell, encoding, &mut Vec::new(), &mut buf)?;
 
         Ok(buf)
     }
@@ -603,9 +609,8 @@ mod tests {
     fn null_for_required_column_is_rejected_without_writing() {
         let mut buf = Vec::new();
 
-        let error =
-            encode_cell(&Cell::Null, ColumnEncoding::Required, &mut String::new(), &mut buf)
-                .unwrap_err();
+        let error = encode_cell(&Cell::Null, ColumnEncoding::Required, &mut Vec::new(), &mut buf)
+            .unwrap_err();
 
         assert_eq!(error.kind(), ErrorKind::ConversionError);
         assert!(buf.is_empty());
@@ -624,7 +629,7 @@ mod tests {
         encodings.extend(MERGE_TREE_CDC_ENCODINGS);
         let mut buf = Vec::new();
 
-        encode_row(&row, &encodings, &mut String::new(), &mut buf).unwrap();
+        encode_row(&row, &encodings, &mut Vec::new(), &mut buf).unwrap();
 
         let mut expected = vec![0x00, 0x01, 0x07, 0x00, 0x00, 0x00];
         expected.extend(merge_tree_cdc_bytes());
@@ -637,7 +642,7 @@ mod tests {
     fn large_variable_width_cells_leave_room_for_the_trailer() {
         for cell in [Cell::String("x".repeat(8192)), Cell::Bytes(vec![0xaa; 4096])] {
             let mut buf = Vec::with_capacity(256);
-            encode_cell(&cell, ColumnEncoding::Nullable, &mut String::new(), &mut buf).unwrap();
+            encode_cell(&cell, ColumnEncoding::Nullable, &mut Vec::new(), &mut buf).unwrap();
             let capacity = buf.capacity();
 
             encode_cdc_columns(MERGE_TREE_CDC, &[ColumnEncoding::Nullable; 3], &mut buf);
@@ -655,7 +660,7 @@ mod tests {
         let mut encodings = vec![ColumnEncoding::Required];
         encodings.extend(MERGE_TREE_CDC_ENCODINGS);
 
-        encode_row(&merge_tree, &encodings, &mut String::new(), &mut buf).unwrap();
+        encode_row(&merge_tree, &encodings, &mut Vec::new(), &mut buf).unwrap();
 
         let mut expected = vec![1];
         expected.extend(merge_tree_cdc_bytes());
@@ -669,7 +674,7 @@ mod tests {
         let encodings =
             [ColumnEncoding::Required, ColumnEncoding::Required, ColumnEncoding::Nullable];
 
-        encode_row(&replacing, &encodings, &mut String::new(), &mut buf).unwrap();
+        encode_row(&replacing, &encodings, &mut Vec::new(), &mut buf).unwrap();
 
         let mut expected = vec![1];
         expected.extend_from_slice(&(u128::MAX - 1).to_le_bytes());
@@ -685,7 +690,7 @@ mod tests {
         let mut encodings = vec![ColumnEncoding::Required];
         encodings.extend(MERGE_TREE_CDC_ENCODINGS);
 
-        let error = encode_row(&row, &encodings, &mut String::new(), &mut Vec::new()).unwrap_err();
+        let error = encode_row(&row, &encodings, &mut Vec::new(), &mut Vec::new()).unwrap_err();
 
         assert_eq!(error.kind(), ErrorKind::ConversionError);
     }
@@ -703,7 +708,7 @@ mod tests {
             let mut buf = vec![0xaa];
             let encodings = vec![ColumnEncoding::Required; encoding_count];
 
-            let error = encode_row(&row, &encodings, &mut String::new(), &mut buf).unwrap_err();
+            let error = encode_row(&row, &encodings, &mut Vec::new(), &mut buf).unwrap_err();
 
             assert_eq!(error.kind(), ErrorKind::ConversionError);
             assert_eq!(error.description(), Some("ClickHouse RowBinary row width mismatch"));
@@ -995,7 +1000,7 @@ mod tests {
                     cdc: *cdc,
                 };
                 let mut bytes = Vec::new();
-                encode_row(&row, &encodings, &mut String::new(), &mut bytes).unwrap();
+                encode_row(&row, &encodings, &mut Vec::new(), &mut bytes).unwrap();
 
                 let mut reader = Reader(&bytes);
                 for (encoding, cell) in columns {

@@ -178,9 +178,10 @@ fn assert_json_decodes(
     };
 
     let reference = rendered.parse::<JsonValue>().unwrap();
-    let decoded = JsonValue::try_from(value.clone()).unwrap();
+    let encoded = value.to_string();
+    let decoded = encoded.parse::<JsonValue>().unwrap();
 
-    prop_assert_eq!(value.to_string(), reference.to_string());
+    prop_assert_eq!(encoded, reference.to_string());
     prop_assert!(document.matches(&decoded), "{typ} {rendered:?} decoded to {value}");
 
     Ok(())
@@ -614,14 +615,15 @@ fn parsed_json_preserves_destination_bytes() {
         let text = document.to_text(whitespace);
         let reference: JsonValue = text.parse().unwrap();
         let parsed: Json = text.parse().unwrap();
+        let expected = serde_json::to_vec(&reference).unwrap();
 
-        prop_assert_eq!(parsed.to_string(), reference.to_string());
-        prop_assert_eq!(
-            serde_json::to_vec(&parsed).unwrap(),
-            serde_json::to_vec(&reference).unwrap()
-        );
-        prop_assert_eq!(&parsed, &Json::from(reference.clone()));
-        prop_assert_eq!(JsonValue::try_from(parsed).unwrap(), reference);
+        let mut compact = Vec::new();
+        parsed.write_compact(&mut compact).unwrap();
+
+        prop_assert_eq!(&compact, &expected);
+        prop_assert_eq!(parsed.to_string().into_bytes(), compact);
+        prop_assert_eq!(serde_json::to_vec(&parsed).unwrap(), expected);
+        prop_assert_eq!(parsed, Json::from(reference));
 
         Ok(())
     });

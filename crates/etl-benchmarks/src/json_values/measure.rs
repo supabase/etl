@@ -1,4 +1,4 @@
-//! Measure parsing and embedded JSON serialization separately.
+//! Measure parsing, encoding and dropping a batch of JSON documents separately.
 
 use std::{hint::black_box, time::Instant};
 
@@ -29,8 +29,8 @@ pub(super) fn compare<T: Serialize, E: std::error::Error + Send + Sync + 'static
     })
 }
 
-/// Measure owned values with the replicator allocator. The output buffer and
-/// vector of roots are preallocated for every parser.
+/// Measures owned values with the replicator allocator. Each case preallocates
+/// the batch vector and grows its reusable output buffer during warmup.
 pub(super) fn compare_with_writer<T, E, W>(
     fixture: &str,
     name: &str,

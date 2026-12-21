@@ -1,14 +1,18 @@
-//! Traverse the same borrowed children for embedded JSON, compact text and
-//! checked conversion to [`serde_json::Value`].
+//! Write a document as compact UTF-8 bytes, formatted text or embedded JSON.
 
-use std::{cell::RefCell, collections::TryReserveError, fmt};
+use std::{
+    cell::RefCell,
+    collections::TryReserveError,
+    fmt,
+    io::{self, Write},
+};
 
-use jiter::JsonWriter;
+use jiter::{JsonBuffer, JsonWriter};
 use serde_core::{
     Serialize, Serializer,
     ser::{Error, SerializeMap, SerializeSeq},
 };
-use serde_json::{Number, Value, value::RawValue};
+use serde_json::value::RawValue;
 use simdutf8::basic::from_utf8;
 
 use crate::{Json, MAX_SCRATCH_BYTES, NodeRef, RootValue, Storage, node::Node};
@@ -101,33 +105,65 @@ impl NodeRef<'_> {
     }
 }
 
-thread_local! {
-    /// Scratch storage for a single formatting call on this thread.
-    static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Writes compact text using a reusable byte buffer.
-///
-/// Takes ownership of the buffer before calling the external formatter.
-/// This permits the formatter to recursively format another document.
-fn format_compact(
-    f: &mut fmt::Formatter<'_>,
+/// Writes escaped strings and containers directly into the caller's buffer.
+fn write_buffered(
+    output: &mut Vec<u8>,
+    text_len: usize,
+    node_bytes: usize,
     write: impl FnOnce(&mut JsonWriter<'_>) -> Result<(), TryReserveError>,
-) -> fmt::Result {
-    let mut bytes = OUTPUT.take();
-    bytes.clear();
-
-    let mut writer = JsonWriter::new(&mut bytes);
-    write(&mut writer).map_err(|_| fmt::Error)?;
-    writer.finish();
-
-    let result = f.write_str(from_utf8(&bytes).map_err(|_| fmt::Error)?);
-
-    if bytes.capacity() <= MAX_SCRATCH_BYTES {
-        OUTPUT.set(bytes);
+) -> io::Result<()> {
+    // For large strings, leave one writer step for the surrounding structure.
+    // Dense containers can expand far beyond the stored text, so let the
+    // writer grow those buffers as it goes.
+    let step = Vec::<u8>::MAX_STEP.get();
+    if text_len > MAX_SCRATCH_BYTES && node_bytes <= step && output.is_empty() {
+        output.try_reserve_exact(text_len + step)?;
     }
 
-    result
+    let mut writer = JsonWriter::new(output);
+    write(&mut writer)?;
+    writer.finish();
+
+    Ok(())
+}
+
+impl Json {
+    /// Appends one compact UTF-8 JSON value to `output` without a separator.
+    ///
+    /// Call [`Vec::clear`] before writing each field to reuse the allocation
+    /// when the destination needs the encoded length before the payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the buffer cannot grow or serialization fails.
+    /// The buffer may contain a partial value on error.
+    pub fn write_compact(&self, output: &mut Vec<u8>) -> io::Result<()> {
+        match &self.0 {
+            Storage::Flat(doc) => {
+                write_buffered(output, doc.text.len(), size_of_val(doc.nodes.as_ref()), |writer| {
+                    doc.root().write_json(writer)
+                })
+            }
+            Storage::Single(RootValue::String(s)) => {
+                write_buffered(output, s.len(), 0, |writer| writer.write_str(s))
+            }
+            Storage::Single(RootValue::Null) => output.write_all(b"null"),
+            Storage::Single(RootValue::Bool(true)) => output.write_all(b"true"),
+            Storage::Single(RootValue::Bool(false)) => output.write_all(b"false"),
+            Storage::Single(RootValue::Integer(i)) => write!(output, "{i}"),
+            Storage::Single(RootValue::Number(n)) => output.write_all(n.as_bytes()),
+            Storage::Single(RootValue::EmptyArray) => output.write_all(b"[]"),
+            Storage::Single(RootValue::EmptyObject) => output.write_all(b"{}"),
+            Storage::Single(RootValue::Oversized(v)) => {
+                serde_json::to_writer(output, v).map_err(Into::into)
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// Scratch storage for formatters that cannot supply a byte buffer.
+    static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Formats compact JSON by default and indents it with the alternate `{:#}`
@@ -138,80 +174,29 @@ impl fmt::Display for Json {
             return f.write_str(&serde_json::to_string_pretty(self).map_err(|_| fmt::Error)?);
         }
 
+        // Only strings and containers need an escaping buffer.
         match &self.0 {
-            Storage::Flat(doc) => format_compact(f, |writer| doc.root().write_json(writer)),
-            Storage::Single(RootValue::String(s)) => {
-                format_compact(f, |writer| writer.write_str(s))
-            }
-            Storage::Single(RootValue::Null) => f.write_str("null"),
-            Storage::Single(RootValue::Bool(v)) => write!(f, "{v}"),
-            Storage::Single(RootValue::Integer(i)) => write!(f, "{i}"),
-            Storage::Single(RootValue::Number(n)) => f.write_str(n),
-            Storage::Single(RootValue::EmptyArray) => f.write_str("[]"),
-            Storage::Single(RootValue::EmptyObject) => f.write_str("{}"),
-            Storage::Single(RootValue::Oversized(v)) => fmt::Display::fmt(v, f),
+            Storage::Flat(_) | Storage::Single(RootValue::String(_)) => {}
+            Storage::Single(RootValue::Null) => return f.write_str("null"),
+            Storage::Single(RootValue::Bool(v)) => return write!(f, "{v}"),
+            Storage::Single(RootValue::Integer(i)) => return write!(f, "{i}"),
+            Storage::Single(RootValue::Number(n)) => return f.write_str(n),
+            Storage::Single(RootValue::EmptyArray) => return f.write_str("[]"),
+            Storage::Single(RootValue::EmptyObject) => return f.write_str("{}"),
+            Storage::Single(RootValue::Oversized(v)) => return fmt::Display::fmt(v, f),
         }
-    }
-}
 
-/// Rejects a conversion to [`serde_json::Number`] that changes the token.
-fn exact_number(text: &str) -> serde_json::Result<Value> {
-    let number: Number = text.parse()?;
+        // A formatter may recursively format another document on this thread.
+        let mut bytes = OUTPUT.take();
+        bytes.clear();
+        self.write_compact(&mut bytes).map_err(|_| fmt::Error)?;
 
-    if number.to_string() != text {
-        return Err(serde_json::Error::custom(
-            "Number cannot be represented losslessly by serde_json::Value",
-        ));
-    }
+        let result = f.write_str(from_utf8(&bytes).map_err(|_| fmt::Error)?);
 
-    Ok(Value::Number(number))
-}
+        if bytes.capacity() <= MAX_SCRATCH_BYTES {
+            OUTPUT.set(bytes);
+        }
 
-impl NodeRef<'_> {
-    /// Materializes one subtree only when the caller requests an editable
-    /// value.
-    fn into_value(self) -> serde_json::Result<Value> {
-        let doc = self.document;
-
-        Ok(match self.node {
-            Node::Null => Value::Null,
-            Node::Bool(v) => Value::Bool(v),
-            Node::Integer(i) => Value::from(i),
-            Node::String(span) => Value::String(doc.text(span).to_owned()),
-            Node::Number(span) => exact_number(doc.text(span))?,
-            Node::Array(span) => {
-                Value::Array(doc.children(span).map(NodeRef::into_value).collect::<Result<_, _>>()?)
-            }
-            Node::Object(span) => Value::Object(
-                doc.pairs(span)
-                    .map(|(key, value)| Ok((key.to_owned(), value.into_value()?)))
-                    .collect::<serde_json::Result<_>>()?,
-            ),
-            Node::Bound(_) | Node::ShortKey(..) => unreachable!("metadata is never a value"),
-        })
-    }
-}
-
-/// Converts an owned document to an editable JSON tree.
-impl TryFrom<Json> for Value {
-    type Error = serde_json::Error;
-
-    /// Reuses standalone strings and reconstructs nested containers.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if [`serde_json::Value`] would change a numeric token.
-    fn try_from(value: Json) -> Result<Self, Self::Error> {
-        Ok(match value.0 {
-            Storage::Flat(doc) => return doc.root().into_value(),
-            Storage::Single(RootValue::Null) => Value::Null,
-            Storage::Single(RootValue::Bool(v)) => Value::Bool(v),
-            Storage::Single(RootValue::Integer(i)) => Value::from(i),
-            Storage::Single(RootValue::String(s)) => Value::String(s.into_string()),
-            Storage::Single(RootValue::Number(n)) => exact_number(&n)?,
-            Storage::Single(RootValue::EmptyArray) => Value::Array(Vec::new()),
-            Storage::Single(RootValue::EmptyObject) => Value::Object(Default::default()),
-            Storage::Single(RootValue::Oversized(v)) => *v,
-        })
+        result
     }
 }

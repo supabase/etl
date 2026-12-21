@@ -2277,7 +2277,7 @@ fn assert_json_null_observation(row: &Value, scalar: &Cell, array: &Cell) {
                 assert_eq!(observed["json_null"], value.is_null());
                 assert_eq!(
                     serde_json::from_str::<Value>(observed["json"].as_str().unwrap()).unwrap(),
-                    Value::try_from(value.clone()).unwrap()
+                    json!(value)
                 );
             }
             _ => unreachable!("test scalar fixtures contain only SQL NULL or JSON"),

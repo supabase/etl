@@ -1,8 +1,9 @@
 //! ETL value and row data model.
 //!
 //! [`Cell::Json`] and [`ArrayCell::Json`] carry owned [`Json`] documents for
-//! both Postgres `json` and `jsonb`. Custom destinations can import these types
-//! together from `etl::data` and serialize documents directly.
+//! both Postgres `json` and `jsonb`. Use [`Json::write_compact`] to append a
+//! document to a byte buffer, [`std::fmt::Display`] for text or
+//! [`serde_json::to_writer`] to embed it in a JSON payload.
 
 mod cell;
 mod size;

@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::json_values::measure::{compare, compare_with_writer};
 
-/// Match the destination path that formats values into a reusable string.
+/// Format a value through its display implementation.
 fn display(output: &mut Vec<u8>, value: &impl Display) -> io::Result<()> {
     write!(output, "{value}")
 }
@@ -113,6 +113,9 @@ pub fn main() -> anyhow::Result<()> {
         compare(name, "etl-embedded", &inputs, str::parse::<Json>)?;
         compare_with_writer(name, "serde-display", &inputs, str::parse::<Value>, display)?;
         compare_with_writer(name, "etl-display", &inputs, str::parse::<Json>, display)?;
+        compare_with_writer(name, "etl-compact", &inputs, str::parse::<Json>, |output, value| {
+            value.write_compact(output)
+        })?;
     }
 
     Ok(())

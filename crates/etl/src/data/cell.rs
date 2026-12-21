@@ -52,8 +52,8 @@ pub enum Cell {
     TimestampTz(Timestamp<DateTime<Utc>>),
     /// UUID (Universally Unique Identifier)
     Uuid(Uuid),
-    /// Parsed [`crate::data::Json`] document. JSON null is distinct from
-    /// [`Cell::Null`].
+    /// Parsed [`crate::data::Json`] document. SQL NULL is [`Cell::Null`].
+    /// JSON null is `Cell::Json(Json::default())`.
     Json(Json),
     /// Raw byte data
     Bytes(Vec<u8>),
@@ -131,8 +131,8 @@ pub enum ArrayCell {
     TimestampTz(Vec<Option<Timestamp<DateTime<Utc>>>>),
     /// Array of nullable UUIDs
     Uuid(Vec<Option<Uuid>>),
-    /// Parsed [`crate::data::Json`] documents. A missing element represents SQL
-    /// NULL.
+    /// Parsed [`crate::data::Json`] documents. A SQL NULL element is `None`.
+    /// A JSON null element is `Some(Json::default())`.
     Json(Vec<Option<Json>>),
     /// Array of nullable byte arrays
     Bytes(Vec<Option<Vec<u8>>>),

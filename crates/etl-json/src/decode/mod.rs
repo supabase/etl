@@ -1,17 +1,18 @@
-//! Decode directly into flat storage. Only exceptional inputs need the
-//! temporary tree in [`fallback`].
+//! Decode a document in source order, including fields that a later key
+//! replaces. Sorting keeps the last value for each key. Compaction copies
+//! surviving slots directly, without parsing their input again.
 //!
 //! Each open container remembers its starting index in a work stack. For
 //! `{"a":[1,true]}`, the builder stores the two array elements first, then the
 //! key and array reference, then the root object. The completed document
 //! retains only the final slots and any text they reference.
 
-mod fallback;
+mod compact;
 
 use std::{cell::RefCell, mem, str::FromStr};
 
-use jiter::{Jiter, Peek};
-use serde_core::{Deserialize, Deserializer, de::Error};
+use jiter::{Jiter, JiterError, JiterErrorType, JiterResult, JsonError, JsonErrorType, Peek};
+use memchr::memchr2;
 use serde_json::{Value, value::RawValue};
 
 use crate::{
@@ -19,29 +20,91 @@ use crate::{
     node::{Node, Span},
 };
 
+/// The lookup table holds 8 KiB of offsets on a 64-bit worker. A collision
+/// only loses an opportunity to share a string.
+const RECENT_STRING_SLOTS: usize = 1024;
+
 thread_local! {
     /// Worker-local storage reused between fields. Completed documents own their buffers.
     static SCRATCH: RefCell<DocumentBuilder> = RefCell::default();
 }
 
-/// Buffer lengths before writing the last object entry, including its key.
-struct EntryStart {
-    nodes: usize,
-    text: usize,
-    key: Node,
+/// The token reader and its source slice always start at the same byte.
+struct Cursor<'a> {
+    /// Original input or the suffix after the last oversized number.
+    input: &'a str,
+    /// Token reader whose byte offsets are relative to `input`.
+    tokens: Jiter<'a>,
 }
 
-/// Completed children go into `nodes` and `text`. While a container is open,
-/// its immediate children wait on a stack. Closing it copies those children
-/// into one contiguous range, even when they have nested children of their own.
+impl<'a> Cursor<'a> {
+    /// Reports a limit or unexpected token at the current byte.
+    fn error(&self, error_type: JsonErrorType) -> JiterError {
+        JsonError { error_type, index: self.tokens.current_index() }.into()
+    }
+
+    /// The compact format uses 32-bit offsets for both buffers.
+    fn too_large(&self) -> JiterError {
+        self.error(JsonErrorType::InternalError("JSON document exceeds the offset range".into()))
+    }
+
+    /// Borrows a validated number without converting it to a float.
+    fn read_number(&mut self, peek: Peek) -> JiterResult<&'a str> {
+        let start = self.tokens.current_index();
+        match self.tokens.known_number_bytes(peek) {
+            Ok(_) => self
+                .input
+                .get(start..self.tokens.current_index())
+                .ok_or_else(|| self.error(JsonErrorType::InvalidNumber)),
+            Err(error)
+                if error.error_type
+                    == JiterErrorType::JsonError(JsonErrorType::NumberOutOfRange) =>
+            {
+                self.read_long_number(start).ok_or(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Reads one token beyond jiter’s integer digit limit and resumes at
+    /// the next delimiter in the same container.
+    fn read_long_number(&mut self, start: usize) -> Option<&'a str> {
+        let suffix = self.input.get(start..)?;
+        let mut stream = serde_json::Deserializer::from_str(suffix).into_iter::<&RawValue>();
+        let token = stream.next()?.ok()?.get();
+
+        self.input = suffix.get(stream.byte_offset()..)?;
+        self.tokens = Jiter::new(self.input.as_bytes());
+        Some(token)
+    }
+}
+
+/// Builds the document using a shared stack for each kind of container.
+/// Closing a container places its direct children in one contiguous range,
+/// even when they have nested children of their own.
 #[derive(Default)]
 struct DocumentBuilder {
+    /// Completed child ranges and bounds for spans that need wider lengths.
     nodes: Vec<Node>,
+    /// Decoded strings, long keys and numeric tokens referenced by byte offset.
     text: String,
+    /// Pending elements of open arrays, in source order within each array.
     array_items: Vec<Node>,
-    object_entries: Vec<(Node, Node)>,
-    /// Reusable jiter buffer for unescaping strings.
+    /// Pending key and value pairs of open objects, grouped by object.
+    object_entries: Vec<[Node; 2]>,
+    /// Reusable buffer lent to the token reader for unescaping strings.
     string_tape: Vec<u8>,
+    /// Candidate offsets into `text`, verified before sharing a string.
+    recent: Vec<usize>,
+    /// Total text bytes saved by reusing spans across this document.
+    /// Rewinding an overwritten field leaves its savings charged. This can
+    /// only reduce further sharing until the builder is reset or rebuilt.
+    shared_bytes: usize,
+    /// Whether overwritten entries may have left unreachable slots or text.
+    needs_compaction: bool,
+    /// Storage threshold in bytes for the next duplicate check on an open
+    /// object.
+    next_check: usize,
 }
 
 impl DocumentBuilder {
@@ -53,13 +116,57 @@ impl DocumentBuilder {
         Some(span)
     }
 
-    /// Stores short keys inline and longer keys alongside string values.
-    fn key(&mut self, key: &str) -> Option<Node> {
-        Node::inline_key(key).or_else(|| self.text(key).map(Node::String))
+    /// Stores a decoded string value or a key too long to fit inline.
+    ///
+    /// Batches are sized by retained memory, but a destination may encode
+    /// every occurrence at once. With unlimited sharing, thousands of long
+    /// strings could count as one copy of the text plus small references.
+    ///
+    /// Limit the total bytes saved across the document to the bytes already
+    /// stored in text and nodes. For example, with 64 KiB left we can reuse
+    /// a 64 KiB string once or a 1 KiB string 64 times. There is no fixed
+    /// reuse count per string. Escaping and destination encoding can still
+    /// expand the output.
+    fn string(&mut self, value: &str) -> Option<Node> {
+        // Avoid allocating the lookup table for small text buffers.
+        if self.text.len() < MAX_SCRATCH_BYTES {
+            return self.text(value).map(Node::String);
+        }
+
+        if self.recent.is_empty() {
+            self.recent.resize(RECENT_STRING_SLOTS, 0);
+        }
+
+        // Length and first byte pick a candidate without hashing the entire
+        // string. A rewind can invalidate any offset, so check the full text.
+        let first = value.as_bytes().first().copied().unwrap_or_default();
+        let slot = (value.len() + usize::from(first)) % RECENT_STRING_SLOTS;
+        let offset = self.recent[slot];
+
+        // Array elements keep their slots. Pending object entries may lose
+        // theirs to duplicate keys, so count them only once finalized.
+        let slots = self.nodes.len() + self.array_items.len();
+        let stored_bytes = self.text.len() + slots * size_of::<Node>();
+
+        // A rewind can leave more bytes charged than we currently store.
+        // In that case, store another copy until the budget grows again.
+        if value.len() <= stored_bytes.saturating_sub(self.shared_bytes)
+            && self.text.get(offset..).is_some_and(|s| s.starts_with(value))
+        {
+            self.shared_bytes += value.len();
+            return Span::new(&mut self.nodes, offset, value.len()).map(Node::String);
+        }
+
+        self.recent[slot] = self.text.len();
+        self.text(value).map(Node::String)
     }
 
-    /// Stores a validated number as an inline integer or an exact decimal
-    /// token.
+    /// Stores short keys inline and longer keys alongside string values.
+    fn key(&mut self, key: &str) -> Option<Node> {
+        Node::inline_key(key).or_else(|| self.string(key))
+    }
+
+    /// Stores a validated number as an inline integer or exact decimal token.
     fn number(&mut self, text: &str) -> Option<Node> {
         // Parsing -0 as an integer would lose the sign.
         if text != "-0"
@@ -68,8 +175,11 @@ impl DocumentBuilder {
             return Some(Node::Integer(i));
         }
 
-        // Match serde_json's exponent spelling without rounding through f64.
-        if let Some((mantissa, exponent)) = text.split_once(['e', 'E']) {
+        // Search the validated ASCII token directly. Only exponents need
+        // normalization to match serde_json's spelling.
+        if let Some(index) = memchr2(b'e', b'E', text.as_bytes()) {
+            let mantissa = &text[..index];
+            let exponent = &text[index + 1..];
             let start = self.text.len();
 
             self.text.push_str(mantissa);
@@ -85,178 +195,156 @@ impl DocumentBuilder {
         self.text(text).map(Node::Number)
     }
 
-    /// Moves the current array’s direct children from the stack into the
-    /// document.
+    /// Moves the current array’s direct children into the document.
     fn finish_array(&mut self, start: usize) -> Option<Node> {
-        let items = &self.array_items[start..];
+        let len = self.array_items.len() - start;
         let offset = self.nodes.len();
 
-        self.nodes.extend_from_slice(items);
-
-        let span = Span::new(&mut self.nodes, offset, items.len())?;
-        self.array_items.truncate(start);
-
-        Some(Node::Array(span))
-    }
-
-    /// Match the key order of serde_json's default map. Once sorted, a
-    /// duplicate requires reparsing in source order to keep its last value.
-    fn sort_unique_keys(&mut self, start: usize) -> Option<()> {
-        let entries = &mut self.object_entries[start..];
-        let text = &self.text;
-        let nodes = &self.nodes;
-
-        entries.sort_unstable_by(|(a, _), (b, _)| {
-            a.key_bytes(text, nodes).cmp(b.key_bytes(text, nodes))
-        });
-
-        let duplicate = entries.array_windows().any(|[(left, _), (right, _)]| {
-            left.key_bytes(text, nodes) == right.key_bytes(text, nodes)
-        });
-        if duplicate {
-            return None;
+        // When the array owns the whole stack and no descendants have
+        // been written, the stack itself can become the document buffer.
+        if start == 0 && offset == 0 {
+            mem::swap(&mut self.nodes, &mut self.array_items);
+        } else {
+            self.nodes.extend_from_slice(&self.array_items[start..]);
+            self.array_items.truncate(start);
         }
 
-        Some(())
+        Span::new(&mut self.nodes, offset, len).map(Node::Array)
+    }
+
+    /// Sorts decoded keys and retains the last entry in each group.
+    /// Returns whether discarded entries left storage to reclaim.
+    fn sort_keys(&mut self, start: usize) -> bool {
+        let entries = &mut self.object_entries[start..];
+        if entries.len() < 2 {
+            return false;
+        }
+
+        // Stable sorting preserves source order for equivalent keys,
+        // including keys with different escape sequences.
+        let text = &self.text;
+        let nodes = &self.nodes;
+        entries.sort_by(|[a, _], [b, _]| a.key_bytes(text, nodes).cmp(b.key_bytes(text, nodes)));
+
+        let mut compact = false;
+        let mut last = 0;
+        for i in 1..entries.len() {
+            let [key, value] = entries[last];
+            if key.key_bytes(text, nodes) == entries[i][0].key_bytes(text, nodes) {
+                compact |= key.has_span() || value.has_span();
+            } else {
+                last += 1;
+            }
+            entries[last] = entries[i];
+        }
+
+        self.object_entries.truncate(start + last + 1);
+        compact
     }
 
     /// Writes sorted key and value pairs into consecutive slots.
     fn finish_object(&mut self, start: usize) -> Option<Node> {
-        self.sort_unique_keys(start)?;
+        self.needs_compaction |= self.sort_keys(start);
 
-        let entries = &self.object_entries[start..];
+        let entries = self.object_entries[start..].as_flattened();
         let offset = self.nodes.len();
+        let len = entries.len();
 
-        self.nodes.reserve(entries.len() * 2);
-        for &(key, child) in entries {
-            self.nodes.extend([key, child]);
+        // A wide, flat object already has the final layout. Transfer its
+        // allocation and keep smaller stacks available for the next field.
+        if start == 0 && offset == 0 && size_of_val(entries) > MAX_SCRATCH_BYTES {
+            self.nodes = mem::take(&mut self.object_entries).into_flattened();
+        } else {
+            self.nodes.extend_from_slice(entries);
+            self.object_entries.truncate(start);
         }
 
-        let span = Span::new(&mut self.nodes, offset, entries.len() * 2)?;
-        self.object_entries.truncate(start);
-
-        Some(Node::Object(span))
-    }
-
-    /// Recheck large objects as they double in size. This bounds the space
-    /// used by alternating duplicate keys without a hash table on every row.
-    fn should_check_duplicates(&self, count: usize) -> bool {
-        // With two entries any duplicate is adjacent and already handled.
-        count > 2
-            && count.is_power_of_two()
-            && count * size_of::<(Node, Node)>()
-                + self.nodes.len() * size_of::<Node>()
-                + self.text.len()
-                >= MAX_SCRATCH_BYTES
+        Span::new(&mut self.nodes, offset, len).map(Node::Object)
     }
 
     /// Reads an array in source order without allocating a vector per level.
-    fn read_array(&mut self, parser: &mut Jiter<'_>, depth_left: usize) -> Option<Node> {
+    fn read_array(&mut self, parser: &mut Cursor<'_>, depth_left: usize) -> JiterResult<Node> {
         let start = self.array_items.len();
-        let mut next = parser.known_array().ok()?;
+        let mut next = parser.tokens.known_array()?;
 
         while let Some(peek) = next {
             let child = self.read_value(parser, peek, depth_left)?;
             self.array_items.push(child);
-            next = parser.array_step().ok()?;
+            next = parser.tokens.array_step()?;
         }
 
-        self.finish_array(start)
+        self.finish_array(start).ok_or_else(|| parser.too_large())
     }
 
-    /// Reads one object, reclaiming overwritten adjacent entries immediately.
-    fn read_object(&mut self, parser: &mut Jiter<'_>, depth_left: usize) -> Option<Node> {
-        let start = self.object_entries.len();
-        let mut next = parser.known_object().ok()?;
-        let mut previous = None;
-        while let Some(key) = next {
-            // The previous entry still owns the tail of both buffers. Rewind
-            // them before reading a replacement, including any descendants.
-            if let Some(EntryStart { nodes, text, key: previous_key }) = previous
-                && previous_key.key_bytes(&self.text, &self.nodes) == key.as_bytes()
-            {
-                self.object_entries.pop();
-                self.nodes.truncate(nodes);
-                self.text.truncate(text);
-            }
+    /// Counts storage that early duplicate removal can reclaim.
+    fn storage_bytes(&self) -> usize {
+        self.nodes.len() * size_of::<Node>()
+            + self.text.len()
+            + self.object_entries.len() * size_of::<[Node; 2]>()
+    }
 
-            if self.should_check_duplicates(self.object_entries.len() - start) {
-                self.sort_unique_keys(start)?;
+    /// Validates each field in source order. Adjacent replacements can
+    /// discard the previous field before it enters the object stack.
+    fn read_object(&mut self, parser: &mut Cursor<'_>, depth_left: usize) -> JiterResult<Node> {
+        let start = self.object_entries.len();
+        let node_start = self.nodes.len();
+        let text_start = self.text.len();
+        let mut next = parser.tokens.known_object()?;
+
+        while let Some(key) = next {
+            // A separated duplicate needs at least three fields. Check
+            // large objects as they grow so cyclic overwrites stay bounded.
+            if self.object_entries.len() - start >= 3
+                && self.storage_bytes() >= self.next_check
+                && self.check_object(start, node_start, text_start).is_none()
+            {
+                return Err(parser.too_large());
             }
 
             let nodes = self.nodes.len();
             let text = self.text.len();
-
-            let key = self.key(key)?;
-            let peek = parser.peek().ok()?;
+            let key = self.key(key).ok_or_else(|| parser.too_large())?;
+            let peek = parser.tokens.peek()?;
             let child = self.read_value(parser, peek, depth_left)?;
 
-            self.object_entries.push((key, child));
-            previous = Some(EntryStart { nodes, text, key });
-            next = parser.next_key().ok()?;
+            // If the next key replaces this one, all bytes and nodes we
+            // just wrote are still at the ends of their buffers.
+            next = parser.tokens.next_key()?;
+            if next.is_some_and(|k| k.as_bytes() == key.key_bytes(&self.text, &self.nodes)) {
+                self.nodes.truncate(nodes);
+                self.text.truncate(text);
+            } else {
+                self.object_entries.push([key, child]);
+            }
         }
 
-        self.finish_object(start)
+        self.finish_object(start).ok_or_else(|| parser.too_large())
     }
 
     /// Decodes one token or container. Only arrays and objects spend a level of
     /// `depth_left`.
     fn read_value(
         &mut self,
-        parser: &mut Jiter<'_>,
+        parser: &mut Cursor<'_>,
         peek: Peek,
         depth_left: usize,
-    ) -> Option<Node> {
+    ) -> JiterResult<Node> {
         match peek {
             Peek::Null => {
-                parser.known_null().ok()?;
+                parser.tokens.known_null()?;
                 Some(Node::Null)
             }
-            Peek::True | Peek::False => Some(Node::Bool(parser.known_bool(peek).ok()?)),
-            Peek::String => self.text(parser.known_str().ok()?).map(Node::String),
-            Peek::Array => self.read_array(parser, depth_left.checked_sub(1)?),
-            Peek::Object => self.read_object(parser, depth_left.checked_sub(1)?),
-            _ if peek.is_num() => {
-                let bytes = parser.known_number_bytes(peek).ok()?;
-                self.number(str::from_utf8(bytes).ok()?)
+            Peek::True | Peek::False => Some(Node::Bool(parser.tokens.known_bool(peek)?)),
+            Peek::String => self.string(parser.tokens.known_str()?),
+            Peek::Array | Peek::Object if depth_left == 0 => {
+                return Err(parser.error(JsonErrorType::RecursionLimitExceeded));
             }
-            _ => None,
+            Peek::Array => return self.read_array(parser, depth_left - 1),
+            Peek::Object => return self.read_object(parser, depth_left - 1),
+            _ if peek.is_num() => self.number(parser.read_number(peek)?),
+            _ => return Err(parser.error(JsonErrorType::ExpectedSomeValue)),
         }
-    }
-
-    /// Flattens an existing array using the element decoder for its source
-    /// tree.
-    fn import_array<T>(
-        &mut self,
-        values: &[T],
-        import: impl Fn(&mut Self, &T) -> Option<Node>,
-    ) -> Option<Node> {
-        let start = self.array_items.len();
-
-        for value in values {
-            let child = import(self, value)?;
-            self.array_items.push(child);
-        }
-
-        self.finish_array(start)
-    }
-
-    /// Flattens existing key-value pairs using the same ordering as parsed
-    /// objects.
-    fn import_object<'a, T: 'a>(
-        &mut self,
-        entries: impl IntoIterator<Item = (&'a String, &'a T)>,
-        import: impl Fn(&mut Self, &T) -> Option<Node>,
-    ) -> Option<Node> {
-        let start = self.object_entries.len();
-
-        for (key, value) in entries {
-            let key = self.key(key)?;
-            let child = import(self, value)?;
-            self.object_entries.push((key, child));
-        }
-
-        self.finish_object(start)
+        .ok_or_else(|| parser.too_large())
     }
 
     /// Imports a [`serde_json::Value`] without serializing the entire tree.
@@ -265,9 +353,28 @@ impl DocumentBuilder {
             Value::Null => Some(Node::Null),
             Value::Bool(v) => Some(Node::Bool(*v)),
             Value::Number(n) => self.number(&n.to_string()),
-            Value::String(s) => self.text(s).map(Node::String),
-            Value::Array(values) => self.import_array(values, Self::import_value),
-            Value::Object(entries) => self.import_object(entries, Self::import_value),
+            Value::String(s) => self.string(s),
+            Value::Array(values) => {
+                let start = self.array_items.len();
+
+                for value in values {
+                    let child = self.import_value(value)?;
+                    self.array_items.push(child);
+                }
+
+                self.finish_array(start)
+            }
+            Value::Object(entries) => {
+                let start = self.object_entries.len();
+
+                for (key, value) in entries {
+                    let key = self.key(key)?;
+                    let child = self.import_value(value)?;
+                    self.object_entries.push([key, child]);
+                }
+
+                self.finish_object(start)
+            }
         }
     }
 
@@ -313,21 +420,33 @@ impl DocumentBuilder {
         Json(Storage::Single(value))
     }
 
-    /// Attempts direct decoding and resets the builder on either outcome.
-    /// A missing result asks [`fallback::parse`] to retry or report a syntax
-    /// error.
-    fn parse(&mut self, input: &str) -> Option<Json> {
-        let mut parser = Jiter::with_tape(input.as_bytes(), mem::take(&mut self.string_tape));
+    /// Reads exactly one value and removes storage left by overwritten keys.
+    fn read_document(&mut self, parser: &mut Cursor<'_>) -> JiterResult<Json> {
+        let peek = parser.tokens.peek()?;
+        let mut root = self.read_value(parser, peek, MAX_JSON_NESTING_DEPTH)?;
+        parser.tokens.finish()?;
 
-        let root = parser
-            .peek()
-            .ok()
-            .and_then(|peek| self.read_value(&mut parser, peek, MAX_JSON_NESTING_DEPTH))
-            .filter(|_| parser.finish().is_ok());
-        self.string_tape = parser.into_tape();
+        if self.needs_compaction {
+            let old = mem::take(self);
+            root = self.copy_node(&old, root).ok_or_else(|| parser.too_large())?;
+        }
 
-        let result = root.map(|root| self.finish(root));
+        Ok(self.finish(root))
+    }
 
+    /// Decodes one complete document and resets scratch on either outcome.
+    fn parse(&mut self, input: &str) -> JiterResult<Json> {
+        self.next_check = MAX_SCRATCH_BYTES;
+
+        let tokens = Jiter::with_tape(input.as_bytes(), mem::take(&mut self.string_tape));
+        let mut parser = Cursor { input, tokens };
+        let result = self.read_document(&mut parser).map_err(|mut error| {
+            // A long number restarts jiter on a suffix of the original input.
+            error.index += input.len() - parser.input.len();
+            error
+        });
+
+        self.string_tape = parser.tokens.into_tape();
         self.reset();
 
         result
@@ -335,14 +454,18 @@ impl DocumentBuilder {
 
     /// Clears completed or partial work and releases oversized scratch buffers.
     fn reset(&mut self) {
-        let capacity = self.text.capacity()
+        let capacity = self.recent.capacity() * size_of::<usize>()
+            + self.text.capacity()
             + self.string_tape.capacity()
             + (self.nodes.capacity() + self.array_items.capacity()) * size_of::<Node>()
-            + self.object_entries.capacity() * size_of::<(Node, Node)>();
+            + self.object_entries.capacity() * size_of::<[Node; 2]>();
 
         if capacity > MAX_SCRATCH_BYTES {
             *self = Self::default();
         } else {
+            self.needs_compaction = false;
+            self.shared_bytes = 0;
+            self.recent.clear();
             self.nodes.clear();
             self.text.clear();
             self.object_entries.clear();
@@ -353,14 +476,14 @@ impl DocumentBuilder {
 
 /// Parses one complete JSON document from Postgres text.
 impl FromStr for Json {
-    type Err = serde_json::Error;
+    type Err = JiterError;
 
     /// Accepts surrounding whitespace and rejects trailing tokens.
     ///
     /// # Errors
     ///
-    /// Returns an error for malformed JSON, excessive nesting or an
-    /// unrepresentable range.
+    /// Returns a [`jiter::JiterError`] with a byte index into the input for
+    /// malformed JSON, excessive nesting or an unrepresentable range.
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         // Common complete literals need no scratch space. Whitespace and
         // all other input still go through the normal parser.
@@ -373,25 +496,15 @@ impl FromStr for Json {
             _ => {}
         }
 
-        if let Some(document) = SCRATCH.with_borrow_mut(|builder| builder.parse(input)) {
-            return Ok(document);
-        }
-
-        fallback::parse(input)
+        SCRATCH.with_borrow_mut(|builder| builder.parse(input))
     }
 }
 
-/// Captures a raw JSON token before decoding so no intermediate float can round
-/// it. For Postgres text, use [`str::parse`] directly to avoid this temporary
-/// copy.
-impl<'de> Deserialize<'de> for Json {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = Box::<RawValue>::deserialize(deserializer)?;
-        raw.get().parse().map_err(D::Error::custom)
-    }
-}
-
-/// Imports an existing tree directly into document storage.
+/// Imports a [`serde_json::Value`] directly, without serializing it first.
+///
+/// Import walks the existing tree recursively and assumes its depth is safe
+/// for the current thread. Use [`str::parse`] for untrusted text to enforce
+/// [`crate::MAX_JSON_NESTING_DEPTH`].
 impl From<Value> for Json {
     fn from(value: Value) -> Self {
         let mut builder = DocumentBuilder::default();

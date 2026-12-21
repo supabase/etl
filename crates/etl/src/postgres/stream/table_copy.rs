@@ -106,3 +106,63 @@ impl Stream for TableCopyStream {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use etl_config::shared::BatchConfig;
+    use futures::{FutureExt, StreamExt, stream};
+    use tokio_postgres::types::Type;
+
+    use super::*;
+    use crate::runtime::{BatchMemoryGovernor, MemoryMonitor, concurrency::MemoryBatchStream};
+
+    #[tokio::test]
+    async fn repeated_json_rows_follow_the_batch_target_before_backpressure() {
+        let config = BatchConfig { memory_budget_ratio: 0.25, ..BatchConfig::default() };
+        let memory = MemoryMonitor::new_for_test();
+        memory.set_total_memory_bytes_for_test(4 * 1024 * 1024);
+        let governor = BatchMemoryGovernor::new(
+            "1".into(),
+            memory.clone(),
+            config.memory_budget_ratio,
+            NonZeroUsize::MAX,
+        );
+        let _copy_slot = governor.register_batch_slots(1);
+
+        // Each source row is just over 1 MiB. Sharing repeated strings leaves
+        // just over 512 KiB of decoded storage per row.
+        let item = format!(r#""{}""#, "x".repeat(64 * 1024));
+        let input = format!("[{}]\n", [item.as_str(); 16].join(","));
+        let columns = [ColumnSchema::new("payload".to_owned(), Type::JSONB, -1, 1, false)];
+        let rows = stream::iter((0..4).map(|_| {
+            parse_table_row_from_postgres_copy_bytes(input.as_bytes(), &columns, &mut String::new())
+                .map(|row| TableCopyRow {
+                    row,
+                    metadata: TableCopyPayloadMetadata::new(input.len() as u64),
+                })
+        }));
+        let mut batches = Box::pin(MemoryBatchStream::wrap(
+            rows,
+            "json_copy",
+            config,
+            memory.subscribe(),
+            governor.clone(),
+        ));
+
+        // A 1 MiB target fits two decoded rows. A second worker halves it,
+        // so the next row crosses the target on its own.
+        assert_eq!(batches.next().await.unwrap().unwrap().len(), 2);
+        let _other_slot = governor.register_batch_slots(1);
+        assert_eq!(batches.next().await.unwrap().unwrap().len(), 1);
+        assert!(!memory.is_backpressure_active());
+
+        memory.set_backpressure_active_for_test(true);
+        assert!(batches.next().now_or_never().is_none());
+        memory.set_backpressure_active_for_test(false);
+
+        assert_eq!(batches.next().await.unwrap().unwrap().len(), 1);
+        assert!(batches.next().await.is_none());
+    }
+}
