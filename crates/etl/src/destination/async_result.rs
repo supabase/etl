@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     future::Future,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Instant,
 };
 
@@ -199,6 +199,7 @@ pin_project! {
     #[must_use = "pending async results do nothing unless polled"]
     #[derive(Debug)]
     pub(crate) struct PendingAsyncResult<T, M> {
+        // Present until the receiver completes and transfers it to the output.
         metadata: Option<M>,
         #[pin]
         rx: oneshot::Receiver<(Instant, EtlResult<T>)>,
@@ -208,25 +209,27 @@ pin_project! {
 impl<T, M> Future for PendingAsyncResult<T, M> {
     type Output = CompletedAsyncResult<T, M>;
 
+    /// Transfers the metadata when the receiver completes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if polled after completion.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
 
-        match this.rx.poll(cx) {
-            Poll::Ready(Ok((completed_at, result))) => Poll::Ready(CompletedAsyncResult {
-                metadata: this.metadata.take(),
-                completed_at,
-                result,
-            }),
-            Poll::Ready(Err(_)) => Poll::Ready(CompletedAsyncResult {
-                metadata: this.metadata.take(),
-                completed_at: Instant::now(),
-                result: Err(etl_error!(
+        let (completed_at, result) = match ready!(this.rx.poll(cx)) {
+            Ok(completion) => completion,
+            Err(_) => (
+                Instant::now(),
+                Err(etl_error!(
                     ErrorKind::DestinationError,
                     "Async result channel closed before sending"
                 )),
-            }),
-            Poll::Pending => Poll::Pending,
-        }
+            ),
+        };
+        let metadata = this.metadata.take().expect("pending async result must carry metadata");
+
+        Poll::Ready(CompletedAsyncResult { metadata, completed_at, result })
     }
 }
 
@@ -234,7 +237,7 @@ impl<T, M> Future for PendingAsyncResult<T, M> {
 #[derive(Debug)]
 pub(crate) struct CompletedAsyncResult<T, M> {
     /// Metadata that was carried along when constructing the pending result.
-    metadata: Option<M>,
+    metadata: M,
     /// Instant at which the sender reported completion.
     completed_at: Instant,
     /// Final operation result.
@@ -248,7 +251,7 @@ impl<T, M> CompletedAsyncResult<T, M> {
     }
 
     /// Returns metadata, the completion instant, and the final result.
-    pub(crate) fn into_parts_with_completion(self) -> (Option<M>, Instant, EtlResult<T>) {
+    pub(crate) fn into_parts_with_completion(self) -> (M, Instant, EtlResult<T>) {
         (self.metadata, self.completed_at, self.result)
     }
 }
@@ -274,7 +277,6 @@ mod tests {
         let completed = pending_result.await;
         let (metadata, _, result) = completed.into_parts_with_completion();
 
-        let metadata = metadata.expect("metadata should be present");
         assert_eq!(metadata.commit_end_lsn, Some(PgLsn::from(42)));
         assert_eq!(metadata.durability, WriteEventsDurability::MayDefer);
         assert_eq!(metadata.relation_table_ids, HashSet::from([TableId::new(7)]));
@@ -292,17 +294,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn completed_async_result_can_surface_missing_metadata_without_panicking() {
-        let (result_tx, rx) = oneshot::channel();
-        let mut pending_result =
-            PendingAsyncResult::<u64, ApplyLoopAsyncResultMetadata> { metadata: None, rx };
+    async fn cancelling_a_pending_wait_preserves_metadata() {
+        let (result_tx, mut pending_result) = AsyncResult::new(String::from("dispatch metadata"));
 
-        result_tx.send((Instant::now(), Ok(7))).unwrap();
+        tokio::select! {
+            biased;
 
-        let completed = std::future::poll_fn(|cx| Pin::new(&mut pending_result).poll(cx)).await;
-        let (metadata, _, result) = completed.into_parts_with_completion();
+            _ = &mut pending_result => panic!("write completed before the sender replied"),
 
-        assert!(metadata.is_none());
-        assert_eq!(result.unwrap(), 7);
+            () = std::future::ready(()) => {}
+        }
+
+        result_tx.send(Ok(DestinationWriteStatus::Durable));
+        let (metadata, _, result) = pending_result.await.into_parts_with_completion();
+
+        assert_eq!(metadata, "dispatch metadata");
+        assert_eq!(result.unwrap(), DestinationWriteStatus::Durable);
     }
 }
