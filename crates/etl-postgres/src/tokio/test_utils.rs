@@ -21,11 +21,9 @@ use tokio_postgres::{
 use tracing::info;
 
 use crate::{
-    requires_version,
     schema::{ColumnSchema, TableId, TableName},
     source::extract_server_version,
     tokio::tls::MakeRustlsConnect,
-    version::POSTGRES_15,
 };
 
 /// Maximum time to wait for a replication slot to become inactive in tests.
@@ -128,6 +126,7 @@ impl<G: GenericClient> PgDatabase<G> {
         self.create_publication_with_config(publication_name, table_names, true).await
     }
 
+    /// Publishes all tables in the given schema or the entire database.
     pub async fn create_publication_for_all(
         &self,
         publication_name: &str,
@@ -136,55 +135,19 @@ impl<G: GenericClient> PgDatabase<G> {
         let client = self.client.as_ref().unwrap();
         let quoted_publication_name = quote_identifier(publication_name);
 
-        if requires_version!(self.server_version, POSTGRES_15) {
-            // PostgreSQL 15+ supports FOR TABLES IN SCHEMA syntax.
-            let create_publication_query = match schema {
-                Some(schema_name) => format!(
-                    "create publication {quoted_publication_name} for tables in schema {} with \
-                     (publish_via_partition_root = true)",
-                    quote_identifier(schema_name),
-                ),
-                None => format!(
-                    "create publication {quoted_publication_name} for all tables with \
-                     (publish_via_partition_root = true)"
-                ),
-            };
+        let create_publication_query = match schema {
+            Some(schema_name) => format!(
+                "create publication {quoted_publication_name} for tables in schema {} with \
+                 (publish_via_partition_root = true)",
+                quote_identifier(schema_name),
+            ),
+            None => format!(
+                "create publication {quoted_publication_name} for all tables with \
+                 (publish_via_partition_root = true)"
+            ),
+        };
 
-            client.execute(&create_publication_query, &[]).await?;
-        } else {
-            // PostgreSQL 14 and earlier: create publication and add tables
-            // individually
-            match schema {
-                Some(schema_name) => {
-                    let create_pub_query = format!("create publication {quoted_publication_name}");
-                    client.execute(&create_pub_query, &[]).await?;
-
-                    let rows = client
-                        .query(
-                            "select schemaname, tablename from pg_tables where schemaname = $1",
-                            &[&schema_name],
-                        )
-                        .await?;
-
-                    for row in rows {
-                        let schema: String = row.get(0);
-                        let table: String = row.get(1);
-                        let add_table_query = format!(
-                            "alter publication {quoted_publication_name} add table {}",
-                            TableName::new(schema, table).as_quoted_identifier()
-                        );
-                        client.execute(&add_table_query, &[]).await?;
-                    }
-                }
-                None => {
-                    let create_publication_query = format!(
-                        "create publication {quoted_publication_name} for all tables with \
-                         (publish_via_partition_root = true)"
-                    );
-                    client.execute(&create_publication_query, &[]).await?;
-                }
-            }
-        }
+        client.execute(&create_publication_query, &[]).await?;
 
         Ok(())
     }

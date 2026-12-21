@@ -27,10 +27,7 @@ use etl::{
     },
 };
 use etl_config::shared::{BatchConfig, TableSyncCopyConfig};
-use etl_postgres::{
-    below_version, slots::EtlReplicationSlot, tokio::test_utils::id_column_schema,
-    version::POSTGRES_15,
-};
+use etl_postgres::{slots::EtlReplicationSlot, tokio::test_utils::id_column_schema};
 use etl_telemetry::tracing::init_test_tracing;
 use pg_escape::quote_identifier;
 use rand::random;
@@ -230,11 +227,6 @@ async fn table_copy_with_row_filter_and_parallel_connections() {
     init_test_tracing();
 
     let database = spawn_source_database().await;
-
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for row filters");
-        return;
-    }
 
     let table_name = test_table_name("filtered_table");
     let table_id =

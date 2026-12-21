@@ -23,7 +23,6 @@ use etl::{
     },
 };
 use etl_config::shared::TableSyncCopyConfig;
-use etl_postgres::{below_version, version::POSTGRES_15};
 use etl_telemetry::tracing::init_test_tracing;
 use pg_escape::quote_identifier;
 use tokio_postgres::types::Type;
@@ -310,10 +309,6 @@ async fn assert_nested_partition_pipeline_row_filter_case(
     init_test_tracing();
     let database = spawn_source_database().await;
 
-    if below_version!(database.server_version(), POSTGRES_15) {
-        return;
-    }
-
     let hierarchy = create_nested_partition_hierarchy(&database, test_table_name(test_name)).await;
 
     database
@@ -388,9 +383,6 @@ async fn assert_partition_identity_filters(publish_via_partition_root: bool) {
 
     let database = spawn_source_database().await;
     let client = database.client.as_ref().unwrap();
-    if below_version!(database.server_version(), POSTGRES_15) {
-        return;
-    }
 
     let table_name = test_table_name("filtered_partitions");
     let (root_id, leaf_ids) =
@@ -1365,11 +1357,6 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
     init_test_tracing();
     let database = spawn_source_database().await;
 
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for FOR TABLES IN SCHEMA");
-        return;
-    }
-
     let table_name = test_table_name("partitioned_events_schema_detach");
     let partition_specs = [("p1", "from (1) to (100)"), ("p2", "from (100) to (200)")];
 
@@ -1480,16 +1467,10 @@ async fn partition_detach_with_schema_publication_does_not_replicate_detached_in
 /// Tests that a detached partition is discovered as a new table after pipeline
 /// restart with FOR TABLES IN SCHEMA publication. After restart, the detached
 /// partition in the same schema should be discovered and its data replicated.
-/// Requires PostgreSQL 15+ for FOR TABLES IN SCHEMA support.
 #[tokio::test(flavor = "multi_thread")]
 async fn schema_publication_copies_detached_partition_after_restart() {
     init_test_tracing();
     let database = spawn_source_database().await;
-
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for FOR TABLES IN SCHEMA");
-        return;
-    }
 
     let table_name = test_table_name("partitioned_events_schema_restart");
     let partition_specs = [("p1", "from (1) to (100)"), ("p2", "from (100) to (200)")];

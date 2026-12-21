@@ -32,7 +32,7 @@ use etl_destinations::ducklake::{
     DuckLakeDestination, DuckLakeTableName, table_name_to_ducklake_table_name,
 };
 use etl_maintenance::ducklake::RedactedDuckDbError;
-use etl_postgres::{below_version, tokio::test_utils::TableModification, version::POSTGRES_15};
+use etl_postgres::tokio::test_utils::TableModification;
 use etl_telemetry::tracing::init_test_tracing;
 use pg_escape::{quote_identifier, quote_literal};
 use rust_decimal::Decimal;
@@ -1250,10 +1250,6 @@ async fn publication_mask_adds_existing_defaulted_column_without_backfill() {
     init_test_tracing();
 
     let database = spawn_source_database().await;
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for publication column lists");
-        return;
-    }
 
     let table_name = test_table_name("ducklake_publication_add_col");
     let table_id = database

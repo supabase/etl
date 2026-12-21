@@ -155,8 +155,8 @@ impl DefaultExpressionFixture {
         let (etl, _) = connect_to_pg_database(&database.config).await;
         etl.batch_execute(&SessionSettings::etl().set_sql()).await.unwrap();
 
-        // `for tables in schema` needs Postgres 15; each test owns a fresh
-        // database, so `for all tables` covers the same recreated case table.
+        // The publication must include the case table each time it is
+        // recreated.
         user.batch_execute(&format!("create publication {PUBLICATION} for all tables"))
             .await
             .unwrap();

@@ -57,8 +57,7 @@ fn create_slot_query(
             snapshot_option
         )
     } else {
-        // Retain the legacy form for compatibility with PostgreSQL 14 through
-        // 16.
+        // Keep the legacy syntax for PostgreSQL 15 and 16.
         let snapshot_option = match snapshot_action {
             SnapshotAction::Use => "USE_SNAPSHOT",
             SnapshotAction::NoExport => "NOEXPORT_SNAPSHOT",

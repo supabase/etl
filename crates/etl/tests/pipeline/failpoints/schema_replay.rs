@@ -24,10 +24,7 @@ use etl::{
         test_schema::assert_events_equal,
     },
 };
-use etl_postgres::{
-    below_version, slots::EtlReplicationSlot, tokio::test_utils::TableModification,
-    version::POSTGRES_15,
-};
+use etl_postgres::{slots::EtlReplicationSlot, tokio::test_utils::TableModification};
 use etl_telemetry::tracing::init_test_tracing;
 use fail::FailScenario;
 use pg_escape::quote_identifier;
@@ -604,11 +601,6 @@ async fn publication_schema_snapshots_replay_before_each_table_first_relation() 
     init_test_tracing();
     let database = spawn_source_database().await;
 
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for column filters");
-        return;
-    }
-
     let first_table = test_table_name("publication_replay_first");
     let first_table_id = database
         .create_table(
@@ -822,12 +814,6 @@ async fn table_and_publication_schema_changes_replay_after_restart() {
 
     init_test_tracing();
     let database = spawn_source_database().await;
-
-    // Column filters in publication are only available from Postgres 15+.
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for column filters");
-        return;
-    }
 
     let table_name = test_table_name("col_removal");
     let table_id = database

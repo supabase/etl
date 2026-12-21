@@ -10,7 +10,6 @@ use etl::{
         test_schema::create_partitioned_table,
     },
 };
-use etl_postgres::{below_version, version::POSTGRES_15};
 use etl_telemetry::tracing::init_test_tracing;
 use pg_escape::quote_identifier;
 
@@ -22,11 +21,6 @@ use crate::stream::ddl::{
 async fn logical_replication_replays_multi_table_publication_column_filter_change_order() {
     init_test_tracing();
     let database = spawn_source_database().await;
-
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for column filters");
-        return;
-    }
 
     let first_table = test_table_name("publication_filter_first");
     let first_table_id = database
@@ -131,7 +125,7 @@ async fn logical_replication_replays_multi_table_publication_column_filter_chang
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn logical_replication_filters_unpublished_transactions_by_server_version() {
+async fn logical_replication_omits_unpublished_transactions() {
     init_test_tracing();
     let database = spawn_source_database().await;
 
@@ -160,13 +154,7 @@ async fn logical_replication_filters_unpublished_transactions_by_server_version(
     database.insert_values(unpublished_table, &["value"], &[&3]).await.unwrap();
     database.insert_values(published_table, &["value"], &[&4]).await.unwrap();
 
-    let mut expected = Vec::new();
-    // PostgreSQL 14 emits BEGIN/COMMIT when pgoutput filters every change in a
-    // transaction. PostgreSQL 15+ suppresses the empty transaction.
-    if below_version!(database.server_version(), POSTGRES_15) {
-        expected.extend([ExpectedStreamMarker::Begin, ExpectedStreamMarker::Commit]);
-    }
-    expected.extend([
+    let expected = [
         ExpectedStreamMarker::Begin,
         ExpectedStreamMarker::Relation(
             published_table_id.into_inner(),
@@ -174,15 +162,10 @@ async fn logical_replication_filters_unpublished_transactions_by_server_version(
         ),
         ExpectedStreamMarker::Insert(published_table_id.into_inner()),
         ExpectedStreamMarker::Commit,
-    ]);
-    if below_version!(database.server_version(), POSTGRES_15) {
-        expected.extend([ExpectedStreamMarker::Begin, ExpectedStreamMarker::Commit]);
-    }
-    expected.extend([
         ExpectedStreamMarker::Begin,
         ExpectedStreamMarker::Insert(published_table_id.into_inner()),
         ExpectedStreamMarker::Commit,
-    ]);
+    ];
 
     assert_stream_markers_and_replay(
         client,
@@ -191,7 +174,7 @@ async fn logical_replication_filters_unpublished_transactions_by_server_version(
         publication_name,
         &slot_name,
         start_lsn,
-        expected.as_slice(),
+        &expected,
     )
     .await;
 }
@@ -338,15 +321,11 @@ async fn logical_replication_publication_add_partition_root_emits_no_snapshot_wh
         .await
         .unwrap();
 
-    let mut expected = Vec::new();
     // PostgreSQL reports the explicitly added partitioned root as the
     // publication-relation event object, but pgoutput publishes its leaves when
     // publish_via_partition_root is false. The trigger therefore emits no leaf
-    // schema snapshots. PostgreSQL 14 still exposes the empty transaction.
-    if below_version!(database.server_version(), POSTGRES_15) {
-        expected.extend([ExpectedStreamMarker::Begin, ExpectedStreamMarker::Commit]);
-    }
-    expected.extend([
+    // schema snapshots.
+    let expected = [
         ExpectedStreamMarker::Begin,
         ExpectedStreamMarker::Relation(
             leaf_table_ids[0].into_inner(),
@@ -359,7 +338,7 @@ async fn logical_replication_publication_add_partition_root_emits_no_snapshot_wh
         ),
         ExpectedStreamMarker::Insert(leaf_table_ids[1].into_inner()),
         ExpectedStreamMarker::Commit,
-    ]);
+    ];
 
     assert_stream_markers_and_replay(
         client,
@@ -368,7 +347,7 @@ async fn logical_replication_publication_add_partition_root_emits_no_snapshot_wh
         publication_name,
         &slot_name,
         start_lsn,
-        expected.as_slice(),
+        &expected,
     )
     .await;
 }
@@ -673,7 +652,7 @@ async fn logical_replication_replays_publication_add_and_option_snapshots_but_no
         .unwrap();
     database.insert_values(first_table.clone(), &["first_value"], &[&1]).await.unwrap();
 
-    let mut expected = vec![
+    let expected = [
         ExpectedStreamMarker::Begin,
         ExpectedStreamMarker::DdlMessage(
             added_table_id.into_inner(),
@@ -681,17 +660,6 @@ async fn logical_replication_replays_publication_add_and_option_snapshots_but_no
             vec!["id".to_owned(), "added_value".to_owned()],
         ),
         ExpectedStreamMarker::Commit,
-    ];
-    // PostgreSQL 14's pgoutput emits BEGIN/COMMIT for this empty
-    // ALTER PUBLICATION ... DROP TABLE transaction. PostgreSQL 15+ postpones
-    // BEGIN until the first publishable change and suppresses both markers when
-    // no such change exists:
-    // https://www.postgresql.org/docs/15/release-15.html
-    // https://github.com/postgres/postgres/commit/d5a9d86d8ffcadc52ff3729cd00fbd83bc38643c
-    if below_version!(database.server_version(), POSTGRES_15) {
-        expected.extend([ExpectedStreamMarker::Begin, ExpectedStreamMarker::Commit]);
-    }
-    expected.extend([
         ExpectedStreamMarker::Begin,
         ExpectedStreamMarker::DdlMessage(
             first_table_id.into_inner(),
@@ -711,7 +679,7 @@ async fn logical_replication_replays_publication_add_and_option_snapshots_but_no
         ),
         ExpectedStreamMarker::Insert(first_table_id.into_inner()),
         ExpectedStreamMarker::Commit,
-    ]);
+    ];
 
     // The absence of an added-table marker between the ADD and SET-option
     // transactions proves that DROP TABLE emits no schema snapshot.
@@ -722,7 +690,7 @@ async fn logical_replication_replays_publication_add_and_option_snapshots_but_no
         publication_name,
         &slot_name,
         start_lsn,
-        expected.as_slice(),
+        &expected,
     )
     .await;
 }

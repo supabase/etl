@@ -16,11 +16,7 @@ use etl::{
         test_destination_wrapper::TestDestinationWrapper,
     },
 };
-use etl_postgres::{
-    below_version,
-    slots::EtlReplicationSlot,
-    version::{POSTGRES_15, POSTGRES_19},
-};
+use etl_postgres::{below_version, slots::EtlReplicationSlot, version::POSTGRES_19};
 use etl_telemetry::tracing::init_test_tracing;
 use pg_escape::quote_identifier;
 
@@ -32,9 +28,6 @@ async fn publication_row_filter_changes_apply_without_restart() {
 
     let database = spawn_source_database().await;
     let client = database.client.as_ref().unwrap();
-    if below_version!(database.server_version(), POSTGRES_15) {
-        return;
-    }
 
     let table_name = test_table_name("filtered_rows");
     let table_id = database
@@ -200,11 +193,6 @@ async fn restart_discovers_new_tables_and_cleans_up_dropped_table_state() {
 
     let database = spawn_source_database().await;
 
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for FOR TABLES IN SCHEMA");
-        return;
-    }
-
     let table_1 = test_table_name("table_1");
     let table_1_id =
         database.create_table(table_1.clone(), true, &[("value", "int4 not null")]).await.unwrap();
@@ -327,11 +315,6 @@ async fn publication_for_all_tables_in_schema_ignores_new_tables_until_restart()
 
     let database = spawn_source_database().await;
 
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for FOR TABLES IN SCHEMA");
-        return;
-    }
-
     let table_1 = test_table_name("table_1");
     let table_1_id =
         database.create_table(table_1.clone(), true, &[("name", "text not null")]).await.unwrap();
@@ -450,11 +433,6 @@ async fn publication_for_all_tables_in_schema_ignores_new_tables_until_restart()
 async fn publication_column_filter_changes_update_snapshots_without_shifting_dml_ordinals() {
     init_test_tracing();
     let database = spawn_source_database().await;
-
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for column filters");
-        return;
-    }
 
     let table_name = test_table_name("users");
     let table_id = database

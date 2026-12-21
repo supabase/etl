@@ -146,8 +146,6 @@ Live publication membership, row-filter, and partition-topology changes require
 resynchronization; emitted metadata does not move rows into or out of a
 publication. See the documented
 [current limitations](https://supabase.github.io/etl/explanation/schema-changes/#current-limitations).
-PostgreSQL 15-only catalogs remain in separately planned branches so PostgreSQL
-14 never references unavailable catalogs.
 
 ## Database history and compatibility
 

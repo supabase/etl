@@ -7,7 +7,6 @@ use etl::test_utils::{
     database::{spawn_source_database, test_table_name},
     test_schema::create_partitioned_table,
 };
-use etl_postgres::{below_version, version::POSTGRES_15};
 use etl_telemetry::tracing::init_test_tracing;
 use pg_escape::quote_identifier;
 
@@ -121,7 +120,7 @@ async fn logical_replication_omits_relation_after_noop_alter_table_commands() {
 
     // These commands are collected by ddl_command_end, but their successful
     // no-op paths do not invalidate the table's relcache entry.
-    let mut alter_table_commands = vec![
+    let alter_table_commands = [
         format!("alter table {quoted_table_name} owner to current_user"),
         format!("alter table {quoted_table_name} alter column age drop not null"),
         format!("alter table {quoted_table_name} disable trigger user"),
@@ -134,11 +133,8 @@ async fn logical_replication_omits_relation_after_noop_alter_table_commands() {
         format!("alter table {quoted_table_name} set tablespace pg_default"),
         format!("alter table {quoted_table_name} set without cluster"),
         format!("alter table {quoted_table_name} set without oids"),
+        format!("alter table {quoted_table_name} set access method heap"),
     ];
-    if !below_version!(database.server_version(), POSTGRES_15) {
-        alter_table_commands
-            .push(format!("alter table {quoted_table_name} set access method heap"));
-    }
     for command in &alter_table_commands {
         database.run_sql(command).await.unwrap();
     }
@@ -241,10 +237,20 @@ async fn logical_replication_emits_relation_before_truncate() {
     database.run_sql(&format!("alter table {first_quoted} add column email text")).await.unwrap();
     database.truncate_table(first_table_name.clone()).await.unwrap();
 
+    // The DDL snapshot still has all columns. The next relation supplies
+    // the new publication mask before truncate, without any row.
+    database
+        .run_sql(&format!(
+            "alter publication {publication_name} set table {first_quoted} (id, name)"
+        ))
+        .await
+        .unwrap();
+    database.truncate_table(first_table_name).await.unwrap();
+
     let columns = vec!["id".to_owned(), "name".to_owned(), "age".to_owned()];
     let columns_with_email =
         vec!["id".to_owned(), "name".to_owned(), "age".to_owned(), "email".to_owned()];
-    let mut expected = vec![
+    let expected = [
         ExpectedStreamMarker::Begin,
         ExpectedStreamMarker::Relation(first_table_id.into_inner(), columns.clone()),
         ExpectedStreamMarker::Insert(first_table_id.into_inner()),
@@ -286,35 +292,21 @@ async fn logical_replication_emits_relation_before_truncate() {
         ExpectedStreamMarker::Relation(first_table_id.into_inner(), columns_with_email.clone()),
         ExpectedStreamMarker::Truncate(vec![first_table_id.into_inner()]),
         ExpectedStreamMarker::Commit,
+        ExpectedStreamMarker::Begin,
+        ExpectedStreamMarker::DdlMessage(
+            first_table_id.into_inner(),
+            Some(publication_name.to_owned()),
+            columns_with_email,
+        ),
+        ExpectedStreamMarker::Commit,
+        ExpectedStreamMarker::Begin,
+        ExpectedStreamMarker::Relation(
+            first_table_id.into_inner(),
+            vec!["id".to_owned(), "name".to_owned()],
+        ),
+        ExpectedStreamMarker::Truncate(vec![first_table_id.into_inner()]),
+        ExpectedStreamMarker::Commit,
     ];
-
-    if !below_version!(database.server_version(), POSTGRES_15) {
-        // The DDL snapshot still has all columns; the following relation
-        // supplies the new publication mask before truncate, without any row.
-        database
-            .run_sql(&format!(
-                "alter publication {publication_name} set table {first_quoted} (id, name)"
-            ))
-            .await
-            .unwrap();
-        database.truncate_table(first_table_name).await.unwrap();
-        expected.extend([
-            ExpectedStreamMarker::Begin,
-            ExpectedStreamMarker::DdlMessage(
-                first_table_id.into_inner(),
-                Some(publication_name.to_owned()),
-                columns_with_email,
-            ),
-            ExpectedStreamMarker::Commit,
-            ExpectedStreamMarker::Begin,
-            ExpectedStreamMarker::Relation(
-                first_table_id.into_inner(),
-                vec!["id".to_owned(), "name".to_owned()],
-            ),
-            ExpectedStreamMarker::Truncate(vec![first_table_id.into_inner()]),
-            ExpectedStreamMarker::Commit,
-        ]);
-    }
 
     assert_stream_markers_and_replay(
         client,
@@ -332,11 +324,6 @@ async fn logical_replication_emits_relation_before_truncate() {
 async fn logical_replication_replays_schema_changes_before_first_dml() {
     init_test_tracing();
     let database = spawn_source_database().await;
-
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for column filters");
-        return;
-    }
 
     let table_name = test_table_name("schema_changes_before_first_dml");
     let quoted_table_name = table_name.as_quoted_identifier();

@@ -19,9 +19,7 @@ use etl::{
     },
 };
 use etl_postgres::{
-    below_version, requires_version,
-    tokio::test_utils::connect_to_pg_database,
-    version::{POSTGRES_15, POSTGRES_19},
+    requires_version, tokio::test_utils::connect_to_pg_database, version::POSTGRES_19,
 };
 use futures::StreamExt;
 use pg_escape::quote_identifier;
@@ -479,9 +477,6 @@ async fn copy_slot_classifies_postgres_deadlock_as_retryable() {
 #[tokio::test(flavor = "multi_thread")]
 async fn copy_publication_metadata_uses_snapshot() {
     let database = spawn_source_database().await;
-    if below_version!(database.server_version(), POSTGRES_15) {
-        return;
-    }
 
     let table_id = database
         .create_table(test_table_name("copied"), true, &[("age", "integer"), ("extra", "integer")])
@@ -555,9 +550,6 @@ async fn copy_publication_metadata_uses_snapshot() {
 #[tokio::test(flavor = "multi_thread")]
 async fn copy_publication_columns_match_postgres() {
     let database = spawn_source_database().await;
-    if below_version!(database.server_version(), POSTGRES_15) {
-        return;
-    }
 
     let client = database.client.as_ref().unwrap();
     client
@@ -749,17 +741,12 @@ async fn copy_worker_rejects_queued_root_ddl() {
         .batch_execute(
             "create table test.root (id int) partition by range (id);
              create table test.leaf partition of test.root for values from (0) to (10);
-             create publication copy_pub for table test.root with (publish_via_partition_root = \
-             true)",
+             create publication copy_pub for table test.root where (id >= 0) with \
+             (publish_via_partition_root = true)",
         )
         .await
         .unwrap();
-    if !below_version!(database.server_version(), POSTGRES_15) {
-        client
-            .batch_execute("alter publication copy_pub set table test.root where (id >= 0)")
-            .await
-            .unwrap();
-    }
+
     let row = client
         .query_one("select 'test.root'::regclass::oid, 'test.leaf'::regclass::oid", &[])
         .await

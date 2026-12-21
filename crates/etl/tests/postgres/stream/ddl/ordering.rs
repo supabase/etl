@@ -8,9 +8,7 @@ use etl::{
     schema::SnapshotId,
     test_utils::database::{spawn_source_database, test_table_name},
 };
-use etl_postgres::{
-    below_version, tokio::test_utils::connect_to_pg_database, version::POSTGRES_15,
-};
+use etl_postgres::tokio::test_utils::connect_to_pg_database;
 use etl_telemetry::tracing::init_test_tracing;
 use pg_escape::quote_identifier;
 
@@ -719,11 +717,6 @@ async fn logical_replication_replays_interleaved_table_schema_changes_within_tra
 async fn logical_replication_replays_dml_before_table_and_publication_ddl_within_transaction() {
     init_test_tracing();
     let mut database = spawn_source_database().await;
-
-    if below_version!(database.server_version(), POSTGRES_15) {
-        eprintln!("Skipping test: PostgreSQL 15+ required for column filters");
-        return;
-    }
 
     let table_name = test_table_name("interleaved_table_publication_ddl");
     let table_id = database
