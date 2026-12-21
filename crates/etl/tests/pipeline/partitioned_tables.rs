@@ -311,13 +311,17 @@ async fn assert_nested_partition_pipeline_row_filter_case(
 
     let hierarchy = create_nested_partition_hierarchy(&database, test_table_name(test_name)).await;
 
+    // The January leaf already satisfies the month filter. Add excluded rows
+    // in that same leaf and spread it across heap blocks for parallel COPY.
     database
         .run_sql(&format!(
             "insert into {} (id, data, partition_year, partition_month) values
              (1, 'initial_2025_01', 2025, 1),
              (2, 'initial_2025_02', 2025, 2),
              (3, 'initial_2026_01', 2026, 1),
-             (4, 'initial_2026_02', 2026, 2)",
+             (4, 'initial_2026_02', 2026, 2)
+             union all
+             select id, 'excluded', 2026, 1 from generate_series(5, 260) as id",
             hierarchy.root_table_name.as_quoted_identifier()
         ))
         .await
@@ -349,7 +353,7 @@ async fn assert_nested_partition_pipeline_row_filter_case(
     let publication_name = format!("pub_{test_name}");
     database
         .run_sql(&format!(
-            "create publication {} for table {} where (partition_month = 1) with \
+            "create publication {} for table {} where (partition_month = 1 and id < 5) with \
              (publish_via_partition_root = true)",
             quote_identifier(&publication_name),
             publication_table_name.as_quoted_identifier()
