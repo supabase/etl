@@ -12,7 +12,8 @@
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
   <a href="https://supabase.github.io/etl/">Docs</a> ·
-  <a href="crates/etl-examples/README.md">Rust&nbsp;examples</a>
+  <a href="crates/etl-examples/README.md">Rust&nbsp;examples</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 <p align="center">

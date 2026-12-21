@@ -1,0 +1,23 @@
+name: Change proposal
+description: Discuss a feature or larger change with maintainers before implementing it.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search [existing issues](https://github.com/supabase/etl/issues) first.
+        If you plan to contribute the change, wait for a maintainer to agree on the scope and approach before starting implementation.
+        See the [contribution guide](https://github.com/supabase/etl/blob/main/CONTRIBUTING.md).
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: Describe the use case and where the current behavior falls short.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: What change would help?
+      description: Outline the smallest change that would solve the problem. Include any alternatives or workarounds you tried.
+    validations:
+      required: true
