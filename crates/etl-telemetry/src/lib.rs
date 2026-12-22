@@ -23,3 +23,28 @@ pub fn deployment_tags(config: &DeploymentConfig) -> impl Iterator<Item = (Strin
         value.as_ref().filter(|v| !v.trim().is_empty()).map(|v| (key.to_owned(), v.clone()))
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    #[test]
+    fn deployment_tags_use_only_nonblank_metadata() {
+        let config = DeploymentConfig {
+            region: Some("region-a".into()),
+            cluster: Some("region-a-1".into()),
+            version: Some("rc.2".into()),
+        };
+        let tags = deployment_tags(&config).collect::<BTreeMap<_, _>>();
+
+        assert_eq!(tags["deployment_region"], "region-a");
+        assert_eq!(tags["deployment_cluster"], "region-a-1");
+        assert_eq!(tags["deployment_version"], "rc.2");
+        assert_eq!(tags.len(), 3);
+
+        let empty = DeploymentConfig { version: Some(" ".into()), ..Default::default() };
+        assert_eq!(deployment_tags(&empty).count(), 0);
+    }
+}
