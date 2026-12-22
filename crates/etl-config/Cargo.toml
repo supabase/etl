@@ -12,10 +12,13 @@ homepage.workspace = true
 doctest = false
 
 [features]
+loader = ["dep:config", "config/yaml"]
+loader-json = ["loader", "config/json"]
 utoipa = ["dep:utoipa"]
 supabase = []
 
 [dependencies]
+config = { workspace = true, optional = true }
 percent-encoding = { workspace = true, features = ["alloc"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
@@ -26,7 +29,7 @@ url = { workspace = true }
 utoipa = { workspace = true, optional = true, features = ["macros"] }
 
 [dev-dependencies]
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }
 tempfile = { workspace = true }
 
 [lints]

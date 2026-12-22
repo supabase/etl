@@ -1,8 +1,7 @@
 //! One-shot source upgrades without constructing a replication pipeline.
 
 use etl::migrations::run_migrations;
-use etl_config::shared::PgConnectionConfig;
-use etl_replicator_config::load_config;
+use etl_config::{ConfigLoader, shared::PgConnectionConfig};
 use serde::Deserialize;
 use tokio::runtime::Builder;
 
@@ -19,7 +18,8 @@ struct MigrationConfig {
 
 /// Applies the image's embedded migrations once and exits.
 pub(crate) fn run() -> ReplicatorResult<()> {
-    let config = load_config::<MigrationConfig>().map_err(ReplicatorError::config)?;
+    let config =
+        ConfigLoader::yaml_and_json().load::<MigrationConfig>().map_err(ReplicatorError::config)?;
 
     Builder::new_current_thread()
         .enable_all()

@@ -1,17 +1,15 @@
-//! Runtime configuration for the replicator, its maintenance and migration
-//! commands, and local setup tools.
+//! Optional file and environment loading for Serde configuration types.
 
 use std::{
     env, io,
     path::{Path, PathBuf},
 };
 
-use config::{Config, ConfigError, File, Map};
-use etl_config::{Environment, EnvironmentError};
+use config::{Config, ConfigError, File, Map, Source, Value, ValueKind};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
-const EXTENSIONS: [&str; 3] = ["yaml", "yml", "json"];
+use crate::{Environment, EnvironmentError};
 
 /// Configuration failures that can be reported without exposing values.
 #[derive(Debug, Error)]
@@ -20,10 +18,8 @@ pub enum LoadConfigError {
     #[error("Failed to determine runtime environment")]
     Environment(#[from] EnvironmentError),
 
-    /// Neither a YAML nor a JSON file was found for a required layer.
-    #[error(
-        "Could not locate {stem} configuration in `{directory}` (expected .yaml, .yml or .json)"
-    )]
+    /// A required file was missing in the selected formats.
+    #[error("Missing {stem} configuration in `{directory}`")]
     MissingFile { directory: PathBuf, stem: String },
 
     /// An input file or environment override could not be read.
@@ -78,74 +74,119 @@ fn redact_config_error(error: ConfigError) -> ConfigError {
     }
 }
 
-/// Prefer YAML when both file formats are present.
-fn config_file(directory: &Path, stem: &str) -> Result<PathBuf, LoadConfigError> {
-    EXTENSIONS
-        .iter()
-        .map(|extension| directory.join(format!("{stem}.{extension}")))
-        .find(|path| path.is_file())
-        .ok_or_else(|| LoadConfigError::MissingFile {
-            directory: directory.to_owned(),
-            stem: stem.to_owned(),
-        })
+/// Split only declared environment lists. Automatic scalar inference would
+/// change identifiers such as `007` and `1.10` before Serde sees them.
+#[derive(Clone, Debug)]
+struct EnvironmentOverrides {
+    source: config::Environment,
+    list_keys: &'static [&'static str],
 }
 
-/// Load the base and environment files, then apply nested `APP_` overrides.
-pub fn load_config<T: DeserializeOwned>() -> Result<T, LoadConfigError> {
-    let directory =
-        env::var_os("APP_CONFIG_DIR").map_or_else(|| PathBuf::from("configuration"), PathBuf::from);
+impl Source for EnvironmentOverrides {
+    fn clone_into_box(&self) -> Box<dyn Source + Send + Sync> {
+        Box::new(self.clone())
+    }
 
-    load_config_from(&directory, Environment::load()?)
+    fn collect(&self) -> Result<Map<String, Value>, ConfigError> {
+        let mut values = self.source.collect()?;
+        for &key in self.list_keys {
+            if let Some(value) = values.get_mut(key)
+                && let ValueKind::String(raw) = &value.kind
+            {
+                value.kind = ValueKind::Array(raw.split(',').map(Value::from).collect());
+            }
+        }
+
+        Ok(values)
+    }
 }
 
-/// Load a specific environment without changing the process environment.
-pub fn load_config_from<T: DeserializeOwned>(
-    directory: &Path,
-    environment: Environment,
-) -> Result<T, LoadConfigError> {
-    load(directory, environment, None)
+/// Loads base and environment files followed by nested `APP_` overrides.
+pub struct ConfigLoader {
+    extensions: &'static [&'static str],
+    list_keys: &'static [&'static str],
 }
 
-fn load<T: DeserializeOwned>(
-    directory: &Path,
-    environment: Environment,
-    overrides: Option<Map<String, String>>,
-) -> Result<T, LoadConfigError> {
-    let settings = Config::builder()
-        .add_source(File::from(config_file(directory, "base")?))
-        .add_source(File::from(config_file(directory, &environment.to_string())?))
-        .add_source(
-            config::Environment::with_prefix("APP")
-                .prefix_separator("_")
-                .separator("__")
-                .source(overrides),
-        )
-        .build()
-        .map_err(redact_config_error)
-        .map_err(LoadConfigError::Builder)?;
+impl ConfigLoader {
+    /// Accept only YAML, preferring `.yaml` over `.yml`.
+    pub const fn yaml() -> Self {
+        Self { extensions: &["yaml", "yml"], list_keys: &[] }
+    }
 
-    settings
-        .try_deserialize()
-        .map_err(redact_config_error)
-        .map_err(LoadConfigError::Deserialization)
+    /// Also accept JSON when a layer has no YAML file.
+    #[cfg(feature = "loader-json")]
+    pub const fn yaml_and_json() -> Self {
+        Self { extensions: &["yaml", "yml", "json"], list_keys: &[] }
+    }
+
+    /// Split comma-separated environment variables for these lower-case,
+    /// dot-separated paths. File values must still be arrays.
+    pub const fn with_list_keys(mut self, keys: &'static [&'static str]) -> Self {
+        self.list_keys = keys;
+        self
+    }
+
+    /// Read `APP_CONFIG_DIR` (default `configuration`) and `APP_ENVIRONMENT`.
+    pub fn load<T: DeserializeOwned>(&self) -> Result<T, LoadConfigError> {
+        let directory = env::var_os("APP_CONFIG_DIR")
+            .map_or_else(|| PathBuf::from("configuration"), PathBuf::from);
+
+        self.load_from(&directory, Environment::load()?, None)
+    }
+
+    /// Load from a specific directory and environment. Supplying an override
+    /// map replaces the process environment for `APP_` overrides.
+    pub fn load_from<T: DeserializeOwned>(
+        &self,
+        directory: &Path,
+        environment: Environment,
+        overrides: Option<Map<String, String>>,
+    ) -> Result<T, LoadConfigError> {
+        let settings = Config::builder()
+            .add_source(File::from(self.config_file(directory, "base")?))
+            .add_source(File::from(self.config_file(directory, &environment.to_string())?))
+            .add_source(EnvironmentOverrides {
+                source: config::Environment::with_prefix("APP")
+                    .prefix_separator("_")
+                    .separator("__")
+                    .source(overrides),
+                list_keys: self.list_keys,
+            })
+            .build()
+            .map_err(redact_config_error)
+            .map_err(LoadConfigError::Builder)?;
+
+        settings
+            .try_deserialize()
+            .map_err(redact_config_error)
+            .map_err(LoadConfigError::Deserialization)
+    }
+
+    fn config_file(&self, directory: &Path, stem: &str) -> Result<PathBuf, LoadConfigError> {
+        self.extensions
+            .iter()
+            .map(|extension| directory.join(format!("{stem}.{extension}")))
+            .find(|path| path.is_file())
+            .ok_or_else(|| LoadConfigError::MissingFile {
+                directory: directory.to_owned(),
+                stem: stem.to_owned(),
+            })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    //! Replicator file formats, environment overrides and safe diagnostics.
+    //! File formats, environment overrides and safe diagnostics.
     use std::fs;
 
-    use etl_config::{
-        SerializableSecretString,
-        shared::{
-            DeploymentConfig, ReplicationSlotConfig, ReplicationSlotPersistence, ReplicatorConfig,
-            Validate,
-        },
-    };
     use serde::Deserialize;
     use tempfile::tempdir;
 
     use super::*;
+    use crate::{
+        SerializableSecretString,
+        shared::{DeploymentConfig, ReplicationSlotConfig, ReplicationSlotPersistence},
+    };
 
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "snake_case")]
@@ -162,19 +203,10 @@ mod tests {
             enabled: bool,
         }
 
-        for extension in EXTENSIONS {
+        for extension in ["yaml", "yml"] {
             let directory = tempdir().unwrap();
-            let (base, prod) = if extension == "json" {
-                (
-                    r#"{"deployment":{"region":"base","version":"old"},"port":80}"#,
-                    r#"{"deployment":{"region":"region-a","version":"prod"}}"#,
-                )
-            } else {
-                (
-                    "deployment: {region: base, version: old}\nport: 80",
-                    "deployment: {region: region-a, version: prod}",
-                )
-            };
+            let base = "deployment: {region: base, version: old}\nport: 80";
+            let prod = "deployment: {region: region-a, version: prod}";
             fs::write(directory.path().join(format!("base.{extension}")), base).unwrap();
             fs::write(directory.path().join(format!("prod.{extension}")), prod).unwrap();
             let overrides = Some(Map::from([
@@ -183,7 +215,9 @@ mod tests {
                 ("APP_ENABLED".into(), "true".into()),
             ]));
 
-            let settings: Settings = load(directory.path(), Environment::Prod, overrides).unwrap();
+            let settings: Settings = ConfigLoader::yaml()
+                .load_from(directory.path(), Environment::Prod, overrides)
+                .unwrap();
 
             assert_eq!(settings.deployment.region.as_deref(), Some("region-a"));
             assert_eq!(settings.deployment.cluster.as_deref(), Some("007"));
@@ -194,7 +228,35 @@ mod tests {
     }
 
     #[test]
+    fn only_selected_environment_overrides_are_lists() {
+        #[derive(Deserialize)]
+        struct Settings {
+            ids: Vec<String>,
+            label: String,
+        }
+
+        let directory = tempdir().unwrap();
+        fs::write(directory.path().join("base.yaml"), "ids: [original]").unwrap();
+        fs::write(directory.path().join("prod.yaml"), "").unwrap();
+        let overrides = Some(Map::from([
+            ("APP_IDS".into(), "007,1.10".into()),
+            ("APP_LABEL".into(), "a,b".into()),
+        ]));
+
+        let settings: Settings = ConfigLoader::yaml()
+            .with_list_keys(&["ids"])
+            .load_from(directory.path(), Environment::Prod, overrides)
+            .unwrap();
+
+        assert_eq!(settings.ids, ["007", "1.10"]);
+        assert_eq!(settings.label, "a,b");
+    }
+
+    #[cfg(feature = "loader-json")]
+    #[test]
     fn production_json_accepts_nested_overrides_with_or_without_metadata() {
+        use crate::shared::{ReplicatorConfig, Validate};
+
         let directory = tempdir().unwrap();
         fs::write(directory.path().join("base.json"), "{}").unwrap();
         fs::write(
@@ -213,6 +275,15 @@ mod tests {
         )
         .unwrap();
 
+        assert!(matches!(
+            ConfigLoader::yaml().load_from::<ReplicatorConfig>(
+                directory.path(),
+                Environment::Prod,
+                Some(Map::new())
+            ),
+            Err(LoadConfigError::MissingFile { .. })
+        ));
+
         let mut vars = Map::from([
             ("APP_PIPELINE__PG_CONNECTION__PASSWORD".into(), "placeholder".into()),
             ("APP_DESTINATION__BIG_QUERY__SERVICE_ACCOUNT_KEY".into(), "placeholder".into()),
@@ -222,8 +293,9 @@ mod tests {
                 vars.insert("APP_DEPLOYMENT__VERSION".into(), value.into());
             }
             let overrides = Some(vars.clone());
-            let config: ReplicatorConfig =
-                load(directory.path(), Environment::Prod, overrides).unwrap();
+            let config: ReplicatorConfig = ConfigLoader::yaml_and_json()
+                .load_from(directory.path(), Environment::Prod, overrides)
+                .unwrap();
 
             config.validate().unwrap();
             assert!(config.pipeline.pg_connection.password.is_some());
@@ -265,7 +337,7 @@ mod tests {
             serde_json::json!({"password": ["placeholder-secret"]}),
         ] {
             let settings = config::Config::builder()
-                .add_source(config::File::from_str(&value.to_string(), config::FileFormat::Json))
+                .add_source(config::File::from_str(&value.to_string(), config::FileFormat::Yaml))
                 .build()
                 .unwrap();
 
@@ -317,7 +389,7 @@ mod tests {
             ),
         ] {
             let settings = config::Config::builder()
-                .add_source(config::File::from_str(&value.to_string(), config::FileFormat::Json))
+                .add_source(config::File::from_str(&value.to_string(), config::FileFormat::Yaml))
                 .build()
                 .unwrap();
 
