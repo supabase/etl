@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use config::{ConfigError, Map, Source, Value, ValueKind};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
@@ -34,8 +35,9 @@ const LIST_SEPARATOR: &str = ",";
 /// Trait implemented by configuration structures that require list parsing
 /// help.
 pub trait Config {
-    /// Keys whose values should be parsed as lists when loading the
-    /// configuration.
+    /// Lowercase, dot-separated paths for comma-separated environment lists.
+    /// File values must still be arrays. Other overrides keep their spelling
+    /// until deserialized into the field's type.
     const LIST_PARSE_KEYS: &'static [&'static str];
 }
 
@@ -85,11 +87,11 @@ pub enum LoadConfigError {
 
     /// Environment variable overrides failed to merge into the configuration.
     #[error("Failed to load configuration from environment variables")]
-    EnvironmentVariables(#[source] config::ConfigError),
+    EnvironmentVariables(#[source] ConfigError),
 
     /// The configuration files were parsed but deserialization failed.
     #[error("Failed to deserialize configuration")]
-    Deserialization(#[source] config::ConfigError),
+    Deserialization(#[source] ConfigError),
 
     /// Failed to determine the runtime environment (`APP_ENVIRONMENT`).
     #[error("Failed to determine runtime environment")]
@@ -97,71 +99,91 @@ pub enum LoadConfigError {
 
     /// Failed to initialize the configuration builder.
     #[error("Failed to initialize configuration builder")]
-    Builder(#[source] config::ConfigError),
+    Builder(#[source] ConfigError),
 }
 
 /// Redacts parser errors that can quote configuration values, retaining
 /// structural context.
-fn redact_config_error(error: config::ConfigError) -> config::ConfigError {
+fn redact_config_error(error: ConfigError) -> ConfigError {
     match error {
-        config::ConfigError::Type { expected, key, .. } => {
+        ConfigError::Type { expected, key, .. } => {
             let key = key.unwrap_or_else(|| "<root>".to_owned());
 
-            config::ConfigError::Message(format!(
+            ConfigError::Message(format!(
                 "Invalid configuration value for `{key}`; expected {expected}"
             ))
         }
-        config::ConfigError::FileParse { uri, .. } => config::ConfigError::FileParse {
+        ConfigError::FileParse { uri, .. } => ConfigError::FileParse {
             uri,
             cause: io::Error::new(io::ErrorKind::InvalidData, "Invalid configuration file syntax")
                 .into(),
         },
-        config::ConfigError::Message(ref message)
-            if message.starts_with("missing field `") && message.ends_with('`') =>
-        {
-            error
+        ConfigError::At { error, key, .. } => {
+            ConfigError::At { error: Box::new(redact_config_error(*error)), key, origin: None }
         }
-        config::ConfigError::Message(message) if message.starts_with("unknown field `") => {
-            config::ConfigError::Message("Unknown configuration field".to_owned())
+        ConfigError::Message(message) if message.starts_with("unknown field `") => {
+            ConfigError::Message("Unknown configuration field".to_owned())
         }
-        config::ConfigError::Message(message)
+        ConfigError::Message(message)
             if message.starts_with("unknown variant `")
                 || (message.starts_with("enum ")
                     && message.contains(" does not have variant constructor ")) =>
         {
-            config::ConfigError::Message("Unknown configuration variant".to_owned())
+            ConfigError::Message("Unknown configuration variant".to_owned())
         }
-        config::ConfigError::Foreign(cause) => match cause.downcast::<io::Error>() {
-            Ok(error) => config::ConfigError::Foreign(
+        ConfigError::Foreign(cause) => match cause.downcast::<io::Error>() {
+            Ok(error) => ConfigError::Foreign(
                 error
                     .raw_os_error()
                     .map_or_else(|| io::Error::from(error.kind()), io::Error::from_raw_os_error)
                     .into(),
             ),
-            Err(_) => config::ConfigError::Message("Invalid configuration value".to_owned()),
+            Err(_) => ConfigError::Message("Invalid configuration value".to_owned()),
         },
-        config::ConfigError::Message(_) => {
-            config::ConfigError::Message("Invalid configuration value".to_owned())
-        }
-        error => error,
+        ConfigError::NotFound(_) => error,
+        _ => ConfigError::Message("Invalid configuration value".to_owned()),
     }
 }
 
-/// Builds the environment overrides applied after both configuration files.
-fn environment_overrides<T: Config>() -> config::Environment {
-    let mut environment_source = config::Environment::with_prefix(ENV_PREFIX)
-        .prefix_separator(ENV_PREFIX_SEPARATOR)
-        .separator(ENV_SEPARATOR);
+/// Split only declared lists. Automatic scalar inference would also change
+/// string identifiers like `007` and `1.10` before Serde sees their target
+/// type.
+#[derive(Clone, Debug)]
+struct EnvironmentOverrides {
+    source: config::Environment,
+    list_keys: &'static [&'static str],
+}
 
-    if !T::LIST_PARSE_KEYS.is_empty() {
-        environment_source = environment_source.try_parsing(true).list_separator(LIST_SEPARATOR);
-
-        for key in <T as Config>::LIST_PARSE_KEYS {
-            environment_source = environment_source.with_list_parse_key(key);
-        }
+impl Source for EnvironmentOverrides {
+    fn clone_into_box(&self) -> Box<dyn Source + Send + Sync> {
+        Box::new(self.clone())
     }
 
-    environment_source
+    fn collect(&self) -> Result<Map<String, Value>, ConfigError> {
+        let mut values = self.source.collect()?;
+
+        for &key in self.list_keys {
+            if let Some(value) = values.get_mut(key)
+                && let ValueKind::String(raw) = &value.kind
+            {
+                value.kind = ValueKind::Array(raw.split(LIST_SEPARATOR).map(Value::from).collect());
+            }
+        }
+
+        Ok(values)
+    }
+}
+
+/// Apply the same prefix and nested key separators to real and synthetic
+/// inputs.
+fn environment_overrides<T: Config>(source: Option<Map<String, String>>) -> EnvironmentOverrides {
+    EnvironmentOverrides {
+        source: config::Environment::with_prefix(ENV_PREFIX)
+            .prefix_separator(ENV_PREFIX_SEPARATOR)
+            .separator(ENV_SEPARATOR)
+            .source(source),
+        list_keys: T::LIST_PARSE_KEYS,
+    }
 }
 
 /// Loads hierarchical configuration from base, environment, and
@@ -207,7 +229,7 @@ where
     let builder = config::Config::builder()
         .add_source(base_file_source)
         .add_source(environment_file_source)
-        .add_source(environment_overrides::<T>());
+        .add_source(environment_overrides::<T>(None));
 
     let settings =
         builder.build().map_err(redact_config_error).map_err(LoadConfigError::Builder)?;
@@ -407,12 +429,15 @@ mod tests {
         }
 
         for (value, expected) in [
-            (serde_json::json!({}), "missing field `mode`"),
+            (serde_json::json!({}), r#"missing configuration field "mode""#),
             (
                 serde_json::json!({"mode": "memory", "placeholder-secret": true}),
                 "Unknown configuration field",
             ),
-            (serde_json::json!({"mode": "placeholder-secret"}), "Unknown configuration variant"),
+            (
+                serde_json::json!({"mode": "placeholder-secret"}),
+                "Unknown configuration variant for key `mode`",
+            ),
         ] {
             let settings = config::Config::builder()
                 .add_source(config::File::from_str(&value.to_string(), config::FileFormat::Json))
@@ -430,8 +455,8 @@ mod tests {
         for error in [io::Error::from_raw_os_error(13), io::Error::other("placeholder-secret")] {
             let expected_kind = error.kind();
             let expected_code = error.raw_os_error();
-            let error = redact_config_error(config::ConfigError::Foreign(error.into()));
-            let config::ConfigError::Foreign(source) = &error else {
+            let error = redact_config_error(ConfigError::Foreign(error.into()));
+            let ConfigError::Foreign(source) = &error else {
                 unreachable!("I/O errors remain foreign errors");
             };
             let source = source.downcast_ref::<io::Error>().unwrap();
@@ -477,26 +502,65 @@ mod tests {
     }
 
     #[test]
+    fn only_declared_environment_lists_are_split() {
+        #[derive(Deserialize)]
+        struct Settings {
+            ids: Vec<String>,
+            labels: Vec<String>,
+            version: String,
+            name: String,
+            enabled: bool,
+            port: u16,
+        }
+
+        impl Config for Settings {
+            const LIST_PARSE_KEYS: &'static [&'static str] = &["ids", "labels"];
+        }
+
+        let overrides = Map::from([
+            ("APP_IDS".into(), "007".into()),
+            ("APP_LABELS".into(), "true,1.10".into()),
+            ("APP_VERSION".into(), "1.10".into()),
+            ("APP_NAME".into(), "one,two".into()),
+            ("APP_ENABLED".into(), "true".into()),
+            ("APP_PORT".into(), "8080".into()),
+        ]);
+        let settings = config::Config::builder()
+            .add_source(environment_overrides::<Settings>(Some(overrides)))
+            .build()
+            .unwrap()
+            .try_deserialize::<Settings>()
+            .unwrap();
+
+        assert_eq!(settings.ids, ["007"]);
+        assert_eq!(settings.labels, ["true", "1.10"]);
+        assert_eq!(settings.version, "1.10");
+        assert_eq!(settings.name, "one,two");
+        assert!(settings.enabled);
+        assert_eq!(settings.port, 8080);
+    }
+
+    #[test]
     fn deployment_overrides_merge_with_file_settings() {
         use crate::shared::{DeploymentConfig, ReplicatorConfig};
 
         let overrides = std::collections::HashMap::from([
-            ("APP_DEPLOYMENT__CLUSTER".to_owned(), "region-a-1".to_owned()),
-            ("APP_DEPLOYMENT__VERSION".to_owned(), "rc.2".to_owned()),
+            ("APP_DEPLOYMENT__CLUSTER".to_owned(), "007".to_owned()),
+            ("APP_DEPLOYMENT__VERSION".to_owned(), "1.10".to_owned()),
         ]);
         let settings = config::Config::builder()
             .add_source(config::File::from_str(
                 r#"{"deployment":{"region":"region-a","version":"old"}}"#,
                 config::FileFormat::Json,
             ))
-            .add_source(environment_overrides::<ReplicatorConfig>().source(Some(overrides)))
+            .add_source(environment_overrides::<ReplicatorConfig>(Some(overrides)))
             .build()
             .unwrap();
         let deployment = settings.get::<DeploymentConfig>("deployment").unwrap();
 
         assert_eq!(deployment.region.as_deref(), Some("region-a"));
-        assert_eq!(deployment.cluster.as_deref(), Some("region-a-1"));
-        assert_eq!(deployment.version.as_deref(), Some("rc.2"));
+        assert_eq!(deployment.cluster.as_deref(), Some("007"));
+        assert_eq!(deployment.version.as_deref(), Some("1.10"));
     }
 
     #[test]

@@ -25,21 +25,11 @@ pub(crate) fn resolve_version(config: &mut DeploymentConfig, legacy: Option<&str
     }
 }
 
-pub(crate) fn tags(config: &DeploymentConfig) -> impl Iterator<Item = (String, String)> {
-    [
-        ("deployment_region", &config.region),
-        ("deployment_cluster", &config.cluster),
-        ("deployment_version", &config.version),
-    ]
-    .into_iter()
-    .filter_map(|(key, value)| {
-        value.as_ref().filter(|v| !v.trim().is_empty()).map(|v| (key.to_owned(), v.clone()))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    use etl_telemetry::deployment_tags;
 
     use super::*;
 
@@ -52,7 +42,7 @@ mod tests {
         };
 
         resolve_version(&mut config, Some("registry/worker:legacy"));
-        let tags = tags(&config).collect::<BTreeMap<_, _>>();
+        let tags = deployment_tags(&config).collect::<BTreeMap<_, _>>();
 
         assert_eq!(tags["deployment_region"], "region-a");
         assert_eq!(tags["deployment_cluster"], "region-a-1");

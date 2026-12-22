@@ -2,11 +2,11 @@ use std::sync::Arc;
 
 use ::sentry::{ClientInitGuard, ClientOptions, integrations::panic::PanicIntegration};
 use etl_config::{Environment, shared::ReplicatorConfig};
+use etl_telemetry::deployment_tags;
 use secrecy::ExposeSecret;
 use tracing::debug;
 
 use crate::{
-    deployment,
     error::{ReplicatorError, ReplicatorResult},
     sentry::set_destination_tag,
 };
@@ -29,7 +29,7 @@ pub(crate) fn init(
 
     let deployment = config.deployment.clone();
     let mut options = ClientOptions::new().before_send(move |mut event| {
-        event.tags.extend(deployment::tags(&deployment));
+        event.tags.extend(deployment_tags(&deployment));
         Some(event)
     });
     options.dsn = Some(dsn);
