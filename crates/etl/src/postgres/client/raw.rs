@@ -5,6 +5,7 @@ use etl_postgres::{
     application_name::{apply_worker_application_name, table_sync_worker_application_name},
     publications::publication_table_ids_query,
     source::extract_server_version,
+    tls,
     tokio::tls::MakeRustlsConnect,
     version::POSTGRES_17,
 };
@@ -129,6 +130,8 @@ pub(super) struct PgReplicationConnectionConfig {
     options: Arc<PgConnectionOptions>,
     /// Parsed rustls client config, present when TLS is enabled.
     tls_client_config: Option<Arc<ClientConfig>>,
+    /// Fixed worker role shared with child snapshot connections.
+    tls_path: &'static str,
 }
 
 impl PgReplicationConnectionConfig {
@@ -136,6 +139,7 @@ impl PgReplicationConnectionConfig {
     fn new(
         pg_connection_config: PgConnectionConfig,
         options: PgConnectionOptions,
+        tls_path: &'static str,
     ) -> EtlResult<Self> {
         let tls_client_config = if pg_connection_config.tls.enabled {
             Some(Arc::new(tls_client_config_from_root_certs(
@@ -149,6 +153,7 @@ impl PgReplicationConnectionConfig {
             pg_connection_config: Arc::new(pg_connection_config),
             options: Arc::new(options),
             tls_client_config,
+            tls_path,
         })
     }
 
@@ -270,6 +275,7 @@ impl PgReplicationClient {
         Self::connect_with_application_name(
             pg_connection_config,
             APP_NAME_REPLICATOR_REPLICATION.to_owned(),
+            "replication",
         )
         .await
     }
@@ -282,6 +288,7 @@ impl PgReplicationClient {
         Self::connect_with_application_name(
             pg_connection_config,
             apply_worker_application_name(APP_NAME_REPLICATOR_REPLICATION, pipeline_id),
+            "wal",
         )
         .await
     }
@@ -299,6 +306,7 @@ impl PgReplicationClient {
                 pipeline_id,
                 table_id,
             ),
+            "table_copy",
         )
         .await
     }
@@ -313,9 +321,11 @@ impl PgReplicationClient {
     async fn connect_with_application_name(
         pg_connection_config: PgConnectionConfig,
         application_name: String,
+        tls_path: &'static str,
     ) -> EtlResult<Self> {
         let options = replication_options(application_name);
-        let connection_config = PgReplicationConnectionConfig::new(pg_connection_config, options)?;
+        let connection_config =
+            PgReplicationConnectionConfig::new(pg_connection_config, options, tls_path)?;
 
         PgReplicationClient::connect_with_kind(connection_config, ConnectionKind::Replication).await
     }
@@ -328,6 +338,9 @@ impl PgReplicationClient {
         if connection_config.pg_connection_config().tls.enabled {
             Self::connect_tls(connection_config, kind).await
         } else {
+            tls::check_replication(connection_config.tls_path, None).map_err(|error| {
+                etl_error!(ErrorKind::ConfigError, "Strict PostgreSQL policy requires TLS", source: error)
+            })?;
             Self::connect_no_tls(connection_config, kind).await
         }
     }
@@ -371,8 +384,9 @@ impl PgReplicationClient {
         let tls_config = connection_config.tls_client_config().ok_or_else(|| {
             etl_error!(ErrorKind::InvalidState, "TLS client config missing for TLS connection")
         })?;
-        let (client, connection) =
-            connect_replication(&config, MakeRustlsConnect::from_shared_config(tls_config)).await?;
+        let connector =
+            MakeRustlsConnect::from_shared_config(tls_config).with_path(connection_config.tls_path);
+        let (client, connection) = connect_replication(&config, connector).await?;
 
         let server_version =
             connection.parameter("server_version").and_then(extract_server_version);
@@ -955,6 +969,7 @@ mod tests {
             let config = PgReplicationConnectionConfig::new(
                 config,
                 replication_options(APP_NAME_REPLICATOR_REPLICATION.to_owned()),
+                "replication",
             )
             .unwrap();
 

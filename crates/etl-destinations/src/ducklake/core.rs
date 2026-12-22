@@ -46,6 +46,7 @@ use etl_maintenance::{
         namespace_version_check_sql, namespaced_tables_query, table_namespace_filter,
     },
 };
+use etl_postgres::tls;
 use jiff::{SignedDuration, Span, Timestamp, civil::DateTime, tz::TimeZone};
 use metrics::{counter, gauge};
 use parking_lot::{Mutex, RwLock as ParkingLotRwLock};
@@ -216,12 +217,12 @@ fn build_ducklake_catalog_pg_pool(catalog_url: &Url) -> EtlResult<PgPool> {
         )
     })?;
 
-    Ok(PgPoolOptions::new()
+    let pool = PgPoolOptions::new()
         .max_connections(DUCKLAKE_CATALOG_PG_POOL_SIZE)
         .min_connections(0)
         .acquire_timeout(DUCKLAKE_CATALOG_ACQUIRE_TIMEOUT)
-        .idle_timeout(Some(std::time::Duration::from_secs(30)))
-        .connect_lazy_with(options))
+        .idle_timeout(Some(std::time::Duration::from_secs(30)));
+    Ok(tls::connect_lazy(pool, options, "catalog_direct"))
 }
 
 /// Routes metadata reads through the pooler with a shared direct fallback.

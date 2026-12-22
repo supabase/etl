@@ -36,6 +36,7 @@ etl-config = { workspace = true }
 etl-destinations = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
 etl-loader = { workspace = true }
 etl-maintenance = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
+etl-postgres = { workspace = true }
 etl-telemetry = { workspace = true }
 k8s-openapi = { workspace = true, features = ["latest"], optional = true }
 metrics = { workspace = true }

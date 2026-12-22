@@ -51,10 +51,14 @@ fi
 
 # Destination SDKs do not participate in these database operations. The release
 # graph check above covers feature unification with all of them enabled.
-cargo nextest run --locked -p "$package" --no-default-features --test "$test_target" \
-  --tool-config-file network:/work/etl/scripts/network-tests/nextest.toml \
-  --run-ignored only --no-tests fail --success-output immediate --failure-output immediate \
-  -E "test(=$test_name)"
+policies=(compatibility)
+if [[ $package == etl-replicator ]]; then policies+=(strict); fi
+for policy in "${policies[@]}"; do
+  ETL_POSTGRES_TLS_POLICY=$policy cargo nextest run --locked -p "$package" --no-default-features --test "$test_target" \
+    --tool-config-file network:/work/etl/scripts/network-tests/nextest.toml \
+    --run-ignored only --no-tests fail --success-output immediate --failure-output immediate \
+    -E "test(=$test_name)"
+done
 
 # HelloRetryRequest contains a requested group but no key exchange bytes.
 server_groups() {

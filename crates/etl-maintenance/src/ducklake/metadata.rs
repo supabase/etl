@@ -12,6 +12,7 @@ use std::{
 };
 
 use etl_config::{DuckLakeCatalogConnectOptionsError, ducklake_catalog_metadata_connect_options};
+use etl_postgres::tls;
 use metrics::Counter;
 use sqlx::{
     AssertSqlSafe, Connection, Error, PgConnection, PgPool, Postgres, error::DatabaseError,
@@ -46,11 +47,14 @@ impl Drop for MetadataConnection {
 /// Executes one metadata attempt with separate checkout and read deadlines.
 async fn read_metadata<T, Args>(
     pool: &PgPool,
+    path: &'static str,
     read_timeout: Duration,
     args: &Args,
     query: impl for<'a> FnOnce(&'a mut PgConnection, &'a Args) -> MetadataQueryFuture<'a, T>,
 ) -> Result<T, Error> {
-    let mut checked_out = MetadataConnection(Some(pool.acquire().await?));
+    let connection =
+        pool.acquire().await.inspect_err(|error| tls::sqlx_connect_error(path, error))?;
+    let mut checked_out = MetadataConnection(Some(connection));
     timeout(read_timeout, async {
         let connection = checked_out.0.as_mut().expect("Metadata connection was just acquired");
         let mut transaction = connection.begin().await?;
@@ -128,7 +132,11 @@ impl DuckLakeMetadataPool {
             .map(|url| {
                 let options = ducklake_catalog_metadata_connect_options(url)?;
                 // PgBouncer rejects untracked startup parameters by default.
-                Ok(direct.options().clone().connect_lazy_with(options.extra_float_digits(None)))
+                Ok(tls::connect_lazy(
+                    direct.options().clone(),
+                    options.extra_float_digits(None),
+                    "catalog_pooler",
+                ))
             })
             .transpose()?;
         Ok(Self {
@@ -179,7 +187,7 @@ impl DuckLakeMetadataPool {
         if let Some(pooler) = &self.pooler
             && !self.fallback.load(Ordering::Relaxed)
         {
-            match read_metadata(pooler, read_timeout, &args, &query).await {
+            match read_metadata(pooler, "catalog_pooler", read_timeout, &args, &query).await {
                 Ok(result) => return Ok(result),
                 Err(error) => {
                     record_metadata_read_error("pooler", &error);
@@ -205,7 +213,7 @@ impl DuckLakeMetadataPool {
                 }
             }
         }
-        read_metadata(&self.direct, read_timeout, &args, &query)
+        read_metadata(&self.direct, "catalog_direct", read_timeout, &args, &query)
             .await
             .inspect_err(|error| record_metadata_read_error("direct", error))
     }

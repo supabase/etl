@@ -26,9 +26,9 @@ Use a fresh directory after the two-day server certificate expires.
 | Pass | What it checks |
 | --- | --- |
 | `test` | IPv4, IPv6, dual-stack fallback, and DNS changes while copying and streaming. The same database moves between addresses. |
-| `wal-tls` | WAL connections negotiate hybrid and classical key exchange across an address change. Checks copied rows, streamed inserts, and checkpoint recovery. |
+| `wal-tls` | Exercises copy, streaming and checkpoint recovery after an address change. Compatibility permits classical fallback. Strict mode requires hybrid on reconnect. |
 | `ipv4-first` | Repeats mixed-address fallback with IPv4 preferred in the tester. |
-| `sqlx-tls` | Checks SQLx provider selection, TLS 1.3 key exchange, checkpoint persistence, and hostname mismatch rejection. |
+| `sqlx-tls` | Checks provider selection, TLS 1.3, checkpoint persistence and wrong-host rejection. Runs the replicator in both modes and checks that strict mode rejects a classical server before login. |
 
 The ETL checkout is mounted read-only. To test unpublished driver changes,
 set `NETWORK_COMPOSE_OVERRIDE` to a local Compose file that mounts the

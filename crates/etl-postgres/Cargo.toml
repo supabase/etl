@@ -30,6 +30,7 @@ chrono = { workspace = true }
 const-oid = { workspace = true }
 etl-config = { workspace = true }
 futures = { workspace = true }
+metrics = { workspace = true }
 pg_escape = { workspace = true }
 rustls = { workspace = true, features = ["aws-lc-rs"] }
 serde_json = { workspace = true }
