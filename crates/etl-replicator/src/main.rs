@@ -55,6 +55,7 @@ static malloc_conf: &[u8] =
     b"narenas:8,dirty_decay_ms:10000,muzzy_decay_ms:10000,tcache_max:8192,abort_conf:true\0";
 
 mod core;
+mod deployment;
 mod error;
 mod error_reporting;
 mod health;

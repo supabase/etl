@@ -7,6 +7,7 @@ use tracing::debug;
 
 use crate::{
     APP_VERSION_ENV_NAME,
+    deployment::DeploymentMetadata,
     error::{ReplicatorError, ReplicatorResult},
     sentry::set_destination_tag,
 };
@@ -24,7 +25,11 @@ pub(crate) fn init(config: &ReplicatorConfig) -> ReplicatorResult<Option<ClientI
     let environment = Environment::load().map_err(ReplicatorError::config)?;
     let dsn = sentry_config.dsn.expose_secret().parse().map_err(ReplicatorError::config)?;
 
-    let mut options = ClientOptions::new();
+    let deployment = DeploymentMetadata::from_env();
+    let mut options = ClientOptions::new().before_send(move |mut event| {
+        deployment.add_tags(&mut event);
+        Some(event)
+    });
     options.dsn = Some(dsn);
     options.environment = Some(environment.to_string().into());
     options.integrations = vec![Arc::new(PanicIntegration::new())];
