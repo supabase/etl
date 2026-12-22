@@ -1258,23 +1258,6 @@ mod tests {
         assert!(!config.failover);
     }
 
-    /// YAML uses the same tagged persistence shape as JSON.
-    #[test]
-    fn replication_slot_config_deserializes_tagged_yaml() {
-        let config = config::Config::builder()
-            .add_source(config::File::from_str(
-                "persistence:\n  type: temporary\n",
-                config::FileFormat::Yaml,
-            ))
-            .build()
-            .unwrap()
-            .try_deserialize::<ReplicationSlotConfig>()
-            .unwrap();
-
-        assert_eq!(config.persistence, ReplicationSlotPersistence::Temporary);
-        assert!(!config.failover);
-    }
-
     /// Validation rejects temporary failover slots with or without secrets.
     #[test]
     fn pipeline_configs_reject_temporary_slot_failover() {

@@ -15,10 +15,6 @@ use crate::{
     management_api::ManagementApiClient, source_repair::SourceRepair,
 };
 
-/// The name of the environment variable which contains version information for
-/// this replicator.
-const APP_VERSION_ENV_NAME: &str = "APP_VERSION";
-
 /// Jemalloc allocator for better memory management in high-throughput async
 /// workloads.
 #[cfg(not(target_env = "msvc"))]
@@ -55,6 +51,7 @@ static malloc_conf: &[u8] =
     b"narenas:8,dirty_decay_ms:10000,muzzy_decay_ms:10000,tcache_max:8192,abort_conf:true\0";
 
 mod core;
+mod deployment;
 mod error;
 mod error_reporting;
 mod health;
@@ -131,11 +128,13 @@ fn try_main() -> ReplicatorResult<()> {
         return migration::run();
     }
 
-    let replicator_config = init::init_config()?;
+    let mut replicator_config = init::init_config()?;
+    let legacy_image = std::env::var("APP_VERSION").ok();
+    deployment::resolve_version(&mut replicator_config.deployment, legacy_image.as_deref());
 
     // Keep the tracing and sentry guards alive until process shutdown.
     let _log_flusher = init::init_tracing(&replicator_config)?;
-    let _sentry_guard = init::init_sentry(&replicator_config)?;
+    let _sentry_guard = init::init_sentry(&replicator_config, legacy_image.as_deref())?;
 
     debug!("replicator bootstrap initialized");
 

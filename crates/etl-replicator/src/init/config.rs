@@ -1,8 +1,6 @@
 use etl::pipeline::validate_pipeline_id;
-use etl_config::{
-    load_config,
-    shared::{ReplicatorConfig, Validate},
-};
+use etl_config::shared::{ReplicatorConfig, Validate};
+use etl_loader::load_config;
 
 use crate::error::{ReplicatorError, ReplicatorResult};
 

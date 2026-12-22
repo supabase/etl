@@ -1,13 +1,8 @@
-//! Configuration management for ETL applications.
-//!
-//! Provides environment detection, configuration loading from YAML files,
-//! secret handling, and shared configuration types for various ETL services and
-//! components.
+//! Shared configuration types, validation, defaults, and secret handling.
 
 mod clickhouse;
 mod ducklake;
 mod environment;
-mod load;
 mod secret;
 pub mod shared;
 
@@ -20,5 +15,4 @@ pub use ducklake::{
     validate_libpq_ssl_key_permissions,
 };
 pub use environment::{Environment, EnvironmentError};
-pub use load::{Config, LoadConfigError, load_config};
 pub use secret::SerializableSecretString;

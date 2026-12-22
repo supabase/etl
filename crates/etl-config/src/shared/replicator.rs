@@ -1,13 +1,30 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    Config,
-    shared::{
-        DestinationConfig, DestinationConfigWithoutSecrets, PipelineConfigWithoutSecrets,
-        ReplicatorHealthConfig, SentryConfig, SupabaseConfig, SupabaseConfigWithoutSecrets,
-        Validate, ValidationError, pipeline::PipelineConfig,
-    },
+use crate::shared::{
+    DestinationConfig, DestinationConfigWithoutSecrets, PipelineConfigWithoutSecrets,
+    ReplicatorHealthConfig, SentryConfig, SupabaseConfig, SupabaseConfigWithoutSecrets, Validate,
+    ValidationError, pipeline::PipelineConfig,
 };
+
+/// Optional information identifying a running deployment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentConfig {
+    /// Region in which the process runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Cluster within the region.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster: Option<String>,
+    /// Version assigned by the deployment system.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+impl DeploymentConfig {
+    fn is_empty(&self) -> bool {
+        self.region.is_none() && self.cluster.is_none() && self.version.is_none()
+    }
+}
 
 /// Complete configuration for the replicator service.
 ///
@@ -19,6 +36,9 @@ use crate::{
 /// leaking secrets in the config into serialized forms.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReplicatorConfig {
+    /// Optional deployment metadata.
+    #[serde(default)]
+    pub deployment: Box<DeploymentConfig>,
     /// Optional activity probe listener and timeout policy.
     pub health: Option<ReplicatorHealthConfig>,
     /// Configuration for the replication destination.
@@ -61,16 +81,15 @@ impl Validate for ReplicatorConfig {
     }
 }
 
-impl Config for ReplicatorConfig {
-    const LIST_PARSE_KEYS: &'static [&'static str] = &[];
-}
-
 /// Same as [`ReplicatorConfig`] but without secrets.
 ///
 /// This type implements [`Serialize`] because it does not contain secrets. so
 /// is safe to serialize.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReplicatorConfigWithoutSecrets {
+    /// Optional deployment metadata.
+    #[serde(default, skip_serializing_if = "DeploymentConfig::is_empty")]
+    pub deployment: DeploymentConfig,
     /// Optional activity probe listener and timeout policy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub health: Option<ReplicatorHealthConfig>,
@@ -103,6 +122,7 @@ impl Validate for ReplicatorConfigWithoutSecrets {
 impl From<ReplicatorConfig> for ReplicatorConfigWithoutSecrets {
     fn from(value: ReplicatorConfig) -> Self {
         ReplicatorConfigWithoutSecrets {
+            deployment: *value.deployment,
             health: value.health,
             destination: value.destination.into(),
             pipeline: value.pipeline.into(),
@@ -157,11 +177,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn deployment_config_accepts_partial_metadata_and_omits_missing_fields() {
+        let config: DeploymentConfig = serde_json::from_str(r#"{"version":"rc.2"}"#).unwrap();
+
+        assert_eq!(config.version.as_deref(), Some("rc.2"));
+        assert_eq!(serde_json::to_value(config).unwrap(), serde_json::json!({"version":"rc.2"}));
+        assert!(DeploymentConfig::default().is_empty());
+    }
+
     /// Replicator validation propagates source TLS errors through both
     /// configuration representations.
     #[test]
     fn replicator_source_tls_validation() {
         let mut config = ReplicatorConfig {
+            deployment: Box::default(),
             health: None,
             destination: DestinationConfig::BigQuery {
                 project_id: "example-project".to_owned(),
@@ -191,6 +221,7 @@ mod tests {
     #[test]
     fn replicator_validation_recurses_with_and_without_secrets() {
         let config = ReplicatorConfig {
+            deployment: Box::default(),
             health: None,
             destination: DestinationConfig::BigQuery {
                 project_id: "example-project".to_owned(),

@@ -16,7 +16,6 @@ utoipa = ["dep:utoipa"]
 supabase = []
 
 [dependencies]
-config = { workspace = true, features = ["yaml", "json"] }
 percent-encoding = { workspace = true, features = ["alloc"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
@@ -27,7 +26,7 @@ url = { workspace = true }
 utoipa = { workspace = true, optional = true, features = ["macros"] }
 
 [dev-dependencies]
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }
 tempfile = { workspace = true }
 
 [lints]

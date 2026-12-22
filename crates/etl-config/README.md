@@ -2,8 +2,8 @@
 
 Shared connection, pipeline, and destination settings for
 [Supabase ETL](https://supabase.github.io/etl/). Embedded applications can
-import pipeline types from `etl::config`. The [replicator](../etl-replicator/README.md)
-uses `load_config` to combine files and environment overrides.
+import pipeline types from `etl::config`. Standalone ETL tools use
+[`etl-loader`](../etl-loader/src/lib.rs) for YAML, JSON, and environment overrides.
 
 - [Pipeline defaults and validation](src/shared/pipeline.rs)
 - [Destination settings](src/shared/destination.rs)

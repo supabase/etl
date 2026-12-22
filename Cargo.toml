@@ -7,6 +7,7 @@ members = [
     "crates/etl-destinations",
     "crates/etl-examples",
     "crates/etl-json",
+    "crates/etl-loader",
     "crates/etl-maintenance",
     "crates/etl-postgres",
     "crates/etl-replicator",
@@ -76,7 +77,7 @@ bytes = { version = "1.10.1" }
 chrono = { version = "0.4.45", default-features = false }
 clap = { version = "4.5.42", default-features = false }
 clickhouse = { version = "0.14.0", default-features = false }
-config = { version = "0.14.0", default-features = false }
+config = { version = "0.15.27", default-features = false }
 configcat = { version = "0.1.3", default-features = false }
 const-oid = { version = "0.9.6", default-features = false }
 # Bundles DuckDB v2.0.1. The version encodes the engine release, so pin it exactly.
@@ -86,6 +87,7 @@ etl = { path = "crates/etl", default-features = false }
 etl-config = { path = "crates/etl-config", default-features = false }
 etl-destinations = { path = "crates/etl-destinations", default-features = false }
 etl-json = { path = "crates/etl-json", default-features = false }
+etl-loader = { path = "crates/etl-loader", default-features = false }
 etl-maintenance = { path = "crates/etl-maintenance", default-features = false }
 etl-postgres = { path = "crates/etl-postgres", default-features = false }
 etl-telemetry = { path = "crates/etl-telemetry", default-features = false }
