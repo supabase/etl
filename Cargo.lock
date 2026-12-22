@@ -1391,7 +1391,6 @@ dependencies = [
 name = "etl-config"
 version = "0.1.0"
 dependencies = [
- "config",
  "percent-encoding",
  "secrecy",
  "serde",
@@ -1550,6 +1549,7 @@ dependencies = [
  "etl-config",
  "etl-destinations",
  "etl-maintenance",
+ "etl-replicator-config",
  "etl-telemetry",
  "k8s-openapi",
  "metrics",
@@ -1568,6 +1568,18 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "etl-replicator-config"
+version = "0.1.0"
+dependencies = [
+ "config",
+ "etl-config",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6433,6 +6445,7 @@ dependencies = [
  "chrono",
  "clap",
  "etl-config",
+ "etl-replicator-config",
  "k8s-openapi",
  "kube",
  "pg_escape",

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::postgres::{PgConnectOptions as SqlxConnectOptions, PgSslMode as SqlxSslMode};
 use tokio_postgres::{Config as TokioPgConnectOptions, config::SslMode as TokioPgSslMode};
 
-use crate::{Config, shared::Validate};
+use crate::shared::Validate;
 
 /// Common Postgres settings shared across all ETL connection types.
 ///
@@ -209,10 +209,6 @@ pub struct PgConnectionConfig {
 }
 
 impl Validate for PgConnectionConfig {}
-
-impl Config for PgConnectionConfig {
-    const LIST_PARSE_KEYS: &'static [&'static str] = &[];
-}
 
 /// Same as [`PgConnectionConfig`] but without secrets. This type implements
 /// [`Serialize`] because it does not contains secrets so is safe to serialize.

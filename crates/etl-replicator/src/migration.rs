@@ -1,7 +1,8 @@
 //! One-shot source upgrades without constructing a replication pipeline.
 
 use etl::migrations::run_migrations;
-use etl_config::{Config, load_config, shared::PgConnectionConfig};
+use etl_config::shared::PgConnectionConfig;
+use etl_replicator_config::load_config;
 use serde::Deserialize;
 use tokio::runtime::Builder;
 
@@ -14,10 +15,6 @@ struct MigrationConfig {
     pg_connection: PgConnectionConfig,
     /// Optional metadata database; defaults to the source connection.
     store_pg_connection: Option<PgConnectionConfig>,
-}
-
-impl Config for MigrationConfig {
-    const LIST_PARSE_KEYS: &'static [&'static str] = &[];
 }
 
 /// Applies the image's embedded migrations once and exits.

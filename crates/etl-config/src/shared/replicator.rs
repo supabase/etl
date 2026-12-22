@@ -1,12 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    Config,
-    shared::{
-        DestinationConfig, DestinationConfigWithoutSecrets, PipelineConfigWithoutSecrets,
-        ReplicatorHealthConfig, SentryConfig, SupabaseConfig, SupabaseConfigWithoutSecrets,
-        Validate, ValidationError, pipeline::PipelineConfig,
-    },
+use crate::shared::{
+    DestinationConfig, DestinationConfigWithoutSecrets, PipelineConfigWithoutSecrets,
+    ReplicatorHealthConfig, SentryConfig, SupabaseConfig, SupabaseConfigWithoutSecrets, Validate,
+    ValidationError, pipeline::PipelineConfig,
 };
 
 /// Optional information identifying a running deployment.
@@ -82,10 +79,6 @@ impl Validate for ReplicatorConfig {
 
         Ok(())
     }
-}
-
-impl Config for ReplicatorConfig {
-    const LIST_PARSE_KEYS: &'static [&'static str] = &[];
 }
 
 /// Same as [`ReplicatorConfig`] but without secrets.

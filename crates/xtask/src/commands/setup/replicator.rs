@@ -1,9 +1,13 @@
 //! Gitignored replicator configuration generation.
 
-use std::{env, ffi::OsString, fs, path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
 use anyhow::{Context, Result, bail};
-use etl_config::shared::{DestinationConfig, PgConnectionConfig, ReplicatorConfig};
+use etl_config::{
+    Environment,
+    shared::{DestinationConfig, PgConnectionConfig, ReplicatorConfig},
+};
+use etl_replicator_config::load_config_from;
 use pg_escape::quote_literal;
 use secrecy::ExposeSecret;
 
@@ -409,8 +413,7 @@ pub(crate) fn replicator_config_has_placeholders(directory: &Path) -> Result<boo
 
 /// Loads generated local replicator configuration from `directory`.
 fn load_local_replicator_config(directory: &Path) -> Result<ReplicatorConfig> {
-    let _guard = ConfigEnvGuard::set(directory, "dev");
-    etl_config::load_config().with_context(|| {
+    load_config_from(directory, Environment::Dev).with_context(|| {
         format!("Failed to load replicator configuration from {}", directory.display())
     })
 }
@@ -435,45 +438,6 @@ fn destination_has_placeholders(destination: &DestinationConfig) -> bool {
             private_key.expose_secret() == PLACEHOLDER_SNOWFLAKE_PRIVATE_KEY
         }
         DestinationConfig::ClickHouse { .. } | DestinationConfig::Ducklake { .. } => false,
-    }
-}
-
-/// Temporarily sets config-directory environment variables.
-struct ConfigEnvGuard {
-    previous_config_dir: Option<OsString>,
-    previous_environment: Option<OsString>,
-}
-
-impl ConfigEnvGuard {
-    /// Sets `APP_CONFIG_DIR` and `APP_ENVIRONMENT` for the lifetime of the
-    /// guard.
-    fn set(directory: &Path, environment: &str) -> Self {
-        let previous_config_dir = env::var_os("APP_CONFIG_DIR");
-        let previous_environment = env::var_os("APP_ENVIRONMENT");
-        // SAFETY: xtask commands are single-threaded, and nextest runs each
-        // test in its own process.
-        unsafe {
-            env::set_var("APP_CONFIG_DIR", directory);
-            env::set_var("APP_ENVIRONMENT", environment);
-        }
-        Self { previous_config_dir, previous_environment }
-    }
-}
-
-impl Drop for ConfigEnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: pairs with [`ConfigEnvGuard::set`] in the same
-        // single-threaded command or test process.
-        unsafe {
-            match &self.previous_config_dir {
-                Some(value) => env::set_var("APP_CONFIG_DIR", value),
-                None => env::remove_var("APP_CONFIG_DIR"),
-            }
-            match &self.previous_environment {
-                Some(value) => env::set_var("APP_ENVIRONMENT", value),
-                None => env::remove_var("APP_ENVIRONMENT"),
-            }
-        }
     }
 }
 

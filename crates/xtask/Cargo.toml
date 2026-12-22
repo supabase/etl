@@ -9,6 +9,7 @@ anyhow = { workspace = true }
 chrono = { workspace = true, features = ["clock", "serde", "std"] }
 clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context", "env"] }
 etl-config = { workspace = true }
+etl-replicator-config = { workspace = true }
 k8s-openapi = { workspace = true, features = ["latest"] }
 kube = { workspace = true, features = ["client", "derive", "rustls-tls", "ring"] }
 pg_escape = { workspace = true }

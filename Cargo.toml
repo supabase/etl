@@ -10,6 +10,7 @@ members = [
     "crates/etl-maintenance",
     "crates/etl-postgres",
     "crates/etl-replicator",
+    "crates/etl-replicator-config",
     "crates/etl-telemetry",
     "crates/xtask",
 ]
@@ -88,6 +89,7 @@ etl-destinations = { path = "crates/etl-destinations", default-features = false 
 etl-json = { path = "crates/etl-json", default-features = false }
 etl-maintenance = { path = "crates/etl-maintenance", default-features = false }
 etl-postgres = { path = "crates/etl-postgres", default-features = false }
+etl-replicator-config = { path = "crates/etl-replicator-config", default-features = false }
 etl-telemetry = { path = "crates/etl-telemetry", default-features = false }
 fail = { version = "0.5.1", default-features = false }
 futures = { version = "0.3.31", default-features = false }

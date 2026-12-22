@@ -3,8 +3,8 @@
 use std::{env, error::Error, path::Path, process::ExitCode};
 
 use etl_config::{
-    default_ducklake_s3_url_style, default_ducklake_s3_use_ssl, load_config,
-    parse_ducklake_s3_data_path, parse_ducklake_url,
+    default_ducklake_s3_url_style, default_ducklake_s3_use_ssl, parse_ducklake_s3_data_path,
+    parse_ducklake_url,
     shared::{
         DEFAULT_DUCKLAKE_TARGET_FILE_SIZE, DestinationConfig, DuckLakeWriterConfig,
         ReplicatorConfig, Validate,
@@ -19,6 +19,7 @@ use etl_maintenance::{
     },
     report::{MaintenanceResults, MaintenanceRunnerReport},
 };
+use etl_replicator_config::load_config;
 use rustls::crypto::aws_lc_rs;
 use secrecy::ExposeSecret;
 use tracing::info;
