@@ -1391,7 +1391,6 @@ dependencies = [
 name = "etl-config"
 version = "0.1.0"
 dependencies = [
- "config",
  "percent-encoding",
  "secrecy",
  "serde",
@@ -1486,6 +1485,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "etl-loader"
+version = "0.1.0"
+dependencies = [
+ "config",
+ "etl-config",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "etl-maintenance"
 version = "0.1.0"
 dependencies = [
@@ -1549,6 +1560,7 @@ dependencies = [
  "etl",
  "etl-config",
  "etl-destinations",
+ "etl-loader",
  "etl-maintenance",
  "etl-telemetry",
  "k8s-openapi",
@@ -6433,6 +6445,7 @@ dependencies = [
  "chrono",
  "clap",
  "etl-config",
+ "etl-loader",
  "k8s-openapi",
  "kube",
  "pg_escape",

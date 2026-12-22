@@ -32,8 +32,9 @@ axum = { workspace = true, features = ["http1", "tokio"] }
 base64 = { workspace = true, features = ["alloc"] }
 configcat = { workspace = true }
 etl = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
-etl-config = { workspace = true, features = ["loader-json"] }
+etl-config = { workspace = true }
 etl-destinations = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
+etl-loader = { workspace = true }
 etl-maintenance = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
 etl-telemetry = { workspace = true }
 k8s-openapi = { workspace = true, features = ["latest"], optional = true }

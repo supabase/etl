@@ -4,9 +4,10 @@ use std::{fs, path::Path, process::Command};
 
 use anyhow::{Context, Result, bail};
 use etl_config::{
-    ConfigLoader, Environment,
+    Environment,
     shared::{DestinationConfig, PgConnectionConfig, ReplicatorConfig},
 };
+use etl_loader::load_config_from;
 use pg_escape::quote_literal;
 use secrecy::ExposeSecret;
 
@@ -412,7 +413,7 @@ pub(crate) fn replicator_config_has_placeholders(directory: &Path) -> Result<boo
 
 /// Loads generated local replicator configuration from `directory`.
 fn load_local_replicator_config(directory: &Path) -> Result<ReplicatorConfig> {
-    ConfigLoader::yaml_and_json().load_from(directory, Environment::Dev, None).with_context(|| {
+    load_config_from(directory, Environment::Dev).with_context(|| {
         format!("Failed to load replicator configuration from {}", directory.display())
     })
 }

@@ -8,7 +8,8 @@ publish = false
 anyhow = { workspace = true }
 chrono = { workspace = true, features = ["clock", "serde", "std"] }
 clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context", "env"] }
-etl-config = { workspace = true, features = ["loader-json"] }
+etl-config = { workspace = true }
+etl-loader = { workspace = true }
 k8s-openapi = { workspace = true, features = ["latest"] }
 kube = { workspace = true, features = ["client", "derive", "rustls-tls", "ring"] }
 pg_escape = { workspace = true }

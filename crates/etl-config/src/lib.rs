@@ -3,8 +3,6 @@
 mod clickhouse;
 mod ducklake;
 mod environment;
-#[cfg(feature = "loader")]
-mod load;
 mod secret;
 pub mod shared;
 
@@ -17,6 +15,4 @@ pub use ducklake::{
     validate_libpq_ssl_key_permissions,
 };
 pub use environment::{Environment, EnvironmentError};
-#[cfg(feature = "loader")]
-pub use load::{ConfigLoader, LoadConfigError};
 pub use secret::SerializableSecretString;
