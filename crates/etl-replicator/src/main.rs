@@ -15,10 +15,6 @@ use crate::{
     management_api::ManagementApiClient, source_repair::SourceRepair,
 };
 
-/// The name of the environment variable which contains version information for
-/// this replicator.
-const APP_VERSION_ENV_NAME: &str = "APP_VERSION";
-
 /// Jemalloc allocator for better memory management in high-throughput async
 /// workloads.
 #[cfg(not(target_env = "msvc"))]

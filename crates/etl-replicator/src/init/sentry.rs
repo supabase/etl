@@ -6,8 +6,7 @@ use secrecy::ExposeSecret;
 use tracing::debug;
 
 use crate::{
-    APP_VERSION_ENV_NAME,
-    deployment::DeploymentMetadata,
+    deployment::DEPLOYMENT,
     error::{ReplicatorError, ReplicatorResult},
     sentry::set_destination_tag,
 };
@@ -25,9 +24,8 @@ pub(crate) fn init(config: &ReplicatorConfig) -> ReplicatorResult<Option<ClientI
     let environment = Environment::load().map_err(ReplicatorError::config)?;
     let dsn = sentry_config.dsn.expose_secret().parse().map_err(ReplicatorError::config)?;
 
-    let deployment = DeploymentMetadata::from_env();
-    let mut options = ClientOptions::new().before_send(move |mut event| {
-        event.tags.extend(deployment.tags());
+    let mut options = ClientOptions::new().before_send(|mut event| {
+        event.tags.extend(DEPLOYMENT.tags());
         Some(event)
     });
     options.dsn = Some(dsn);
@@ -45,9 +43,7 @@ pub(crate) fn init(config: &ReplicatorConfig) -> ReplicatorResult<Option<ClientI
             scope.set_tag("project_ref", project_ref);
         }
 
-        // Preserve the existing image reference separately from
-        // deployment_version.
-        if let Ok(version) = std::env::var(APP_VERSION_ENV_NAME) {
+        if let Some(version) = DEPLOYMENT.legacy_image() {
             scope.set_tag("version", version);
         }
     });
