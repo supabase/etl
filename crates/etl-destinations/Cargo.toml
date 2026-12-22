@@ -109,8 +109,8 @@ clickhouse = { workspace = true, optional = true, features = ["inserter", "lz4",
 duckdb = { workspace = true, optional = true, features = ["appender-arrow", "bundled", "json", "parquet", "r2d2", "rust_decimal"] }
 etl = { workspace = true }
 etl-config = { workspace = true }
-etl-postgres = { workspace = true }
 etl-maintenance = { workspace = true, optional = true }
+etl-postgres = { workspace = true }
 futures = { workspace = true, optional = true }
 gcp-bigquery-client = { workspace = true, optional = true, features = ["rust-tls", "aws-lc-rs"] }
 hyper-rustls = { workspace = true, optional = true, features = ["aws-lc-rs", "http1", "webpki-tokio"] }
