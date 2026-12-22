@@ -37,7 +37,8 @@ use etl_config::{
 };
 #[cfg(feature = "bigquery")]
 use etl_destinations::bigquery::{
-    BigQueryClient, BigQueryDestination, benchmarking::BenchmarkDataset,
+    BigQueryClient, BigQueryDestination,
+    test_utils::{TEST_DATASET_PREFIX, TemporaryDataset},
 };
 #[cfg(feature = "clickhouse")]
 use etl_destinations::clickhouse::{
@@ -69,6 +70,13 @@ pub(crate) const DEFAULT_COPY_PIPELINE_ID: &str = "03dg2o5teb2eucxr9ggh3uie6";
 
 /// Default pipeline ID for the table-streaming benchmark.
 pub(crate) const DEFAULT_STREAMING_PIPELINE_ID: &str = "03dg2o5teb2eucxr9ggh3uie7";
+
+#[cfg(feature = "bigquery")]
+const BIGQUERY_DATASET_PREFIX: &str = "etl_benchmarks_";
+
+/// Allow more than the longest CI timeout before recovering abandoned runs.
+#[cfg(feature = "bigquery")]
+const BIGQUERY_STALE_DATASET_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Age after which a leftover Snowflake run schema is dropped.
 #[cfg(feature = "snowflake")]
@@ -569,7 +577,7 @@ pub enum BenchDestination {
     Null(CountingDestination<NullDestination>),
     /// BigQuery destination variant.
     #[cfg(feature = "bigquery")]
-    BigQuery(Box<CountingDestination<BigQueryDestination<TestStore>>>, Arc<BenchmarkDataset>),
+    BigQuery(Box<CountingDestination<BigQueryDestination<TestStore>>>, Arc<TemporaryDataset>),
     /// ClickHouse destination variant.
     #[cfg(feature = "clickhouse")]
     ClickHouse(CountingDestination<ClickHouseDestination<TestStore>>),
@@ -627,7 +635,8 @@ impl BenchDestination {
                     destination_args.bigquery_connection_pool_size,
                 )
                 .await?;
-                let dataset = client.create_benchmark_dataset().await?;
+                let dataset = client.temporary_dataset(BIGQUERY_DATASET_PREFIX);
+                dataset.create().await?;
                 let destination = BigQueryDestination::new(
                     client,
                     dataset.id().to_owned(),
@@ -1103,7 +1112,13 @@ async fn cleanup_destination(
     #[cfg(feature = "bigquery")]
     if let BenchDestination::BigQuery(_, dataset) = destination {
         let recovery = if destination_args.bigquery_cleanup_stale {
-            dataset.cleanup_stale().await.context("Failed to recover abandoned BigQuery datasets")
+            dataset
+                .cleanup_stale(
+                    &[BIGQUERY_DATASET_PREFIX, TEST_DATASET_PREFIX],
+                    BIGQUERY_STALE_DATASET_AGE,
+                )
+                .await
+                .context("Failed to recover abandoned BigQuery datasets")
         } else {
             Ok(())
         };

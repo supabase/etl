@@ -145,64 +145,66 @@ jobs:
       - name: Resolve run plan
         id: plan
         env:
+          GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ inputs.commit }}
           BASELINE_COMMIT: ${{ inputs.baseline_commit }}
           DESTINATION: ${{ inputs.destination || 'all' }}
           RUNNER: ${{ inputs.benchmark_runner || 'blacksmith-16vcpu-ubuntu-2404' }}
+        shell: python
         run: |
-          set -euo pipefail
-          if [[ -n "$COMMIT" && ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo '::error::Commit must be a full 40-character lowercase SHA'
-            exit 1
-          fi
-          if [[ -n "$BASELINE_COMMIT" && ! "$BASELINE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo '::error::Baseline commit must be a full 40-character lowercase SHA'
-            exit 1
-          fi
-          if [[ ! "$BENCHMARK_SAMPLES" =~ ^[1-9][0-9]*$ ]]; then
-            echo '::error::Samples must be a positive integer'
-            exit 1
-          fi
-          if [[ -n "$BASELINE_COMMIT" ]] && (( BENCHMARK_SAMPLES % 2 != 0 )); then
-            echo '::error::Samples must be even with a baseline commit, so each side runs first equally often'
-            exit 1
-          fi
+          import json, os, re, subprocess, sys, tomllib
 
-          if [[ -n "$COMMIT" ]]; then
-            trigger=backfill
-            sha="$COMMIT"
-          elif [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
-            trigger=nightly
-            sha="$GITHUB_SHA"
-          else
-            trigger=manual
-            sha="$GITHUB_SHA"
-          fi
+          legacy = ["null", "clickhouse", "snowflake"]
+          destinations = [*legacy, "ducklake", "bigquery"]
+          commit = os.environ["COMMIT"]
+          baseline = os.environ["BASELINE_COMMIT"]
+          requested = os.environ["DESTINATION"]
+          samples = os.environ["BENCHMARK_SAMPLES"]
 
-          case "$DESTINATION" in
-            all)
-              # Keep nightly runs working until the BigQuery CI project is configured.
-              if [[ "$trigger" == nightly && -z "$BENCH_BIGQUERY_PROJECT_ID" ]]; then
-                echo "::warning::Skipping BigQuery until CI_BIGQUERY_PROJECT_ID is configured"
-                destinations='["null","clickhouse","snowflake","ducklake"]'
-              else
-                destinations='["null","clickhouse","snowflake","ducklake","bigquery"]'
-              fi
-              ;;
-            null | clickhouse | bigquery | ducklake | snowflake) destinations="[\"$DESTINATION\"]" ;;
-            *)
-              echo "::error::Unknown destination: $DESTINATION"
-              exit 1
-              ;;
-          esac
+          if not re.fullmatch("[1-9][0-9]*", samples):
+              sys.exit("::error::Samples must be a positive integer")
+          if baseline and int(samples) % 2:
+              sys.exit("::error::Samples must be even with a baseline commit, so each side runs first equally often")
+          if requested != "all":
+              if requested not in destinations:
+                  sys.exit("::error::Unknown benchmark destination")
+              destinations = [requested]
 
-          {
-            echo "sha=$sha"
-            echo "baseline_sha=$BASELINE_COMMIT"
-            echo "trigger=$trigger"
-            echo "destinations=$destinations"
-            echo "runner=$RUNNER"
-          } >> "$GITHUB_OUTPUT"
+          # Read only Cargo metadata. Never execute a backfill or baseline in the plan job.
+          for label, sha in [("Commit", commit), ("Baseline commit", baseline)]:
+              if not sha:
+                  continue
+              if not re.fullmatch("[0-9a-f]{40}", sha):
+                  sys.exit(f"::error::{label} must be a full 40-character lowercase SHA")
+              path = f"repos/{os.environ['GITHUB_REPOSITORY']}/contents/crates/etl-benchmarks/Cargo.toml?ref={sha}"
+              manifest = subprocess.check_output(
+                  ["gh", "api", "-H", "Accept: application/vnd.github.raw+json", path], text=True
+              )
+              metadata = tomllib.loads(manifest)["package"].get("metadata", {})
+              supported = metadata.get("ci-destinations", legacy)
+              for name in destinations.copy():
+                  if name in supported:
+                      continue
+                  if requested != "all":
+                      sys.exit(f"::error::{label} does not support the current {name} benchmark CLI. Choose a newer revision.")
+                  print(f"::warning::Skipping {name} because the {label.lower()} lacks support for the current CLI")
+                  destinations.remove(name)
+
+          trigger = "nightly" if os.environ["GITHUB_EVENT_NAME"] == "schedule" else "manual"
+          if commit:
+              trigger = "backfill"
+          if trigger == "nightly" and "bigquery" in destinations and not os.environ["BENCH_BIGQUERY_PROJECT_ID"]:
+              print("::warning::Skipping BigQuery until CI_BIGQUERY_PROJECT_ID is configured")
+              destinations.remove("bigquery")
+          if not destinations:
+              sys.exit("::error::No compatible benchmark destinations")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("sha=" + (commit or os.environ["GITHUB_SHA"]), file=output)
+              print("baseline_sha=" + baseline, file=output)
+              print("trigger=" + trigger, file=output)
+              print("destinations=" + json.dumps(destinations), file=output)
+              print("runner=" + os.environ["RUNNER"], file=output)
 
   benchmark:
     name: Benchmark (${{ matrix.destination }})
@@ -213,8 +215,8 @@ jobs:
       fail-fast: false
       matrix:
         destination: ${{ fromJSON(needs.plan.outputs.destinations) }}
-    # One run per destination at a time: BigQuery and Snowflake runs share remote
-    # datasets; queueing keeps every pending backfill instead of replacing it.
+    # Serialize runs per destination to avoid competing for shared resources.
+    # Queueing keeps every pending backfill instead of replacing it.
     concurrency:
       group: benchmark-${{ matrix.destination }}
       cancel-in-progress: false

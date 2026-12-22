@@ -36,6 +36,8 @@ use tokio::time::{Duration, Instant, sleep};
 use tonic::Code;
 use tracing::{debug, error, info, warn};
 
+#[cfg(feature = "test-utils")]
+use crate::bigquery::test_utils::TemporaryDataset;
 use crate::bigquery::{
     BIGQUERY_COLUMN_NAME_MAPPING,
     encoding::BigQueryTableRow,
@@ -655,12 +657,10 @@ impl BigQueryClient {
         Ok(BigQueryClient { project_id, client })
     }
 
-    /// Creates an isolated destination for one benchmark sample.
-    #[cfg(feature = "benchmarking")]
-    pub async fn create_benchmark_dataset(
-        &self,
-    ) -> EtlResult<super::benchmarking::BenchmarkDataset> {
-        super::benchmarking::BenchmarkDataset::create(&self.client, &self.project_id).await
+    /// Generates a fresh name without creating a remote dataset.
+    #[cfg(feature = "test-utils")]
+    pub fn temporary_dataset(&self, prefix: &str) -> TemporaryDataset {
+        TemporaryDataset::new(self.client.clone(), self.project_id.clone(), prefix)
     }
 
     /// Returns the fully qualified BigQuery table name.

@@ -8,6 +8,10 @@ rust-version.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+# The workflow and xtask check both revisions before scheduling a comparison.
+[package.metadata]
+ci-destinations = ["null", "clickhouse", "snowflake", "ducklake", "bigquery"]
+
 [lib]
 doctest = false
 
@@ -32,6 +36,7 @@ bigquery = [
     "dep:etl-destinations",
     "etl-destinations/benchmarking",
     "etl-destinations/bigquery",
+    "etl-destinations/test-utils",
 ]
 clickhouse = [
     "dep:clickhouse",

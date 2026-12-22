@@ -343,13 +343,17 @@ impl BenchmarkArgs {
             );
         }
 
-        if let Some(baseline_dir) = &self.baseline_dir
-            && !baseline_dir.join("Cargo.toml").is_file()
-        {
-            bail!(
-                "--baseline-dir must be a checkout of this repository: {}",
-                baseline_dir.display()
-            );
+        if let Some(baseline_dir) = &self.baseline_dir {
+            if !baseline_dir.join("Cargo.toml").is_file() {
+                bail!(
+                    "--baseline-dir must be a checkout of this repository: {}",
+                    baseline_dir.display()
+                );
+            }
+            let manifest =
+                fs::read_to_string(baseline_dir.join("crates/etl-benchmarks/Cargo.toml"))
+                    .context("failed to read the baseline benchmark manifest")?;
+            self.destination.validate_baseline(&manifest)?;
         }
 
         if self.streaming_drain_quiet_ms == 0 {
@@ -961,6 +965,30 @@ impl BenchmarkArgs {
 }
 
 impl Destination {
+    /// Earlier revisions support only the original CI matrix. In particular,
+    /// their BigQuery CLI requires a caller-owned dataset.
+    fn validate_baseline(self, manifest: &str) -> Result<()> {
+        let manifest: toml::Table =
+            manifest.parse().context("invalid baseline benchmark manifest")?;
+        let destinations = manifest
+            .get("package")
+            .and_then(|package| package.get("metadata"))
+            .and_then(|metadata| metadata.get("ci-destinations"))
+            .and_then(toml::Value::as_array);
+        let supported = match destinations {
+            Some(names) => names.iter().any(|name| name.as_str() == Some(self.as_arg())),
+            None => matches!(self, Self::Null | Self::ClickHouse | Self::Snowflake),
+        };
+        if !supported {
+            bail!(
+                "The baseline does not support the current {} benchmark CLI. Choose a newer \
+                 revision for --baseline-dir.",
+                self.as_arg()
+            );
+        }
+        Ok(())
+    }
+
     fn as_arg(self) -> &'static str {
         match self {
             Self::Null => "null",
@@ -1599,16 +1627,35 @@ fn format_integer(value: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use clap::Parser;
+    use clap::{Parser, ValueEnum};
     use serde_json::json;
 
-    use crate::commands::benchmark::{BenchmarkArgs, Checkout, Workload, aggregate_reports};
+    use crate::commands::benchmark::{
+        BenchmarkArgs, Checkout, Destination, Workload, aggregate_reports,
+    };
 
     /// Parses benchmark arguments as the task runner would.
     #[derive(Parser)]
     struct TestCli {
         #[command(flatten)]
         args: BenchmarkArgs,
+    }
+
+    #[test]
+    fn baseline_support_tracks_the_benchmark_cli_for_each_revision() {
+        let current = include_str!("../../../etl-benchmarks/Cargo.toml");
+        let legacy = "[package]\nname = 'etl-benchmarks'";
+
+        for destination in Destination::value_variants() {
+            destination.validate_baseline(current).unwrap();
+            assert_eq!(
+                destination.validate_baseline(legacy).is_ok(),
+                matches!(
+                    destination,
+                    Destination::Null | Destination::ClickHouse | Destination::Snowflake
+                )
+            );
+        }
     }
 
     #[test]
@@ -1719,13 +1766,11 @@ mod tests {
 
     #[test]
     fn baseline_comparison_requires_an_even_sample_count() {
-        // This crate's directory has a `Cargo.toml`, so it passes as a checkout
-        // and only the sample count differs between the two cases.
         let validate = |samples: &str| {
             TestCli::parse_from([
                 "benchmark",
                 "--baseline-dir",
-                env!("CARGO_MANIFEST_DIR"),
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../.."),
                 "--samples",
                 samples,
             ])

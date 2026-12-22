@@ -3,7 +3,6 @@
 use etl::{data::TableRow, error::EtlResult};
 use prost::Message;
 
-pub use super::temporary::BenchmarkDataset;
 use crate::bigquery::encoding::BigQueryTableRow;
 
 /// Encodes one copied row and appends its Protocol Buffer bytes to `output`.

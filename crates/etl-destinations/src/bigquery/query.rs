@@ -352,7 +352,7 @@ pub(super) async fn execute_query_with_context(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{
         error::Error as _,
         sync::{
@@ -411,7 +411,7 @@ mod tests {
 
     /// Serves a finite response script and captures requests through the real
     /// BigQuery SDK, including JSON bodies and result-page parameters.
-    async fn query_http_fixture(
+    pub(in crate::bigquery) async fn query_http_fixture(
         responses: Vec<(u16, Value)>,
     ) -> (Client, AbortOnDropHandle<Vec<(String, Value)>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -472,63 +472,11 @@ mod tests {
     }
 
     /// Returns a structured BigQuery failure for the HTTP fixture.
-    fn query_http_error(code: u16, reason: &str) -> (u16, Value) {
+    pub(in crate::bigquery) fn query_http_error(code: u16, reason: &str) -> (u16, Value) {
         let body = json!({
             "error": {"code": code, "message": "untrusted", "errors": [{"reason": reason}]}
         });
         (code, body)
-    }
-
-    /// Two independent samples share a project. A failed stale deletion
-    /// must not block recovery of the next page or cleanup of either sample.
-    #[cfg(feature = "benchmarking")]
-    #[tokio::test]
-    async fn benchmark_datasets_are_isolated_and_recovery_is_scoped() {
-        use crate::bigquery::temporary::temporary_dataset;
-
-        let project = "test-project";
-        let active =
-            temporary_dataset(project, &format!("etl_tests_{}", uuid::Uuid::new_v4().simple()));
-        let stale = |prefix| {
-            temporary_dataset(project, &format!("{prefix}_{}", uuid::Uuid::new_v4().simple()))
-                .label("etl_created_at", "1")
-        };
-        let test = stale("etl_tests");
-        let bench = stale("etl_benchmarks");
-        let (client, server) = query_http_fixture(vec![
-            (200, json!(active)),
-            (200, json!(active)),
-            (200, json!({"datasets":[active, test], "kind":"bigquery#datasetList", "etag":"one", "nextPageToken":"two"})),
-            (200, json!({"datasets":[bench, stale("unrelated")], "kind":"bigquery#datasetList", "etag":"two"})),
-            query_http_error(403, "accessDenied"),
-            (204, Value::Null),
-            (204, Value::Null),
-            query_http_error(404, "notFound"),
-        ]).await;
-        let client = BigQueryClient::from_test_client(client);
-        let first = client.create_benchmark_dataset().await.unwrap();
-        let second = client.create_benchmark_dataset().await.unwrap();
-        assert_ne!(first.id(), second.id());
-        assert!(first.cleanup_stale().await.is_err());
-        first.cleanup().await.unwrap();
-        second.cleanup().await.unwrap();
-
-        let requests = timeout(Duration::from_secs(5), server).await.unwrap().unwrap();
-        for (request, sample) in requests.iter().zip([&first, &second]) {
-            assert_eq!(request.1["datasetReference"]["datasetId"], sample.id());
-            assert_eq!(request.1["labels"]["etl_ci"], "temporary");
-        }
-        assert!(requests[2].0.contains("filter=labels.etl_ci%3Atemporary"));
-        assert!(requests[3].0.contains("pageToken=two"));
-        for ((line, _), id) in requests[4..].iter().zip([
-            test.dataset_id().as_str(),
-            bench.dataset_id(),
-            first.id(),
-            second.id(),
-        ]) {
-            assert!(line.starts_with("DELETE "));
-            assert!(line.contains(&format!("/datasets/{id}?deleteContents=true")));
-        }
     }
 
     /// Verifies redaction after the SDK receives the complete DDL statement.

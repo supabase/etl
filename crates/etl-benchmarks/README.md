@@ -157,8 +157,8 @@ by UTC run date. Each destination contributes its last successful nightly
 artifact per day, even when several nights measured the same commit.
 Throughput changes compare against the median of the previous seven
 available nights in range with the same runner label and numeric workload
-settings, with at least three previous nights required. Older artifacts
-without settings in the metrics view compare only with each other.
+settings, with at least three previous nights required. A missing runner
+label or settings value matches only another missing value for that field.
 
 Use **Benchmark detail** to inspect one destination. Sample spread is the
 range divided by the minimum, expressed as a percentage. Single samples
@@ -171,7 +171,10 @@ commit time. Manual runs without a `commit` stay out of both views.
 
 - Set `baseline_commit` and an even sample count for a same-runner comparison.
 - Set `commit` to a full SHA to backfill a revision using the selected
-  workflow's flags. Verify compatibility before running an old revision.
+  workflow's flags. For backfills and same-runner comparisons, `all` runs
+  only destinations supported by both revisions. Revisions predating the
+  CI destination list support Null, ClickHouse and Snowflake. An explicit
+  request for an unsupported destination fails during planning.
 - Each artifact includes reports and `manifest.json`. Only successful
   `benchmark-results-<destination>` artifacts serve as automatic baselines.
   Backfills and failed runs have separate artifact names.

@@ -174,7 +174,7 @@ fn has_response_reason(error: &ResponseError, reason: &str) -> bool {
 struct BigQueryFailure {
     summary: String,
     retryability: Retryability,
-    #[cfg(any(feature = "test-utils", feature = "benchmarking"))]
+    #[cfg(feature = "test-utils")]
     http_status: Option<i64>,
     missing_default: bool,
     new_job: bool,
@@ -210,7 +210,7 @@ pub(super) fn requires_new_job(error: &EtlError) -> bool {
 }
 
 /// Recognizes a missing resource in verification queries.
-#[cfg(any(feature = "test-utils", feature = "benchmarking"))]
+#[cfg(feature = "test-utils")]
 pub(super) fn is_not_found(error: &EtlError) -> bool {
     failure(error).is_some_and(|failure| failure.http_status == Some(404))
 }
@@ -561,7 +561,7 @@ pub(super) fn provider_error(err: BQError, context: &str) -> EtlError {
     let source = BigQueryFailure {
         summary: err.to_string(),
         retryability: err.retryability(),
-        #[cfg(any(feature = "test-utils", feature = "benchmarking"))]
+        #[cfg(feature = "test-utils")]
         http_status: rest.map(|error| error.error.code),
         missing_default: rest.is_some_and(missing_default),
         new_job: query_retry_requires_new_request_id(&err),
