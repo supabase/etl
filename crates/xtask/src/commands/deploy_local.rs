@@ -405,6 +405,13 @@ fn render_config_files_configmap(
     capture_stdout(cmd, "Failed to render file configmap")
 }
 
+/// Only explicit tags identify a version. Exclude registry ports and digests.
+fn image_tag(image: &str) -> Option<&str> {
+    let segment = image.rsplit('/').next()?.split('@').next()?;
+    let (_, tag) = segment.split_once(':')?;
+    (!tag.is_empty()).then_some(tag)
+}
+
 /// Renders the config map containing process environment values.
 fn render_env_configmap(config: &DeployLocalConfig) -> Result<Vec<u8>> {
     let mut cmd = kubectl_command(config);
@@ -414,7 +421,9 @@ fn render_env_configmap(config: &DeployLocalConfig) -> Result<Vec<u8>> {
     cmd.arg(format!("--from-literal=APP_ENVIRONMENT={}", config.app_environment));
     cmd.arg(format!("--from-literal=RUST_LOG={}", config.rust_log));
     cmd.arg(format!("--from-literal=ENABLE_TRACING={}", config.enable_tracing));
-    cmd.arg(format!("--from-literal=APP_VERSION={}", config.image));
+    if let Some(version) = image_tag(&config.image) {
+        cmd.arg(format!("--from-literal=APP_DEPLOYMENT__VERSION={version}"));
+    }
     cmd.args(["--dry-run=client", "-o", "yaml"]);
     capture_stdout(cmd, "Failed to render environment configmap")
 }
@@ -663,7 +672,15 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use crate::commands::deploy_local::{DeployFiles, DeployLocalConfig};
+    use crate::commands::deploy_local::{DeployFiles, DeployLocalConfig, image_tag};
+
+    #[test]
+    fn version_uses_the_explicit_local_image_tag() {
+        assert_eq!(image_tag("etl-replicator:local"), Some("local"));
+        assert_eq!(image_tag("registry:5000/team/worker:rc.2@sha256:abc"), Some("rc.2"));
+        assert_eq!(image_tag("registry:5000/team/worker"), None);
+        assert_eq!(image_tag("worker@sha256:abc"), None);
+    }
 
     /// Generated config has private Unix permissions and remains readable until
     /// cleanup.

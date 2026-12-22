@@ -12,10 +12,7 @@ use crate::{
 };
 
 /// Initializes Sentry error tracking for the replicator service.
-pub(crate) fn init(
-    config: &ReplicatorConfig,
-    legacy_image: Option<&str>,
-) -> ReplicatorResult<Option<ClientInitGuard>> {
+pub(crate) fn init(config: &ReplicatorConfig) -> ReplicatorResult<Option<ClientInitGuard>> {
     let Some(sentry_config) = &config.sentry else {
         debug!("sentry not configured for replicator, skipping initialization");
 
@@ -45,10 +42,6 @@ pub(crate) fn init(
         // Not `project`, which clashes with Sentry's `project` search key.
         if let Some(project_ref) = config.project_ref() {
             scope.set_tag("project_ref", project_ref);
-        }
-
-        if let Some(version) = legacy_image {
-            scope.set_tag("version", version);
         }
     });
     set_destination_tag(config.destination.kind().as_str());
