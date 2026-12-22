@@ -11,6 +11,8 @@ mod metrics;
 mod network;
 mod schema;
 mod sql;
+#[cfg(any(test, feature = "test-utils", feature = "benchmarking"))]
+pub mod temporary;
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
 

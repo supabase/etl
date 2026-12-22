@@ -28,10 +28,10 @@ use url::Url;
 use crate::common::{
     BenchDestination, DEFAULT_COPY_PIPELINE_ID, DestinationArgs, DestinationStatsSnapshot,
     DestinationType, LogTarget, PgConnectionArgs, PipelineTuningArgs, TableWait, bytes_to_mib,
-    cleanup_sample, destination_label, duration_millis, finish_run, format_decimal,
-    format_duration_ms, format_integer, init_benchmark_tracing, mib_per_second, micros_per_unit,
-    per_second, pipeline_config, process_cpu_time, process_cpu_time_since, run_etl_migrations,
-    wait_for_tables, write_report,
+    destination_label, duration_millis, finish_run, format_decimal, format_duration_ms,
+    format_integer, init_benchmark_tracing, mib_per_second, micros_per_unit, per_second,
+    pipeline_config, process_cpu_time, process_cpu_time_since, run_etl_migrations, wait_for_tables,
+    write_report,
 };
 
 /// Command-line arguments for the table-copy benchmark.
@@ -179,8 +179,8 @@ async fn run(args: RunArgs) -> Result<()> {
 
     let store = TestStore::new();
     let destination_started = Instant::now();
-    let destination =
-        BenchDestination::new(&args.destination, &args.pipeline_id, store.clone()).await?;
+    let (destination, cleanup) =
+        BenchDestination::prepare(&args.destination, &args.pipeline_id, store.clone()).await?;
     let destination_init_ms = duration_millis(destination_started.elapsed());
     if args.destination_settle_ms > 0 {
         tokio::time::sleep(Duration::from_millis(args.destination_settle_ms)).await;
@@ -230,8 +230,7 @@ async fn run(args: RunArgs) -> Result<()> {
 
     // Stop every timer before remote cleanup and diagnostic queries.
     let total_ms = duration_millis(total_started.elapsed());
-    cleanup_sample(&destination, &args.destination, &args.pg, &args.pipeline_id, &args.table_ids)
-        .await;
+    cleanup.after_shutdown(&args.pg, &args.pipeline_id, &args.table_ids).await;
     let (pipeline_start_ms, copy_wait_duration, shutdown_ms, copy_cpu) = run_result?;
 
     let destination_stats = destination.stats();

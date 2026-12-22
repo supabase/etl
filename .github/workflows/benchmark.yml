@@ -20,13 +20,13 @@ on:
         required: true
         default: "10"
       tpcc_threads:
-        description: Optional go-tpc prepare and streaming threads. Empty derives from warehouses and runner CPUs.
+        description: Optional go-tpc preparation and streaming threads. DuckLake defaults to one streaming thread.
         required: false
         default: ""
       streaming_duration_seconds:
-        description: Duration for TPC-C streaming.
+        description: TPC-C generator duration in seconds. Defaults to 2 for DuckLake and 60 for other destinations.
         required: false
-        default: "60"
+        default: ""
       streaming_drain_quiet_ms:
         description: Quiet period with no CDC events before TPC-C streaming is considered drained.
         required: true
@@ -114,7 +114,7 @@ env:
   WAREHOUSES: ${{ inputs.warehouses || '10' }}
   # Not TPCC_THREADS: the xtask reads that env var, and an empty value fails to parse.
   TPCC_THREADS_INPUT: ${{ inputs.tpcc_threads }}
-  STREAMING_DURATION_SECONDS: ${{ inputs.streaming_duration_seconds || '60' }}
+  STREAMING_DURATION_SECONDS: ${{ inputs.streaming_duration_seconds }}
   STREAMING_DRAIN_QUIET_MS: ${{ inputs.streaming_drain_quiet_ms || '2000' }}
   MAX_TABLE_SYNC_WORKERS: ${{ inputs.max_table_sync_workers || '8' }}
   MAX_COPY_CONNECTIONS_PER_TABLE: ${{ inputs.max_copy_connections_per_table || '4' }}
@@ -365,7 +365,7 @@ jobs:
 
       - name: Run benchmarks
         env:
-          BENCH_BIGQUERY_CLEANUP_STALE: ${{ matrix.destination == 'bigquery' && needs.plan.outputs.trigger == 'nightly' }}
+          BENCH_CLEANUP_STALE: ${{ needs.plan.outputs.trigger == 'nightly' }}
           BENCH_BIGQUERY_SA_KEY_FILE: ${{ runner.temp }}/bigquery-key.json
           BENCH_SNOWFLAKE_CONNECTION: ${{ matrix.destination == 'snowflake' && secrets.BENCH_SNOWFLAKE_CONNECTION || '' }}
         run: |

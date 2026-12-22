@@ -48,8 +48,8 @@ pub(crate) struct BenchmarkArgs {
     /// Number of TPC-C warehouses to prepare.
     #[arg(long, env = "TPCC_WAREHOUSES", default_value_t = 1)]
     warehouses: u16,
-    /// Threads to use when preparing TPC-C data. Defaults to a warehouse and
-    /// CPU based value.
+    /// Override TPC-C preparation and streaming concurrency. Defaults scale
+    /// with warehouses and CPUs, except DuckLake streams with one thread.
     #[arg(long, env = "TPCC_THREADS")]
     tpcc_threads: Option<u16>,
     /// Comma-separated TPC-C tables to copy.
@@ -70,12 +70,12 @@ pub(crate) struct BenchmarkArgs {
     /// Destination to benchmark.
     #[arg(long, value_enum, default_value = "null")]
     destination: Destination,
+    /// Recover abandoned CI datasets or schemas after the first copy sample.
+    #[arg(long, env = "BENCH_CLEANUP_STALE")]
+    cleanup_stale: bool,
     /// BigQuery project ID.
     #[arg(long, env = "BENCH_BIGQUERY_PROJECT_ID")]
     bigquery_project_id: Option<String>,
-    /// Recover abandoned CI datasets once during the first copy sample.
-    #[arg(long, env = "BENCH_BIGQUERY_CLEANUP_STALE")]
-    bigquery_cleanup_stale: bool,
     /// BigQuery service account key file.
     #[arg(long, env = "BENCH_BIGQUERY_SA_KEY_FILE")]
     bigquery_sa_key_file: Option<PathBuf>,
@@ -89,10 +89,10 @@ pub(crate) struct BenchmarkArgs {
     #[arg(long, env = "BENCH_CLICKHOUSE_PASSWORD", hide_env_values = true)]
     clickhouse_password: Option<String>,
     /// ClickHouse database prefix. Each run creates and drops its own
-    /// `<prefix>_<pipeline_id>` database.
+    /// `<prefix>_etl_benchmarks_<uuid>` database.
     #[arg(long, env = "BENCH_CLICKHOUSE_DATABASE")]
     clickhouse_database: Option<String>,
-    /// Run the TPC-C streaming workload for this many seconds.
+    /// Run the TPC-C generator for this many seconds (DuckLake 2, others 60).
     #[arg(long)]
     streaming_duration_seconds: Option<u64>,
     /// Quiet period with no CDC events before TPC-C streaming is considered
@@ -154,7 +154,7 @@ enum Destination {
 #[derive(Clone, Copy)]
 enum Workload {
     Copy { expected_rows: u64 },
-    Streaming { threads: u16 },
+    Streaming { threads: u16, duration_seconds: u64 },
 }
 
 /// Which checkout a benchmark sample runs from.
@@ -216,13 +216,15 @@ impl BenchmarkArgs {
 
         let tpcc_threads =
             self.tpcc_threads.unwrap_or_else(|| recommended_threads(self.warehouses));
+        let (threads, duration_seconds) = self.streaming_load(tpcc_threads);
         let pipeline_id_base = benchmark_pipeline_id_base()?;
 
         print_configuration(&[
             ("Database", format!("{}@{}:{}", self.database, self.host, self.port)),
             ("Warehouses", self.warehouses.to_string()),
-            ("TPC-C threads", tpcc_threads.to_string()),
-            ("Streaming workload", "tpcc".to_owned()),
+            ("TPC-C preparation threads", tpcc_threads.to_string()),
+            ("TPC-C streaming threads", threads.to_string()),
+            ("TPC-C generator duration", format!("{duration_seconds}s")),
             ("Measured samples", self.samples.to_string()),
             ("Warmup samples", self.warmup_samples.to_string()),
             ("Pipeline id base", pipeline_id_base.to_string()),
@@ -293,7 +295,7 @@ impl BenchmarkArgs {
             }
             print_phase("Table streaming", "preparing benchmark");
             table_streaming_report = Some(self.run_samples(
-                Workload::Streaming { threads: tpcc_threads },
+                Workload::Streaming { threads, duration_seconds },
                 &selected_tables,
                 &table_ids,
                 pipeline_id_base,
@@ -769,6 +771,16 @@ impl BenchmarkArgs {
         Ok(aggregate)
     }
 
+    /// DuckLake commits small batches of mixed mutations to the catalog. Bound
+    /// the backlog without slowing down preparation or changing ETL batching.
+    fn streaming_load(&self, prepare_threads: u16) -> (u16, u64) {
+        let (threads, seconds) = match self.destination {
+            Destination::DuckLake => (1, 2),
+            _ => (prepare_threads, DEFAULT_STREAMING_DURATION_SECONDS),
+        };
+        (self.tpcc_threads.unwrap_or(threads), self.streaming_duration_seconds.unwrap_or(seconds))
+    }
+
     fn push_workload_args(
         &self,
         args: &mut Vec<String>,
@@ -779,15 +791,15 @@ impl BenchmarkArgs {
         match workload {
             Workload::Copy { expected_rows } => {
                 args.extend(["--expected-row-count".to_owned(), expected_rows.to_string()]);
-                if matches!(self.destination, Destination::BigQuery)
-                    && self.bigquery_cleanup_stale
+                if matches!(self.destination, Destination::BigQuery | Destination::Snowflake)
+                    && self.cleanup_stale
                     && index == 0
                     && checkout == Checkout::Candidate
                 {
-                    args.push("--bigquery-cleanup-stale".to_owned());
+                    args.push("--cleanup-stale".to_owned());
                 }
             }
-            Workload::Streaming { threads } => args.extend([
+            Workload::Streaming { threads, duration_seconds } => args.extend([
                 "--tpcc-warehouses".to_owned(),
                 self.warehouses.to_string(),
                 "--tpcc-threads".to_owned(),
@@ -795,9 +807,7 @@ impl BenchmarkArgs {
                 "--drain-quiet-ms".to_owned(),
                 self.streaming_drain_quiet_ms.to_string(),
                 "--duration-seconds".to_owned(),
-                self.streaming_duration_seconds
-                    .unwrap_or(DEFAULT_STREAMING_DURATION_SECONDS)
-                    .to_string(),
+                duration_seconds.to_string(),
             ]),
         }
     }
@@ -870,7 +880,11 @@ impl BenchmarkArgs {
             data_url.into(),
         ]);
 
-        self.with_sample_database(&catalog, None, |_| run(&args))
+        let result = self.with_sample_database(&catalog, None, |_| run(&args));
+        if data.close().is_err() {
+            eprintln!("warning: failed to remove DuckLake data directory");
+        }
+        result
     }
 
     fn ducklake_catalog_url(&self, catalog: &str) -> Result<Url> {
@@ -1688,27 +1702,47 @@ mod tests {
     }
 
     #[test]
+    fn ducklake_limits_the_default_streaming_load_and_respects_overrides() {
+        for destination in Destination::value_variants() {
+            let mut args =
+                TestCli::parse_from(["benchmark", "--destination", destination.as_arg()]).args;
+            args.tpcc_threads = None;
+            let expected =
+                if matches!(destination, Destination::DuckLake) { (1, 2) } else { (16, 60) };
+            assert_eq!(args.streaming_load(16), expected);
+
+            args.tpcc_threads = Some(3);
+            args.streaming_duration_seconds = Some(12);
+            assert_eq!(args.streaming_load(3), (3, 12));
+        }
+    }
+
+    #[test]
     fn recovery_runs_only_on_the_first_candidate_copy() {
-        let args = TestCli::parse_from([
-            "benchmark",
-            "--destination",
-            "bigquery",
-            "--bigquery-cleanup-stale",
-        ])
-        .args;
-        for checkout in [Checkout::Candidate, Checkout::Baseline] {
-            for index in 0..3 {
-                for workload in
-                    [Workload::Copy { expected_rows: 10 }, Workload::Streaming { threads: 2 }]
-                {
-                    let mut flags = Vec::new();
-                    args.push_workload_args(&mut flags, workload, index, checkout);
-                    assert_eq!(
-                        flags.iter().any(|flag| flag == "--bigquery-cleanup-stale"),
-                        checkout == Checkout::Candidate
-                            && index == 0
-                            && matches!(workload, Workload::Copy { .. })
-                    );
+        for destination in Destination::value_variants() {
+            let args = TestCli::parse_from([
+                "benchmark",
+                "--destination",
+                destination.as_arg(),
+                "--cleanup-stale",
+            ])
+            .args;
+            for checkout in [Checkout::Candidate, Checkout::Baseline] {
+                for index in 0..3 {
+                    for workload in [
+                        Workload::Copy { expected_rows: 10 },
+                        Workload::Streaming { threads: 2, duration_seconds: 10 },
+                    ] {
+                        let mut flags = Vec::new();
+                        args.push_workload_args(&mut flags, workload, index, checkout);
+                        assert_eq!(
+                            flags.iter().any(|flag| flag == "--cleanup-stale"),
+                            matches!(destination, Destination::BigQuery | Destination::Snowflake)
+                                && checkout == Checkout::Candidate
+                                && index == 0
+                                && matches!(workload, Workload::Copy { .. })
+                        );
+                    }
                 }
             }
         }

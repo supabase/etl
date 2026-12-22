@@ -10,6 +10,10 @@ mod query;
 mod schema;
 mod sql;
 #[cfg(feature = "test-utils")]
+pub mod temporary;
+#[cfg(test)]
+mod test_server;
+#[cfg(feature = "test-utils")]
 pub mod test_utils;
 
 use etl::schema::ColumnNameMapping;

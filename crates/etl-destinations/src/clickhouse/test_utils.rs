@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::clickhouse::{
     ClickHouseClientConfig, ClickHouseDestination, ClickHouseInserterConfig,
     sql::{quote_identifier, quote_string_literal},
+    temporary::TemporaryDatabase,
 };
 
 /// ClickHouse HTTP URL (e.g. `http://localhost:8123`).
@@ -94,14 +95,12 @@ pub fn random_database_name() -> String {
 ///
 /// Wraps a [`Client`] and automatically drops the test database on [`Drop`].
 pub struct ClickHouseTestDatabase {
-    /// Root client (no database selected) used for CREATE/DROP DATABASE.
-    root_client: Client,
+    database: TemporaryDatabase,
     /// Client scoped to the test database for queries.
     db_client: Client,
     url: Url,
     user: String,
     password: Option<String>,
-    database: String,
     /// User created by [`Self::use_user_with_settings`], dropped with the
     /// database.
     settings_user: Option<String>,
@@ -109,55 +108,20 @@ pub struct ClickHouseTestDatabase {
 
 impl ClickHouseTestDatabase {
     fn new(url: Url, user: String, password: Option<String>, database: String) -> Self {
-        let build_client = |db: Option<&str>| {
-            let mut c = Client::default().with_url(url.as_str()).with_user(&user);
-            if let Some(db) = db {
-                c = c.with_database(db);
-            }
-            if let Some(pw) = &password {
-                c = c.with_password(pw);
-            }
-            c
-        };
+        let database = TemporaryDatabase::new(&url, &user, password.as_deref(), database);
+        let db_client = database.root().clone().with_database(database.name());
 
-        Self {
-            root_client: build_client(None),
-            db_client: build_client(Some(&database)),
-            url,
-            user,
-            password,
-            database,
-            settings_user: None,
-        }
+        Self { database, db_client, url, user, password, settings_user: None }
     }
 
     /// Creates the test database in ClickHouse, retrying on transient errors.
     pub async fn create_database(&self) {
-        let database = quote_identifier(&self.database);
-        let query = format!("CREATE DATABASE IF NOT EXISTS {database}");
-        for attempt in 1..=5 {
-            match self.root_client.query(&query).execute().await.map_err(redact_clickhouse_error) {
-                Ok(()) => return,
-                Err(e) if attempt < 5 => {
-                    eprintln!(
-                        "warning: create_database attempt {attempt}/5 failed: {e}, retrying..."
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(200 * attempt)).await;
-                }
-                Err(e) => panic!("Failed to create test ClickHouse database after 5 attempts: {e}"),
-            }
-        }
+        self.database.create().await.expect("Failed to create test ClickHouse database");
     }
 
     /// Drops the test database from ClickHouse.
     pub async fn drop_database(&self) {
-        let database = quote_identifier(&self.database);
-        self.root_client
-            .query(&format!("DROP DATABASE IF EXISTS {database}"))
-            .execute()
-            .await
-            .map_err(redact_clickhouse_error)
-            .expect("Failed to drop test ClickHouse database");
+        self.database.cleanup().await.expect("Failed to drop test ClickHouse database");
     }
 
     /// Routes destinations built afterward through a new user whose profile
@@ -170,7 +134,8 @@ impl ClickHouseTestDatabase {
         let user = format!("etl_tests_user_{}", Uuid::new_v4().simple());
         let password = Uuid::new_v4().simple().to_string();
         let quoted_user = quote_identifier(&user);
-        self.root_client
+        self.database
+            .root()
             .query(&format!(
                 "create user {quoted_user} identified with plaintext_password by {} settings \
                  {settings}",
@@ -183,8 +148,12 @@ impl ClickHouseTestDatabase {
         // Record the user before granting so `Drop` removes it if the grant
         // fails.
         self.settings_user = Some(user.clone());
-        self.root_client
-            .query(&format!("grant all on {}.* to {quoted_user}", quote_identifier(&self.database)))
+        self.database
+            .root()
+            .query(&format!(
+                "grant all on {}.* to {quoted_user}",
+                quote_identifier(self.database.name())
+            ))
             .execute()
             .await
             .map_err(redact_clickhouse_error)
@@ -236,7 +205,7 @@ impl ClickHouseTestDatabase {
             self.url.clone(),
             &self.user,
             self.password.clone(),
-            &self.database,
+            self.database.name(),
             config,
             ClickHouseClientConfig::default(),
             store,
@@ -292,7 +261,7 @@ impl ClickHouseTestDatabase {
                  = ? AND name NOT IN ('cdc_operation', 'cdc_lsn', 'cdc_tx_ordinal', \
                  '_etl_version', '_etl_deleted') ORDER BY position",
             )
-            .bind(&self.database)
+            .bind(self.database.name())
             .bind(table_name)
             .fetch_all::<Col>()
             .await
@@ -306,23 +275,16 @@ impl ClickHouseTestDatabase {
 
 impl Drop for ClickHouseTestDatabase {
     fn drop(&mut self) {
-        let root_client = self.root_client.clone();
-        let database = quote_identifier(&self.database);
-        let settings_user = self.settings_user.as_deref().map(quote_identifier);
-
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tokio::task::block_in_place(move || {
-                Handle::current().block_on(async move {
-                    if let Err(error) = root_client
-                        .query(&format!("DROP DATABASE IF EXISTS {database}"))
-                        .execute()
-                        .await
-                        .map_err(redact_clickhouse_error)
-                    {
+            tokio::task::block_in_place(|| {
+                Handle::current().block_on(async {
+                    if let Err(error) = self.database.cleanup().await {
                         eprintln!("warning: failed to drop test ClickHouse database: {error}");
                     }
-                    if let Some(user) = settings_user
-                        && let Err(error) = root_client
+                    if let Some(user) = self.settings_user.as_deref().map(quote_identifier)
+                        && let Err(error) = self
+                            .database
+                            .root()
                             .query(&format!("drop user if exists {user}"))
                             .execute()
                             .await

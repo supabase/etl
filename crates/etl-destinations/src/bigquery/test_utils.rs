@@ -3,8 +3,6 @@
 //! Provides a database wrapper for managing BigQuery datasets and constants for
 //! connecting to Google Cloud BigQuery in test environments.
 
-mod temporary;
-
 use std::{fmt, future::Future, num::NonZeroU16, path::Path, str::FromStr, time::Duration};
 
 use etl::{error::EtlError, pipeline::PipelineId, schema::TableName, store::DestinationStore};
@@ -16,7 +14,6 @@ use gcp_bigquery_client::{
         query_request::QueryRequest, table::Table, table_cell::TableCell, table_row::TableRow,
     },
 };
-pub use temporary::TemporaryDataset;
 use tokio::{runtime::Handle, time::sleep};
 
 use crate::{
@@ -26,6 +23,7 @@ use crate::{
         error::{bq_error_to_etl_error, is_not_found},
         query::execute_query,
         table_name_to_bigquery_table_id,
+        temporary::{TemporaryDataset, random_id},
     },
     retry::{RetryPolicy, retry_with_backoff},
 };
@@ -61,7 +59,7 @@ const BIGQUERY_TEST_RETRY_POLICY: RetryPolicy = RetryPolicy {
 };
 
 /// Runs a raw BigQuery test operation, retrying errors that are retryable.
-async fn retry_bigquery_test_operation<T, AttemptFn, AttemptFut>(
+pub(super) async fn retry_bigquery_test_operation<T, AttemptFn, AttemptFut>(
     operation: &'static str,
     attempt_fn: AttemptFn,
 ) -> Result<T, EtlError>
@@ -161,7 +159,7 @@ pub fn get_sa_key_path() -> String {
 
 /// Generates a unique dataset ID for test isolation.
 pub fn random_dataset_id() -> String {
-    temporary::random_id(TEST_DATASET_PREFIX)
+    random_id(TEST_DATASET_PREFIX)
 }
 
 /// BigQuery database connection for testing.

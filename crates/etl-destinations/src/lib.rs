@@ -39,6 +39,8 @@ mod sql;
 #[cfg(any(feature = "bigquery", feature = "clickhouse", feature = "snowflake"))]
 mod table_name;
 #[cfg(all(test, any(feature = "bigquery", feature = "clickhouse", feature = "snowflake")))]
+mod test_server;
+#[cfg(all(test, any(feature = "bigquery", feature = "clickhouse", feature = "snowflake")))]
 mod test_utils;
 #[cfg(any(
     feature = "bigquery",

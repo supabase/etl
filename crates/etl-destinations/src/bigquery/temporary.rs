@@ -9,8 +9,7 @@ use etl::error::EtlResult;
 use gcp_bigquery_client::{Client, dataset::ListOptions, model::dataset::Dataset};
 use uuid::Uuid;
 
-use super::retry_bigquery_test_operation;
-use crate::bigquery::error::is_not_found;
+use crate::bigquery::{error::is_not_found, test_utils::retry_bigquery_test_operation};
 
 pub(super) fn random_id(prefix: &str) -> String {
     format!("{prefix}{}", Uuid::new_v4().simple())
@@ -38,7 +37,7 @@ pub struct TemporaryDataset {
 }
 
 impl TemporaryDataset {
-    pub(in crate::bigquery) fn new(client: Client, project: String, prefix: &str) -> Self {
+    pub(super) fn new(client: Client, project: String, prefix: &str) -> Self {
         Self { client, project, id: random_id(prefix), created: AtomicBool::new(false) }
     }
 
@@ -167,7 +166,7 @@ mod tests {
     use super::*;
     use crate::bigquery::{
         BigQueryClient,
-        query::tests::{query_http_error, query_http_fixture},
+        test_server::{http_error, http_fixture},
         test_utils::TEST_DATASET_PREFIX,
     };
 
@@ -197,7 +196,7 @@ mod tests {
 
     #[tokio::test]
     async fn cleanup_never_deletes_a_dataset_we_did_not_create() {
-        let (client, server) = query_http_fixture(vec![query_http_error(409, "duplicate")]).await;
+        let (client, server) = http_fixture(vec![http_error(409, "duplicate")]).await;
         let client = BigQueryClient::from_test_client(client);
         let dataset = client.temporary_dataset(TEST_DATASET_PREFIX);
 
@@ -220,15 +219,15 @@ mod tests {
             |prefix| temporary_dataset(project, &random_id(prefix)).label("etl_created_at", "1");
         let test = stale(TEST_DATASET_PREFIX);
         let sample = stale("etl_samples_");
-        let (client, server) = query_http_fixture(vec![
+        let (client, server) = http_fixture(vec![
             (200, json!(active)),
             (200, json!(active)),
             (200, json!({"datasets":[active, test], "kind":"bigquery#datasetList", "etag":"one", "nextPageToken":"two"})),
             (200, json!({"datasets":[sample, stale("unrelated_")], "kind":"bigquery#datasetList", "etag":"two"})),
-            query_http_error(403, "accessDenied"),
+            http_error(403, "accessDenied"),
             (204, Value::Null),
             (204, Value::Null),
-            query_http_error(404, "notFound"),
+            http_error(404, "notFound"),
         ]).await;
         let client = BigQueryClient::from_test_client(client);
         let first = client.temporary_dataset("etl_samples_");

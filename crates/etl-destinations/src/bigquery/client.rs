@@ -37,7 +37,7 @@ use tonic::Code;
 use tracing::{debug, error, info, warn};
 
 #[cfg(feature = "test-utils")]
-use crate::bigquery::test_utils::TemporaryDataset;
+use crate::bigquery::temporary::TemporaryDataset;
 use crate::bigquery::{
     BIGQUERY_COLUMN_NAME_MAPPING,
     encoding::BigQueryTableRow,

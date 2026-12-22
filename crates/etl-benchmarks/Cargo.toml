@@ -39,8 +39,8 @@ bigquery = [
     "etl-destinations/test-utils",
 ]
 clickhouse = [
-    "dep:clickhouse",
     "dep:etl-destinations",
+    "dep:uuid",
     "etl-destinations/benchmarking",
     "etl-destinations/clickhouse",
 ]
@@ -53,6 +53,7 @@ json-values = ["dep:tikv-jemalloc-ctl", "serde_json/arbitrary_precision"]
 lock-contention = ["dep:tracing-subscriber"]
 snowflake = [
     "dep:etl-destinations",
+    "dep:uuid",
     "dep:reqwest",
     "etl-destinations/snowflake",
     "etl-destinations/test-utils",
@@ -63,7 +64,6 @@ anyhow = { workspace = true }
 bytes = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, features = ["default", "std", "derive"] }
-clickhouse = { workspace = true, optional = true }
 etl = { workspace = true, features = ["benchmarking", "test-utils", "tls-rustls-ring"] }
 etl-config = { workspace = true }
 etl-destinations = { workspace = true, optional = true, features = ["tls-rustls-ring"] }
@@ -78,6 +78,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "si
 tracing = { workspace = true, features = ["default"] }
 tracing-subscriber = { workspace = true, optional = true, features = ["fmt", "registry", "std"] }
 url = { workspace = true }
+uuid = { workspace = true, features = ["v4"], optional = true }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemalloc-ctl = { workspace = true, optional = true }

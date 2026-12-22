@@ -40,6 +40,13 @@ On macOS, set `CARGO_PROFILE_RELEASE_STRIP=none` if linking fails with
 | Wait for late events | Increase `--streaming-drain-quiet-ms`. The runner counts observed events after this quiet period. |
 | Repeat measurements | `--warmup-samples 1 --samples 3` discards the warmup and reports the median. |
 
+The TPC-C generator runs for 60 seconds by default, with concurrency based
+on warehouses and CPU count. DuckLake defaults to one streaming thread for
+two seconds because its catalog commits small batches of mixed changes.
+Preparation stays parallel. Use `--tpcc-threads` and
+`--streaming-duration-seconds` to override these defaults. Compare samples
+with matching settings and check the observed event count and drain time.
+
 Dynamic batching shares `--memory-budget-ratio` of detected memory across
 active batch slots, capped at 32 MiB per batch. A single row can exceed
 the target. Benchmarks disable emergency backpressure by default. Pass
@@ -52,15 +59,20 @@ for actual disk use. Keep the table logged for replication.
 ## Destinations
 
 Pass `--destination` with one of the following names. Use isolated test
-resources. Remote runs can incur charges.
+resources. Remote runs can incur charges. Each warmup, measured sample and
+baseline gets its own destination. Setup fails if the name is already in
+use. Cleanup runs after shutdown, outside the measurements, and reports
+failures as warnings. The default `null` destination has no storage.
 
 - **`clickhouse`** — Start the local service with
   `docker compose -f scripts/docker/docker-compose.yaml up -d clickhouse`.
   The `BENCH_CLICKHOUSE_*`
   values in [`.env.example`](../../.env.example) match the local service.
-  The user must be able to create and drop `<database>_<pipeline_id>`.
+  Grant permission to create and drop `<database>_etl_benchmarks_<uuid>`.
+  Cleanup waits for the database to be dropped with `SYNC`.
 - **`bigquery`** — Set `BENCH_BIGQUERY_PROJECT_ID` and `BENCH_BIGQUERY_SA_KEY_FILE`.
-  Each sample creates a unique dataset and deletes it after shutdown.
+  Each sample creates a unique dataset and deletes it with its tables.
+  Fresh names avoid races with streaming writes from a previous run.
 - **`ducklake`** — Use a disposable local Postgres server with permission to
   create databases. Each sample creates a fresh catalog database on that
   server and writes Parquet files to a temporary directory. Both are removed
@@ -68,7 +80,10 @@ resources. Remote runs can incur charges.
   for offline setup. CPU measurements include embedded DuckDB.
 - **`snowflake`** — Set [`BENCH_SNOWFLAKE_CONNECTION`](../etl-destinations/src/snowflake/README.md#connection-string).
   The base schema must exist. Grant `CREATE SCHEMA` on the database for the
-  temporary `<schema>_<pipeline_id>` schema.
+  temporary `<schema>_etl_benchmarks_<uuid>` schema. The benchmark drops
+  that schema and its contents, leaving the base schema intact. The first
+  nightly copy sample also retries cleanup of schemas older than 24 hours
+  with the generated name and the `etl_ci_temporary_benchmark` comment.
 
 ## Reading the output
 
