@@ -33,9 +33,9 @@ base64 = { workspace = true, features = ["alloc"] }
 configcat = { workspace = true }
 etl = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
 etl-config = { workspace = true }
-etl-replicator-config = { workspace = true }
 etl-destinations = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
 etl-maintenance = { workspace = true, features = ["tls-rustls-aws-lc-rs"] }
+etl-replicator-config = { workspace = true }
 etl-telemetry = { workspace = true }
 k8s-openapi = { workspace = true, features = ["latest"], optional = true }
 metrics = { workspace = true }
