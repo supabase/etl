@@ -1,5 +1,5 @@
 name: Change proposal
-description: Discuss a feature or larger change with maintainers before implementing it.
+description: Discuss a feature, an extension, or another non-trivial change before implementation.
 body:
   - type: markdown
     attributes:

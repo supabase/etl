@@ -7,7 +7,7 @@ and destinations, and consuming replicated data. Keep worker orchestration,
 codecs, and store internals private. Public docs live in `site/content/docs`.
 
 Follow the [contribution guide](CONTRIBUTING.md) when preparing an issue or
-pull request, including scope approval and AI disclosure.
+pull request, including agreement on scope for non-trivial changes.
 
 ## Setup and verification
 
