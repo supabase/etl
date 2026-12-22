@@ -2,8 +2,6 @@
 
 use std::env;
 
-use ::sentry::protocol::Event;
-
 /// Identifies where this process runs and which build it is running.
 pub(crate) struct DeploymentMetadata {
     region: Option<String>,
@@ -16,16 +14,16 @@ impl DeploymentMetadata {
         Self::read(|key| env::var(key).ok())
     }
 
-    pub(crate) fn add_tags(&self, event: &mut Event<'_>) {
-        for (key, value) in [
-            ("region", &self.region),
-            ("cluster", &self.cluster),
+    /// Namespace deployment tags to avoid collisions with existing event
+    /// fields.
+    pub(crate) fn tags(&self) -> impl Iterator<Item = (String, String)> {
+        [
+            ("deployment_region", &self.region),
+            ("deployment_cluster", &self.cluster),
             ("deployment_version", &self.version),
-        ] {
-            if let Some(value) = value {
-                event.tags.insert(key.to_owned(), value.clone());
-            }
-        }
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.as_ref().map(|value| (name.to_owned(), value.clone())))
     }
 
     fn read(get: impl Fn(&str) -> Option<String>) -> Self {
@@ -41,14 +39,12 @@ impl DeploymentMetadata {
 
 #[cfg(test)]
 mod tests {
-    use ::sentry::protocol::Event;
+    use std::collections::BTreeMap;
 
     use super::DeploymentMetadata;
 
     #[test]
-    fn deployment_tags_are_optional_and_preserve_existing_tags() {
-        let mut event = Event::default();
-        event.tags.insert("version".into(), "existing".into());
+    fn deployment_tags_are_namespaced() {
         let deployment = DeploymentMetadata::read(|key| match key {
             "APP_DEPLOYMENT__REGION" => Some("region-a".into()),
             "APP_DEPLOYMENT__CLUSTER" => Some("region-a-1".into()),
@@ -56,22 +52,20 @@ mod tests {
             _ => None,
         });
 
-        deployment.add_tags(&mut event);
+        let mut tags = BTreeMap::from([("version".to_owned(), "legacy".to_owned())]);
+        tags.extend(deployment.tags());
 
-        assert_eq!(event.tags["region"], "region-a");
-        assert_eq!(event.tags["cluster"], "region-a-1");
-        assert_eq!(event.tags["deployment_version"], "v1.2.3");
-        assert_eq!(event.tags["version"], "existing");
+        assert_eq!(tags["deployment_region"], "region-a");
+        assert_eq!(tags["deployment_cluster"], "region-a-1");
+        assert_eq!(tags["deployment_version"], "v1.2.3");
+        assert_eq!(tags["version"], "legacy");
     }
 
     #[test]
     fn missing_and_blank_fields_are_omitted() {
-        let mut event = Event::default();
         let deployment =
             DeploymentMetadata::read(|key| (key == "APP_DEPLOYMENT__VERSION").then(|| " ".into()));
 
-        deployment.add_tags(&mut event);
-
-        assert!(event.tags.is_empty());
+        assert_eq!(deployment.tags().count(), 0);
     }
 }

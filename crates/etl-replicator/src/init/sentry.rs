@@ -27,7 +27,7 @@ pub(crate) fn init(config: &ReplicatorConfig) -> ReplicatorResult<Option<ClientI
 
     let deployment = DeploymentMetadata::from_env();
     let mut options = ClientOptions::new().before_send(move |mut event| {
-        deployment.add_tags(&mut event);
+        event.tags.extend(deployment.tags());
         Some(event)
     });
     options.dsn = Some(dsn);
@@ -45,8 +45,9 @@ pub(crate) fn init(config: &ReplicatorConfig) -> ReplicatorResult<Option<ClientI
             scope.set_tag("project_ref", project_ref);
         }
 
-        let version = std::env::var(APP_VERSION_ENV_NAME);
-        if let Ok(version) = version {
+        // Preserve the existing image reference separately from
+        // deployment_version.
+        if let Ok(version) = std::env::var(APP_VERSION_ENV_NAME) {
             scope.set_tag("version", version);
         }
     });
