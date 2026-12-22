@@ -88,6 +88,13 @@ slot can [retain WAL](https://supabase.github.io/etl/guides/configure-postgres/#
 docker compose -p etl-quickstart -f scripts/docker/docker-compose.yaml stop
 ```
 
+## Contributing
+
+Read the [contribution guidelines](CONTRIBUTING.md) before starting work.
+Focused bug fixes and documentation corrections are welcome as pull requests.
+Get explicit maintainer agreement on the scope and approach before implementing
+a feature, an extension, or any other non-trivial change.
+
 ## Next steps
 
 [Try another destination](crates/etl-examples/README.md) or

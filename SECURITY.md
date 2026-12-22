@@ -17,8 +17,8 @@ by the program. Do not test against projects or data you do not own, disrupt
 services, or disclose the issue publicly before it has been investigated and
 coordinated.
 
-Use [GitHub issues](https://github.com/supabase/etl/issues) for non-sensitive
-bugs and feature requests.
+See the [contribution guidelines](CONTRIBUTING.md) for reporting
+non-sensitive bugs and proposing features.
 
 ## Security Maintainers
 

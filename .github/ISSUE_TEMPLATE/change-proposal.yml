@@ -5,7 +5,7 @@ body:
     attributes:
       value: |
         Search [existing issues](https://github.com/supabase/etl/issues) first.
-        If you plan to contribute the change, wait for a maintainer to agree on the scope and approach before starting implementation.
+        If you plan to contribute the change, wait for explicit maintainer agreement on the scope and approach before starting implementation.
         See the [contribution guide](https://github.com/supabase/etl/blob/main/CONTRIBUTING.md).
   - type: textarea
     id: problem

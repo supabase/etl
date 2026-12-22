@@ -1,8 +1,8 @@
 <!--
 Read the ETL contribution guide: https://github.com/supabase/etl/blob/main/CONTRIBUTING.md
-Focused bug fixes can go straight to PR. Features, extensions, and other
-non-trivial changes need maintainer agreement on scope and approach before
-implementation, even for draft PRs.
+Focused bug fixes and docs corrections can go straight to PR. Features,
+extensions, and other non-trivial changes need explicit maintainer agreement
+on scope and approach before implementation, even for draft PRs.
 -->
 
 ## Problem and fix

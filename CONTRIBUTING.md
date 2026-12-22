@@ -11,11 +11,10 @@ Follow the [Supabase Code of Conduct](https://github.com/supabase/.github/blob/m
   [open issues](https://github.com/supabase/etl/issues) and
   [PRs](https://github.com/supabase/etl/pulls) for existing work first.
 - **Agree on non-trivial changes before implementing them.** Get explicit
-  maintainer agreement on scope and approach for any new feature, extension
-  to an existing feature, new destination, or substantial design change.
-  This includes fixes that change a public API, configuration contract, or
-  replication guarantee, and fixes that require a broad refactor. Use the
-  existing issue or
+  maintainer agreement on scope and approach for non-trivial changes, including
+  new features or extensions, new destinations, and substantial design changes.
+  The same applies to fixes that change a public API, configuration contract, or
+  replication guarantee, or that require a broad refactor. Use an existing issue or
   [open a change proposal](https://github.com/supabase/etl/issues/new?template=change-proposal.yml).
   Link the maintainer's agreement in the PR, including for drafts. The team
   prioritizes this work against its roadmap.
