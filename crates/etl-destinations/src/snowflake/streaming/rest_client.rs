@@ -12,6 +12,7 @@ use crate::{
     snowflake::{
         Error, Result, SnowpipeError,
         auth::{TokenProvider, send_with_token_refresh},
+        sql::quote_identifier,
         streaming::{
             ChannelStatusResponse, InsertRowsResponse, OffsetToken, OpenChannelResponse, RowBatch,
             SNOWPIPE_RETRY_POLICY, StreamClient,
@@ -361,50 +362,56 @@ impl<T: TokenProvider + 'static> StreamClient for RestStreamClient<T> {
     }
 }
 
-/// Builds a Snowpipe endpoint while preserving each raw path segment.
-fn streaming_url(host: &str, segments: &[&str]) -> Result<String> {
-    let mut url = format!("{host}/v2/streaming");
-    for segment in segments {
-        // URL parsing normalizes dot-only segments even if their dots are
-        // percent-encoded, so these identifiers cannot be represented
-        // faithfully.
-        if matches!(*segment, "." | "..") {
-            return Err(Error::Encoding(
-                "Dot-only identifiers cannot be represented in Snowpipe REST paths".into(),
-            ));
-        }
-        url.push('/');
-        url.extend(utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET));
+/// Reject dot segments before quoting or encoding. URL parsers normalize
+/// even percent-encoded dots.
+fn validate_path_segment(segment: &str) -> Result<()> {
+    if matches!(segment, "." | "..") {
+        return Err(Error::Encoding(
+            "Dot-only identifiers cannot be represented in Snowpipe REST paths".into(),
+        ));
     }
-    Ok(url)
+    Ok(())
 }
 
-/// Returns the managed default pipe name for a table.
-fn pipe_name(table: &str) -> String {
-    format!("{table}-STREAMING")
+/// Snowpipe folds unquoted database and schema names to uppercase. Quote
+/// them as in SQL before encoding each path segment. The default pipe name
+/// and channel identity follow the streaming protocol.
+fn pipe_path(db: &str, schema: &str, table: &str) -> Result<String> {
+    validate_path_segment(db)?;
+    validate_path_segment(schema)?;
+
+    Ok(format!(
+        "databases/{}/schemas/{}/pipes/{}-STREAMING",
+        utf8_percent_encode(&quote_identifier(db), PATH_SEGMENT_ENCODE_SET),
+        utf8_percent_encode(&quote_identifier(schema), PATH_SEGMENT_ENCODE_SET),
+        utf8_percent_encode(table, PATH_SEGMENT_ENCODE_SET),
+    ))
+}
+
+/// The channel name is opaque and must match the name sent in status requests.
+fn channel_path(db: &str, schema: &str, table: &str, channel: &str) -> Result<String> {
+    validate_path_segment(channel)?;
+    let pipe = pipe_path(db, schema, table)?;
+    let channel = utf8_percent_encode(channel, PATH_SEGMENT_ENCODE_SET);
+    Ok(format!("{pipe}/channels/{channel}"))
 }
 
 /// Builds the endpoint shared by channel creation and deletion.
 fn channel_url(host: &str, db: &str, schema: &str, table: &str, channel: &str) -> Result<String> {
-    let pipe = pipe_name(table);
-    streaming_url(host, &["databases", db, "schemas", schema, "pipes", &pipe, "channels", channel])
+    let path = channel_path(db, schema, table, channel)?;
+    Ok(format!("{host}/v2/streaming/{path}"))
 }
 
 /// Builds the row insertion endpoint without query parameters.
 fn insert_url(host: &str, db: &str, schema: &str, table: &str, channel: &str) -> Result<String> {
-    let pipe = pipe_name(table);
-    streaming_url(
-        host,
-        &["data", "databases", db, "schemas", schema, "pipes", &pipe, "channels", channel, "rows"],
-    )
+    let path = channel_path(db, schema, table, channel)?;
+    Ok(format!("{host}/v2/streaming/data/{path}/rows"))
 }
 
 /// Builds the status endpoint with its action suffix outside the encoded name.
 fn channel_status_url(host: &str, db: &str, schema: &str, table: &str) -> Result<String> {
-    let pipe = pipe_name(table);
-    let mut url = streaming_url(host, &["databases", db, "schemas", schema, "pipes", &pipe])?;
-    url.push_str(":bulk-channel-status");
-    Ok(url)
+    let pipe = pipe_path(db, schema, table)?;
+    Ok(format!("{host}/v2/streaming/{pipe}:bulk-channel-status"))
 }
 
 fn insert_query_params(batch: &RowBatch, continuation_token: &str) -> [(&'static str, String); 3] {
@@ -578,10 +585,38 @@ mod tests {
         }
     }
 
+    /// Schema creation through SQL and all streaming operations must refer to
+    /// the same case-sensitive objects, even when a name contains a quote.
+    #[test]
+    fn streaming_urls_quote_database_and_schema_before_percent_encoding() {
+        let host = "https://example.com";
+        let db = r#"My"Db"#;
+        let schema = r#"Public_etl_benchmarks_a"/b"#;
+        let table = "PUBLIC_ORDERS";
+        let channel = "etl_MyDb_ch0";
+
+        let pipe = "databases/%22My%22%22Db%22/schemas/%22Public_etl_benchmarks_a%22%22%2Fb%22/\
+                    pipes/PUBLIC_ORDERS-STREAMING";
+
+        assert_eq!(
+            channel_url(host, db, schema, table, channel).unwrap(),
+            format!("{host}/v2/streaming/{pipe}/channels/{channel}")
+        );
+        assert_eq!(
+            insert_url(host, db, schema, table, channel).unwrap(),
+            format!("{host}/v2/streaming/data/{pipe}/channels/{channel}/rows")
+        );
+        assert_eq!(
+            channel_status_url(host, db, schema, table).unwrap(),
+            format!("{host}/v2/streaming/{pipe}:bulk-channel-status")
+        );
+    }
+
     /// Every identifier stays in its own segment after reqwest parses the URL.
     #[test]
     fn streaming_urls_preserve_identifier_segments() {
         let cases = [
+            ("MixedCase", "MixedCase"),
             ("plain_A-1.~", "plain_A-1.~"),
             ("a?b", "a%3Fb"),
             ("a#b", "a%23b"),
@@ -607,7 +642,8 @@ mod tests {
                 expected[position] = encoded;
                 let [db_path, schema_path, table_path, channel_path] = expected;
                 let pipe_path = format!(
-                    "databases/{db_path}/schemas/{schema_path}/pipes/{table_path}-STREAMING"
+                    "databases/%22{db_path}%22/schemas/%22{schema_path}%22/pipes/\
+                     {table_path}-STREAMING"
                 );
                 let channel_path = format!("{pipe_path}/channels/{channel_path}");
                 let cases = [
@@ -670,8 +706,8 @@ mod tests {
             assert_eq!(
                 url.path(),
                 format!(
-                    "/v2/streaming/databases/DB/schemas/SCHEMA/pipes/{dot}-STREAMING/channels/\
-                     CHANNEL"
+                    "/v2/streaming/databases/%22DB%22/schemas/%22SCHEMA%22/pipes/{dot}-STREAMING/\
+                     channels/CHANNEL"
                 )
             );
         }
@@ -690,8 +726,8 @@ mod tests {
         let request = reqwest::Client::new().post(url).query(&params).build().unwrap();
         assert_eq!(
             request.url().path(),
-            "/v2/streaming/data/databases/DB%3F/schemas/SCHEMA%23/pipes/TABLE%2F-STREAMING/\
-             channels/CHANNEL%252F/rows"
+            "/v2/streaming/data/databases/%22DB%3F%22/schemas/%22SCHEMA%23%22/pipes/TABLE%\
+             2F-STREAMING/channels/CHANNEL%252F/rows"
         );
         assert_eq!(request.url().fragment(), None);
         assert_eq!(
@@ -927,7 +963,7 @@ mod tests {
 
                 assert_eq!(
                     url.path(),
-                    "/v2/streaming/data/databases/DB%3F/schemas/SCHEMA%23/pipes/TABLE%\
+                    "/v2/streaming/data/databases/%22DB%3F%22/schemas/%22SCHEMA%23%22/pipes/TABLE%\
                      2F-STREAMING/channels/CHANNEL%252F/rows"
                 );
                 assert_eq!(
