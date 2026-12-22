@@ -1199,6 +1199,13 @@ fn sample_namespace(base: &str) -> String {
     format!("{}{}", sample_namespace_prefix(base), Uuid::new_v4().simple())
 }
 
+/// Snowpipe resolves unquoted schema paths in uppercase. Create the quoted
+/// SQL schema with the same spelling, including the UUID.
+#[cfg(feature = "snowflake")]
+fn snowflake_sample_schema(base: &str) -> String {
+    sample_namespace(base).to_ascii_uppercase()
+}
+
 /// SQL administration stays on the base schema while writes use the new one.
 #[cfg(feature = "snowflake")]
 pub(crate) struct SnowflakeRunTarget {
@@ -1214,7 +1221,7 @@ impl SnowflakeRunTarget {
         let config = SnowflakeConfig::require_bench_env()?;
         let base_config = config.clone_without_credentials();
         let base_schema = config.schema().to_owned();
-        let schema = sample_namespace(&base_schema);
+        let schema = snowflake_sample_schema(&base_schema);
         let auth = Arc::new(AuthManager::new(config.with_schema(&schema))?);
         let sql = SnowflakeSqlClient::new(base_config, Arc::clone(&auth), reqwest::Client::new());
 
@@ -1242,14 +1249,18 @@ impl SnowflakeRunTarget {
     /// Require both an ownership marker and a generated name, and spare the
     /// active schema even if the server clock is wrong.
     async fn cleanup_stale(&self) -> Result<()> {
-        let prefix = sample_namespace_prefix(&self.base_schema);
+        // Interrupted runs from before the casing change can still own schemas.
+        let legacy_prefix = sample_namespace_prefix(&self.base_schema);
+        let prefix = legacy_prefix.to_ascii_uppercase();
         let rows = query_rows(
             &self.sql,
             &format!(
                 "select schema_name from information_schema.schemata where \
-                 startswith(schema_name, {}) and comment = {} and created < dateadd(day, \
-                 -{SNOWFLAKE_STALE_RUN_SCHEMA_DAYS}, current_timestamp())",
+                 (startswith(schema_name, {}) or startswith(schema_name, {})) and comment = {} \
+                 and created < dateadd(day, -{SNOWFLAKE_STALE_RUN_SCHEMA_DAYS}, \
+                 current_timestamp())",
                 snowflake_string_literal(&prefix),
+                snowflake_string_literal(&legacy_prefix),
                 snowflake_string_literal(SNOWFLAKE_SCHEMA_MARKER),
             ),
         )
@@ -1257,7 +1268,7 @@ impl SnowflakeRunTarget {
         .context("Failed to list stale Snowflake schemas")?;
 
         for name in rows.iter().filter_map(|row| row.first()?.as_str()) {
-            if name != self.schema && is_snowflake_run_schema(name, &prefix) {
+            if name != self.schema && is_snowflake_run_schema(name, &prefix, &legacy_prefix) {
                 report_cleanup(self.drop_schema(name).await);
             }
         }
@@ -1266,10 +1277,14 @@ impl SnowflakeRunTarget {
 }
 
 #[cfg(feature = "snowflake")]
-fn is_snowflake_run_schema(name: &str, prefix: &str) -> bool {
-    name.strip_prefix(prefix).is_some_and(|id| {
-        Uuid::parse_str(id)
-            .is_ok_and(|uuid| uuid.get_version_num() == 4 && uuid.simple().to_string() == id)
+fn is_snowflake_run_schema(name: &str, prefix: &str, legacy_prefix: &str) -> bool {
+    let Some(id) = name.strip_prefix(prefix).or_else(|| name.strip_prefix(legacy_prefix)) else {
+        return false;
+    };
+    Uuid::parse_str(id).is_ok_and(|uuid| {
+        uuid.get_version_num() == 4
+            && (name == format!("{prefix}{:X}", uuid.simple())
+                || name == format!("{legacy_prefix}{}", uuid.simple()))
     })
 }
 
@@ -1521,20 +1536,28 @@ mod tests {
     #[cfg(feature = "snowflake")]
     #[test]
     fn snowflake_sweep_recognizes_reserved_run_schemas() {
-        use crate::common::{is_snowflake_run_schema, sample_namespace};
+        use crate::common::{is_snowflake_run_schema, sample_namespace, snowflake_sample_schema};
 
-        let prefix = "bench_etl_benchmarks_";
-        let schema = sample_namespace("bench");
-        assert_ne!(schema, sample_namespace("bench"));
-        assert!(is_snowflake_run_schema(&schema, prefix));
+        let prefix = "BENCH_ETL_BENCHMARKS_";
+        let legacy_prefix = "bench_etl_benchmarks_";
+        let schema = snowflake_sample_schema("bench");
+        assert!(schema.starts_with(prefix));
+        assert_eq!(schema, schema.to_ascii_uppercase());
+        assert_ne!(schema, snowflake_sample_schema("bench"));
+        assert!(is_snowflake_run_schema(&schema, prefix, legacy_prefix));
+        assert!(is_snowflake_run_schema(&sample_namespace("bench"), prefix, legacy_prefix));
         for name in [
             "bench_1",
             "bench_etl_benchmarks_1",
             "bench_etl_benchmarks_manual",
             "bench_etl_benchmarks_00000000000000000000000000000000",
+            "BENCH_ETL_BENCHMARKS_00000000000000000000000000000000",
+            "BENCH_ETL_BENCHMARKS_abcdef01234546789abcdef012345678",
+            "BENCH_ETL_BENCHMARKS_ABCDEF01-2345-4678-9ABC-DEF012345678",
+            &snowflake_sample_schema("other"),
             &sample_namespace("other"),
         ] {
-            assert!(!is_snowflake_run_schema(name, prefix));
+            assert!(!is_snowflake_run_schema(name, prefix, legacy_prefix));
         }
     }
 

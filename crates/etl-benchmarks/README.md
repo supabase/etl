@@ -80,8 +80,9 @@ failures as warnings. The default `null` destination has no storage.
   for offline setup. CPU measurements include embedded DuckDB.
 - **`snowflake`** — Set [`BENCH_SNOWFLAKE_CONNECTION`](../etl-destinations/src/snowflake/README.md#connection-string).
   The base schema must exist. Grant `CREATE SCHEMA` on the database for the
-  temporary `<schema>_etl_benchmarks_<uuid>` schema. The benchmark drops
-  that schema and its contents, leaving the base schema intact. The first
+  temporary `<SCHEMA>_ETL_BENCHMARKS_<UUID>` schema. The benchmark generates
+  an uppercase name for Snowpipe Streaming. It drops the temporary schema
+  and its contents after each sample, leaving the base schema intact. The first
   nightly copy sample also retries cleanup of schemas older than 24 hours
   with the generated name and the `etl_ci_temporary_benchmark` comment.
 
