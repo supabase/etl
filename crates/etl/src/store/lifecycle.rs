@@ -16,6 +16,8 @@ use crate::{error::EtlResult, schema::TableId, store::CachedStore};
 ///   fresh copy after its destination table has been dropped.
 /// - [`TableStateOperation::ResetForResync`] resets the whole pipeline for a
 ///   fresh synchronization pass.
+/// - [`TableStateOperation::Detach`] releases replication state while retaining
+///   the mapping and schemas required to safely replace a previous copy.
 /// - [`TableStateOperation::Delete`] removes all ETL-owned state for a table
 ///   that is no longer part of the publication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +43,12 @@ pub enum TableStateOperation {
     /// restarted table sync can drop any existing destination object before
     /// clearing its own copy state.
     ResetForResync,
+    /// Remove table state, history, and table-sync progress, retaining the
+    /// destination mapping and its schemas until a successful drop for copy.
+    Detach {
+        /// The table removed from the publication.
+        table_id: TableId,
+    },
     /// Delete all ETL-owned state for a table removed from the publication.
     ///
     /// Deletes table state history, stored table schemas, destination table

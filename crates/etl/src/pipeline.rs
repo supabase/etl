@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 use crate::{
     bail,
     config::PipelineConfig,
-    destination::PipelineDestination,
+    destination::{PipelineDestination, UnpublishPolicy},
     error::{ErrorKind, EtlResult},
     etl_error,
     observability::register_metrics,
@@ -36,7 +36,7 @@ use crate::{
     replication::{DurabilityMonitor, ReplicationLagMonitor, state::TableState},
     runtime::{ApplyWorker, ApplyWorkerHandle, MemoryMonitor, TableSyncWorkerPool},
     schema::TableId,
-    store::PipelineStore,
+    store::{PipelineStore, TableStateOperation},
     task::abort_and_join,
 };
 
@@ -447,10 +447,9 @@ where
     /// initialized to [`TableState::Init`].
     ///
     /// Also detects tables for which we have stored state but are no longer
-    /// part of the publication, deletes their stored state (replication state,
-    /// destination table metadata, table schemas, and durable table-sync
-    /// progress), and performs best-effort cleanup of their table sync
-    /// replication slots without touching the actual destination tables.
+    /// part of the publication. Release their replication state and slots,
+    /// preserving mappings only for destinations that need them on re-add.
+    /// Publication removal never modifies destination data.
     async fn initialize_table_states(
         &self,
         replication_client: &PgReplicationClient,
@@ -489,11 +488,21 @@ where
             if !publication_set.contains(&table_id) {
                 info!(
                     table_id = table_id.0,
-                    "table removed from publication, purging stored state and slot"
+                    "table removed from publication, releasing replication state and slot"
                 );
 
                 // Clear stale state before releasing the slot for reuse.
-                self.store.delete_table_state(table_id).await?;
+                let operation = match D::unpublish_policy() {
+                    UnpublishPolicy::RetainMapping
+                        if self.store.get_destination_table_metadata(table_id).await?.is_some() =>
+                    {
+                        TableStateOperation::Detach { table_id }
+                    }
+                    UnpublishPolicy::Delete | UnpublishPolicy::RetainMapping => {
+                        TableStateOperation::Delete { table_id }
+                    }
+                };
+                self.store.apply_table_state_operation(operation).await?;
 
                 let slot_name: String =
                     EtlReplicationSlot::for_table_sync_worker(&self.pipeline_id, table_id)
@@ -503,7 +512,8 @@ where
                 info!(
                     table_id = table_id.0,
                     slot_name,
-                    "purged stored state and table sync slot for table removed from publication"
+                    "released replication state and table sync slot for table removed from \
+                     publication"
                 );
             }
         }

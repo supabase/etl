@@ -33,7 +33,7 @@ use etl::{
 pub use etl_config::shared::DuckLakeWriterConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::retry::{ClassifiedError, classified_error, classified_error_with_detail};
+use crate::retry::{ClassifiedError, classified_error};
 
 /// The DuckDB catalog alias used in every `lake.<table>` qualified name.
 pub(super) const LAKE_CATALOG: &str = "lake";
@@ -100,6 +100,13 @@ impl DuckLakeTableName {
         self.0.schema_path()
     }
 
+    /// Mirrors DuckDB identifier comparisons for collision detection.
+    /// The namespace identifies the source and must match exactly.
+    fn lookup_key(&self) -> Self {
+        Self::new(self.schema().to_ascii_lowercase(), self.table().to_ascii_lowercase())
+            .with_namespace(self.namespace().map(str::to_owned))
+    }
+
     /// Returns a stable replay key, preserving legacy identifiers.
     pub fn id(&self) -> String {
         self.0.id()
@@ -124,10 +131,9 @@ impl DuckLakeTableName {
     /// Parses and validates a stored replication target before restoring it.
     pub(super) fn from_metadata_id(value: &str) -> EtlResult<Self> {
         let table_name: Self = serde_json::from_str(value).map_err(|source| {
-            classified_error_with_detail(
+            classified_error(
                 ErrorKind::InvalidState,
                 "DuckLake destination table metadata is invalid",
-                format!("destination_table_id={value}"),
                 source,
             )
         })?;
@@ -225,6 +231,22 @@ pub use external_maintenance::{
 #[cfg(test)]
 mod tests {
     use crate::ducklake::DuckLakeTableName;
+
+    /// Distinct source namespaces and schemas cannot retire one another.
+    #[test]
+    fn detached_mapping_lookup_respects_namespace_and_identifier_case() {
+        let target =
+            DuckLakeTableName::new("Public", "ITEMS").with_namespace(Some("project_a".into()));
+        let same =
+            DuckLakeTableName::new("public", "items").with_namespace(Some("project_a".into()));
+        let other_schema =
+            DuckLakeTableName::new("other", "items").with_namespace(Some("project_a".into()));
+
+        assert_eq!(target.lookup_key(), same.lookup_key());
+        assert_ne!(target.lookup_key(), other_schema.lookup_key());
+        assert_ne!(target.lookup_key(), same.clone().with_namespace(None).lookup_key());
+        assert_ne!(target.lookup_key(), same.with_namespace(Some("project_b".into())).lookup_key());
+    }
 
     /// Only the two top-level helper targets are reserved, ignoring ASCII case.
     #[test]

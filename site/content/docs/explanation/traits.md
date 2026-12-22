@@ -30,6 +30,8 @@ ordering and durability state because multiple workers can call them concurrentl
 
 | Optional method | When to override it |
 | --- | --- |
+| `unpublish_policy()` | Return `UnpublishPolicy::RetainMapping` if a future copy needs the old destination mapping and schemas. The default is `UnpublishPolicy::Delete`. Both policies leave destination rows intact on removal. |
+| `detached_table_for_copy()` | Identify a unique retained mapping for a recreated table at the same name. The default returns `None`. ETL checks that the old Postgres OID is gone before dropping the old copy. |
 | `update_row_requirement()` | Return `RequiresFullRows` if you cannot apply partial updates. ETL uses this to warn about incompatible replica identity. The default accepts partial rows. |
 | `startup()` | Recover pending operations or rebuild local state after ETL loads the cache and removes state for tables outside the publication. |
 | `abort_table_copy()` | Release volatile staging for an abandoned copy. Preserve committed rows and replay markers until `drop_table_for_copy()`. |
@@ -181,10 +183,16 @@ destination metadata, persisted checkpoints, and any store caches.
 
 | Method | Purpose |
 |--------|---------|
-| `apply_table_state_operation()` | Single implementation point for `TableStateOperation`. Custom stores implement the prepare, reset, and delete semantics here |
+| `apply_table_state_operation()` | Custom stores implement `PrepareForCopy`, `ResetForResync`, `Detach`, and `Delete` here |
 | `prepare_table_state_for_copy()` | Deletes destination metadata, schema versions, and the table-sync checkpoint while preserving the table state. This is called only after the destination object was dropped for a fresh copy |
 | `reset_table_states_for_resync()` | Resets all current table states to `Init` and deletes the apply-worker checkpoint while preserving destination metadata, schema versions, and table-sync checkpoints |
 | `delete_table_state()` | Deletes all stored ETL-owned state for a table removed from the publication. Does not modify destination tables |
+
+When a table leaves the publication, ETL uses `Detach` if the destination
+requests `RetainMapping` and a mapping exists. Remove the table's replication
+state, history, and table-sync checkpoint. Keep the mapping, schema versions,
+and shared apply checkpoint. A pipeline reset must leave detached tables
+inactive until they rejoin the publication.
 
 ## Combining Traits
 

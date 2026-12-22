@@ -6,7 +6,7 @@ use etl::{
     data::{Cell, OldTableRow, TableRow, UpdatedTableRow},
     event::{Event, EventType},
     schema::TableName,
-    store::TableStateType,
+    store::{StateStore, TableStateType},
     test_utils::{
         database::{spawn_source_database, test_table_name},
         event::{EventCondition, group_events_by_type_and_table_id},
@@ -248,6 +248,9 @@ async fn restart_discovers_new_tables_and_cleans_up_dropped_table_state() {
     // Dropping the published table must still permit a clean shutdown.
     pipeline.shutdown_and_wait().await.unwrap();
 
+    assert!(store.get_destination_table_metadata(table_2_id).await.unwrap().is_some());
+    assert!(store.latest_table_schemas().await.contains_key(&table_2_id));
+
     let events = destination.get_events().await;
     let grouped = group_events_by_type_and_table_id(&events);
     let table_1_inserts = grouped.get(&(EventType::Insert, table_1_id)).cloned().unwrap();
@@ -291,6 +294,11 @@ async fn restart_discovers_new_tables_and_cleans_up_dropped_table_state() {
     assert!(states.contains_key(&table_1_id));
     assert!(!states.contains_key(&table_2_id));
     assert!(states.contains_key(&table_3_id));
+
+    // The default policy removes ETL metadata while keeping destination rows.
+    assert!(store.get_destination_table_metadata(table_2_id).await.unwrap().is_none());
+    assert!(!store.latest_table_schemas().await.contains_key(&table_2_id));
+    assert!(store.get_destination_table_metadata(table_1_id).await.unwrap().is_some());
     assert_eq!(
         destination.get_table_rows().await[&table_2_id],
         vec![TableRow::new(vec![Cell::I64(1), Cell::I32(0)])]
