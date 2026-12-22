@@ -130,7 +130,7 @@ pub async fn poll_stream_offset(
 
 /// Quotes a test SQL identifier without changing its case.
 pub fn quote(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+    test_utils::quote_identifier(name)
 }
 
 /// Derives the documented companion name, including the long-identifier case.

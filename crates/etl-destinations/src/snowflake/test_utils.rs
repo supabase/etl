@@ -46,6 +46,16 @@ pub fn load_test_config() -> Config {
     Config::require_tests_env().unwrap_or_else(|error| panic!("{error}"))
 }
 
+/// Quotes an exact-case identifier using the destination's SQL dialect.
+pub fn quote_identifier(name: &str) -> String {
+    super::sql::quote_identifier(name)
+}
+
+/// Quotes a string literal using the destination's SQL dialect.
+pub fn quote_string_literal(value: &str) -> String {
+    super::sql::quote_string_literal(value)
+}
+
 /// Executes a SQL statement and returns its result rows.
 ///
 /// Data queries require an active warehouse, while metadata commands such as

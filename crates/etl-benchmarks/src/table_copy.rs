@@ -7,12 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use etl::{
-    pipeline::Pipeline,
-    schema::TableId,
-    store::TableStateType,
-    test_utils::{notify::TimedNotify, store::TestStore},
-};
+use etl::{pipeline::Pipeline, test_utils::store::TestStore};
 #[cfg(feature = "ducklake")]
 use etl_config::shared::DuckLakeWriterConfig;
 use etl_config::shared::{TableSyncCopyConfig, Validate};
@@ -26,17 +21,16 @@ use etl_telemetry::metrics::init_metrics_handle;
 use serde::Serialize;
 #[cfg(feature = "ducklake")]
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
-use tokio::task::JoinSet;
 use tracing::info;
 #[cfg(feature = "ducklake")]
 use url::Url;
 
 use crate::common::{
     BenchDestination, DEFAULT_COPY_PIPELINE_ID, DestinationArgs, DestinationStatsSnapshot,
-    DestinationType, LogTarget, PgConnectionArgs, PipelineTuningArgs, bytes_to_mib,
-    cleanup_destination, cleanup_replication_slots, duration_millis, finish_run, format_decimal,
-    format_duration_ms, format_integer, init_benchmark_tracing, mib_per_second, micros_per_unit,
-    per_second, pipeline_config, process_cpu_time, process_cpu_time_since, run_etl_migrations,
+    DestinationType, LogTarget, PgConnectionArgs, PipelineTuningArgs, TableWait, bytes_to_mib,
+    destination_label, duration_millis, finish_run, format_decimal, format_duration_ms,
+    format_integer, init_benchmark_tracing, mib_per_second, micros_per_unit, per_second,
+    pipeline_config, process_cpu_time, process_cpu_time_since, run_etl_migrations, wait_for_tables,
     write_report,
 };
 
@@ -185,8 +179,8 @@ async fn run(args: RunArgs) -> Result<()> {
 
     let store = TestStore::new();
     let destination_started = Instant::now();
-    let destination =
-        BenchDestination::new(&args.destination, &args.pipeline_id, store.clone()).await?;
+    let (destination, cleanup) =
+        BenchDestination::prepare(&args.destination, &args.pipeline_id, store.clone()).await?;
     let destination_init_ms = duration_millis(destination_started.elapsed());
     if args.destination_settle_ms > 0 {
         tokio::time::sleep(Duration::from_millis(args.destination_settle_ms)).await;
@@ -204,8 +198,7 @@ async fn run(args: RunArgs) -> Result<()> {
 
         config.validate().context("Invalid pipeline config")?;
 
-        let table_copy_notifications =
-            register_table_copy_notifications(&store, &args.table_ids).await;
+        let table_copy_notifications = TableWait::Copy.register(&store, &args.table_ids).await;
 
         let mut pipeline = Pipeline::new(config, store, destination.clone());
 
@@ -218,14 +211,7 @@ async fn run(args: RunArgs) -> Result<()> {
         // stops writing before cleanup drops it.
         let copy_started = Instant::now();
         let copy_result = match start_result {
-            Ok(()) => {
-                wait_for_table_copies(
-                    &destination,
-                    args.expected_row_count,
-                    table_copy_notifications,
-                )
-                .await
-            }
+            Ok(()) => wait_for_tables(table_copy_notifications).await,
             Err(error) => Err(error),
         };
         let copy_wait_duration = copy_started.elapsed();
@@ -242,12 +228,10 @@ async fn run(args: RunArgs) -> Result<()> {
     }
     .await;
 
-    let cleanup_result =
-        cleanup_replication_slots(&args.pg, &args.pipeline_id, &args.table_ids).await;
-    let destination_cleanup_result =
-        cleanup_destination(&args.destination, &args.pipeline_id).await;
-    let (pipeline_start_ms, copy_wait_duration, shutdown_ms, copy_cpu) =
-        finish_run(run_result, [cleanup_result, destination_cleanup_result])?;
+    // Stop every timer before remote cleanup and diagnostic queries.
+    let total_ms = duration_millis(total_started.elapsed());
+    cleanup.after_shutdown(&args.pg, &args.pipeline_id, &args.table_ids).await;
+    let (pipeline_start_ms, copy_wait_duration, shutdown_ms, copy_cpu) = run_result?;
 
     let destination_stats = destination.stats();
     let copied_rows = destination_stats.table_rows;
@@ -269,7 +253,6 @@ async fn run(args: RunArgs) -> Result<()> {
         });
     let ducklake_files = collect_ducklake_file_stats(&args.destination).await?;
     let ducklake_snapshot_count = collect_ducklake_snapshot_count(&args.destination).await?;
-    let total_ms = duration_millis(total_started.elapsed());
     let ducklake_compaction = run_ducklake_compaction(&args).await?;
     let report = TableCopyReport {
         benchmark: "table_copy",
@@ -387,70 +370,6 @@ fn print_summary(report: &TableCopyReport) {
     println!("    Shutdown        {}", format_duration_ms(report.shutdown_ms));
     println!("    Total           {}", format_duration_ms(report.total_ms));
     println!();
-}
-
-fn destination_label(destination: DestinationType) -> &'static str {
-    match destination {
-        DestinationType::Null => "null",
-        DestinationType::BigQuery => "bigquery",
-        DestinationType::ClickHouse => "clickhouse",
-        DestinationType::DuckLake => "ducklake",
-        DestinationType::Snowflake => "snowflake",
-    }
-}
-
-struct TableCopyNotifications {
-    table_id: u32,
-    finished: TimedNotify,
-    errored: TimedNotify,
-}
-
-/// Registers completion and error notifications before table copy starts.
-async fn register_table_copy_notifications(
-    store: &TestStore,
-    table_ids: &[u32],
-) -> Vec<TableCopyNotifications> {
-    let mut notifications = Vec::with_capacity(table_ids.len());
-    for table_id in table_ids {
-        let table_id = *table_id;
-        let finished = store
-            .notify_on_table_state_type(TableId::new(table_id), TableStateType::FinishedCopy)
-            .await;
-        let errored =
-            store.notify_on_table_state_type(TableId::new(table_id), TableStateType::Errored).await;
-        notifications.push(TableCopyNotifications { table_id, finished, errored });
-    }
-
-    notifications
-}
-
-async fn wait_for_table_copies(
-    _destination: &BenchDestination,
-    _expected_row_count: Option<u64>,
-    notifications: Vec<TableCopyNotifications>,
-) -> Result<()> {
-    let mut tasks = JoinSet::new();
-    for notification in notifications {
-        tasks.spawn(async move {
-            let table_id = notification.table_id;
-            tokio::select! {
-                () = notification.finished.inner().notified() => Ok(()),
-
-                () = notification.errored.inner().notified() => {
-                    bail!("Table {table_id} entered errored state during table-copy benchmark")
-                }
-            }
-        });
-    }
-
-    while let Some(result) = tasks.join_next().await {
-        if let Err(error) = result.context("Table-copy wait task panicked").flatten() {
-            tasks.shutdown().await;
-            return Err(error);
-        }
-    }
-
-    Ok(())
 }
 
 /// Counts snapshots in the PostgreSQL-backed DuckLake metadata catalog.

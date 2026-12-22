@@ -25,7 +25,8 @@ use etl::{
     error::EtlResult,
     event::Event,
     schema::{ReplicatedTableSchema, TableId},
-    test_utils::store::TestStore,
+    store::TableStateType,
+    test_utils::{notify::TimedNotify, store::TestStore},
 };
 use etl_config::{
     Environment,
@@ -35,17 +36,25 @@ use etl_config::{
     },
 };
 #[cfg(feature = "bigquery")]
-use etl_destinations::bigquery::BigQueryDestination;
+use etl_destinations::bigquery::{
+    BigQueryClient, BigQueryDestination, temporary::TemporaryDataset,
+    test_utils::TEST_DATASET_PREFIX,
+};
 #[cfg(feature = "clickhouse")]
 use etl_destinations::clickhouse::{
     ClickHouseClientConfig, ClickHouseDestination, ClickHouseInserterConfig,
+    temporary::TemporaryDatabase,
 };
 #[cfg(feature = "ducklake")]
 use etl_destinations::ducklake::DuckLakeDestination;
 #[cfg(feature = "snowflake")]
 use etl_destinations::snowflake::{
     AuthManager, Client as SnowflakeClient, Config as SnowflakeConfig,
-    Destination as SnowflakeDestination, SqlClient as SnowflakeSqlClient, test_utils::query_rows,
+    Destination as SnowflakeDestination, SqlClient as SnowflakeSqlClient,
+    test_utils::{
+        query_rows, quote_identifier as quote_snowflake_identifier,
+        quote_string_literal as snowflake_string_literal,
+    },
 };
 use etl_telemetry::tracing::{LogFlusher, init_tracing_for_environment};
 use serde::Serialize;
@@ -53,10 +62,12 @@ use sqlx::{
     Connection, Executor, PgConnection, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
-use tokio::sync::Notify;
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 #[cfg(any(feature = "clickhouse", feature = "ducklake"))]
 use url::Url;
+#[cfg(any(feature = "clickhouse", feature = "snowflake"))]
+use uuid::Uuid;
 
 /// Default batch fill time for benchmark runs.
 pub const BENCHMARK_DEFAULT_BATCH_MAX_FILL_MS: u64 = 1_000;
@@ -66,6 +77,17 @@ pub(crate) const DEFAULT_COPY_PIPELINE_ID: &str = "03dg2o5teb2eucxr9ggh3uie6";
 
 /// Default pipeline ID for the table-streaming benchmark.
 pub(crate) const DEFAULT_STREAMING_PIPELINE_ID: &str = "03dg2o5teb2eucxr9ggh3uie7";
+
+#[cfg(feature = "bigquery")]
+const BIGQUERY_DATASET_PREFIX: &str = "etl_benchmarks_";
+
+/// Allow more than the longest CI timeout before recovering abandoned runs.
+#[cfg(feature = "bigquery")]
+const BIGQUERY_STALE_DATASET_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Only schemas created with this marker are eligible for recovery.
+#[cfg(feature = "snowflake")]
+const SNOWFLAKE_SCHEMA_MARKER: &str = "etl_ci_temporary_benchmark";
 
 /// Age after which a leftover Snowflake run schema is dropped.
 #[cfg(feature = "snowflake")]
@@ -112,6 +134,76 @@ pub enum DestinationType {
     /// Use Snowflake as the destination.
     #[value(name = "snowflake")]
     Snowflake,
+}
+
+/// The destination label shared by both benchmark summaries.
+pub(crate) fn destination_label(destination: DestinationType) -> &'static str {
+    match destination {
+        DestinationType::Null => "null",
+        DestinationType::BigQuery => "bigquery",
+        DestinationType::ClickHouse => "clickhouse",
+        DestinationType::DuckLake => "ducklake",
+        DestinationType::Snowflake => "snowflake",
+    }
+}
+
+/// Copy measures completion of the snapshot. CDC starts after sync handoff.
+pub(crate) enum TableWait {
+    Copy,
+    Sync,
+}
+
+pub(crate) struct TableNotifications {
+    table_id: u32,
+    finished: TimedNotify,
+    errored: TimedNotify,
+}
+
+impl TableWait {
+    /// Register both outcomes before starting the pipeline.
+    pub(crate) async fn register(
+        self,
+        store: &TestStore,
+        table_ids: &[u32],
+    ) -> Vec<TableNotifications> {
+        let mut notifications = Vec::with_capacity(table_ids.len());
+        for &table_id in table_ids {
+            let id = TableId::new(table_id);
+            let finished = match self {
+                Self::Copy => {
+                    store.notify_on_table_state_type(id, TableStateType::FinishedCopy).await
+                }
+                Self::Sync => store.notify_on_table_sync_complete(id).await,
+            };
+            let errored = store.notify_on_table_state_type(id, TableStateType::Errored).await;
+            notifications.push(TableNotifications { table_id, finished, errored });
+        }
+        notifications
+    }
+}
+
+/// Fail on the first errored table and stop the other waiters.
+pub(crate) async fn wait_for_tables(notifications: Vec<TableNotifications>) -> Result<()> {
+    let mut tasks = JoinSet::new();
+    for TableNotifications { table_id, finished, errored } in notifications {
+        tasks.spawn(async move {
+            tokio::select! {
+                biased;
+
+                () = errored.inner().notified() => bail!("Table {table_id} entered errored state"),
+                () = finished.inner().notified() => Ok(()),
+            }
+        });
+    }
+
+    while let Some(result) = tasks.join_next().await {
+        if let Err(error) = result.context("Table wait task panicked").flatten() {
+            tasks.shutdown().await;
+            return Err(error);
+        }
+    }
+
+    Ok(())
 }
 
 /// Postgres connection arguments shared by benchmark commands.
@@ -162,10 +254,7 @@ pub struct PipelineTuningArgs {
 
 /// Parses a ClickHouse database prefix for `--clickhouse-database`.
 ///
-/// Each run appends `_<pipeline_id>` and uses the result as an unquoted
-/// ClickHouse identifier, so the prefix must start with an ASCII letter or
-/// underscore and contain only ASCII letters, digits, and underscores. An
-/// all-digit name such as `123_456` would parse as a number.
+/// Keep generated database names usable in unquoted diagnostic queries.
 fn parse_clickhouse_database_prefix(value: &str) -> Result<String, String> {
     let mut bytes = value.bytes();
     let starts_like_identifier =
@@ -185,21 +274,22 @@ pub struct DestinationArgs {
     /// Destination type to use.
     #[arg(long, value_enum, default_value = "null")]
     pub destination: DestinationType,
+    /// Recover abandoned CI datasets or schemas after the sample.
+    #[cfg(any(feature = "bigquery", feature = "snowflake"))]
+    #[arg(long)]
+    pub cleanup_stale: bool,
     /// BigQuery project ID.
     #[arg(long)]
-    pub bq_project_id: Option<String>,
-    /// BigQuery dataset ID.
-    #[arg(long)]
-    pub bq_dataset_id: Option<String>,
+    pub bigquery_project_id: Option<String>,
     /// BigQuery service account key file path.
     #[arg(long)]
-    pub bq_sa_key_file: Option<String>,
+    pub bigquery_sa_key_file: Option<String>,
     /// BigQuery maximum staleness in minutes.
     #[arg(long)]
-    pub bq_max_staleness_mins: Option<u16>,
+    pub bigquery_max_staleness_mins: Option<u16>,
     /// BigQuery connection pool size.
     #[arg(long, default_value = "32")]
-    pub bq_connection_pool_size: NonZeroU16,
+    pub bigquery_connection_pool_size: NonZeroU16,
     /// ClickHouse HTTP URL (for example, `http://localhost:8123`).
     #[arg(long)]
     pub clickhouse_url: Option<String>,
@@ -210,7 +300,7 @@ pub struct DestinationArgs {
     #[arg(long)]
     pub clickhouse_password: Option<String>,
     /// ClickHouse database prefix. Each run writes to a new
-    /// `<database>_<pipeline_id>` database, dropped when the run cleans up.
+    /// `<database>_etl_benchmarks_<uuid>` database, dropped after shutdown.
     /// Must start with an ASCII letter or underscore and contain only ASCII
     /// letters, digits, and underscores.
     #[arg(long, value_parser = parse_clickhouse_database_prefix)]
@@ -287,7 +377,6 @@ struct DestinationStats {
     total_event_bytes: AtomicU64,
     event_batches: AtomicU64,
     max_event_batch_size: AtomicU64,
-    cdc_target: AtomicU64,
 }
 
 impl DestinationStats {
@@ -346,17 +435,12 @@ struct EventBatchCounts {
 pub struct CountingDestination<D> {
     inner: D,
     stats: Arc<DestinationStats>,
-    notify: Arc<Notify>,
 }
 
 impl<D> CountingDestination<D> {
     /// Wraps a destination in lightweight benchmark counters.
     pub fn new(inner: D) -> Self {
-        Self {
-            inner,
-            stats: Arc::new(DestinationStats::default()),
-            notify: Arc::new(Notify::new()),
-        }
+        Self { inner, stats: Arc::new(DestinationStats::default()) }
     }
 
     /// Returns the current destination counter snapshot.
@@ -367,26 +451,6 @@ impl<D> CountingDestination<D> {
     /// Resets CDC counters without touching table-copy counters.
     pub fn reset_cdc_stats(&self) {
         self.stats.reset_cdc();
-    }
-
-    /// Sets the CDC row-event target used by [`Self::wait_for_cdc_target`].
-    pub fn set_cdc_target(&self, target: u64) {
-        self.stats.cdc_target.store(target, Ordering::Release);
-        if self.stats.cdc_data_events.load(Ordering::Acquire) >= target {
-            self.notify.notify_waiters();
-        }
-    }
-
-    /// Waits until the configured CDC target has been observed.
-    pub async fn wait_for_cdc_target(&self) {
-        loop {
-            let target = self.stats.cdc_target.load(Ordering::Acquire);
-            if self.stats.cdc_data_events.load(Ordering::Acquire) >= target {
-                return;
-            }
-
-            self.notify.notified().await;
-        }
     }
 
     fn count_events(stats: &DestinationStats, counts: &EventBatchCounts) {
@@ -470,11 +534,6 @@ where
         self.inner.write_events(events, durability, async_result).await?;
 
         Self::count_events(&self.stats, &counts);
-        let target = self.stats.cdc_target.load(Ordering::Acquire);
-        if self.stats.cdc_data_events.load(Ordering::Acquire) >= target {
-            self.notify.notify_waiters();
-        }
-
         Ok(())
     }
 }
@@ -539,7 +598,8 @@ pub enum BenchDestination {
 }
 
 impl BenchDestination {
-    /// Creates a benchmark destination from CLI arguments.
+    /// Keep ownership of temporary resources with the sample, outside the
+    /// destination cloned by the pipeline workers.
     #[cfg_attr(
         not(any(
             feature = "bigquery",
@@ -550,51 +610,56 @@ impl BenchDestination {
         expect(clippy::unused_async)
     )]
     #[cfg_attr(
-        not(any(feature = "bigquery", feature = "clickhouse", feature = "snowflake")),
-        expect(
-            unused_variables,
-            reason = "pipeline_id is only used by BigQuery, ClickHouse and Snowflake"
-        )
+        not(any(feature = "bigquery", feature = "snowflake")),
+        expect(unused_variables, reason = "pipeline_id is only used by BigQuery and Snowflake")
     )]
-    pub async fn new(
+    pub(crate) async fn prepare(
         destination_args: &DestinationArgs,
         pipeline_id: &str,
         store: TestStore,
-    ) -> Result<Self> {
+    ) -> Result<(Self, SampleCleanup)> {
         match destination_args.destination {
-            DestinationType::Null => Ok(Self::Null(CountingDestination::new(NullDestination))),
+            DestinationType::Null => {
+                Ok((Self::Null(CountingDestination::new(NullDestination)), SampleCleanup::None))
+            }
             #[cfg(feature = "bigquery")]
             DestinationType::BigQuery => {
                 install_crypto_provider();
 
                 let project_id = destination_args
-                    .bq_project_id
+                    .bigquery_project_id
                     .clone()
                     .filter(|project_id| !project_id.trim().is_empty())
                     .context("BigQuery project ID is required for BigQuery benchmarks")?;
-                let dataset_id = destination_args
-                    .bq_dataset_id
-                    .clone()
-                    .filter(|dataset_id| !dataset_id.trim().is_empty())
-                    .context("BigQuery dataset ID is required for BigQuery benchmarks")?;
                 let sa_key_file = destination_args
-                    .bq_sa_key_file
+                    .bigquery_sa_key_file
                     .clone()
                     .filter(|sa_key_file| !sa_key_file.trim().is_empty())
                     .context("BigQuery service account key file is required")?;
 
-                let destination = BigQueryDestination::new_with_key_path(
+                let client = BigQueryClient::new_with_key_path(
                     project_id,
-                    dataset_id,
                     &sa_key_file,
-                    destination_args.bq_max_staleness_mins,
-                    destination_args.bq_connection_pool_size,
-                    pipeline_id.into(),
-                    store,
+                    destination_args.bigquery_connection_pool_size,
                 )
                 .await?;
+                let dataset = client.temporary_dataset(BIGQUERY_DATASET_PREFIX);
+                dataset.create().await?;
+                let destination = BigQueryDestination::new(
+                    client,
+                    dataset.id().to_owned(),
+                    destination_args.bigquery_max_staleness_mins,
+                    pipeline_id.into(),
+                    store,
+                );
 
-                Ok(Self::BigQuery(Box::new(CountingDestination::new(destination))))
+                Ok((
+                    Self::BigQuery(Box::new(CountingDestination::new(destination))),
+                    SampleCleanup::BigQuery {
+                        dataset: Box::new(dataset),
+                        recover_stale: destination_args.cleanup_stale,
+                    },
+                ))
             }
             #[cfg(not(feature = "bigquery"))]
             DestinationType::BigQuery => {
@@ -623,25 +688,30 @@ impl BenchDestination {
                 let password =
                     destination_args.clickhouse_password.clone().filter(|p| !p.is_empty());
 
-                let database = clickhouse_run_database(&database, pipeline_id);
-                clickhouse_root_client(&url, &user, password.as_deref())
-                    .query(&format!("create database if not exists {database}"))
-                    .execute()
-                    .await
-                    .with_context(|| format!("failed to create ClickHouse database {database}"))?;
-
+                let database = TemporaryDatabase::new(
+                    &url,
+                    &user,
+                    password.as_deref(),
+                    sample_namespace(&database),
+                );
                 let destination = ClickHouseDestination::new(
                     url,
                     user,
                     password,
-                    database,
+                    database.name(),
                     ClickHouseInserterConfig::default(),
                     ClickHouseClientConfig::default(),
                     store,
                 )?;
-                destination.validate_engine_support().await?;
 
-                Ok(Self::ClickHouse(CountingDestination::new(destination)))
+                database.create().await.context("Failed to create ClickHouse database")?;
+                let cleanup = SampleCleanup::ClickHouse(Box::new(database));
+                if let Err(error) = destination.validate_engine_support().await {
+                    report_cleanup(cleanup.run().await);
+                    return Err(error.into());
+                }
+
+                Ok((Self::ClickHouse(CountingDestination::new(destination)), cleanup))
             }
             #[cfg(not(feature = "clickhouse"))]
             DestinationType::ClickHouse => {
@@ -674,7 +744,10 @@ impl BenchDestination {
                 .build()
                 .await?;
 
-                Ok(Self::DuckLake(Box::new(CountingDestination::new(destination))))
+                Ok((
+                    Self::DuckLake(Box::new(CountingDestination::new(destination))),
+                    SampleCleanup::None,
+                ))
             }
             #[cfg(not(feature = "ducklake"))]
             DestinationType::DuckLake => {
@@ -684,28 +757,17 @@ impl BenchDestination {
             DestinationType::Snowflake => {
                 install_crypto_provider();
 
-                let target = snowflake_run_target(pipeline_id)?;
-                // Housekeeping only: a failed sweep must not fail the run.
-                if let Err(error) = drop_stale_snowflake_run_schemas(&target).await {
-                    warn!(error = %error, "failed to drop stale snowflake run schemas");
-                }
-                // Replace, not reuse: a crashed run with this pipeline id
-                // leaves tables that this run's fresh store does not own.
-                target
-                    .sql
-                    .execute_ddl(&format!(
-                        "create or replace schema {}",
-                        quote_snowflake_identifier(&target.schema)
-                    ))
-                    .await
-                    .with_context(|| {
-                        format!("failed to create Snowflake schema {}", target.schema)
-                    })?;
-
-                let client = SnowflakeClient::new(target.auth, pipeline_id.into());
+                let target = SnowflakeRunTarget::create().await?;
+                let client = SnowflakeClient::new(Arc::clone(&target.auth), pipeline_id.into());
                 let destination = SnowflakeDestination::new(client, store);
 
-                Ok(Self::Snowflake(CountingDestination::new(destination)))
+                Ok((
+                    Self::Snowflake(CountingDestination::new(destination)),
+                    SampleCleanup::Snowflake {
+                        target: Box::new(target),
+                        recover_stale: destination_args.cleanup_stale,
+                    },
+                ))
             }
             #[cfg(not(feature = "snowflake"))]
             DestinationType::Snowflake => {
@@ -751,36 +813,6 @@ impl BenchDestination {
             Self::DuckLake(destination) => destination.reset_cdc_stats(),
             #[cfg(feature = "snowflake")]
             Self::Snowflake(destination) => destination.reset_cdc_stats(),
-        }
-    }
-
-    /// Sets the target number of CDC mutation events.
-    pub fn set_cdc_target(&self, target: u64) {
-        match self {
-            Self::Null(destination) => destination.set_cdc_target(target),
-            #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => destination.set_cdc_target(target),
-            #[cfg(feature = "clickhouse")]
-            Self::ClickHouse(destination) => destination.set_cdc_target(target),
-            #[cfg(feature = "ducklake")]
-            Self::DuckLake(destination) => destination.set_cdc_target(target),
-            #[cfg(feature = "snowflake")]
-            Self::Snowflake(destination) => destination.set_cdc_target(target),
-        }
-    }
-
-    /// Waits for the configured CDC target.
-    pub async fn wait_for_cdc_target(&self) {
-        match self {
-            Self::Null(destination) => destination.wait_for_cdc_target().await,
-            #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => destination.wait_for_cdc_target().await,
-            #[cfg(feature = "clickhouse")]
-            Self::ClickHouse(destination) => destination.wait_for_cdc_target().await,
-            #[cfg(feature = "ducklake")]
-            Self::DuckLake(destination) => destination.wait_for_cdc_target().await,
-            #[cfg(feature = "snowflake")]
-            Self::Snowflake(destination) => destination.wait_for_cdc_target().await,
         }
     }
 }
@@ -1042,66 +1074,93 @@ pub async fn cleanup_replication_slots(
 ) -> Result<()> {
     let pool = pg_pool(pg).await?;
 
-    drop_replication_slot(&pool, &format!("supabase_etl_apply_{pipeline_id}")).await;
+    let mut result =
+        drop_replication_slot(&pool, &format!("supabase_etl_apply_{pipeline_id}")).await;
     for table_id in table_ids {
-        drop_replication_slot(&pool, &format!("supabase_etl_table_sync_{pipeline_id}_{table_id}"))
-            .await;
+        let slot = format!("supabase_etl_table_sync_{pipeline_id}_{table_id}");
+        // Try every slot even if an earlier drop failed.
+        result = result.and(drop_replication_slot(&pool, &slot).await);
     }
 
     pool.close().await;
-    Ok(())
+    result
 }
 
-/// Drops the destination state created by a benchmark run.
-#[cfg_attr(
-    not(any(feature = "clickhouse", feature = "snowflake")),
-    expect(
-        unused_variables,
-        reason = "only ClickHouse and Snowflake runs create destination state"
-    )
-)]
-pub async fn cleanup_destination(
-    destination_args: &DestinationArgs,
-    pipeline_id: &str,
-) -> Result<()> {
+/// The exact resources acquired during setup. Only the sample owns teardown.
+pub(crate) enum SampleCleanup {
+    None,
+    #[cfg(feature = "bigquery")]
+    BigQuery {
+        dataset: Box<TemporaryDataset>,
+        recover_stale: bool,
+    },
     #[cfg(feature = "clickhouse")]
-    if matches!(destination_args.destination, DestinationType::ClickHouse) {
-        let url = destination_args
-            .clickhouse_url
-            .as_deref()
-            .context("ClickHouse URL is required for ClickHouse benchmarks")?;
-        let url = Url::parse(url).context("invalid ClickHouse URL")?;
-        let user = destination_args
-            .clickhouse_user
-            .as_deref()
-            .context("ClickHouse user is required for ClickHouse benchmarks")?;
-        let database = destination_args
-            .clickhouse_database
-            .as_deref()
-            .context("ClickHouse database is required for ClickHouse benchmarks")?;
-        let password = destination_args.clickhouse_password.as_deref().filter(|p| !p.is_empty());
-        let database = clickhouse_run_database(database, pipeline_id);
-        clickhouse_root_client(&url, user, password)
-            .query(&format!("drop database if exists {database}"))
-            .execute()
-            .await
-            .with_context(|| format!("failed to drop ClickHouse database {database}"))?;
-    }
-
+    ClickHouse(Box<TemporaryDatabase>),
     #[cfg(feature = "snowflake")]
-    if matches!(destination_args.destination, DestinationType::Snowflake) {
-        let target = snowflake_run_target(pipeline_id)?;
-        target
-            .sql
-            .execute_ddl(&format!(
-                "drop schema if exists {} cascade",
-                quote_snowflake_identifier(&target.schema)
-            ))
-            .await
-            .with_context(|| format!("failed to drop Snowflake schema {}", target.schema))?;
+    Snowflake {
+        target: Box<SnowflakeRunTarget>,
+        recover_stale: bool,
+    },
+}
+
+impl SampleCleanup {
+    /// Clean up after shutdown without turning a valid measurement into a
+    /// failure.
+    pub(crate) async fn after_shutdown(
+        self,
+        pg: &PgConnectionArgs,
+        pipeline_id: &str,
+        table_ids: &[u32],
+    ) {
+        report_cleanup(cleanup_replication_slots(pg, pipeline_id, table_ids).await);
+        report_cleanup(self.run().await);
     }
 
-    Ok(())
+    #[cfg_attr(
+        not(any(feature = "bigquery", feature = "clickhouse", feature = "snowflake")),
+        expect(clippy::unused_async)
+    )]
+    async fn run(self) -> Result<()> {
+        match self {
+            Self::None => Ok(()),
+            #[cfg(feature = "bigquery")]
+            Self::BigQuery { dataset, recover_stale } => {
+                let result =
+                    dataset.cleanup().await.context("Failed to delete BigQuery sample dataset");
+                if recover_stale {
+                    report_cleanup(
+                        dataset
+                            .cleanup_stale(
+                                &[BIGQUERY_DATASET_PREFIX, TEST_DATASET_PREFIX],
+                                BIGQUERY_STALE_DATASET_AGE,
+                            )
+                            .await
+                            .context("Failed to recover abandoned BigQuery datasets"),
+                    );
+                }
+                result
+            }
+            #[cfg(feature = "clickhouse")]
+            Self::ClickHouse(database) => {
+                database.cleanup().await.context("Failed to drop ClickHouse database")
+            }
+            #[cfg(feature = "snowflake")]
+            Self::Snowflake { target, recover_stale } => {
+                let result = target.drop_schema(&target.schema).await;
+                if recover_stale {
+                    report_cleanup(target.cleanup_stale().await);
+                }
+                result
+            }
+        }
+    }
+}
+
+fn report_cleanup(result: Result<()>) {
+    if let Err(error) = result {
+        warn!(error = %error, "benchmark cleanup failed");
+        eprintln!("warning: benchmark cleanup failed");
+    }
 }
 
 /// Combines a benchmark run result with the results of cleanup steps that ran
@@ -1128,117 +1187,90 @@ pub fn finish_run<T>(
     result
 }
 
-#[cfg(feature = "clickhouse")]
-fn clickhouse_run_database(database: &str, pipeline_id: &str) -> String {
-    format!("{database}_{pipeline_id}")
+#[cfg(any(feature = "clickhouse", feature = "snowflake"))]
+fn sample_namespace_prefix(base: &str) -> String {
+    format!("{base}_etl_benchmarks_")
 }
 
-#[cfg(feature = "clickhouse")]
-fn clickhouse_root_client(url: &Url, user: &str, password: Option<&str>) -> clickhouse::Client {
-    let client = clickhouse::Client::default().with_url(url.as_str()).with_user(user);
-    match password {
-        Some(password) => client.with_password(password),
-        None => client,
-    }
+/// Direct binary invocations can reuse a pipeline ID. Give each invocation
+/// its own namespace even when the previous process was killed.
+#[cfg(any(feature = "clickhouse", feature = "snowflake"))]
+fn sample_namespace(base: &str) -> String {
+    format!("{}{}", sample_namespace_prefix(base), Uuid::new_v4().simple())
 }
 
-/// Snowflake benchmark target for one run.
+/// SQL administration stays on the base schema while writes use the new one.
 #[cfg(feature = "snowflake")]
-struct SnowflakeRunTarget {
-    /// Credentials whose config targets the run schema.
+pub(crate) struct SnowflakeRunTarget {
     auth: Arc<AuthManager>,
-    /// SQL client on the configured base schema, which must exist, for
-    /// creating and dropping run schemas.
     sql: SnowflakeSqlClient<AuthManager>,
-    /// Configured base schema that names every run schema.
     base_schema: String,
-    /// This run's schema, `{base_schema}_{pipeline_id}`.
     schema: String,
 }
 
-/// Connects to the Snowflake benchmark target for one run.
-///
-/// Each run writes to its own schema, `{schema}_{pipeline_id}`, so tables left
-/// by earlier runs never collide with a new pipeline.
 #[cfg(feature = "snowflake")]
-fn snowflake_run_target(pipeline_id: &str) -> Result<SnowflakeRunTarget> {
-    let config = SnowflakeConfig::require_bench_env()?;
-    let base_config = config.clone_without_credentials();
-    let base_schema = config.schema().to_owned();
-    let schema = format!("{base_schema}_{pipeline_id}");
-    let auth = Arc::new(AuthManager::new(config.with_schema(&schema))?);
-    let sql = SnowflakeSqlClient::new(base_config, Arc::clone(&auth), reqwest::Client::new());
+impl SnowflakeRunTarget {
+    async fn create() -> Result<Self> {
+        let config = SnowflakeConfig::require_bench_env()?;
+        let base_config = config.clone_without_credentials();
+        let base_schema = config.schema().to_owned();
+        let schema = sample_namespace(&base_schema);
+        let auth = Arc::new(AuthManager::new(config.with_schema(&schema))?);
+        let sql = SnowflakeSqlClient::new(base_config, Arc::clone(&auth), reqwest::Client::new());
 
-    Ok(SnowflakeRunTarget { auth, sql, base_schema, schema })
-}
+        sql.execute_ddl(&format!(
+            "create schema {} comment = {}",
+            quote_snowflake_identifier(&schema),
+            snowflake_string_literal(SNOWFLAKE_SCHEMA_MARKER),
+        ))
+        .await
+        .context("Failed to create Snowflake schema")?;
 
-/// Drops run schemas that earlier runs left behind.
-///
-/// Failed runs drop their own schema, but cancelled, killed, or timed-out runs
-/// never reach cleanup, so each run sweeps schemas named with numeric or
-/// default benchmark IDs older than [`SNOWFLAKE_STALE_RUN_SCHEMA_DAYS`]. The
-/// age bound leaves schemas of runs that are still in progress alone.
-#[cfg(feature = "snowflake")]
-async fn drop_stale_snowflake_run_schemas(target: &SnowflakeRunTarget) -> Result<()> {
-    let prefix = format!("{}_", target.base_schema);
-    let rows = query_rows(
-        &target.sql,
-        &format!(
-            "select schema_name from information_schema.schemata where startswith(schema_name, \
-             {}) and created < dateadd(day, -{SNOWFLAKE_STALE_RUN_SCHEMA_DAYS}, \
-             current_timestamp())",
-            snowflake_string_literal(&prefix)
-        ),
-    )
-    .await
-    .context("failed to list stale Snowflake run schemas")?;
+        Ok(Self { auth, sql, base_schema, schema })
+    }
 
-    for name in rows.iter().filter_map(|row| row.first()?.as_str()) {
-        // Only drop names this benchmark generates.
-        if !is_snowflake_run_schema(name, &prefix) {
-            continue;
-        }
-
-        info!(schema = name, "dropping stale snowflake run schema");
-        target
-            .sql
+    async fn drop_schema(&self, name: &str) -> Result<()> {
+        self.sql
             .execute_ddl(&format!(
                 "drop schema if exists {} cascade",
                 quote_snowflake_identifier(name)
             ))
             .await
-            .with_context(|| format!("failed to drop stale Snowflake schema {name}"))?;
+            .context("Failed to drop Snowflake schema")
     }
 
-    Ok(())
+    /// Require both an ownership marker and a generated name, and spare the
+    /// active schema even if the server clock is wrong.
+    async fn cleanup_stale(&self) -> Result<()> {
+        let prefix = sample_namespace_prefix(&self.base_schema);
+        let rows = query_rows(
+            &self.sql,
+            &format!(
+                "select schema_name from information_schema.schemata where \
+                 startswith(schema_name, {}) and comment = {} and created < dateadd(day, \
+                 -{SNOWFLAKE_STALE_RUN_SCHEMA_DAYS}, current_timestamp())",
+                snowflake_string_literal(&prefix),
+                snowflake_string_literal(SNOWFLAKE_SCHEMA_MARKER),
+            ),
+        )
+        .await
+        .context("Failed to list stale Snowflake schemas")?;
+
+        for name in rows.iter().filter_map(|row| row.first()?.as_str()) {
+            if name != self.schema && is_snowflake_run_schema(name, &prefix) {
+                report_cleanup(self.drop_schema(name).await);
+            }
+        }
+        Ok(())
+    }
 }
 
-/// Recognizes schema names reserved for numeric runs and default benchmark IDs.
 #[cfg(feature = "snowflake")]
 fn is_snowflake_run_schema(name: &str, prefix: &str) -> bool {
     name.strip_prefix(prefix).is_some_and(|id| {
-        id == DEFAULT_COPY_PIPELINE_ID
-            || id == DEFAULT_STREAMING_PIPELINE_ID
-            || (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+        Uuid::parse_str(id)
+            .is_ok_and(|uuid| uuid.get_version_num() == 4 && uuid.simple().to_string() == id)
     })
-}
-
-/// Quotes a Snowflake identifier without changing its case.
-///
-/// The destination quotes its schema, so the run schema must be created with
-/// the same exact-case name.
-#[cfg(feature = "snowflake")]
-fn quote_snowflake_identifier(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// Quotes a Snowflake string literal.
-///
-/// Snowflake single-quoted strings treat backslash as an escape character, so
-/// both backslashes and quotes are escaped.
-#[cfg(feature = "snowflake")]
-fn snowflake_string_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
 /// Writes a machine-readable benchmark report.
@@ -1454,14 +1486,18 @@ fn classify_events(events: &[Event]) -> EventBatchCounts {
     counts
 }
 
-async fn drop_replication_slot(pool: &PgPool, slot_name: &str) {
+async fn drop_replication_slot(pool: &PgPool, slot_name: &str) -> Result<()> {
     info!(slot_name, "dropping replication slot");
-    let _ = sqlx::query(
-        "select pg_drop_replication_slot(slot_name) from pg_replication_slots where slot_name = $1",
+    // Slot names are cluster-wide, even when each sample has its own database.
+    sqlx::query(
+        "select pg_drop_replication_slot(slot_name) from pg_replication_slots where database = \
+         current_database() and slot_name = $1",
     )
     .bind(slot_name)
     .execute(pool)
-    .await;
+    .await
+    .context("Failed to drop benchmark replication slot")?;
+    Ok(())
 }
 
 #[cfg(any(feature = "bigquery", feature = "clickhouse", feature = "snowflake"))]
@@ -1485,15 +1521,20 @@ mod tests {
     #[cfg(feature = "snowflake")]
     #[test]
     fn snowflake_sweep_recognizes_reserved_run_schemas() {
-        use crate::common::{
-            DEFAULT_COPY_PIPELINE_ID, DEFAULT_STREAMING_PIPELINE_ID, is_snowflake_run_schema,
-        };
+        use crate::common::{is_snowflake_run_schema, sample_namespace};
 
-        for id in ["1", "150", DEFAULT_COPY_PIPELINE_ID, DEFAULT_STREAMING_PIPELINE_ID] {
-            assert!(is_snowflake_run_schema(&format!("bench_{id}"), "bench_"));
-        }
-        for name in ["bench_", "bench_manual", "bench_1_archive", "other_150"] {
-            assert!(!is_snowflake_run_schema(name, "bench_"));
+        let prefix = "bench_etl_benchmarks_";
+        let schema = sample_namespace("bench");
+        assert_ne!(schema, sample_namespace("bench"));
+        assert!(is_snowflake_run_schema(&schema, prefix));
+        for name in [
+            "bench_1",
+            "bench_etl_benchmarks_1",
+            "bench_etl_benchmarks_manual",
+            "bench_etl_benchmarks_00000000000000000000000000000000",
+            &sample_namespace("other"),
+        ] {
+            assert!(!is_snowflake_run_schema(name, prefix));
         }
     }
 

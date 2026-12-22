@@ -549,8 +549,9 @@ mod tests {
         snowflake::{
             encoding::{CdcMeta, CdcOperation, serialize_row},
             streaming::{OffsetToken, RowBatchBuilder},
-            test_server::{CountingTokenProvider, serve_requests, serve_responses},
+            test_server::{CountingTokenProvider, serve_responses},
         },
+        test_server::serve_requests,
     };
 
     /// Discovery accepts hostnames and HTTPS origins.

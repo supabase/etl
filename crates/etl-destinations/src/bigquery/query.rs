@@ -353,21 +353,13 @@ pub(super) async fn execute_query_with_context(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        error::Error as _,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
-    };
+    use std::{error::Error as _, sync::Arc};
 
     use etl::{
         error::{ErrorKind, Retryability},
         etl_error,
     };
     use gcp_bigquery_client::{
-        Client,
-        auth::Authenticator,
         client_builder::ClientBuilder,
         error::{BQError, NestedResponseError, ResponseError},
         model::{
@@ -377,12 +369,7 @@ mod tests {
         },
     };
     use serde_json::{Value, json};
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-        net::TcpListener,
-        time::{Duration, Instant, timeout},
-    };
-    use tokio_util::task::AbortOnDropHandle;
+    use tokio::time::{Duration, Instant, timeout};
 
     use crate::{
         bigquery::{
@@ -393,97 +380,15 @@ mod tests {
                 complete_query, execute_query, execute_query_attempt, query_retry_delay,
                 query_retry_requires_new_request_id, retry_query_jobs, retry_query_request,
             },
+            test_server::{TestAuthenticator, http_error, http_fixture},
         },
         retry::ClassifiedError,
     };
 
-    /// Counts request authentication and supplies an inert fixture token.
-    #[derive(Clone, Default)]
-    struct TestAuthenticator(Arc<AtomicUsize>);
-
-    #[async_trait::async_trait]
-    impl Authenticator for TestAuthenticator {
-        async fn access_token(&self) -> Result<String, BQError> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Ok("placeholder-token".to_owned())
-        }
-    }
-
-    /// Serves a finite response script and captures requests through the real
-    /// BigQuery SDK, including JSON bodies and result-page parameters.
-    async fn query_http_fixture(
-        responses: Vec<(u16, Value)>,
-    ) -> (Client, AbortOnDropHandle<Vec<(String, Value)>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-
-        let server = AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut requests = Vec::new();
-
-            for (status, body) in responses {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut lines = BufReader::new(stream).lines();
-                let request_line = lines.next_line().await.unwrap().unwrap();
-                let mut content_length = 0;
-
-                loop {
-                    let header = lines.next_line().await.unwrap().unwrap();
-                    if header.is_empty() {
-                        break;
-                    }
-
-                    if let Some((name, value)) = header.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = value.trim().parse().unwrap();
-                    }
-                }
-
-                let mut reader = lines.into_inner();
-                let mut bytes = vec![0; content_length];
-                reader.read_exact(&mut bytes).await.unwrap();
-
-                let request_body = if bytes.is_empty() {
-                    Value::Null
-                } else {
-                    serde_json::from_slice(&bytes).unwrap()
-                };
-                requests.push((request_line, request_body));
-
-                let body = body.to_string();
-                let response = format!(
-                    "HTTP/1.1 {status} Fixture\r\ncontent-type: \
-                     application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                reader.get_mut().write_all(response.as_bytes()).await.unwrap();
-            }
-
-            requests
-        }));
-
-        let client = ClientBuilder::new()
-            .with_v2_base_url(base_url)
-            .build_from_authenticator(Arc::new(TestAuthenticator::default()))
-            .await
-            .unwrap();
-
-        (client, server)
-    }
-
-    /// Returns a structured BigQuery failure for the HTTP fixture.
-    fn query_http_error(code: u16, reason: &str) -> (u16, Value) {
-        let body = json!({
-            "error": {"code": code, "message": "untrusted", "errors": [{"reason": reason}]}
-        });
-        (code, body)
-    }
-
     /// Verifies redaction after the SDK receives the complete DDL statement.
     #[tokio::test]
     async fn default_expression_is_excluded_from_ddl_diagnostics() {
-        let (client, server) =
-            query_http_fixture(vec![query_http_error(400, "invalidQuery")]).await;
+        let (client, server) = http_fixture(vec![http_error(400, "invalidQuery")]).await;
         let client = BigQueryClient::from_test_client(client);
         let expression = "'private-literal'";
 
@@ -509,13 +414,13 @@ mod tests {
     /// storage and concurrency backoff must keep the original request or poll.
     #[tokio::test]
     async fn streamed_data_failures_replace_jobs_and_transient_requests_keep_their_identity() {
-        let (client, server) = query_http_fixture(vec![
-            query_http_error(403, "apiLimitExceeded"),
-            query_http_error(400, "streamingDataUnavailable"),
-            query_http_error(409, "abortd"),
+        let (client, server) = http_fixture(vec![
+            http_error(403, "apiLimitExceeded"),
+            http_error(400, "streamingDataUnavailable"),
+            http_error(409, "abortd"),
             (200, json!({"jobComplete":false, "jobReference":{"jobId":"reading"}})),
-            query_http_error(400, "storageUnusable"),
-            query_http_error(400, "vortexDataUnavailable"),
+            http_error(400, "storageUnusable"),
+            http_error(400, "vortexDataUnavailable"),
             (200, json!({"jobComplete":true})),
         ])
         .await;
@@ -546,7 +451,7 @@ mod tests {
     /// decoding. Recover with the original request identity, even for 4xx.
     #[tokio::test]
     async fn unstructured_http_errors_retry_the_original_request() {
-        let (client, server) = query_http_fixture(vec![
+        let (client, server) = http_fixture(vec![
             (408, json!("gateway timeout")),
             (200, json!({"jobComplete": true})),
         ])
@@ -569,7 +474,7 @@ mod tests {
     /// A proxy's 404 must not end the stale-stream recovery check.
     #[tokio::test]
     async fn unstructured_http_errors_do_not_signal_missing_resources() {
-        let (client, server) = query_http_fixture(vec![
+        let (client, server) = http_fixture(vec![
             (404, json!("untrusted")),
             (404, json!({"error":{"code":404, "message":"untrusted", "status":"NOT_FOUND"}})),
             (404, json!({"error":{"code":404, "message":"untrusted", "errors":[]}})),
@@ -605,12 +510,12 @@ mod tests {
                 "jobReference": {"jobId": job_id, "location": "europe-west1"}
             })
         };
-        let (client, server) = query_http_fixture(vec![
-            query_http_error(503, "backendError"),
+        let (client, server) = http_fixture(vec![
+            http_error(503, "backendError"),
             (200, pending("first_job")),
-            query_http_error(400, "jobRateLimitExceeded"),
+            http_error(400, "jobRateLimitExceeded"),
             (200, pending("replacement_job")),
-            query_http_error(503, "backendError"),
+            http_error(503, "backendError"),
             (
                 200,
                 json!({
@@ -620,7 +525,7 @@ mod tests {
                     "rows": [{"f": [{"v": "1"}]}], "pageToken": "next-page"
                 }),
             ),
-            query_http_error(429, "rateLimitExceeded"),
+            http_error(429, "rateLimitExceeded"),
             (200, json!({"jobComplete": true, "rows": [{"f": [{"v": "2"}]}], "pageToken": ""})),
         ])
         .await;
@@ -661,7 +566,7 @@ mod tests {
     /// transient cause. Keep its identity for manual investigation.
     #[tokio::test]
     async fn stopped_job_preserves_identity_without_resubmitting() {
-        let (client, server) = query_http_fixture(vec![
+        let (client, server) = http_fixture(vec![
             (
                 200,
                 json!({
@@ -716,7 +621,7 @@ mod tests {
         .await
         .unwrap();
         assert!(result.is_err());
-        assert_eq!(auth.0.load(Ordering::Relaxed), 1);
+        assert_eq!(auth.requests(), 1);
 
         for dry_run in [false, true] {
             let response = if dry_run {
@@ -730,7 +635,7 @@ mod tests {
                     }}),
                 )
             };
-            let (client, server) = query_http_fixture(vec![response]).await;
+            let (client, server) = http_fixture(vec![response]).await;
             let mut request = QueryRequest::new("select 1");
             request.dry_run = Some(dry_run);
 
@@ -767,7 +672,7 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::DestinationQueryFailed);
-        assert_eq!(auth.0.load(Ordering::Relaxed), 0);
+        assert_eq!(auth.requests(), 0);
     }
 
     /// Accepted DDL must not become durable until the same job completes.

@@ -20,13 +20,13 @@ on:
         required: true
         default: "10"
       tpcc_threads:
-        description: Optional go-tpc prepare and streaming threads. Empty derives from warehouses and runner CPUs.
+        description: Optional go-tpc preparation and streaming threads. DuckLake defaults to one streaming thread.
         required: false
         default: ""
       streaming_duration_seconds:
-        description: Duration for TPC-C streaming.
+        description: TPC-C generator duration in seconds. Defaults to 2 for DuckLake and 60 for other destinations.
         required: false
-        default: "60"
+        default: ""
       streaming_drain_quiet_ms:
         description: Quiet period with no CDC events before TPC-C streaming is considered drained.
         required: true
@@ -53,13 +53,14 @@ on:
         type: boolean
         default: false
       destination:
-        description: Destination to benchmark; `all` runs null, clickhouse, and snowflake as a matrix.
+        description: Destination to benchmark. Choose all for Null, ClickHouse, Snowflake, BigQuery and DuckLake.
         required: true
         type: choice
         options:
           - "null"
           - bigquery
           - clickhouse
+          - ducklake
           - snowflake
           - all
         default: "null"
@@ -75,12 +76,8 @@ on:
         description: Measured samples per benchmark, after one warmup sample.
         required: true
         default: "3"
-      bq_project_id:
-        description: BigQuery project ID; defaults to the BENCHMARK_BQ_PROJECT_ID repository variable.
-        required: false
-        default: ""
-      bq_dataset_id:
-        description: BigQuery dataset ID; defaults to the BENCHMARK_BQ_DATASET_ID repository variable.
+      bigquery_project_id:
+        description: BigQuery project ID; defaults to the CI_BIGQUERY_PROJECT_ID repository variable.
         required: false
         default: ""
       force_prepare:
@@ -117,7 +114,7 @@ env:
   WAREHOUSES: ${{ inputs.warehouses || '10' }}
   # Not TPCC_THREADS: the xtask reads that env var, and an empty value fails to parse.
   TPCC_THREADS_INPUT: ${{ inputs.tpcc_threads }}
-  STREAMING_DURATION_SECONDS: ${{ inputs.streaming_duration_seconds || '60' }}
+  STREAMING_DURATION_SECONDS: ${{ inputs.streaming_duration_seconds }}
   STREAMING_DRAIN_QUIET_MS: ${{ inputs.streaming_drain_quiet_ms || '2000' }}
   MAX_TABLE_SYNC_WORKERS: ${{ inputs.max_table_sync_workers || '8' }}
   MAX_COPY_CONNECTIONS_PER_TABLE: ${{ inputs.max_copy_connections_per_table || '4' }}
@@ -127,8 +124,7 @@ env:
   FORCE_PREPARE: ${{ inputs.force_prepare || false }}
   SKIP_TABLE_COPY: ${{ inputs.skip_table_copy || false }}
   SKIP_TABLE_STREAMING: ${{ inputs.skip_table_streaming || false }}
-  BQ_PROJECT_ID: ${{ inputs.bq_project_id || vars.BENCHMARK_BQ_PROJECT_ID }}
-  BQ_DATASET_ID: ${{ inputs.bq_dataset_id || vars.BENCHMARK_BQ_DATASET_ID }}
+  BENCH_BIGQUERY_PROJECT_ID: ${{ inputs.bigquery_project_id || vars.CI_BIGQUERY_PROJECT_ID }}
 
 permissions:
   actions: read
@@ -149,57 +145,66 @@ jobs:
       - name: Resolve run plan
         id: plan
         env:
+          GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ inputs.commit }}
           BASELINE_COMMIT: ${{ inputs.baseline_commit }}
           DESTINATION: ${{ inputs.destination || 'all' }}
           RUNNER: ${{ inputs.benchmark_runner || 'blacksmith-16vcpu-ubuntu-2404' }}
+        shell: python
         run: |
-          set -euo pipefail
-          if [[ -n "$COMMIT" && ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo '::error::Commit must be a full 40-character lowercase SHA'
-            exit 1
-          fi
-          if [[ -n "$BASELINE_COMMIT" && ! "$BASELINE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo '::error::Baseline commit must be a full 40-character lowercase SHA'
-            exit 1
-          fi
-          if [[ ! "$BENCHMARK_SAMPLES" =~ ^[1-9][0-9]*$ ]]; then
-            echo '::error::Samples must be a positive integer'
-            exit 1
-          fi
-          if [[ -n "$BASELINE_COMMIT" ]] && (( BENCHMARK_SAMPLES % 2 != 0 )); then
-            echo '::error::Samples must be even with a baseline commit, so each side runs first equally often'
-            exit 1
-          fi
+          import json, os, re, subprocess, sys, tomllib
 
-          if [[ -n "$COMMIT" ]]; then
-            trigger=backfill
-            sha="$COMMIT"
-          elif [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
-            trigger=nightly
-            sha="$GITHUB_SHA"
-          else
-            trigger=manual
-            sha="$GITHUB_SHA"
-          fi
+          legacy = ["null", "clickhouse", "snowflake"]
+          destinations = [*legacy, "ducklake", "bigquery"]
+          commit = os.environ["COMMIT"]
+          baseline = os.environ["BASELINE_COMMIT"]
+          requested = os.environ["DESTINATION"]
+          samples = os.environ["BENCHMARK_SAMPLES"]
 
-          case "$DESTINATION" in
-            # BigQuery stays out until its benchmark secret and project/dataset variables exist.
-            all) destinations='["null","clickhouse","snowflake"]' ;;
-            null | clickhouse | bigquery | snowflake) destinations="[\"$DESTINATION\"]" ;;
-            *)
-              echo "::error::Unknown destination: $DESTINATION"
-              exit 1
-              ;;
-          esac
+          if not re.fullmatch("[1-9][0-9]*", samples):
+              sys.exit("::error::Samples must be a positive integer")
+          if baseline and int(samples) % 2:
+              sys.exit("::error::Samples must be even with a baseline commit, so each side runs first equally often")
+          if requested != "all":
+              if requested not in destinations:
+                  sys.exit("::error::Unknown benchmark destination")
+              destinations = [requested]
 
-          {
-            echo "sha=$sha"
-            echo "baseline_sha=$BASELINE_COMMIT"
-            echo "trigger=$trigger"
-            echo "destinations=$destinations"
-            echo "runner=$RUNNER"
-          } >> "$GITHUB_OUTPUT"
+          # Read only Cargo metadata. Never execute a backfill or baseline in the plan job.
+          for label, sha in [("Commit", commit), ("Baseline commit", baseline)]:
+              if not sha:
+                  continue
+              if not re.fullmatch("[0-9a-f]{40}", sha):
+                  sys.exit(f"::error::{label} must be a full 40-character lowercase SHA")
+              path = f"repos/{os.environ['GITHUB_REPOSITORY']}/contents/crates/etl-benchmarks/Cargo.toml?ref={sha}"
+              manifest = subprocess.check_output(
+                  ["gh", "api", "-H", "Accept: application/vnd.github.raw+json", path], text=True
+              )
+              metadata = tomllib.loads(manifest)["package"].get("metadata", {})
+              supported = metadata.get("ci-destinations", legacy)
+              for name in destinations.copy():
+                  if name in supported:
+                      continue
+                  if requested != "all":
+                      sys.exit(f"::error::{label} does not support the current {name} benchmark CLI. Choose a newer revision.")
+                  print(f"::warning::Skipping {name} because the {label.lower()} lacks support for the current CLI")
+                  destinations.remove(name)
+
+          trigger = "nightly" if os.environ["GITHUB_EVENT_NAME"] == "schedule" else "manual"
+          if commit:
+              trigger = "backfill"
+          if trigger == "nightly" and "bigquery" in destinations and not os.environ["BENCH_BIGQUERY_PROJECT_ID"]:
+              print("::warning::Skipping BigQuery until CI_BIGQUERY_PROJECT_ID is configured")
+              destinations.remove("bigquery")
+          if not destinations:
+              sys.exit("::error::No compatible benchmark destinations")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("sha=" + (commit or os.environ["GITHUB_SHA"]), file=output)
+              print("baseline_sha=" + baseline, file=output)
+              print("trigger=" + trigger, file=output)
+              print("destinations=" + json.dumps(destinations), file=output)
+              print("runner=" + os.environ["RUNNER"], file=output)
 
   benchmark:
     name: Benchmark (${{ matrix.destination }})
@@ -210,8 +215,8 @@ jobs:
       fail-fast: false
       matrix:
         destination: ${{ fromJSON(needs.plan.outputs.destinations) }}
-    # One run per destination at a time: BigQuery and Snowflake runs share remote
-    # datasets; queueing keeps every pending backfill instead of replacing it.
+    # Serialize runs per destination to avoid competing for shared resources.
+    # Queueing keeps every pending backfill instead of replacing it.
     concurrency:
       group: benchmark-${{ matrix.destination }}
       cancel-in-progress: false
@@ -280,23 +285,29 @@ jobs:
       - name: Prepare BigQuery key
         if: matrix.destination == 'bigquery'
         env:
-          BQ_SA_KEY_JSON: ${{ secrets.BENCHMARK_BQ_SA_KEY_JSON }}
+          BENCH_BIGQUERY_SA_KEY_JSON: ${{ secrets.CI_BIGQUERY_SA_KEY_JSON }}
         run: |
           set -euo pipefail
-          if [[ -z "${BQ_SA_KEY_JSON}" ]]; then
-            echo "BENCHMARK_BQ_SA_KEY_JSON secret is required for BigQuery benchmarks." >&2
+          if [[ -z "${BENCH_BIGQUERY_SA_KEY_JSON}" ]]; then
+            echo "CI_BIGQUERY_SA_KEY_JSON secret is required for BigQuery benchmarks." >&2
             exit 1
           fi
-          if [[ -z "${BQ_PROJECT_ID}" || -z "${BQ_DATASET_ID}" ]]; then
-            echo "BigQuery benchmarks need bq_project_id and bq_dataset_id inputs or the BENCHMARK_BQ_PROJECT_ID and BENCHMARK_BQ_DATASET_ID repository variables." >&2
+          if [[ -z "${BENCH_BIGQUERY_PROJECT_ID}" ]]; then
+            echo "BigQuery benchmarks require bigquery_project_id or CI_BIGQUERY_PROJECT_ID." >&2
             exit 1
           fi
           umask 077
-          printf '%s' "${BQ_SA_KEY_JSON}" > "$RUNNER_TEMP/bigquery-key.json"
+          printf '%s' "${BENCH_BIGQUERY_SA_KEY_JSON}" > "$RUNNER_TEMP/bigquery-key.json"
 
       - name: Start ClickHouse
         if: matrix.destination == 'clickhouse'
         run: docker compose -f scripts/docker/docker-compose.yaml up -d --wait clickhouse
+
+      - name: Vendor DuckDB extensions
+        if: matrix.destination == 'ducklake'
+        run: |
+          ./scripts/bin/vendor-duckdb-extensions.sh --platform linux_amd64
+          echo "ETL_DUCKDB_EXTENSION_ROOT=$GITHUB_WORKSPACE/vendor/duckdb/extensions" >> "$GITHUB_ENV"
 
       - name: Check Snowflake connection
         if: matrix.destination == 'snowflake'
@@ -354,8 +365,9 @@ jobs:
 
       - name: Run benchmarks
         env:
-          BQ_SA_KEY_FILE: ${{ runner.temp }}/bigquery-key.json
-          BENCH_SNOWFLAKE_CONNECTION: ${{ secrets.BENCH_SNOWFLAKE_CONNECTION }}
+          BENCH_CLEANUP_STALE: ${{ needs.plan.outputs.trigger == 'nightly' }}
+          BENCH_BIGQUERY_SA_KEY_FILE: ${{ runner.temp }}/bigquery-key.json
+          BENCH_SNOWFLAKE_CONNECTION: ${{ matrix.destination == 'snowflake' && secrets.BENCH_SNOWFLAKE_CONNECTION || '' }}
         run: |
           set -euo pipefail
 
@@ -404,12 +416,6 @@ jobs:
 
           if [[ "$SKIP_TABLE_STREAMING" == "true" ]]; then
             args+=(--skip-table-streaming)
-          fi
-
-          if [[ "$DESTINATION" == "bigquery" ]]; then
-            args+=(--bq-project-id "$BQ_PROJECT_ID")
-            args+=(--bq-dataset-id "$BQ_DATASET_ID")
-            args+=(--bq-sa-key-file "$BQ_SA_KEY_FILE")
           fi
 
           cargo --locked xtask "${args[@]}"

@@ -8,20 +8,22 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use etl::{
-    pipeline::Pipeline, schema::TableId, store::TableStateType, test_utils::store::TestStore,
+    pipeline::Pipeline,
+    schema::PgLsn,
+    store::{StateStore, WorkerType},
+    test_utils::store::TestStore,
 };
 use etl_config::shared::{TableSyncCopyConfig, Validate};
 use etl_telemetry::metrics::init_metrics_handle;
 use serde::Serialize;
-use tokio::task::JoinSet;
 use tracing::info;
 
 use crate::common::{
     BenchDestination, DEFAULT_STREAMING_PIPELINE_ID, DestinationArgs, DestinationStatsSnapshot,
-    DestinationType, LogTarget, PgConnectionArgs, PipelineTuningArgs, bytes_to_mib,
-    cleanup_destination, cleanup_replication_slots, duration_millis, finish_run, format_decimal,
-    format_duration_ms, format_integer, mib_per_second, micros_per_unit, per_second,
-    pipeline_config, process_cpu_time, process_cpu_time_since, run_etl_migrations, write_report,
+    DestinationType, LogTarget, PgConnectionArgs, PipelineTuningArgs, TableWait, bytes_to_mib,
+    destination_label, duration_millis, finish_run, format_decimal, format_duration_ms,
+    format_integer, mib_per_second, micros_per_unit, per_second, pg_pool, pipeline_config,
+    process_cpu_time, process_cpu_time_since, run_etl_migrations, wait_for_tables, write_report,
 };
 
 /// Command-line arguments for the table-streaming benchmark.
@@ -110,6 +112,7 @@ struct TableStreamingReport {
     tpcc_threads: u16,
     drain_quiet_ms: u64,
     drain_poll_ms: u64,
+    wait_for_checkpoint: bool,
     destination_init_ms: u128,
     destination_settle_ms: u64,
     pipeline_start_ms: u128,
@@ -182,8 +185,8 @@ async fn run(args: RunArgs) -> Result<()> {
     let table_ids = args.table_ids.clone();
     let store = TestStore::new();
     let destination_started = Instant::now();
-    let destination =
-        BenchDestination::new(&args.destination, &args.pipeline_id, store.clone()).await?;
+    let (destination, cleanup) =
+        BenchDestination::prepare(&args.destination, &args.pipeline_id, store.clone()).await?;
     let destination_init_ms = duration_millis(destination_started.elapsed());
     if args.destination_settle_ms > 0 {
         tokio::time::sleep(Duration::from_millis(args.destination_settle_ms)).await;
@@ -192,7 +195,7 @@ async fn run(args: RunArgs) -> Result<()> {
     // Everything after destination setup runs in one block so slot and
     // destination cleanup happen whether it succeeds or fails.
     let run_result: Result<StreamingPhaseTimings> = async {
-        let notifications = register_table_sync_notifications(&store, &table_ids).await;
+        let notifications = TableWait::Sync.register(&store, &table_ids).await;
 
         let config = pipeline_config(
             &args.pipeline_id,
@@ -203,7 +206,7 @@ async fn run(args: RunArgs) -> Result<()> {
         );
         config.validate().context("invalid pipeline config")?;
 
-        let mut pipeline = Pipeline::new(config, store, destination.clone());
+        let mut pipeline = Pipeline::new(config, store.clone(), destination.clone());
 
         let start_started = Instant::now();
         let start_result = pipeline.start().await.context("failed to start pipeline");
@@ -217,7 +220,7 @@ async fn run(args: RunArgs) -> Result<()> {
                 start_result?;
 
                 let ready_started = Instant::now();
-                wait_for_table_sync(notifications).await?;
+                wait_for_tables(notifications).await?;
                 let ready_wait_ms = duration_millis(ready_started.elapsed());
 
                 destination.reset_cdc_stats();
@@ -229,12 +232,12 @@ async fn run(args: RunArgs) -> Result<()> {
                 let producer_duration = producer_started.elapsed();
 
                 let drain_started = Instant::now();
-                wait_for_cdc_quiescence(
-                    &destination,
-                    Duration::from_millis(args.drain_quiet_ms),
-                    Duration::from_millis(args.drain_poll_ms),
+                tokio::time::timeout(
+                    Duration::from_secs(15 * 60),
+                    wait_for_cdc_drain(&args, &store, &destination),
                 )
-                .await;
+                .await
+                .context("CDC did not reach the final workload checkpoint within 15 minutes")??;
                 let drain_duration = drain_started.elapsed();
                 let end_to_end_duration = end_to_end_started.elapsed();
                 let end_to_end_cpu = process_cpu_time_since(cpu_started);
@@ -278,9 +281,9 @@ async fn run(args: RunArgs) -> Result<()> {
     }
     .await;
 
-    let cleanup_result = cleanup_replication_slots(&args.pg, &args.pipeline_id, &table_ids).await;
-    let destination_cleanup_result =
-        cleanup_destination(&args.destination, &args.pipeline_id).await;
+    // Stop every timer before remote cleanup and diagnostic queries.
+    let total_ms = duration_millis(total_started.elapsed());
+    cleanup.after_shutdown(&args.pg, &args.pipeline_id, &args.table_ids).await;
     let StreamingPhaseTimings {
         pipeline_start_ms,
         ready_wait_ms,
@@ -290,7 +293,7 @@ async fn run(args: RunArgs) -> Result<()> {
         end_to_end_cpu,
         shutdown_duration,
         end_to_end_with_shutdown_duration,
-    } = finish_run(run_result, [cleanup_result, destination_cleanup_result])?;
+    } = run_result?;
 
     let destination_stats = destination.stats();
     if destination_stats.cdc_data_events == 0 {
@@ -322,6 +325,7 @@ async fn run(args: RunArgs) -> Result<()> {
         tpcc_threads: args.tpcc_threads,
         drain_quiet_ms: args.drain_quiet_ms,
         drain_poll_ms: args.drain_poll_ms,
+        wait_for_checkpoint: true,
         destination_init_ms,
         destination_settle_ms: args.destination_settle_ms,
         pipeline_start_ms,
@@ -331,7 +335,7 @@ async fn run(args: RunArgs) -> Result<()> {
         end_to_end_ms: duration_millis(end_to_end_duration),
         shutdown_ms: duration_millis(shutdown_duration),
         end_to_end_with_shutdown_ms: duration_millis(end_to_end_with_shutdown_duration),
-        total_ms: duration_millis(total_started.elapsed()),
+        total_ms,
         producer_events_per_second: per_second(throughput_events, producer_duration),
         end_to_end_events_per_second: per_second(throughput_events, end_to_end_duration),
         end_to_end_with_shutdown_events_per_second: per_second(
@@ -424,16 +428,6 @@ fn print_summary(report: &TableStreamingReport) {
     println!();
 }
 
-fn destination_label(destination: DestinationType) -> &'static str {
-    match destination {
-        DestinationType::Null => "null",
-        DestinationType::BigQuery => "bigquery",
-        DestinationType::ClickHouse => "clickhouse",
-        DestinationType::DuckLake => "ducklake",
-        DestinationType::Snowflake => "snowflake",
-    }
-}
-
 fn validate_args(args: &RunArgs) -> Result<()> {
     if args.tpcc_warehouses == 0 {
         bail!("--tpcc-warehouses must be greater than 0");
@@ -468,57 +462,7 @@ fn validate_args(args: &RunArgs) -> Result<()> {
     Ok(())
 }
 
-struct TableSyncNotifications {
-    table_id: u32,
-    sync_complete: etl::test_utils::notify::TimedNotify,
-    errored: etl::test_utils::notify::TimedNotify,
-}
-
-/// Registers completion and error notifications before table synchronization
-/// starts.
-async fn register_table_sync_notifications(
-    store: &TestStore,
-    table_ids: &[u32],
-) -> Vec<TableSyncNotifications> {
-    let mut notifications = Vec::with_capacity(table_ids.len());
-    for table_id in table_ids {
-        let table_id = *table_id;
-        let sync_complete = store.notify_on_table_sync_complete(TableId::new(table_id)).await;
-        let errored =
-            store.notify_on_table_state_type(TableId::new(table_id), TableStateType::Errored).await;
-        notifications.push(TableSyncNotifications { table_id, sync_complete, errored });
-    }
-
-    notifications
-}
-
-async fn wait_for_table_sync(notifications: Vec<TableSyncNotifications>) -> Result<()> {
-    let mut tasks = JoinSet::new();
-    for notification in notifications {
-        tasks.spawn(async move {
-            let table_id = notification.table_id;
-            tokio::select! {
-                () = notification.sync_complete.inner().notified() => Ok(()),
-
-                () = notification.errored.inner().notified() => {
-                    bail!("table {table_id} entered errored state before streaming benchmark could start")
-                }
-            }
-        });
-    }
-
-    while let Some(result) = tasks.join_next().await {
-        if let Err(error) = result.context("table sync wait task panicked").flatten() {
-            tasks.shutdown().await;
-
-            return Err(error);
-        }
-    }
-
-    Ok(())
-}
-
-async fn run_tpcc_workload(args: &RunArgs) -> Result<u64> {
+async fn run_tpcc_workload(args: &RunArgs) -> Result<()> {
     let duration_seconds = args.duration_seconds.context("TPC-C duration was not configured")?;
     let password = args.pg.password.clone().unwrap_or_default();
     let warehouses = args.tpcc_warehouses.to_string();
@@ -553,26 +497,83 @@ async fn run_tpcc_workload(args: &RunArgs) -> Result<u64> {
         bail!("go-tpc TPC-C workload failed: {}", String::from_utf8_lossy(&output.stderr).trim());
     }
 
-    Ok(0)
+    Ok(())
 }
 
-async fn wait_for_cdc_quiescence(
+/// A quiet destination may still be blocked on a slow write. A transactional
+/// logical message produces an ordered commit after the producer exits without
+/// adding any row events. Require the apply worker's durable checkpoint to
+/// cross that marker before allowing shutdown to stop intake.
+async fn wait_for_cdc_drain(
+    args: &RunArgs,
+    store: &TestStore,
     destination: &BenchDestination,
+) -> Result<()> {
+    let pool = pg_pool(&args.pg).await?;
+    let marker: PgLsn = sqlx::query_scalar::<_, String>(
+        "select pg_catalog.pg_logical_emit_message(true, 'etl_benchmark_end', ''::text)::text",
+    )
+    .fetch_one(&pool)
+    .await
+    .context("failed to emit CDC completion marker")?
+    .parse()
+    .map_err(|_| anyhow::anyhow!("invalid CDC completion LSN"))?;
+    pool.close().await;
+
+    wait_for_checkpoint(
+        store,
+        destination,
+        marker,
+        Duration::from_millis(args.drain_quiet_ms),
+        Duration::from_millis(args.drain_poll_ms),
+    )
+    .await
+}
+
+async fn wait_for_checkpoint(
+    store: &TestStore,
+    destination: &BenchDestination,
+    marker: PgLsn,
     quiet_duration: Duration,
     poll_interval: Duration,
-) {
+) -> Result<()> {
     let mut last_events = destination.stats().cdc_data_events;
     let mut quiet_started = Instant::now();
     loop {
         tokio::time::sleep(poll_interval).await;
         let current_events = destination.stats().cdc_data_events;
         if current_events == last_events {
-            if quiet_started.elapsed() >= quiet_duration {
-                return;
+            if quiet_started.elapsed() >= quiet_duration
+                && store
+                    .get_replication_checkpoint(WorkerType::Apply)
+                    .await?
+                    .is_some_and(|lsn| lsn >= marker)
+            {
+                return Ok(());
             }
         } else {
             last_events = current_events;
             quiet_started = Instant::now();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::{CountingDestination, NullDestination};
+
+    #[tokio::test]
+    async fn quiet_cdc_needs_the_apply_checkpoint_after_the_workload() {
+        let store = TestStore::new();
+        let destination = BenchDestination::Null(CountingDestination::new(NullDestination));
+        let marker = PgLsn::from(20);
+        let poll = Duration::from_millis(1);
+        store.upsert_replication_checkpoint(WorkerType::Apply, PgLsn::from(19)).await.unwrap();
+        let wait = wait_for_checkpoint(&store, &destination, marker, poll, poll);
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut wait).await.is_err());
+        store.upsert_replication_checkpoint(WorkerType::Apply, PgLsn::from(21)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), wait).await.unwrap().unwrap();
     }
 }

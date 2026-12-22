@@ -1367,7 +1367,6 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
- "clickhouse",
  "etl",
  "etl-config",
  "etl-destinations",
@@ -1385,6 +1384,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
 ]
 
 [[package]]

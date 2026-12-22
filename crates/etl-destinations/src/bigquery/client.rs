@@ -36,6 +36,8 @@ use tokio::time::{Duration, Instant, sleep};
 use tonic::Code;
 use tracing::{debug, error, info, warn};
 
+#[cfg(feature = "test-utils")]
+use crate::bigquery::temporary::TemporaryDataset;
 use crate::bigquery::{
     BIGQUERY_COLUMN_NAME_MAPPING,
     encoding::BigQueryTableRow,
@@ -653,6 +655,12 @@ impl BigQueryClient {
             .map_err(bq_error_to_etl_error)?;
 
         Ok(BigQueryClient { project_id, client })
+    }
+
+    /// Generates a fresh name without creating a remote dataset.
+    #[cfg(feature = "test-utils")]
+    pub fn temporary_dataset(&self, prefix: &str) -> TemporaryDataset {
+        TemporaryDataset::new(self.client.clone(), self.project_id.clone(), prefix)
     }
 
     /// Returns the fully qualified BigQuery table name.

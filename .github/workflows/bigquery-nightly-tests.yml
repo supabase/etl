@@ -41,13 +41,13 @@ jobs:
     steps:
       - name: Set up BigQuery credentials
         env:
-          TESTS_BIGQUERY_PROJECT_ID: ${{ secrets.TESTS_BIGQUERY_PROJECT_ID }}
-          TESTS_BIGQUERY_SA_KEY_JSON: ${{ secrets.TESTS_BIGQUERY_SA_KEY_JSON }}
+          TESTS_BIGQUERY_PROJECT_ID: ${{ vars.CI_BIGQUERY_PROJECT_ID }}
+          TESTS_BIGQUERY_SA_KEY_JSON: ${{ secrets.CI_BIGQUERY_SA_KEY_JSON }}
         run: |
           set -euo pipefail
 
           if [[ -z "$TESTS_BIGQUERY_SA_KEY_JSON" || -z "$TESTS_BIGQUERY_PROJECT_ID" ]]; then
-            echo '::error::BigQuery nightly tests require both the project ID and service-account JSON'
+            echo '::error::BigQuery nightly tests require CI_BIGQUERY_PROJECT_ID and CI_BIGQUERY_SA_KEY_JSON'
             exit 1
           fi
           umask 077

@@ -11,17 +11,19 @@ use gcp_bigquery_client::{
     client_builder::ClientBuilder,
     error::BQError,
     model::{
-        dataset::Dataset, query_request::QueryRequest, table::Table, table_cell::TableCell,
-        table_row::TableRow,
+        query_request::QueryRequest, table::Table, table_cell::TableCell, table_row::TableRow,
     },
 };
 use tokio::{runtime::Handle, time::sleep};
-use uuid::Uuid;
 
 use crate::{
     bigquery::{
-        BigQueryDestination, client::read_service_account_key, error::is_not_found,
-        query::execute_query, table_name_to_bigquery_table_id,
+        BigQueryDestination,
+        client::read_service_account_key,
+        error::{bq_error_to_etl_error, is_not_found},
+        query::execute_query,
+        table_name_to_bigquery_table_id,
+        temporary::{TemporaryDataset, random_id},
     },
     retry::{RetryPolicy, retry_with_backoff},
 };
@@ -46,6 +48,9 @@ pub const BIGQUERY_SA_KEY_PATH_ENV: &str = "TESTS_BIGQUERY_SA_KEY_PATH";
 /// missing.
 pub const REQUIRE_BIGQUERY_CREDENTIALS_ENV: &str = "REQUIRE_BIGQUERY_CREDENTIALS";
 
+/// Prefix for temporary datasets created by BigQuery integration tests.
+pub const TEST_DATASET_PREFIX: &str = "etl_tests_";
+
 /// Retry policy for raw BigQuery operations in tests.
 const BIGQUERY_TEST_RETRY_POLICY: RetryPolicy = RetryPolicy {
     max_retries: 4,
@@ -54,10 +59,10 @@ const BIGQUERY_TEST_RETRY_POLICY: RetryPolicy = RetryPolicy {
 };
 
 /// Runs a raw BigQuery test operation, retrying errors that are retryable.
-async fn retry_bigquery_test_operation<T, AttemptFn, AttemptFut>(
+pub(super) async fn retry_bigquery_test_operation<T, AttemptFn, AttemptFut>(
     operation: &'static str,
     attempt_fn: AttemptFn,
-) -> Result<T, BQError>
+) -> Result<T, EtlError>
 where
     AttemptFn: FnMut() -> AttemptFut,
     AttemptFut: Future<Output = Result<T, BQError>>,
@@ -69,13 +74,14 @@ where
         |attempt| {
             eprintln!(
                 "bigquery {operation} failed with transient error (attempt {}/{}), retrying in \
-                 {:?}: {}",
-                attempt.retry_index, attempt.max_retries, attempt.sleep_delay, attempt.error,
+                 {:?}",
+                attempt.retry_index, attempt.max_retries, attempt.sleep_delay,
             );
         },
         attempt_fn,
     )
     .await
+    .map_err(bq_error_to_etl_error)
 }
 
 /// Builds a query request whose result must reflect current destination state.
@@ -153,8 +159,7 @@ pub fn get_sa_key_path() -> String {
 
 /// Generates a unique dataset ID for test isolation.
 pub fn random_dataset_id() -> String {
-    let uuid = Uuid::new_v4().simple().to_string();
-    format!("etl_tests_{uuid}")
+    random_id(TEST_DATASET_PREFIX)
 }
 
 /// BigQuery database connection for testing.
@@ -162,10 +167,8 @@ pub fn random_dataset_id() -> String {
 /// Provides a wrapper around the BigQuery client with automatic dataset cleanup
 /// on drop.
 pub struct BigQueryDatabase {
-    client: Client,
-    project_id: String,
+    dataset: TemporaryDataset,
     sa_key_path: String,
-    dataset_id: String,
 }
 
 impl BigQueryDatabase {
@@ -185,42 +188,31 @@ impl BigQueryDatabase {
         })
         .await
         .expect("Failed to create BigQuery client");
-        let dataset_id = random_dataset_id();
+        let dataset = TemporaryDataset::new(client, project_id, TEST_DATASET_PREFIX);
 
-        Self { client, project_id, sa_key_path: sa_key_path.to_owned(), dataset_id }
+        Self { dataset, sa_key_path: sa_key_path.to_owned() }
     }
 
     /// Creates the dataset in BigQuery, retrying on transient errors.
     pub async fn create_dataset(&self) {
-        retry_bigquery_test_operation("dataset creation", || async {
-            let dataset = Dataset::new(&self.project_id, &self.dataset_id);
-            self.client.dataset().create(dataset).await.map(|_| ())
-        })
-        .await
-        .unwrap_or_else(|error| panic!("Failed to create BigQuery dataset: {error}"));
+        self.dataset.create().await.expect("Failed to create BigQuery dataset");
     }
 
-    /// Drops the dataset and all its contents.
-    ///
-    /// This function will not panic on errors - it logs them and continues.
+    /// Drops the dataset and all its contents on a best-effort basis.
     pub async fn drop_dataset(&self) {
-        if let Err(e) = retry_bigquery_test_operation("dataset deletion", || async {
-            self.client.dataset().delete(&self.project_id, &self.dataset_id, true).await
-        })
-        .await
-        {
-            eprintln!("warning: failed to delete BigQuery dataset {}: {e}", self.dataset_id);
+        if let Err(error) = self.dataset.cleanup().await {
+            eprintln!("warning: failed to delete BigQuery dataset: {error}");
         }
     }
 
     /// Returns the project ID.
     pub fn project_id(&self) -> &str {
-        &self.project_id
+        self.dataset.project_id()
     }
 
     /// Returns the dataset ID.
     pub fn dataset_id(&self) -> &str {
-        &self.dataset_id
+        self.dataset.id()
     }
 
     /// Returns the service account key path.
@@ -237,7 +229,7 @@ impl BigQueryDatabase {
 
     /// Returns a reference to the underlying BigQuery client.
     pub fn client(&self) -> &Client {
-        &self.client
+        self.dataset.client()
     }
 
     /// Executes a SELECT * query against the specified table.
@@ -251,15 +243,15 @@ impl BigQueryDatabase {
     /// not-yet-visible.
     pub async fn query_table(&self, table_name: TableName) -> Option<Vec<TableRow>> {
         let table_id = table_name_to_bigquery_table_id(&table_name).unwrap();
-        let full_table_path = format!("`{}.{}.{}`", self.project_id, self.dataset_id, table_id);
+        let full_table_path = format!("`{}.{}.{}`", self.project_id(), self.dataset_id(), table_id);
 
         let query = format!("select * from {full_table_path}");
         let mut attempts_remaining = BIGQUERY_QUERY_MAX_ATTEMPTS;
 
         loop {
             let (rows, not_found) = match execute_query(
-                &self.client,
-                &self.project_id,
+                self.client(),
+                self.project_id(),
                 uncached_query_request(query.clone()),
             )
             .await
@@ -299,11 +291,15 @@ impl BigQueryDatabase {
         columns: &str,
     ) -> Result<Vec<TableRow>, EtlError> {
         let table_id = table_name_to_bigquery_table_id(table_name)?;
-        let query =
-            format!("select {columns} from `{}.{}.{}`", self.project_id, self.dataset_id, table_id);
+        let query = format!(
+            "select {columns} from `{}.{}.{}`",
+            self.project_id(),
+            self.dataset_id(),
+            table_id
+        );
 
         let response =
-            execute_query(&self.client, &self.project_id, uncached_query_request(query)).await?;
+            execute_query(self.client(), self.project_id(), uncached_query_request(query)).await?;
 
         Ok(response.rows.unwrap_or_default())
     }
@@ -318,7 +314,7 @@ impl BigQueryDatabase {
     /// [`BigQueryDatabase::query_table`] waits for data instead.
     pub async fn wait_for_no_rows(&self, table_name: TableName) -> bool {
         let table_id = table_name_to_bigquery_table_id(&table_name).unwrap();
-        let full_table_path = format!("`{}.{}.{}`", self.project_id, self.dataset_id, table_id);
+        let full_table_path = format!("`{}.{}.{}`", self.project_id(), self.dataset_id(), table_id);
 
         let query = format!("select * from {full_table_path}");
         let mut attempts_remaining = BIGQUERY_NO_ROWS_MAX_ATTEMPTS;
@@ -328,8 +324,8 @@ impl BigQueryDatabase {
             // hide a table that still has rows, so it is retried like a
             // non-empty result.
             let observed_empty = match execute_query(
-                &self.client,
-                &self.project_id,
+                self.client(),
+                self.project_id(),
                 uncached_query_request(query.clone()),
             )
             .await
@@ -373,7 +369,7 @@ impl BigQueryDatabase {
 
         loop {
             let rows = match execute_query(
-                &self.client,
+                self.client(),
                 project_id,
                 uncached_query_request(query.clone()),
             )
@@ -410,12 +406,12 @@ impl BigQueryDatabase {
     /// Gets table metadata for an exact table ID.
     pub async fn get_table_metadata_by_id(&self, table_id: &str) -> Option<Table> {
         let table = match retry_bigquery_test_operation("table metadata query", || async {
-            self.client.table().get(&self.project_id, &self.dataset_id, table_id, None).await
+            self.client().table().get(self.project_id(), self.dataset_id(), table_id, None).await
         })
         .await
         {
             Ok(table) => table,
-            Err(BQError::ResponseError { error }) if error.error.code == 404 => return None,
+            Err(error) if is_not_found(&error) => return None,
             Err(err) => panic!("Failed to get BigQuery table metadata: {err:?}"),
         };
 
@@ -427,10 +423,12 @@ impl BigQueryDatabase {
         let query = format!(
             "select column_name, column_default from `{}.{}.INFORMATION_SCHEMA.COLUMNS` where \
              table_name = '{}' order by ordinal_position",
-            self.project_id, self.dataset_id, table_id
+            self.project_id(),
+            self.dataset_id(),
+            table_id
         );
 
-        let rows = execute_query(&self.client, &self.project_id, uncached_query_request(query))
+        let rows = execute_query(self.client(), self.project_id(), uncached_query_request(query))
             .await
             .unwrap_or_else(|err| panic!("Failed to query BigQuery column defaults: {err:?}"))
             .rows
@@ -450,13 +448,13 @@ impl BigQueryDatabase {
 
         let ddl = format!(
             "create table `{}.{}.{}` ({})",
-            self.project_id,
-            self.dataset_id,
+            self.project_id(),
+            self.dataset_id(),
             table_id,
             column_definitions.join(", ")
         );
 
-        execute_query(&self.client, &self.project_id, QueryRequest::new(ddl))
+        execute_query(self.client(), self.project_id(), QueryRequest::new(ddl))
             .await
             .expect("Failed to create BigQuery table");
     }
@@ -474,8 +472,8 @@ impl BigQueryDatabase {
         S: DestinationStore,
     {
         BigQueryDestination::new_with_key_path(
-            self.project_id.clone(),
-            self.dataset_id.clone(),
+            self.project_id().to_owned(),
+            self.dataset_id().to_owned(),
             &self.sa_key_path,
             Some(0),                      // Zero staleness for immediate consistency in tests
             NonZeroU16::new(10).unwrap(), // Allow concurrent streams for testing
@@ -502,21 +500,8 @@ impl BigQueryDatabase {
 
 impl Drop for BigQueryDatabase {
     fn drop(&mut self) {
-        let project_id = self.project_id.clone();
-        let dataset_id = self.dataset_id.clone();
-
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tokio::task::block_in_place(|| {
-                Handle::current().block_on(async {
-                    if let Err(e) = retry_bigquery_test_operation("dataset deletion", || async {
-                        self.client.dataset().delete(&project_id, &dataset_id, true).await
-                    })
-                    .await
-                    {
-                        eprintln!("warning: failed to delete BigQuery dataset {dataset_id}: {e}");
-                    }
-                });
-            });
+            tokio::task::block_in_place(|| Handle::current().block_on(self.drop_dataset()));
         }));
     }
 }

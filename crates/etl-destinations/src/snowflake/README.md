@@ -104,7 +104,7 @@ GRANT CREATE STAGE ON SCHEMA ETL_DEV.PUBLIC TO ROLE etl_test_role;
 GRANT CREATE PIPE ON SCHEMA ETL_DEV.PUBLIC TO ROLE etl_test_role;
 
 -- Benchmark target used by BENCH_SNOWFLAKE_CONNECTION. Each benchmark run
--- creates and drops its own `<schema>_<pipeline_id>` schema in ETL_BENCH.
+-- creates and drops its own `<schema>_etl_benchmarks_<uuid>` schema in ETL_BENCH.
 GRANT USAGE ON DATABASE ETL_BENCH TO ROLE etl_test_role;
 GRANT CREATE SCHEMA ON DATABASE ETL_BENCH TO ROLE etl_test_role;
 GRANT USAGE ON SCHEMA ETL_BENCH.PUBLIC TO ROLE etl_test_role;
