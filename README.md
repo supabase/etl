@@ -12,7 +12,8 @@
 <p align="center">
   <a href="#quickstart">Quickstart</a> ·
   <a href="https://supabase.github.io/etl/">Docs</a> ·
-  <a href="crates/etl-examples/README.md">Rust&nbsp;examples</a>
+  <a href="crates/etl-examples/README.md">Rust&nbsp;examples</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
 <p align="center">
@@ -86,6 +87,13 @@ slot can [retain WAL](https://supabase.github.io/etl/guides/configure-postgres/#
 ```bash
 docker compose -p etl-quickstart -f scripts/docker/docker-compose.yaml stop
 ```
+
+## Contributing
+
+Read the [contribution guidelines](CONTRIBUTING.md) before starting work.
+Focused bug fixes and documentation corrections are welcome as pull requests.
+Get explicit maintainer agreement on the scope and approach before implementing
+a feature, an extension, or any other non-trivial change.
 
 ## Next steps
 

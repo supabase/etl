@@ -2,6 +2,9 @@
 
 ## Start here
 
+If you plan to submit a change, read the [contribution guidelines](CONTRIBUTING.md)
+before you start.
+
 For a local demo, follow the [ClickHouse quickstart](README.md#quickstart).
 For the full development stack, install the Rust toolchain pinned in `rust-toolchain.toml`, `psql`, Docker
 Compose, and SQLx CLI. Install cargo-nextest if you plan to run tests.

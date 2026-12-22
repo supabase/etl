@@ -6,6 +6,9 @@ Keep the public `etl` API focused on configuring pipelines, implementing stores
 and destinations, and consuming replicated data. Keep worker orchestration,
 codecs, and store internals private. Public docs live in `site/content/docs`.
 
+Follow the [contribution guide](CONTRIBUTING.md) when preparing an issue or
+pull request, including agreement on scope and approach for non-trivial changes.
+
 ## Setup and verification
 
 - Follow [Development](DEVELOPMENT.md#start-here) for tools, ports and

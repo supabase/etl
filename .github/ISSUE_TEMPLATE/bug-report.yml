@@ -1,0 +1,23 @@
+name: Bug report
+description: Report a problem you observed in Supabase ETL or its docs.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search [existing issues](https://github.com/supabase/etl/issues) first.
+        Follow the [security policy](https://github.com/supabase/etl/blob/main/SECURITY.md) for suspected vulnerabilities.
+        Remove credentials, customer data, and private URLs before sharing anything here.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened?
+      description: Describe what you observed and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How can we reproduce it?
+      description: Include the ETL version or commit, relevant Postgres and destination versions, and the smallest steps you tried. For docs, include the page and section. For intermittent bugs, describe the conditions under which you saw the problem.
+    validations:
+      required: true
