@@ -29,6 +29,7 @@ jobs:
           - parse_bytea_hex_string
           - parse_text_cell
           - parse_copy_row
+          - json_document
           - numeric_text_roundtrip
           - decode_pgoutput_tuple
           - decode_pgoutput_relation

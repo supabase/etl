@@ -16,6 +16,10 @@ doctest = false
 name = "hot_paths"
 
 [[bin]]
+name = "json_values"
+required-features = ["json-values"]
+
+[[bin]]
 name = "snowflake_encoder"
 required-features = ["snowflake"]
 
@@ -37,6 +41,7 @@ clickhouse = [
     "etl-destinations/clickhouse",
 ]
 ducklake = ["dep:etl-destinations", "dep:k8s-openapi", "etl-destinations/ducklake"]
+json-values = ["dep:tikv-jemalloc-ctl", "serde_json/arbitrary_precision"]
 # Tokio lock wait profiling. Tokio emits the profiled spans only with its
 # `tracing` feature and `--cfg tokio_unstable`. scripts/lock-contention.sh
 # enables `tokio/tracing` on the command line instead of here, so
@@ -71,6 +76,7 @@ tracing-subscriber = { workspace = true, optional = true, features = ["fmt", "re
 url = { workspace = true }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemalloc-ctl = { workspace = true, optional = true }
 tikv-jemallocator = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

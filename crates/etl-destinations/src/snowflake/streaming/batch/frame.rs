@@ -303,7 +303,7 @@ mod tests {
     #[test]
     fn row_frames_roundtrip_json_escaping_and_binary_beyond_the_default_window() {
         let cases = [
-            (Type::JSONB, Cell::Json(serde_json::json!({"text": "\0".repeat(512 * 1024)}))),
+            (Type::JSONB, Cell::Json(serde_json::json!({"text": "\0".repeat(512 * 1024)}).into())),
             (Type::TEXT, Cell::String("\0".repeat(512 * 1024))),
             (Type::BYTEA, Cell::Bytes(vec![0xab; 3 * 1024 * 1024 / 2])),
         ];

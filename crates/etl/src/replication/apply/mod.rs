@@ -3725,14 +3725,14 @@ mod tests {
 
     use crate::{
         activity::{ActivityKind, ActivityRegistration},
-        data::SizeHint,
+        data::{Cell, Json, TableRow},
         destination::{
             ApplyLoopAsyncResultMetadata, DestinationWriteStatus, PendingWriteEventsResult,
             WriteEventsDurability, WriteEventsResult,
         },
         error::ErrorKind,
         etl_error,
-        event::{BeginEvent, Event},
+        event::{BeginEvent, Event, InsertEvent},
         replication::{
             ReplicationLagMetrics, TableDecodingState,
             apply::{
@@ -3883,15 +3883,29 @@ mod tests {
     }
 
     #[test]
-    fn event_batch_sums_event_size_hints() {
+    fn event_batch_counts_decoded_json_separately_from_source_bytes() {
+        let schema = TableSchema::new(
+            TableId::new(1),
+            TableName::new("public".to_owned(), "documents".to_owned()),
+            vec![ColumnSchema::new("payload".to_owned(), Type::JSON, -1, 1, false)],
+        );
+        let input = format!(r#"{{"key":"{}","key":true}}"#, "x".repeat(64 * 1024));
+        let document: Json = input.parse().unwrap();
+        let expected = 2 * size_of::<Event>() + size_of::<Cell>() + document.heap_bytes();
+        let insert = Event::Insert(InsertEvent {
+            commit_lsn: PgLsn::from(1),
+            tx_ordinal: 1,
+            replicated_table_schema: ReplicatedTableSchema::all(Arc::new(schema)),
+            table_row: TableRow::new(vec![Cell::Json(document)]),
+        });
+
         let mut batch = EventBatch::with_capacity(8);
-
-        let event = begin_event();
-        let event_size_hint_bytes = event.size_hint();
-        batch.push(event, StreamingPayloadMetadata::default());
         batch.push(begin_event(), StreamingPayloadMetadata::default());
+        let metadata = StreamingPayloadMetadata::insert(input.len() as u64);
+        batch.push(insert, metadata);
 
-        assert_eq!(batch.size_hint_bytes(), 2 * event_size_hint_bytes);
+        assert_eq!(batch.size_hint_bytes(), expected);
+        assert_eq!(batch.streaming_payload_metadata, metadata);
     }
 
     /// Returns the complete decoder captured by a test `SyncDone` state.

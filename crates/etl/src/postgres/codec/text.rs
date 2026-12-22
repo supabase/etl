@@ -1,12 +1,14 @@
 use core::str;
 
+use etl_json::MAX_JSON_NESTING_DEPTH;
 use etl_postgres::type_utils::is_array_type;
+use jiter::{JiterErrorType, JsonErrorType};
 use tokio_postgres::types::Type;
 use uuid::Uuid;
 
 use crate::{
     bail,
-    data::{ArrayCell, Cell},
+    data::{ArrayCell, Cell, Json},
     error::{ErrorKind, EtlResult},
     etl_error,
     postgres::codec::{
@@ -19,68 +21,28 @@ use crate::{
     },
 };
 
-/// Deepest container nesting [`serde_json`] decodes.
-///
-/// serde_json stops with a recursion error at 128 nested arrays or objects.
-/// Postgres accepts deeper `json` and `jsonb` values.
-const MAX_JSON_NESTING_DEPTH: usize = 127;
-
-/// Returns whether JSON `bytes` nest arrays and objects more than `limit`
-/// levels deep.
-///
-/// Brackets inside strings do not count. Every structural JSON byte is ASCII
-/// and UTF-8 continuation bytes never are, so scanning bytes is exact.
-fn json_nesting_exceeds(bytes: &[u8], limit: usize) -> bool {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for &byte in bytes {
-        if in_string {
-            match byte {
-                _ if escaped => escaped = false,
-                b'\\' => escaped = true,
-                b'"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-
-        match byte {
-            b'"' => in_string = true,
-            b'[' | b'{' => {
-                depth += 1;
-                if depth > limit {
-                    return true;
-                }
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-
-    false
-}
-
 /// Parses Postgres `json` or `jsonb` output text.
 ///
 /// # Errors
 ///
-/// Returns [`ErrorKind::UnsupportedSourceValue`] when the value nests deeper
-/// than [`MAX_JSON_NESTING_DEPTH`]. Postgres accepts such values, so the row
-/// fails the same way on every retry until the value changes.
-fn parse_json(str: &str) -> EtlResult<serde_json::Value> {
-    serde_json::from_str(str).map_err(|error| {
-        // Classify only failed parses, so valid values are scanned once.
-        if json_nesting_exceeds(str.as_bytes(), MAX_JSON_NESTING_DEPTH) {
+/// Returns [`ErrorKind::UnsupportedSourceValue`] for nesting beyond
+/// [`MAX_JSON_NESTING_DEPTH`] and [`ErrorKind::DeserializationError`] for
+/// other parse failures. Both retain the parser error and its byte offset.
+fn parse_json(str: &str) -> EtlResult<Json> {
+    str.parse::<Json>().map_err(|error| {
+        let etl_error = if error.error_type
+            == JiterErrorType::JsonError(JsonErrorType::RecursionLimitExceeded)
+        {
             etl_error!(
                 ErrorKind::UnsupportedSourceValue,
                 "JSON value is nested too deeply",
                 format!("ETL decodes JSON nested at most {MAX_JSON_NESTING_DEPTH} levels deep")
             )
-            .with_source(error)
         } else {
-            error.into()
-        }
+            etl_error!(ErrorKind::DeserializationError, "JSON deserialization failed")
+        };
+
+        etl_error.with_source(error)
     })
 }
 
@@ -911,8 +873,7 @@ mod tests {
         let json_str = r#"{"key": "value", "number": 42}"#;
         let cell = parse_cell_from_postgres_text(&Type::JSON, json_str).unwrap();
         if let Cell::Json(json) = cell {
-            assert_eq!(json["key"], "value");
-            assert_eq!(json["number"], 42);
+            assert_eq!(json.to_string(), r#"{"key":"value","number":42}"#);
         } else {
             panic!("Expected Json cell");
         }

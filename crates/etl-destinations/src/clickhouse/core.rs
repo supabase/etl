@@ -3448,7 +3448,7 @@ mod tests {
         )
         .unwrap();
         let mut buf = Vec::new();
-        encode_cell(&row.values()[0], ColumnEncoding::Array, &mut String::new(), &mut buf).unwrap();
+        encode_cell(&row.values()[0], ColumnEncoding::Array, &mut Vec::new(), &mut buf).unwrap();
 
         assert_eq!(buf, [0x00]);
     }
@@ -3896,7 +3896,7 @@ mod tests {
         };
         let mut buf = Vec::new();
 
-        encode_row(&row, &[ColumnEncoding::Required; 3], &mut String::new(), &mut buf).unwrap();
+        encode_row(&row, &[ColumnEncoding::Required; 3], &mut Vec::new(), &mut buf).unwrap();
 
         let mut expected = vec![6];
         expected.extend_from_slice(b"DELETE");

@@ -6,6 +6,7 @@ members = [
     "crates/etl-config",
     "crates/etl-destinations",
     "crates/etl-examples",
+    "crates/etl-json",
     "crates/etl-maintenance",
     "crates/etl-postgres",
     "crates/etl-replicator",
@@ -84,6 +85,7 @@ duckdb = { version = "=1.20001.0", default-features = false }
 etl = { path = "crates/etl", default-features = false }
 etl-config = { path = "crates/etl-config", default-features = false }
 etl-destinations = { path = "crates/etl-destinations", default-features = false }
+etl-json = { path = "crates/etl-json", default-features = false }
 etl-maintenance = { path = "crates/etl-maintenance", default-features = false }
 etl-postgres = { path = "crates/etl-postgres", default-features = false }
 etl-telemetry = { path = "crates/etl-telemetry", default-features = false }
@@ -93,6 +95,7 @@ gcp-bigquery-client = { git = "https://github.com/supabase/gcp-bigquery-client",
 hyper-rustls = { version = "0.27.9", default-features = false }
 hyper-util = { version = "0.1.20", default-features = false }
 jiff = { version = "0.2.24", default-features = false, features = ["std"] }
+jiter = { version = "0.21.0", default-features = false }
 # aws_lc_rs backend avoids the `rsa` crate (RUSTSEC-2023-0071, unpatched timing
 # side-channel). We only sign JWTs, but cargo-deny flags the advisory regardless.
 jsonwebtoken = { version = "10.3.0", default-features = false, features = ["aws_lc_rs"] }
@@ -120,6 +123,7 @@ rustls = { version = "0.23.46", default-features = false }
 secrecy = { version = "0.10.3", default-features = false }
 sentry = { version = "0.49.6", default-features = false, features = ["backtrace", "contexts", "debug-images", "panic", "reqwest", "rustls"] }
 serde = { version = "1.0.219", default-features = false }
+serde_core = { version = "1.0.229", default-features = false }
 serde_json = { version = "1.0.157", default-features = false }
 sha2 = { version = "0.11.0", default-features = false }
 simdutf8 = { version = "0.1.5" }

@@ -1,6 +1,8 @@
 pub mod allocator;
 pub mod common;
 pub mod hot_paths;
+#[cfg(feature = "json-values")]
+pub mod json_values;
 #[cfg(feature = "lock-contention")]
 pub mod lock_contention;
 #[cfg(feature = "snowflake")]

@@ -2277,7 +2277,7 @@ fn assert_json_null_observation(row: &Value, scalar: &Cell, array: &Cell) {
                 assert_eq!(observed["json_null"], value.is_null());
                 assert_eq!(
                     serde_json::from_str::<Value>(observed["json"].as_str().unwrap()).unwrap(),
-                    *value
+                    json!(value)
                 );
             }
             _ => unreachable!("test scalar fixtures contain only SQL NULL or JSON"),
@@ -2378,9 +2378,11 @@ async fn json_null_preservation_and_legacy_defaults() {
         ]
         .map(|(scalar, array)| {
             (
-                scalar.map_or(Cell::Null, Cell::Json),
+                scalar.map(Into::into).map_or(Cell::Null, Cell::Json),
                 array.map_or(Cell::Null, |elements| {
-                    Cell::Array(ArrayCell::Json(elements.into_iter().map(Some).collect()))
+                    Cell::Array(ArrayCell::Json(
+                        elements.into_iter().map(|v| Some(v.into())).collect(),
+                    ))
                 }),
             )
         });
@@ -2396,7 +2398,7 @@ async fn json_null_preservation_and_legacy_defaults() {
         let invalid_row = json_null_row(
             11,
             Cell::Null,
-            Cell::Array(ArrayCell::Json(vec![Some(Value::Null), None])),
+            Cell::Array(ArrayCell::Json(vec![Some(Value::Null.into()), None])),
         );
         let error =
             invoke_write_table_rows(&harness.destination, &schema, vec![invalid_row.clone()])
@@ -2436,7 +2438,11 @@ async fn json_null_preservation_and_legacy_defaults() {
         let cdc_cases = [
             ("insert", Cell::Null, Cell::Null),
             ("update", cases[1].0.clone(), cases[1].1.clone()),
-            ("update", Cell::Json(json!({"updated": true})), Cell::Array(ArrayCell::Json(vec![]))),
+            (
+                "update",
+                Cell::Json(json!({"updated": true}).into()),
+                Cell::Array(ArrayCell::Json(vec![])),
+            ),
             ("update", Cell::Null, Cell::Null),
             ("delete", Cell::Null, Cell::Null),
         ];

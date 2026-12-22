@@ -843,7 +843,7 @@ async fn default_expressions_round_trip_through_schema_changes_and_defaulted_ins
     assert!(
         matches!(&values[6], Cell::Date(Date::Value(date)) if date.to_string() == "2026-01-01")
     );
-    assert_eq!(values[7], Cell::Json(serde_json::json!({ "source": "api" })));
+    assert_eq!(values[7], Cell::Json(serde_json::json!({ "source": "api" }).into()));
     assert_eq!(values[8], Cell::String("user".to_owned()));
     assert_eq!(values[9], Cell::String("fallback".to_owned()));
     assert_eq!(

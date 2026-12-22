@@ -1331,10 +1331,12 @@ dependencies = [
  "bytes",
  "chrono",
  "etl-config",
+ "etl-json",
  "etl-postgres",
  "etl-telemetry",
  "fail",
  "futures",
+ "jiter",
  "memchr",
  "metrics",
  "pg_escape",
@@ -1377,6 +1379,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
  "tracing",
@@ -1469,6 +1472,17 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "etl-json"
+version = "0.1.0"
+dependencies = [
+ "jiter",
+ "memchr",
+ "serde_core",
+ "serde_json",
+ "simdutf8",
 ]
 
 [[package]]
@@ -2416,6 +2430,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "jiter"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2560a0d5eb67ad11753d328045336583f42b40c55b57e8119bfeeb1dd2b364f9"
+dependencies = [
+ "lexical-parse-float",
+ "num-traits",
+ "smallvec",
+ "zmij",
 ]
 
 [[package]]

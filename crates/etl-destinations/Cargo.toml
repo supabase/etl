@@ -128,7 +128,7 @@ reqwest = { workspace = true, optional = true, features = ["json", "rustls-tls",
 rustls = { workspace = true, optional = true, features = ["aws-lc-rs"] }
 secrecy = { workspace = true, optional = true, features = ["serde"] }
 serde = { workspace = true, optional = true, features = ["derive"] }
-serde_json = { workspace = true, optional = true, features = ["arbitrary_precision", "std"] }
+serde_json = { workspace = true, optional = true, features = ["std"] }
 sha2 = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true, features = ["runtime-tokio", "postgres"] }
 thiserror = { workspace = true, optional = true }
@@ -159,7 +159,7 @@ rand = { workspace = true, features = ["thread_rng"] }
 rust_decimal = { workspace = true }
 rustls = { workspace = true, features = ["aws-lc-rs", "logging"] }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full", "test-util"] }
 uuid = { workspace = true, features = ["v4"] }
