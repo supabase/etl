@@ -19,7 +19,7 @@ use duckdb::{
 };
 use etl::{
     data::{
-        ArrayCell, Cell, Date, PgNumeric, PgTime, TableRow, Timestamp, format_date,
+        ArrayCell, Cell, Date, Json, PgNumeric, PgTime, TableRow, Timestamp, format_date,
         format_timestamp, format_timestamptz,
     },
     error::{ErrorKind, EtlResult, Retryability},
@@ -674,6 +674,18 @@ fn cell_requires_sql_literals(cell: &Cell) -> bool {
     )
 }
 
+/// JSON escapes control characters but can still contain SQL quotes or
+/// backslashes. Keep the SQL escaper for those documents and avoid allocating
+/// an intermediate quoted copy for the common case.
+fn json_literal(value: &Json) -> String {
+    let text = value.to_string();
+    if text.as_bytes().contains(&b'\'') || text.as_bytes().contains(&b'\\') {
+        format!("CAST({} AS JSON)", quote_literal(&text))
+    } else {
+        format!("CAST('{text}' AS JSON)")
+    }
+}
+
 /// Serializes a borrowed cell into a DuckDB SQL literal expression.
 pub(super) fn cell_to_sql_literal_ref(cell: &Cell) -> String {
     match cell {
@@ -703,7 +715,7 @@ pub(super) fn cell_to_sql_literal_ref(cell: &Cell) -> String {
             format!("TIMESTAMPTZ '{}'", format_timestamptz(dt))
         }
         Cell::Uuid(u) => format!("CAST({} AS UUID)", quote_literal(&u.to_string())),
-        Cell::Json(j) => format!("CAST({} AS JSON)", quote_literal(&j.to_string())),
+        Cell::Json(j) => json_literal(j),
         Cell::Bytes(b) => format!("from_hex('{}')", encode_hex(b)),
         Cell::Array(arr) => array_cell_to_sql_literal(arr),
     }
@@ -802,15 +814,9 @@ fn array_cell_to_sql_literal(arr: &ArrayCell) -> String {
                 )
             })
             .collect(),
-        ArrayCell::Json(v) => v
-            .iter()
-            .map(|o| {
-                o.as_ref().map_or_else(
-                    || "NULL".to_owned(),
-                    |value| format!("CAST({} AS JSON)", quote_literal(&value.to_string())),
-                )
-            })
-            .collect(),
+        ArrayCell::Json(v) => {
+            v.iter().map(|o| o.as_ref().map_or_else(|| "NULL".to_owned(), json_literal)).collect()
+        }
         ArrayCell::Bytes(v) => v
             .iter()
             .map(|o| {
@@ -1018,6 +1024,20 @@ pub(super) mod tests {
             array_cell_to_value(ArrayCell::Time(vec![Some(PgTime::Value(time)), None])),
             Value::List(vec![value, Value::Null])
         );
+    }
+
+    #[test]
+    fn json_literals_match_sql_quoting_for_scalars_and_arrays() {
+        for input in [r#"{"text":"雪"}"#, r#""a'b""#, r#""a\\b""#, r#""a\nb""#, "null"] {
+            let value: Json = input.parse().unwrap();
+            let expected = format!("CAST({} AS JSON)", quote_literal(&value.to_string()));
+
+            assert_eq!(json_literal(&value), expected);
+            assert_eq!(
+                array_cell_to_sql_literal(&ArrayCell::Json(vec![Some(value), None])),
+                format!("[{expected}, NULL]")
+            );
+        }
     }
 
     #[test]

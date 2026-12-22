@@ -16,8 +16,14 @@ use crate::hot_paths::{
 const BYTEA_VALUE_BYTES: usize = 64;
 
 /// Snowflake scenarios.
-pub(super) const SCENARIOS: &[Scenario] =
-    &[Scenario { name: "snowflake_row_encode", unit: "row", prepare: prepare_row_encode }];
+pub(super) const SCENARIOS: &[Scenario] = &[
+    Scenario { name: "snowflake_row_encode", unit: "row", prepare: prepare_row_encode::<6> },
+    Scenario {
+        name: "snowflake_json_row_encode",
+        unit: "row",
+        prepare: prepare_row_encode::<4096>,
+    },
+];
 
 /// Encodes CDC rows, each with its own offset, into Snowpipe request bodies.
 struct RowEncodeWorkload {
@@ -61,11 +67,14 @@ impl Workload for RowEncodeWorkload {
 }
 
 /// Prepares encoding of wide rows plus a `bytea` value at increasing offsets.
-fn prepare_row_encode(mut rng: Rng, units: usize) -> Box<dyn Workload> {
+fn prepare_row_encode<const JSON_TEXT_BYTES: usize>(
+    mut rng: Rng,
+    units: usize,
+) -> Box<dyn Workload> {
     let mut column_schemas = wide_column_schemas();
     column_schemas.push(ColumnSchema::new("payload".to_owned(), Type::BYTEA, -1, 13, false));
 
-    let table_rows = decoded_wide_rows(&mut rng, units)
+    let table_rows = decoded_wide_rows(&mut rng, units, JSON_TEXT_BYTES)
         .into_iter()
         .map(|table_row| {
             let mut values = table_row.into_values();

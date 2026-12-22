@@ -277,7 +277,11 @@ pub(super) fn wide_column_schemas() -> Vec<ColumnSchema> {
 /// The rows come from the COPY decoder, so destination scenarios encode
 /// exactly what a table copy would hand them.
 #[cfg(any(feature = "bigquery", feature = "clickhouse", feature = "snowflake"))]
-pub(super) fn decoded_wide_rows(rng: &mut Rng, units: usize) -> Vec<TableRow> {
+pub(super) fn decoded_wide_rows(
+    rng: &mut Rng,
+    units: usize,
+    json_text_bytes: usize,
+) -> Vec<TableRow> {
     let column_schemas = wide_column_schemas();
 
     let rows: Vec<Vec<u8>> = (0..units)
@@ -297,7 +301,7 @@ pub(super) fn decoded_wide_rows(rng: &mut Rng, units: usize) -> Vec<TableRow> {
             fields.push(Some(uuid));
 
             let mut tier = String::new();
-            rng.push_letters(&mut tier, 6);
+            rng.push_letters(&mut tier, json_text_bytes);
             fields.push(Some(format!(
                 "{{\"tier\": \"{tier}\", \"score\": {}, \"tags\": [\"a\", \"b\"]}}",
                 rng.below(10_000)

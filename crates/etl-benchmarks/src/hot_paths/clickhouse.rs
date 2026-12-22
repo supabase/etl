@@ -34,8 +34,14 @@ const WIDE_ROW_COLUMN_TYPES: &[&str] = &[
 ];
 
 /// ClickHouse scenarios.
-pub(super) const SCENARIOS: &[Scenario] =
-    &[Scenario { name: "clickhouse_row_encode", unit: "row", prepare: prepare_row_encode }];
+pub(super) const SCENARIOS: &[Scenario] = &[
+    Scenario { name: "clickhouse_row_encode", unit: "row", prepare: prepare_row_encode::<6> },
+    Scenario {
+        name: "clickhouse_json_row_encode",
+        unit: "row",
+        prepare: prepare_row_encode::<4096>,
+    },
+];
 
 /// Encodes decoded rows into one table-copy INSERT body.
 struct RowEncodeWorkload {
@@ -73,9 +79,12 @@ impl Workload for RowEncodeWorkload {
 }
 
 /// Prepares encoding of rows with every commonly formatted cell type.
-fn prepare_row_encode(mut rng: Rng, units: usize) -> Box<dyn Workload> {
+fn prepare_row_encode<const JSON_TEXT_BYTES: usize>(
+    mut rng: Rng,
+    units: usize,
+) -> Box<dyn Workload> {
     Box::new(RowEncodeWorkload {
-        table_rows: decoded_wide_rows(&mut rng, units),
+        table_rows: decoded_wide_rows(&mut rng, units, JSON_TEXT_BYTES),
         pending_table_rows: Vec::new(),
         output: Vec::new(),
     })

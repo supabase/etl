@@ -1,15 +1,20 @@
-use std::{fmt, io::Write, str};
+use std::{
+    cell::Cell as LocalCell,
+    fmt,
+    io::{self, Write},
+    str,
+};
 
 use etl::{
     data::{
-        ArrayCell, Cell, OldTableRow, TableRow, UpdatedTableRow, format_date, format_timestamp,
-        format_timestamptz,
+        ArrayCell, Cell, Json, OldTableRow, TableRow, UpdatedTableRow, format_date,
+        format_timestamp, format_timestamptz,
     },
     schema::{ColumnSchema, ReplicatedTableSchema},
 };
 use serde::{
     Serialize,
-    ser::{SerializeMap, SerializeSeq, Serializer},
+    ser::{SerializeSeq, Serializer},
 };
 
 use crate::snowflake::{
@@ -25,6 +30,15 @@ const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// Hex characters batched on the stack before each formatter write.
 const HEX_BUFFER_BYTES: usize = 256;
+
+/// Keep large values streaming into the bounded compressor. The threshold
+/// limits the input to the scratch path. Escapes can expand the output.
+const MAX_BUFFERED_JSON_BYTES: usize = 64 * 1024;
+
+thread_local! {
+    /// Reuse one document buffer across rows, never a full NDJSON row.
+    static JSON_BUFFER: LocalCell<Vec<u8>> = const { LocalCell::new(Vec::new()) };
+}
 
 /// CDC operation type appended to every row sent via Snowpipe Streaming.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +87,9 @@ pub(crate) fn serialized_row_len(
     cdc: CdcMeta<'_>,
 ) -> Result<usize> {
     let mut sink = CountingSink(0);
-    serialize_row(&mut sink, cols, row, cdc)?;
+    write_row(&mut sink, cols, row, cdc, |sink, json| {
+        serde_json::to_writer(sink, json).map_err(io::Error::from)
+    })?;
     Ok(sink.0)
 }
 
@@ -110,12 +126,43 @@ impl<'a> CdcMeta<'a> {
     }
 }
 
+/// Take the buffer out of the thread-local slot so a reentrant sink
+/// can encode another document without aliasing the current one.
+fn write_json(writer: &mut impl Write, json: &Json) -> io::Result<()> {
+    if json.heap_bytes() > MAX_BUFFERED_JSON_BYTES {
+        return serde_json::to_writer(writer, json).map_err(io::Error::from);
+    }
+
+    let mut buffer = JSON_BUFFER.take();
+    json.write_compact(&mut buffer)?;
+    writer.write_all(&buffer)?;
+
+    if buffer.capacity() <= MAX_BUFFERED_JSON_BYTES {
+        buffer.clear();
+        JSON_BUFFER.set(buffer);
+    }
+
+    Ok(())
+}
+
 /// Serialize a single row as an NDJSON line into any `Write` sink.
 pub(crate) fn serialize_row(
     writer: &mut impl Write,
     cols: &[ColumnSchema],
     row: &TableRow,
     cdc: CdcMeta<'_>,
+) -> Result<()> {
+    write_row(writer, cols, row, cdc, write_json)
+}
+
+/// Keep validation and framing identical for streaming writes and sizing.
+/// The counting sink visits JSON directly without allocating scratch space.
+fn write_row<W: Write>(
+    writer: &mut W,
+    cols: &[ColumnSchema],
+    row: &TableRow,
+    cdc: CdcMeta<'_>,
+    json: impl Fn(&mut W, &Json) -> io::Result<()>,
 ) -> Result<()> {
     let cells = row.values();
     if cells.len() != cols.len() {
@@ -139,17 +186,59 @@ pub(crate) fn serialize_row(
         }
     }
 
-    let serializable = RowSerializer {
-        cols,
-        cells,
-        operation: cdc.operation.as_str(),
-        sequence: cdc.sequence,
-        missing_columns: cdc.missing_columns,
-    };
-    serde_json::to_writer(&mut *writer, &serializable)
-        .map_err(|e| Error::Encoding(e.to_string()))?;
-    writer.write_all(b"\n").map_err(|e| Error::Encoding(e.to_string()))?;
-    Ok(())
+    write_fields(writer, cols, cells, cdc, json).map_err(|error| Error::Encoding(error.to_string()))
+}
+
+/// Serde handles all escaping, including column names and CDC metadata.
+/// Every included data column has a following CDC field, so it can always
+/// end with a comma, even when other columns are omitted.
+fn write_fields<W: Write>(
+    writer: &mut W,
+    cols: &[ColumnSchema],
+    cells: &[Cell],
+    cdc: CdcMeta<'_>,
+    json: impl Fn(&mut W, &Json) -> io::Result<()>,
+) -> io::Result<()> {
+    writer.write_all(b"{")?;
+    for (col, cell) in cols.iter().zip(cells) {
+        // Omission represents SQL NULL for VARIANT. An explicit null token
+        // represents JSON null.
+        if is_json_type(&col.typ) && matches!(cell, Cell::Null) {
+            continue;
+        }
+
+        serde_json::to_writer(&mut *writer, &col.name)?;
+        writer.write_all(b":")?;
+        match cell {
+            Cell::Json(value) => json(writer, value)?,
+            Cell::Array(ArrayCell::Json(values)) => {
+                writer.write_all(b"[")?;
+                // SQL NULL elements were rejected before the first write.
+                for (index, value) in values.iter().flatten().enumerate() {
+                    if index != 0 {
+                        writer.write_all(b",")?;
+                    }
+                    json(writer, value)?;
+                }
+                writer.write_all(b"]")?;
+            }
+            _ => serde_json::to_writer(&mut *writer, &CellSerializer(cell))?,
+        }
+        writer.write_all(b",")?;
+    }
+
+    for (key, value) in
+        [(CDC_OPERATION_COLUMN, cdc.operation.as_str()), (CDC_SEQUENCE_COLUMN, cdc.sequence)]
+    {
+        serde_json::to_writer(&mut *writer, key)?;
+        writer.write_all(b":")?;
+        serde_json::to_writer(&mut *writer, value)?;
+        writer.write_all(b",")?;
+    }
+    serde_json::to_writer(&mut *writer, CDC_MISSING_COLUMNS_COLUMN)?;
+    writer.write_all(b":")?;
+    serde_json::to_writer(&mut *writer, &MissingColumns { cols, indexes: cdc.missing_columns })?;
+    writer.write_all(b"}\n")
 }
 
 /// Serializes stable PostgreSQL attribute numbers without allocating a second
@@ -171,36 +260,6 @@ impl Serialize for MissingColumns<'_> {
             seq.serialize_element(&column.ordinal_position)?;
         }
         seq.end()
-    }
-}
-
-struct RowSerializer<'a> {
-    cols: &'a [ColumnSchema],
-    cells: &'a [Cell],
-    operation: &'a str,
-    sequence: &'a str,
-    missing_columns: &'a [usize],
-}
-
-impl Serialize for RowSerializer<'_> {
-    fn serialize<S: Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut map = ser.serialize_map(None)?;
-        for (col, cell) in self.cols.iter().zip(self.cells) {
-            // On the default pipe an omitted VARIANT field is SQL NULL, while
-            // an explicit null token is JSON null. Channel setup removes the
-            // column defaults that would otherwise override this omission.
-            if is_json_type(&col.typ) && matches!(cell, Cell::Null) {
-                continue;
-            }
-            map.serialize_entry(col.name.as_str(), &CellSerializer(cell))?;
-        }
-        map.serialize_entry(CDC_OPERATION_COLUMN, self.operation)?;
-        map.serialize_entry(CDC_SEQUENCE_COLUMN, self.sequence)?;
-        map.serialize_entry(
-            CDC_MISSING_COLUMNS_COLUMN,
-            &MissingColumns { cols: self.cols, indexes: self.missing_columns },
-        )?;
-        map.end()
     }
 }
 
@@ -578,6 +637,46 @@ mod tests {
         assert_eq!(document.get(CDC_SEQUENCE_COLUMN), Some(&json!("0")));
         assert_eq!(document.get(CDC_MISSING_COLUMNS_COLUMN), Some(&json!([])));
         document
+    }
+
+    #[test]
+    fn compact_and_streaming_json_match_serde_framing_and_byte_counts() {
+        let cols = [
+            ColumnSchema::new("omitted".into(), Type::JSON, -1, 1, true),
+            ColumnSchema::new("a\n\"雪".into(), Type::JSONB, -1, 2, true),
+            ColumnSchema::new("items".into(), Type::JSON_ARRAY, -1, 4, true),
+        ];
+        let cdc = CdcMeta::new(CdcOperation::Update, "s\n\"").with_missing_columns(&[0]);
+        for len in [0, MAX_BUFFERED_JSON_BYTES - 1, MAX_BUFFERED_JSON_BYTES + 1] {
+            let item: Json = format!(r#""{}""#, "x".repeat(len)).parse().unwrap();
+            let document: Json =
+                r#"{"p":1.00,"v":["\n\u0000雪",18446744073709551616]}"#.parse().unwrap();
+            let items = vec![Some(item), Some(Json::default())];
+            let mut expected = Vec::new();
+            {
+                use serde::ser::SerializeMap;
+                let mut serializer = serde_json::Serializer::new(&mut expected);
+                let mut map = (&mut serializer).serialize_map(None).unwrap();
+                map.serialize_entry(&cols[1].name, &document).unwrap();
+                map.serialize_entry(&cols[2].name, &items).unwrap();
+                map.serialize_entry(CDC_OPERATION_COLUMN, "update").unwrap();
+                map.serialize_entry(CDC_SEQUENCE_COLUMN, cdc.sequence).unwrap();
+                map.serialize_entry(CDC_MISSING_COLUMNS_COLUMN, &[1]).unwrap();
+                SerializeMap::end(map).unwrap();
+            }
+            expected.push(b'\n');
+            let row = TableRow::new(vec![
+                Cell::Null,
+                Cell::Json(document),
+                Cell::Array(ArrayCell::Json(items)),
+            ]);
+
+            let mut bytes = Vec::new();
+            serialize_row(&mut bytes, &cols, &row, cdc).unwrap();
+
+            assert_eq!(bytes, expected);
+            assert_eq!(serialized_row_len(&cols, &row, cdc).unwrap(), bytes.len());
+        }
     }
 
     #[test]

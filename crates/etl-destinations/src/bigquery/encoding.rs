@@ -12,7 +12,7 @@ use etl::{
 };
 use prost::bytes;
 
-use crate::retry::classified_error_with_detail;
+use crate::{json::write_prefixed_json, retry::classified_error_with_detail};
 
 /// Largest scratch buffer a thread keeps between rows.
 ///
@@ -57,7 +57,7 @@ thread_local! {
 /// Encodes a value's display text as a string field.
 ///
 /// Protobuf strings and bytes have identical length-prefixed wire encodings.
-/// Both formatted text and compact JSON already contain valid UTF-8.
+/// Formatting produces valid UTF-8.
 fn encode_display(value: impl Display, tag: u32, text: &mut Vec<u8>, buf: &mut impl bytes::BufMut) {
     text.clear();
     write!(text, "{value}").expect("formatting into a Vec cannot fail");
@@ -65,18 +65,10 @@ fn encode_display(value: impl Display, tag: u32, text: &mut Vec<u8>, buf: &mut i
     prost::encoding::bytes::encode(tag, text, buf);
 }
 
-/// Encodes compact JSON using the same scratch buffer as other text fields.
-fn encode_json(
-    value: &Json,
-    tag: u32,
-    text: &mut Vec<u8>,
-    buf: &mut impl bytes::BufMut,
-) -> EtlResult<()> {
-    text.clear();
-    value.write_compact(text)?;
-    prost::encoding::bytes::encode(tag, text, buf);
-
-    Ok(())
+/// Writes the protobuf key followed by the length-prefixed JSON bytes.
+fn encode_json(value: &Json, tag: u32, buf: &mut Vec<u8>) -> EtlResult<()> {
+    prost::encoding::encode_key(tag, prost::encoding::WireType::LengthDelimited, buf);
+    write_prefixed_json(value, buf)
 }
 
 /// Encodes a finite timestamp in BigQuery's integer wire representation.
@@ -267,7 +259,7 @@ fn cell_encode_prost(
     cell: &Cell,
     tag: u32,
     text: &mut Vec<u8>,
-    buf: &mut impl bytes::BufMut,
+    buf: &mut Vec<u8>,
 ) -> Result<(), EtlError> {
     match cell {
         Cell::Null => {}
@@ -303,7 +295,7 @@ fn cell_encode_prost(
             prost::encoding::int64::encode(tag, &micros, buf);
         }
         Cell::Uuid(u) => encode_display(u, tag, text, buf),
-        Cell::Json(j) => encode_json(j, tag, text, buf)?,
+        Cell::Json(j) => encode_json(j, tag, buf)?,
         Cell::U32(i) => {
             prost::encoding::uint32::encode(tag, i, buf);
         }
@@ -334,7 +326,7 @@ fn array_cell_encode_prost(
     array_cell: &ArrayCell,
     tag: u32,
     text: &mut Vec<u8>,
-    buf: &mut impl bytes::BufMut,
+    buf: &mut Vec<u8>,
 ) -> Result<(), EtlError> {
     /// Returns an array element or an encoding error for a NULL element.
     fn element<T>(value: &Option<T>, index: usize) -> Result<&T, EtlError> {
@@ -449,7 +441,7 @@ fn array_cell_encode_prost(
         }
         ArrayCell::Json(vec) => {
             for (index, value) in vec.iter().enumerate() {
-                encode_json(element(value, index)?, tag, text, buf)?;
+                encode_json(element(value, index)?, tag, buf)?;
             }
         }
         ArrayCell::Bytes(vec) => {

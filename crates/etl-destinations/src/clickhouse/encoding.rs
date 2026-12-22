@@ -2,11 +2,13 @@ use std::{fmt, io::Write};
 
 use chrono::{DateTime, NaiveDate};
 use etl::{
-    data::{ArrayCell, Cell, Date, Json, Timestamp},
+    data::{ArrayCell, Cell, Date, Timestamp},
     error::{ErrorKind, EtlError, EtlResult},
     etl_error,
 };
 use uuid::Uuid;
+
+use crate::json::write_prefixed_json;
 
 // RowBinary bytes are written directly via `Client::insert_formatted_with`,
 // bypassing the typed `Inserter<T>` / serde path because:
@@ -166,15 +168,6 @@ fn rb_display(value: impl fmt::Display, scratch: &mut Vec<u8>, buf: &mut Vec<u8>
     rb_string(scratch, buf);
 }
 
-/// Encodes compact JSON as a length-prefixed RowBinary string.
-fn rb_json(value: &Json, scratch: &mut Vec<u8>, buf: &mut Vec<u8>) -> EtlResult<()> {
-    scratch.clear();
-    value.write_compact(scratch)?;
-    rb_string(scratch, buf);
-
-    Ok(())
-}
-
 /// Encodes bytes as a RowBinary string of lowercase hex digits.
 fn rb_hex(bytes: &[u8], buf: &mut Vec<u8>) {
     rb_varint(bytes.len() * 2, buf);
@@ -292,7 +285,7 @@ fn rb_array(array: &ArrayCell, scratch: &mut Vec<u8>, buf: &mut Vec<u8>) -> EtlR
             rb_uuid(v, buf);
             Ok(())
         }),
-        ArrayCell::Json(values) => rb_elements(values, buf, |v, buf| rb_json(v, scratch, buf)),
+        ArrayCell::Json(values) => rb_elements(values, buf, write_prefixed_json),
         ArrayCell::Bytes(values) => rb_elements(values, buf, |v, buf| {
             rb_hex(v, buf);
             Ok(())
@@ -329,7 +322,7 @@ fn rb_value(cell: &Cell, scratch: &mut Vec<u8>, buf: &mut Vec<u8>) -> EtlResult<
         Cell::Timestamp(value) => rb_micros(value, |t| t.and_utc().timestamp_micros(), buf)?,
         Cell::TimestampTz(value) => rb_micros(value, DateTime::timestamp_micros, buf)?,
         Cell::Uuid(value) => rb_uuid(value, buf),
-        Cell::Json(value) => rb_json(value, scratch, buf)?,
+        Cell::Json(value) => write_prefixed_json(value, buf)?,
         Cell::Bytes(value) => rb_hex(value, buf),
         Cell::Array(array) => rb_array(array, scratch, buf)?,
     }

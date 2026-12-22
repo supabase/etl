@@ -16,6 +16,8 @@ pub mod clickhouse;
 mod default_literals;
 #[cfg(feature = "ducklake")]
 pub mod ducklake;
+#[cfg(any(feature = "bigquery", feature = "clickhouse"))]
+mod json;
 #[cfg(any(
     feature = "bigquery",
     feature = "clickhouse",
