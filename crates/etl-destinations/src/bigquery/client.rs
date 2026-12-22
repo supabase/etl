@@ -655,6 +655,14 @@ impl BigQueryClient {
         Ok(BigQueryClient { project_id, client })
     }
 
+    /// Creates an isolated destination for one benchmark sample.
+    #[cfg(feature = "benchmarking")]
+    pub async fn create_benchmark_dataset(
+        &self,
+    ) -> EtlResult<super::benchmarking::BenchmarkDataset> {
+        super::benchmarking::BenchmarkDataset::create(&self.client, &self.project_id).await
+    }
+
     /// Returns the fully qualified BigQuery table name.
     ///
     /// Formats the table name as `project_id.dataset_id.table_id` with proper

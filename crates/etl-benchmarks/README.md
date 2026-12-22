@@ -23,7 +23,9 @@ cargo --locked x benchmark --warehouses 1 --streaming-duration-seconds 10 \
 
 Use a disposable source. The runner creates `bench` on `localhost:5430`
 and reuses existing TPC-C tables. **`--force-prepare` drops and rebuilds
-those tables.** Use it when changing the warehouse count.
+those tables.** Use it when changing the warehouse count. Streaming needs
+permission to create databases and exclusive access to the prepared source
+when cloning it. Close any other connections to that database.
 
 On macOS, set `CARGO_PROFILE_RELEASE_STRIP=none` if linking fails with
 [mis-aligned LINKEDIT string pool](https://github.com/rust-lang/rust/issues/157750).
@@ -57,9 +59,13 @@ resources. Remote runs can incur charges.
   The `BENCH_CLICKHOUSE_*`
   values in [`.env.example`](../../.env.example) match the local service.
   The user must be able to create and drop `<database>_<pipeline_id>`.
-- **`bigquery`** — Set `BQ_PROJECT_ID`, `BQ_DATASET_ID`, and
-  `BQ_SA_KEY_FILE`. The benchmark creates tables and views in an existing
-  dataset.
+- **`bigquery`** — Set `BENCH_BIGQUERY_PROJECT_ID` and `BENCH_BIGQUERY_SA_KEY_FILE`.
+  Each sample creates a unique dataset and deletes it after shutdown.
+- **`ducklake`** — Use a disposable local Postgres server with permission to
+  create databases. Each sample creates a fresh catalog database on that
+  server and writes Parquet files to a temporary directory. Both are removed
+  after the binary exits. See [DuckDB extensions](../../DEVELOPMENT.md#duckdb-version)
+  for offline setup. CPU measurements include embedded DuckDB.
 - **`snowflake`** — Set [`BENCH_SNOWFLAKE_CONNECTION`](../etl-destinations/src/snowflake/README.md#connection-string).
   The base schema must exist. Grant `CREATE SCHEMA` on the database for the
   temporary `<schema>_<pipeline_id>` schema.
@@ -89,8 +95,17 @@ cargo run --locked --release -p etl-benchmarks --bin table_copy -- run --help
 
 Use the same host and database to reduce noise. Point `--baseline-dir` at
 a checkout that accepts the same benchmark flags. Choose an even sample
-count so each revision runs first equally often. Streaming adds rows between
-samples.
+count so each revision runs first equally often. Every streaming sample
+starts from a new clone of the prepared TPC-C database. Cloning and cleanup
+are outside the throughput measurements. Total sample time includes setup
+through pipeline shutdown and excludes cleanup and file inspection. The
+generator runs for a fixed duration, so event counts and mixes still vary. Compare the sample spread
+and repeat suspected regressions on the same runner.
+
+After the generator exits, ETL must reach a durable checkpoint past a
+transactional logical message and observe the configured quiet period.
+The marker adds no row events. A drain that exceeds 15 minutes fails the
+sample. A revision with the older quiet-only drain uses a different method.
 
 ```bash
 cargo --locked x benchmark --samples 6 --warmup-samples 1 --baseline-dir ../etl-baseline
@@ -104,9 +119,55 @@ Pair results in run order using `sample_summary.<metric>.values`.
 
 The [Benchmark workflow](../../.github/workflows/benchmark.yml) runs nightly
 and on demand. The nightly matrix and `destination=all` cover `null`,
-ClickHouse, and Snowflake. Snowflake needs `BENCH_SNOWFLAKE_CONNECTION`.
-Select BigQuery separately with `BENCHMARK_BQ_SA_KEY_JSON` and the
-`bq_project_id` and `bq_dataset_id` inputs or corresponding repository variables.
+ClickHouse, Snowflake, DuckLake and BigQuery. DuckLake uses runner-local
+storage. Snowflake needs `BENCH_SNOWFLAKE_CONNECTION`.
+
+### BigQuery CI settings
+
+Set these repository values in GitHub Actions before enabling the new
+workflows. The tests and benchmarks share one service account.
+
+| Type | Name | Value |
+| --- | --- | --- |
+| Secret | `CI_BIGQUERY_SA_KEY_JSON` | Full service account JSON |
+| Variable | `CI_BIGQUERY_PROJECT_ID` | Google Cloud project ID for CI |
+
+The test workflows map the shared values to `TESTS_BIGQUERY_PROJECT_ID`
+and `TESTS_BIGQUERY_SA_KEY_JSON` during setup. They write the JSON to a
+temporary file and pass `TESTS_BIGQUERY_SA_KEY_PATH` to the test runner.
+No additional GitHub settings are needed for tests.
+
+Grant BigQuery User (`roles/bigquery.user`) on a dedicated CI project.
+The account owns the datasets it creates. No fixed dataset or additional
+dataset grants are required. The project variable enables the nightly
+BigQuery job. Manual runs can override it with `bigquery_project_id`.
+Use a revision with temporary dataset support on both sides of BigQuery
+comparisons.
+
+Tests use `etl_tests_<uuid>` and benchmarks use `etl_benchmarks_<uuid>`.
+Cleanup is best-effort on teardown. The first nightly BigQuery copy sample
+also retries cleanup of datasets at least 24 hours old. Recovery requires
+the generated name, the `etl_ci=temporary` label and a creation timestamp
+in `etl_created_at`. Unlabeled datasets from older runs are left alone.
+
+### Benchmark history
+
+The ETL CI dashboard shows benchmark job outcomes and daily performance
+by UTC run date. Each destination contributes its last successful nightly
+artifact per day, even when several nights measured the same commit.
+Throughput changes compare against the median of the previous seven
+available nights in range with the same runner label and numeric workload
+settings, with at least three previous nights required. Older artifacts
+without settings in the metrics view compare only with each other.
+
+Use **Benchmark detail** to inspect one destination. Sample spread is the
+range divided by the minimum, expressed as a percentage. Single samples
+and nonpositive minima have no spread. New spread, batch, event mix and
+Parquet file measurements appear as the collector imports new artifacts.
+Previously imported artifacts stay unchanged.
+
+**Benchmarks by commit** plots nightly and backfill results at the measured
+commit time. Manual runs without a `commit` stay out of both views.
 
 - Set `baseline_commit` and an even sample count for a same-runner comparison.
 - Set `commit` to a full SHA to backfill a revision using the selected

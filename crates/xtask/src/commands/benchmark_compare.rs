@@ -106,6 +106,7 @@ pub(crate) const CONFIG_KEYS: &[&str] = &[
     "tpcc_threads",
     "drain_quiet_ms",
     "drain_poll_ms",
+    "wait_for_checkpoint",
     "batch_max_fill_ms",
     "memory_budget_ratio",
     "memory_backpressure_enabled",

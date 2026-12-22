@@ -11,8 +11,7 @@ use gcp_bigquery_client::{
     client_builder::ClientBuilder,
     error::BQError,
     model::{
-        dataset::Dataset, query_request::QueryRequest, table::Table, table_cell::TableCell,
-        table_row::TableRow,
+        query_request::QueryRequest, table::Table, table_cell::TableCell, table_row::TableRow,
     },
 };
 use tokio::{runtime::Handle, time::sleep};
@@ -21,7 +20,7 @@ use uuid::Uuid;
 use crate::{
     bigquery::{
         BigQueryDestination, client::read_service_account_key, error::is_not_found,
-        query::execute_query, table_name_to_bigquery_table_id,
+        query::execute_query, table_name_to_bigquery_table_id, temporary::temporary_dataset,
     },
     retry::{RetryPolicy, retry_with_backoff},
 };
@@ -193,7 +192,7 @@ impl BigQueryDatabase {
     /// Creates the dataset in BigQuery, retrying on transient errors.
     pub async fn create_dataset(&self) {
         retry_bigquery_test_operation("dataset creation", || async {
-            let dataset = Dataset::new(&self.project_id, &self.dataset_id);
+            let dataset = temporary_dataset(&self.project_id, &self.dataset_id);
             self.client.dataset().create(dataset).await.map(|_| ())
         })
         .await
@@ -502,21 +501,8 @@ impl BigQueryDatabase {
 
 impl Drop for BigQueryDatabase {
     fn drop(&mut self) {
-        let project_id = self.project_id.clone();
-        let dataset_id = self.dataset_id.clone();
-
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            tokio::task::block_in_place(|| {
-                Handle::current().block_on(async {
-                    if let Err(e) = retry_bigquery_test_operation("dataset deletion", || async {
-                        self.client.dataset().delete(&project_id, &dataset_id, true).await
-                    })
-                    .await
-                    {
-                        eprintln!("warning: failed to delete BigQuery dataset {dataset_id}: {e}");
-                    }
-                });
-            });
+            tokio::task::block_in_place(|| Handle::current().block_on(self.drop_dataset()));
         }));
     }
 }

@@ -287,11 +287,56 @@ pub(super) fn parse_benchmark_manifest(
     Ok(manifest)
 }
 
+/// Extracts only the nested measurements used by the CI dashboard. Keep
+/// arbitrary destination fields and the individual samples out of storage.
+fn benchmark_details(report: &Map<String, Value>, metrics: &mut Map<String, Value>) {
+    let mut record = |name: &str, value: &Value| {
+        if value.as_f64().is_some_and(|number| number.is_finite() && number >= 0.0) {
+            metrics.insert(name.to_owned(), value.clone());
+        }
+    };
+
+    if let Some(stats) = report.get("destination_stats") {
+        for name in [
+            "table_row_batches",
+            "event_batches",
+            "max_event_batch_size",
+            "inserts",
+            "updates",
+            "deletes",
+        ] {
+            record(name, &stats[name]);
+        }
+    }
+
+    if let Some(files) = report.get("ducklake_files") {
+        record("ducklake_file_count", &files["file_count"]);
+        record("ducklake_file_median_bytes", &files["median_bytes"]);
+        record("ducklake_file_p95_bytes", &files["p95_bytes"]);
+        record("ducklake_file_total_bytes", &files["total_bytes"]);
+    }
+
+    // A single sample or a zero minimum has no meaningful relative spread.
+    if report.get("sample_count").and_then(Value::as_u64).is_some_and(|count| count > 1)
+        && let Some(summary) = report.get("sample_summary")
+    {
+        for name in [
+            "rows_per_second",
+            "end_to_end_with_shutdown_events_per_second",
+            "copy_cpu_micros_per_row",
+            "end_to_end_cpu_micros_per_event",
+        ] {
+            if summary[name]["min"].as_f64().is_some_and(|min| min > 0.0) {
+                record(&format!("{name}_spread_pct"), &summary[name]["spread_pct"]);
+            }
+        }
+    }
+}
+
 /// Builds the stored payload from a validated manifest and its report files.
 ///
-/// Reports keep allowlisted configuration keys with scalar values and every
-/// other top-level finite number as a metric. Strings outside the config
-/// allowlist, nested objects and arrays are dropped.
+/// Keeps scalar configuration, top-level finite measurements and a fixed
+/// selection of numeric benchmark details.
 pub(super) fn benchmark_payload(
     manifest: &BenchmarkManifest,
     reports: &BTreeMap<String, Vec<u8>>,
@@ -307,6 +352,7 @@ pub(super) fn benchmark_payload(
 
         let mut config = Map::new();
         let mut metrics = Map::new();
+        benchmark_details(&report, &mut metrics);
         for (key, value) in report {
             if CONFIG_KEYS.contains(&key.as_str()) {
                 let keep = match &value {
@@ -315,9 +361,22 @@ pub(super) fn benchmark_payload(
                     _ => false,
                 };
                 if keep {
+                    // The read-only benchmark_metric view exposes only numbers.
+                    // Preserve the typed config and make its numeric settings
+                    // available for matching comparable nightly runs.
+                    match &value {
+                        Value::Bool(enabled) => {
+                            metrics.insert(format!("config_{key}"), json!(u8::from(*enabled)));
+                        }
+                        Value::Number(_) if value.as_f64().is_some_and(f64::is_finite) => {
+                            metrics.insert(format!("config_{key}"), value.clone());
+                        }
+                        _ => {}
+                    }
                     config.insert(key, value);
                 }
-            } else if !DROPPED_METRICS.contains(&key.as_str())
+            } else if !key.starts_with("config_")
+                && !DROPPED_METRICS.contains(&key.as_str())
                 && value.as_f64().is_some_and(f64::is_finite)
             {
                 metrics.insert(key, value);
@@ -968,6 +1027,32 @@ mod tests {
     }
 
     #[test]
+    fn benchmark_series_use_matrix_names_even_when_reports_use_snake_case() {
+        for (destination, report_name) in [
+            ("null", "null"),
+            ("bigquery", "big_query"),
+            ("clickhouse", "click_house"),
+            ("ducklake", "duck_lake"),
+            ("snowflake", "snowflake"),
+        ] {
+            let mut manifest = manifest_json(Value::Null);
+            manifest["destination"] = json!(destination);
+            let manifest = parse(&manifest).unwrap();
+            let report = json!({ "destination": report_name, "rows_per_second": 100 });
+            let reports = BTreeMap::from([(
+                "table_copy.json".to_owned(),
+                serde_json::to_vec(&report).unwrap(),
+            )]);
+
+            let payload = benchmark_payload(&manifest, &reports).unwrap();
+
+            assert_eq!(manifest.job_name(), format!("Benchmark ({destination})"));
+            assert_eq!(payload["destination"], destination);
+            assert_eq!(payload["reports"]["table_copy"]["metrics"]["rows_per_second"], 100);
+        }
+    }
+
+    #[test]
     fn payload_keeps_allowlisted_config_and_numeric_metrics() {
         let manifest = parse(&manifest_json(Value::Null)).unwrap();
         let report = json!({
@@ -991,13 +1076,56 @@ mod tests {
             payload["reports"]["table_copy"],
             json!({
                 "config": { "destination": "snowflake", "table_count": 9, "memory_backpressure_enabled": false },
-                "metrics": { "rows_per_second": 139_652.5, "total_ms": 35_000 },
+                "metrics": { "rows_per_second": 139_652.5, "total_ms": 35_000,
+                    "config_table_count": 9, "config_memory_backpressure_enabled": 0 },
             })
         );
         assert_eq!(
             payload["runner"],
             json!({ "label": "blacksmith-16vcpu-ubuntu-2404", "cpus": 16, "memory_bytes": 1 })
         );
+    }
+
+    #[test]
+    fn benchmark_details_keep_only_selected_numeric_measurements() {
+        let report = json!({
+            "sample_count": 3,
+            "sample_summary": {
+                "rows_per_second": { "min": 100, "spread_pct": 12.5, "values": [100, 105, 112.5] },
+                "end_to_end_with_shutdown_events_per_second": { "min": 80, "spread_pct": 0 },
+                "copy_cpu_micros_per_row": { "min": 0, "spread_pct": 0 },
+                "other": { "min": 1, "spread_pct": 10 },
+            },
+            "destination_stats": {
+                "table_row_batches": 12, "inserts": 40, "updates": 0, "deletes": -1,
+                "event_batches": 5, "max_event_batch_size": "unknown", "unrelated": 20,
+            },
+            "ducklake_files": { "file_count": 2, "p95_bytes": 1000, "other": 1 },
+        });
+        let mut metrics = Map::new();
+        benchmark_details(report.as_object().unwrap(), &mut metrics);
+        assert_eq!(
+            Value::Object(metrics),
+            json!({
+                "rows_per_second_spread_pct": 12.5,
+                "end_to_end_with_shutdown_events_per_second_spread_pct": 0,
+                "table_row_batches": 12, "inserts": 40, "updates": 0, "event_batches": 5,
+                "ducklake_file_count": 2, "ducklake_file_p95_bytes": 1000,
+            })
+        );
+    }
+
+    #[test]
+    fn benchmark_details_omit_single_sample_spread_and_malformed_stats() {
+        let report = json!({
+            "sample_count": 1,
+            "sample_summary": { "rows_per_second": { "min": 100, "spread_pct": 0 } },
+            "destination_stats": [],
+            "ducklake_files": null,
+        });
+        let mut metrics = Map::new();
+        benchmark_details(report.as_object().unwrap(), &mut metrics);
+        assert!(metrics.is_empty());
     }
 
     #[test]

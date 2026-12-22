@@ -25,7 +25,8 @@ use etl::{
     error::EtlResult,
     event::Event,
     schema::{ReplicatedTableSchema, TableId},
-    test_utils::store::TestStore,
+    store::TableStateType,
+    test_utils::{notify::TimedNotify, store::TestStore},
 };
 use etl_config::{
     Environment,
@@ -35,7 +36,9 @@ use etl_config::{
     },
 };
 #[cfg(feature = "bigquery")]
-use etl_destinations::bigquery::BigQueryDestination;
+use etl_destinations::bigquery::{
+    BigQueryClient, BigQueryDestination, benchmarking::BenchmarkDataset,
+};
 #[cfg(feature = "clickhouse")]
 use etl_destinations::clickhouse::{
     ClickHouseClientConfig, ClickHouseDestination, ClickHouseInserterConfig,
@@ -53,7 +56,7 @@ use sqlx::{
     Connection, Executor, PgConnection, PgPool,
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
-use tokio::sync::Notify;
+use tokio::task::JoinSet;
 use tracing::{info, warn};
 #[cfg(any(feature = "clickhouse", feature = "ducklake"))]
 use url::Url;
@@ -112,6 +115,76 @@ pub enum DestinationType {
     /// Use Snowflake as the destination.
     #[value(name = "snowflake")]
     Snowflake,
+}
+
+/// The destination label shared by both benchmark summaries.
+pub(crate) fn destination_label(destination: DestinationType) -> &'static str {
+    match destination {
+        DestinationType::Null => "null",
+        DestinationType::BigQuery => "bigquery",
+        DestinationType::ClickHouse => "clickhouse",
+        DestinationType::DuckLake => "ducklake",
+        DestinationType::Snowflake => "snowflake",
+    }
+}
+
+/// Copy measures completion of the snapshot. CDC starts after sync handoff.
+pub(crate) enum TableWait {
+    Copy,
+    Sync,
+}
+
+pub(crate) struct TableNotifications {
+    table_id: u32,
+    finished: TimedNotify,
+    errored: TimedNotify,
+}
+
+impl TableWait {
+    /// Register both outcomes before starting the pipeline.
+    pub(crate) async fn register(
+        self,
+        store: &TestStore,
+        table_ids: &[u32],
+    ) -> Vec<TableNotifications> {
+        let mut notifications = Vec::with_capacity(table_ids.len());
+        for &table_id in table_ids {
+            let id = TableId::new(table_id);
+            let finished = match self {
+                Self::Copy => {
+                    store.notify_on_table_state_type(id, TableStateType::FinishedCopy).await
+                }
+                Self::Sync => store.notify_on_table_sync_complete(id).await,
+            };
+            let errored = store.notify_on_table_state_type(id, TableStateType::Errored).await;
+            notifications.push(TableNotifications { table_id, finished, errored });
+        }
+        notifications
+    }
+}
+
+/// Fail on the first errored table and stop the other waiters.
+pub(crate) async fn wait_for_tables(notifications: Vec<TableNotifications>) -> Result<()> {
+    let mut tasks = JoinSet::new();
+    for TableNotifications { table_id, finished, errored } in notifications {
+        tasks.spawn(async move {
+            tokio::select! {
+                biased;
+
+                () = errored.inner().notified() => bail!("Table {table_id} entered errored state"),
+                () = finished.inner().notified() => Ok(()),
+            }
+        });
+    }
+
+    while let Some(result) = tasks.join_next().await {
+        if let Err(error) = result.context("Table wait task panicked").flatten() {
+            tasks.shutdown().await;
+            return Err(error);
+        }
+    }
+
+    Ok(())
 }
 
 /// Postgres connection arguments shared by benchmark commands.
@@ -187,19 +260,20 @@ pub struct DestinationArgs {
     pub destination: DestinationType,
     /// BigQuery project ID.
     #[arg(long)]
-    pub bq_project_id: Option<String>,
-    /// BigQuery dataset ID.
-    #[arg(long)]
-    pub bq_dataset_id: Option<String>,
+    pub bigquery_project_id: Option<String>,
     /// BigQuery service account key file path.
     #[arg(long)]
-    pub bq_sa_key_file: Option<String>,
+    pub bigquery_sa_key_file: Option<String>,
+    /// Recover abandoned CI datasets after the sample.
+    #[cfg(feature = "bigquery")]
+    #[arg(long)]
+    pub bigquery_cleanup_stale: bool,
     /// BigQuery maximum staleness in minutes.
     #[arg(long)]
-    pub bq_max_staleness_mins: Option<u16>,
+    pub bigquery_max_staleness_mins: Option<u16>,
     /// BigQuery connection pool size.
     #[arg(long, default_value = "32")]
-    pub bq_connection_pool_size: NonZeroU16,
+    pub bigquery_connection_pool_size: NonZeroU16,
     /// ClickHouse HTTP URL (for example, `http://localhost:8123`).
     #[arg(long)]
     pub clickhouse_url: Option<String>,
@@ -287,7 +361,6 @@ struct DestinationStats {
     total_event_bytes: AtomicU64,
     event_batches: AtomicU64,
     max_event_batch_size: AtomicU64,
-    cdc_target: AtomicU64,
 }
 
 impl DestinationStats {
@@ -346,17 +419,12 @@ struct EventBatchCounts {
 pub struct CountingDestination<D> {
     inner: D,
     stats: Arc<DestinationStats>,
-    notify: Arc<Notify>,
 }
 
 impl<D> CountingDestination<D> {
     /// Wraps a destination in lightweight benchmark counters.
     pub fn new(inner: D) -> Self {
-        Self {
-            inner,
-            stats: Arc::new(DestinationStats::default()),
-            notify: Arc::new(Notify::new()),
-        }
+        Self { inner, stats: Arc::new(DestinationStats::default()) }
     }
 
     /// Returns the current destination counter snapshot.
@@ -367,26 +435,6 @@ impl<D> CountingDestination<D> {
     /// Resets CDC counters without touching table-copy counters.
     pub fn reset_cdc_stats(&self) {
         self.stats.reset_cdc();
-    }
-
-    /// Sets the CDC row-event target used by [`Self::wait_for_cdc_target`].
-    pub fn set_cdc_target(&self, target: u64) {
-        self.stats.cdc_target.store(target, Ordering::Release);
-        if self.stats.cdc_data_events.load(Ordering::Acquire) >= target {
-            self.notify.notify_waiters();
-        }
-    }
-
-    /// Waits until the configured CDC target has been observed.
-    pub async fn wait_for_cdc_target(&self) {
-        loop {
-            let target = self.stats.cdc_target.load(Ordering::Acquire);
-            if self.stats.cdc_data_events.load(Ordering::Acquire) >= target {
-                return;
-            }
-
-            self.notify.notified().await;
-        }
     }
 
     fn count_events(stats: &DestinationStats, counts: &EventBatchCounts) {
@@ -470,11 +518,6 @@ where
         self.inner.write_events(events, durability, async_result).await?;
 
         Self::count_events(&self.stats, &counts);
-        let target = self.stats.cdc_target.load(Ordering::Acquire);
-        if self.stats.cdc_data_events.load(Ordering::Acquire) >= target {
-            self.notify.notify_waiters();
-        }
-
         Ok(())
     }
 }
@@ -526,7 +569,7 @@ pub enum BenchDestination {
     Null(CountingDestination<NullDestination>),
     /// BigQuery destination variant.
     #[cfg(feature = "bigquery")]
-    BigQuery(Box<CountingDestination<BigQueryDestination<TestStore>>>),
+    BigQuery(Box<CountingDestination<BigQueryDestination<TestStore>>>, Arc<BenchmarkDataset>),
     /// ClickHouse destination variant.
     #[cfg(feature = "clickhouse")]
     ClickHouse(CountingDestination<ClickHouseDestination<TestStore>>),
@@ -568,33 +611,35 @@ impl BenchDestination {
                 install_crypto_provider();
 
                 let project_id = destination_args
-                    .bq_project_id
+                    .bigquery_project_id
                     .clone()
                     .filter(|project_id| !project_id.trim().is_empty())
                     .context("BigQuery project ID is required for BigQuery benchmarks")?;
-                let dataset_id = destination_args
-                    .bq_dataset_id
-                    .clone()
-                    .filter(|dataset_id| !dataset_id.trim().is_empty())
-                    .context("BigQuery dataset ID is required for BigQuery benchmarks")?;
                 let sa_key_file = destination_args
-                    .bq_sa_key_file
+                    .bigquery_sa_key_file
                     .clone()
                     .filter(|sa_key_file| !sa_key_file.trim().is_empty())
                     .context("BigQuery service account key file is required")?;
 
-                let destination = BigQueryDestination::new_with_key_path(
+                let client = BigQueryClient::new_with_key_path(
                     project_id,
-                    dataset_id,
                     &sa_key_file,
-                    destination_args.bq_max_staleness_mins,
-                    destination_args.bq_connection_pool_size,
-                    pipeline_id.into(),
-                    store,
+                    destination_args.bigquery_connection_pool_size,
                 )
                 .await?;
+                let dataset = client.create_benchmark_dataset().await?;
+                let destination = BigQueryDestination::new(
+                    client,
+                    dataset.id().to_owned(),
+                    destination_args.bigquery_max_staleness_mins,
+                    pipeline_id.into(),
+                    store,
+                );
 
-                Ok(Self::BigQuery(Box::new(CountingDestination::new(destination))))
+                Ok(Self::BigQuery(
+                    Box::new(CountingDestination::new(destination)),
+                    Arc::new(dataset),
+                ))
             }
             #[cfg(not(feature = "bigquery"))]
             DestinationType::BigQuery => {
@@ -719,7 +764,7 @@ impl BenchDestination {
         match self {
             Self::Null(destination) => destination.stats(),
             #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => destination.stats(),
+            Self::BigQuery(destination, _) => destination.stats(),
             #[cfg(feature = "clickhouse")]
             Self::ClickHouse(destination) => destination.stats(),
             #[cfg(feature = "ducklake")]
@@ -744,43 +789,13 @@ impl BenchDestination {
         match self {
             Self::Null(destination) => destination.reset_cdc_stats(),
             #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => destination.reset_cdc_stats(),
+            Self::BigQuery(destination, _) => destination.reset_cdc_stats(),
             #[cfg(feature = "clickhouse")]
             Self::ClickHouse(destination) => destination.reset_cdc_stats(),
             #[cfg(feature = "ducklake")]
             Self::DuckLake(destination) => destination.reset_cdc_stats(),
             #[cfg(feature = "snowflake")]
             Self::Snowflake(destination) => destination.reset_cdc_stats(),
-        }
-    }
-
-    /// Sets the target number of CDC mutation events.
-    pub fn set_cdc_target(&self, target: u64) {
-        match self {
-            Self::Null(destination) => destination.set_cdc_target(target),
-            #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => destination.set_cdc_target(target),
-            #[cfg(feature = "clickhouse")]
-            Self::ClickHouse(destination) => destination.set_cdc_target(target),
-            #[cfg(feature = "ducklake")]
-            Self::DuckLake(destination) => destination.set_cdc_target(target),
-            #[cfg(feature = "snowflake")]
-            Self::Snowflake(destination) => destination.set_cdc_target(target),
-        }
-    }
-
-    /// Waits for the configured CDC target.
-    pub async fn wait_for_cdc_target(&self) {
-        match self {
-            Self::Null(destination) => destination.wait_for_cdc_target().await,
-            #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => destination.wait_for_cdc_target().await,
-            #[cfg(feature = "clickhouse")]
-            Self::ClickHouse(destination) => destination.wait_for_cdc_target().await,
-            #[cfg(feature = "ducklake")]
-            Self::DuckLake(destination) => destination.wait_for_cdc_target().await,
-            #[cfg(feature = "snowflake")]
-            Self::Snowflake(destination) => destination.wait_for_cdc_target().await,
         }
     }
 }
@@ -794,7 +809,7 @@ impl Destination for BenchDestination {
         match self {
             Self::Null(destination) => destination.shutdown().await,
             #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => destination.shutdown().await,
+            Self::BigQuery(destination, _) => destination.shutdown().await,
             #[cfg(feature = "clickhouse")]
             Self::ClickHouse(destination) => destination.shutdown().await,
             #[cfg(feature = "ducklake")]
@@ -808,7 +823,7 @@ impl Destination for BenchDestination {
         match self {
             Self::Null(destination) => destination.abort_table_copy(table_id).await,
             #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => destination.abort_table_copy(table_id).await,
+            Self::BigQuery(destination, _) => destination.abort_table_copy(table_id).await,
             #[cfg(feature = "clickhouse")]
             Self::ClickHouse(destination) => destination.abort_table_copy(table_id).await,
             #[cfg(feature = "ducklake")]
@@ -828,7 +843,7 @@ impl Destination for BenchDestination {
                 destination.drop_table_for_copy(replicated_table_schema, async_result).await
             }
             #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => {
+            Self::BigQuery(destination, _) => {
                 destination.drop_table_for_copy(replicated_table_schema, async_result).await
             }
             #[cfg(feature = "clickhouse")]
@@ -860,7 +875,7 @@ impl Destination for BenchDestination {
                     .await
             }
             #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => {
+            Self::BigQuery(destination, _) => {
                 destination
                     .write_table_rows(replicated_table_schema, batch_id, table_rows, async_result)
                     .await
@@ -897,7 +912,7 @@ impl Destination for BenchDestination {
                 destination.write_events(events, durability, async_result).await
             }
             #[cfg(feature = "bigquery")]
-            Self::BigQuery(destination) => {
+            Self::BigQuery(destination, _) => {
                 destination.write_events(events, durability, async_result).await
             }
             #[cfg(feature = "clickhouse")]
@@ -1052,18 +1067,52 @@ pub async fn cleanup_replication_slots(
     Ok(())
 }
 
+/// Cleanup follows pipeline shutdown even on failure. Only the workload and
+/// shutdown determine whether the measurement is valid.
+pub(crate) async fn cleanup_sample(
+    destination: &BenchDestination,
+    args: &DestinationArgs,
+    pg: &PgConnectionArgs,
+    pipeline_id: &str,
+    table_ids: &[u32],
+) {
+    for result in [
+        cleanup_replication_slots(pg, pipeline_id, table_ids).await,
+        cleanup_destination(destination, args, pipeline_id).await,
+    ] {
+        if let Err(error) = result {
+            warn!(error = %error, "benchmark cleanup failed");
+            eprintln!("warning: benchmark cleanup failed");
+        }
+    }
+}
+
 /// Drops the destination state created by a benchmark run.
 #[cfg_attr(
     not(any(feature = "clickhouse", feature = "snowflake")),
     expect(
         unused_variables,
-        reason = "only ClickHouse and Snowflake runs create destination state"
+        reason = "only ClickHouse and Snowflake cleanup need the pipeline ID"
     )
 )]
-pub async fn cleanup_destination(
+async fn cleanup_destination(
+    destination: &BenchDestination,
     destination_args: &DestinationArgs,
     pipeline_id: &str,
 ) -> Result<()> {
+    #[cfg(feature = "bigquery")]
+    if let BenchDestination::BigQuery(_, dataset) = destination {
+        let recovery = if destination_args.bigquery_cleanup_stale {
+            dataset.cleanup_stale().await.context("Failed to recover abandoned BigQuery datasets")
+        } else {
+            Ok(())
+        };
+        let cleanup = dataset.cleanup().await.context("Failed to delete BigQuery sample dataset");
+        return finish_run(cleanup, [recovery]);
+    }
+    #[cfg(not(feature = "bigquery"))]
+    let _ = destination;
+
     #[cfg(feature = "clickhouse")]
     if matches!(destination_args.destination, DestinationType::ClickHouse) {
         let url = destination_args

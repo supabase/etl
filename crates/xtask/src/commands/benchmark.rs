@@ -9,6 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use pg_escape::{quote_identifier, quote_literal};
+use reqwest::Url;
 use serde_json::{Map, Number, Value};
 
 const DEFAULT_DB_HOST: &str = "localhost";
@@ -70,14 +71,14 @@ pub(crate) struct BenchmarkArgs {
     #[arg(long, value_enum, default_value = "null")]
     destination: Destination,
     /// BigQuery project ID.
-    #[arg(long, env = "BQ_PROJECT_ID")]
-    bq_project_id: Option<String>,
-    /// BigQuery dataset ID.
-    #[arg(long, env = "BQ_DATASET_ID")]
-    bq_dataset_id: Option<String>,
+    #[arg(long, env = "BENCH_BIGQUERY_PROJECT_ID")]
+    bigquery_project_id: Option<String>,
+    /// Recover abandoned CI datasets once during the first copy sample.
+    #[arg(long, env = "BENCH_BIGQUERY_CLEANUP_STALE")]
+    bigquery_cleanup_stale: bool,
     /// BigQuery service account key file.
-    #[arg(long, env = "BQ_SA_KEY_FILE")]
-    bq_sa_key_file: Option<PathBuf>,
+    #[arg(long, env = "BENCH_BIGQUERY_SA_KEY_FILE")]
+    bigquery_sa_key_file: Option<PathBuf>,
     /// ClickHouse HTTP URL (for example, `http://localhost:8123`).
     #[arg(long, env = "BENCH_CLICKHOUSE_URL", hide_env_values = true)]
     clickhouse_url: Option<String>,
@@ -142,8 +143,18 @@ enum Destination {
     BigQuery,
     #[value(name = "clickhouse")]
     ClickHouse,
+    #[value(name = "ducklake")]
+    DuckLake,
     #[value(name = "snowflake")]
     Snowflake,
+}
+
+/// The two workloads share sample ordering, source tables and destination
+/// setup.
+#[derive(Clone, Copy)]
+enum Workload {
+    Copy { expected_rows: u64 },
+    Streaming { threads: u16 },
 }
 
 /// Which checkout a benchmark sample runs from.
@@ -188,8 +199,8 @@ impl BenchmarkArgs {
                     .context("failed to resolve benchmark baseline dir")?,
             );
         }
-        if let Some(sa_key_file) = self.bq_sa_key_file.take() {
-            self.bq_sa_key_file =
+        if let Some(sa_key_file) = self.bigquery_sa_key_file.take() {
+            self.bigquery_sa_key_file =
                 Some(path::absolute(&sa_key_file).context("failed to resolve BigQuery key file")?);
         }
 
@@ -243,13 +254,13 @@ impl BenchmarkArgs {
             print_skip("TPC-C data", "selected benchmarks do not need it");
         }
 
+        let selected_tables = self.validated_tpcc_tables()?;
+        let table_ids = self.fetch_table_ids(&selected_tables)?;
         let mut table_copy_report = None;
         let mut table_streaming_report = None;
 
         if !self.skip_table_copy {
             print_phase("Table copy", "preparing publication and row counts");
-            let selected_tables = self.validated_tpcc_tables()?;
-            let table_ids = self.fetch_table_ids(&selected_tables)?;
             let expected_row_count = self.fetch_expected_row_count(&selected_tables)?;
             print_phase(
                 "Table copy",
@@ -260,10 +271,10 @@ impl BenchmarkArgs {
                 ),
             );
 
-            table_copy_report = Some(self.run_table_copy_samples(
+            table_copy_report = Some(self.run_samples(
+                Workload::Copy { expected_rows: expected_row_count },
                 &selected_tables,
                 &table_ids,
-                expected_row_count,
                 pipeline_id_base,
             )?);
             print_done("Table copy", "finished");
@@ -272,9 +283,21 @@ impl BenchmarkArgs {
         }
 
         if !self.skip_table_streaming {
+            let warehouses =
+                self.psql_query(&self.database, "select count(*) from public.warehouse")?;
+            if warehouses.trim().parse::<u64>()? != u64::from(self.warehouses) {
+                bail!(
+                    "TPC-C warehouse count differs from --warehouses; use matching prepared data \
+                     or --force-prepare"
+                );
+            }
             print_phase("Table streaming", "preparing benchmark");
-            table_streaming_report =
-                Some(self.run_table_streaming_samples(tpcc_threads, pipeline_id_base)?);
+            table_streaming_report = Some(self.run_samples(
+                Workload::Streaming { threads: tpcc_threads },
+                &selected_tables,
+                &table_ids,
+                pipeline_id_base,
+            )?);
             print_done("Table streaming", "finished");
         } else {
             print_skip("Table streaming", "disabled by flag");
@@ -297,6 +320,10 @@ impl BenchmarkArgs {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.tpcc_threads == Some(0) {
+            bail!("--tpcc-threads must be greater than 0");
+        }
+
         if self.warehouses == 0 {
             bail!("--warehouses must be greater than 0");
         }
@@ -336,19 +363,19 @@ impl BenchmarkArgs {
         }
 
         if matches!(self.destination, Destination::BigQuery) {
-            if self.bq_project_id.as_deref().is_none_or(|project_id| project_id.trim().is_empty()) {
-                bail!("--bq-project-id is required for --destination bigquery");
+            if self
+                .bigquery_project_id
+                .as_deref()
+                .is_none_or(|project_id| project_id.trim().is_empty())
+            {
+                bail!("--bigquery-project-id is required for --destination bigquery");
             }
 
-            if self.bq_dataset_id.as_deref().is_none_or(|dataset_id| dataset_id.trim().is_empty()) {
-                bail!("--bq-dataset-id is required for --destination bigquery");
-            }
-
-            let Some(sa_key_file) = &self.bq_sa_key_file else {
-                bail!("--bq-sa-key-file is required for --destination bigquery");
+            let Some(sa_key_file) = &self.bigquery_sa_key_file else {
+                bail!("--bigquery-sa-key-file is required for --destination bigquery");
             };
 
-            if !sa_key_file.exists() {
+            if !sa_key_file.is_file() {
                 bail!(
                     "BigQuery service account key file does not exist: {}",
                     sa_key_file.display()
@@ -485,6 +512,9 @@ impl BenchmarkArgs {
     fn validated_tpcc_tables(&self) -> Result<Vec<String>> {
         let mut tables = Vec::with_capacity(self.tpcc_tables.len());
         for table in &self.tpcc_tables {
+            if tables.contains(table) {
+                bail!("duplicate TPC-C table '{table}'");
+            }
             match table.as_str() {
                 "customer" | "district" | "item" | "new_order" | "order_line" | "orders"
                 | "stock" | "warehouse" => tables.push(table.clone()),
@@ -508,8 +538,8 @@ impl BenchmarkArgs {
             ),
         )?;
         let table_ids = table_ids.trim().to_owned();
-        if table_ids.is_empty() {
-            bail!("could not find selected TPC-C table IDs");
+        if table_ids.is_empty() || table_ids.split(',').count() != tables.len() {
+            bail!("could not resolve all selected TPC-C table IDs");
         }
 
         Ok(table_ids)
@@ -526,209 +556,113 @@ impl BenchmarkArgs {
         Ok(count.trim().parse()?)
     }
 
-    fn create_publication(&self, publication_name: &str, tables: &[String]) -> Result<()> {
-        let publication_name = quote_identifier(publication_name);
+    /// All samples use the same source schema, tuning and ordering. Streaming
+    /// mutates TPC-C, so each streaming sample runs against its own clone.
+    fn run_samples(
+        &self,
+        workload: Workload,
+        tables: &[String],
+        table_ids: &str,
+        pipeline_id_base: u64,
+    ) -> Result<Value> {
+        let (binary, offset) = match workload {
+            Workload::Copy { .. } => ("table_copy", 0),
+            Workload::Streaming { .. } => ("table_streaming", 1),
+        };
         let table_list = tables
             .iter()
-            .map(|table| quote_identifier(table).into_owned())
+            .map(|name| quote_identifier(name).into_owned())
             .collect::<Vec<_>>()
             .join(", ");
-        self.psql_status(
-            &self.database,
-            &format!(
-                "drop publication if exists {publication_name}; create publication \
-                 {publication_name} for table {table_list};"
-            ),
-        )
-        .context("failed to create benchmark publication")
-    }
-
-    fn drop_publication(&self, publication_name: &str) -> Result<()> {
-        let publication_name = quote_identifier(publication_name);
-        self.psql_status(&self.database, &format!("drop publication if exists {publication_name}"))
-            .context("failed to drop benchmark publication")
-    }
-
-    fn run_table_copy_samples(
-        &self,
-        selected_tables: &[String],
-        table_ids: &str,
-        expected_row_count: u64,
-        pipeline_id_base: u64,
-    ) -> Result<Value> {
-        let mut measured_reports = SampleReports::default();
-        for sample_idx in 0..self.total_sample_count() {
-            for &checkout in self.sample_checkouts(sample_idx) {
+        let mut measured = SampleReports::default();
+        for index in 0..self.total_sample_count() {
+            for &checkout in self.sample_checkouts(index) {
                 let pipeline_id = sample_pipeline_id(
                     pipeline_id_base,
-                    0,
-                    self.sample_run_index(checkout, sample_idx),
+                    offset,
+                    self.sample_run_index(checkout, index),
                 )?;
-                let publication_name = format!("bench_pub_{pipeline_id}");
-                let sample_report_path =
-                    self.sample_report_path("table_copy", checkout, sample_idx.saturating_add(1));
-                let sample_label = self.sample_label(checkout, sample_idx);
+                let publication = format!("bench_pub_{pipeline_id}");
+                let report_path = self.sample_report_path(binary, checkout, index + 1);
+                let label = self.sample_label(checkout, index);
+                print_phase(binary, &format!("{label} running"));
 
-                print_phase("Table copy", &format!("{sample_label} creating publication"));
-                self.create_publication(&publication_name, selected_tables)?;
-                print_phase("Table copy", &format!("{sample_label} running"));
-                let report = self.run_table_copy(
-                    checkout,
-                    &publication_name,
-                    table_ids,
-                    expected_row_count,
-                    &pipeline_id,
-                    sample_report_path.clone(),
-                )?;
-                self.drop_publication(&publication_name)?;
-                remove_sample_report(&sample_report_path)?;
-                print_sample_result("table_copy", &sample_label, &report);
+                let run = |database: &str| {
+                    let mut args =
+                        vec!["--log-target".to_owned(), "terminal".to_owned(), "run".to_owned()];
+                    self.push_common_benchmark_args(database, &mut args);
+                    self.push_tuning_args(&mut args);
+                    args.extend([
+                        "--report-path".to_owned(),
+                        report_path.display().to_string(),
+                        "--pipeline-id".to_owned(),
+                        pipeline_id.clone(),
+                        "--publication-name".to_owned(),
+                        publication.clone(),
+                        "--table-ids".to_owned(),
+                        table_ids.to_owned(),
+                    ]);
+                    self.push_workload_args(&mut args, workload, index, checkout);
 
-                if self.is_warmup_sample(sample_idx) {
-                    print_skip("Table copy", &format!("{sample_label} discarded as warmup"));
+                    let name = quote_identifier(&publication);
+                    self.psql_status(
+                        database,
+                        &format!("create publication {name} for table {table_list}"),
+                    )
+                    .context("failed to create benchmark publication")?;
+                    let result =
+                        self.run_sample(binary, checkout, &pipeline_id, args, &report_path);
+                    // The temporary streaming database owns its publication.
+                    if matches!(workload, Workload::Copy { .. })
+                        && self
+                            .psql_status(database, &format!("drop publication if exists {name}"))
+                            .is_err()
+                    {
+                        eprintln!("warning: failed to remove benchmark publication");
+                    }
+                    result
+                };
+
+                let report = match workload {
+                    Workload::Copy { .. } => run(&self.database)?,
+                    Workload::Streaming { .. } => self.with_sample_database(
+                        &format!("bench_streaming_{pipeline_id}"),
+                        Some(&self.database),
+                        run,
+                    )?,
+                };
+                remove_sample_report(&report_path)?;
+                print_sample_result(binary, &label, &report);
+                if self.is_warmup_sample(index) {
+                    print_skip(binary, &format!("{label} discarded as warmup"));
                 } else {
-                    measured_reports.push(checkout, report);
+                    measured.push(checkout, report);
                 }
             }
         }
-
-        self.write_aggregate_reports("table_copy", &measured_reports)
+        self.write_aggregate_reports(binary, &measured)
     }
 
-    fn run_table_copy(
+    /// PostgreSQL clones preserve the table OIDs used by ETL. Create-only
+    /// setup ensures cleanup cannot drop a pre-existing database on collision.
+    fn with_sample_database(
         &self,
-        checkout: Checkout,
-        publication_name: &str,
-        table_ids: &str,
-        expected_row_count: u64,
-        pipeline_id: &str,
-        report_path: PathBuf,
+        database: &str,
+        template: Option<&str>,
+        run: impl FnOnce(&str) -> Result<Value>,
     ) -> Result<Value> {
-        let mut args = vec!["--log-target".to_owned(), "terminal".to_owned(), "run".to_owned()];
-        self.push_common_benchmark_args(&mut args);
-        self.push_tuning_args(&mut args);
-        self.push_destination_args(&mut args);
-        args.extend([
-            "--report-path".to_owned(),
-            report_path.display().to_string(),
-            "--pipeline-id".to_owned(),
-            pipeline_id.to_owned(),
-            "--publication-name".to_owned(),
-            publication_name.to_owned(),
-            "--table-ids".to_owned(),
-            table_ids.to_owned(),
-            "--expected-row-count".to_owned(),
-            expected_row_count.to_string(),
-        ]);
-
-        run_benchmark_binary(
-            "table_copy",
-            self.destination,
-            &args,
-            &report_path,
-            self.checkout_dir(checkout),
-        )
-    }
-
-    fn run_table_streaming_samples(
-        &self,
-        tpcc_threads: u16,
-        pipeline_id_base: u64,
-    ) -> Result<Value> {
-        let selected_tables = self.validated_tpcc_tables()?;
-        let mut measured_reports = SampleReports::default();
-        for sample_idx in 0..self.total_sample_count() {
-            for &checkout in self.sample_checkouts(sample_idx) {
-                let pipeline_id = sample_pipeline_id(
-                    pipeline_id_base,
-                    1,
-                    self.sample_run_index(checkout, sample_idx),
-                )?;
-                let publication_name = format!("bench_streaming_pub_{pipeline_id}");
-                let sample_report_path = self.sample_report_path(
-                    "table_streaming",
-                    checkout,
-                    sample_idx.saturating_add(1),
-                );
-                let sample_label = self.sample_label(checkout, sample_idx);
-
-                print_phase("Table streaming", &format!("{sample_label} preparing"));
-                let report = self.run_table_streaming(
-                    checkout,
-                    &publication_name,
-                    tpcc_threads,
-                    &pipeline_id,
-                    &selected_tables,
-                    sample_report_path.clone(),
-                )?;
-                self.drop_publication(&publication_name)?;
-                remove_sample_report(&sample_report_path)?;
-                print_sample_result("table_streaming", &sample_label, &report);
-
-                if self.is_warmup_sample(sample_idx) {
-                    print_skip("Table streaming", &format!("{sample_label} discarded as warmup"));
-                } else {
-                    measured_reports.push(checkout, report);
-                }
-            }
+        let name = quote_identifier(database);
+        let source =
+            template.map(|db| format!(" template {}", quote_identifier(db))).unwrap_or_default();
+        let control = if template == Some("postgres") { "template1" } else { "postgres" };
+        self.psql_status(control, &format!("create database {name}{source}")).context(
+            "failed to create sample database; close other connections to the TPC-C template",
+        )?;
+        let result = run(database);
+        if self.psql_status(control, &format!("drop database {name}")).is_err() {
+            eprintln!("warning: failed to remove sample database {database}");
         }
-
-        self.write_aggregate_reports("table_streaming", &measured_reports)
-    }
-
-    fn run_table_streaming(
-        &self,
-        checkout: Checkout,
-        publication_name: &str,
-        tpcc_threads: u16,
-        pipeline_id: &str,
-        selected_tables: &[String],
-        report_path: PathBuf,
-    ) -> Result<Value> {
-        let mut args = vec!["--log-target".to_owned(), "terminal".to_owned(), "run".to_owned()];
-        self.push_common_benchmark_args(&mut args);
-        self.push_tuning_args(&mut args);
-        self.push_destination_args(&mut args);
-        args.extend([
-            "--report-path".to_owned(),
-            report_path.display().to_string(),
-            "--pipeline-id".to_owned(),
-            pipeline_id.to_owned(),
-            "--publication-name".to_owned(),
-            publication_name.to_owned(),
-            "--tpcc-warehouses".to_owned(),
-            self.warehouses.to_string(),
-            "--tpcc-threads".to_owned(),
-            tpcc_threads.to_string(),
-            "--drain-quiet-ms".to_owned(),
-            self.streaming_drain_quiet_ms.to_string(),
-        ]);
-
-        let table_ids = self.fetch_table_ids(selected_tables)?;
-        self.create_publication(publication_name, selected_tables)?;
-        let duration_seconds =
-            self.streaming_duration_seconds.unwrap_or(DEFAULT_STREAMING_DURATION_SECONDS);
-        print_phase(
-            "Table streaming",
-            &format!(
-                "generating TPC-C transactions for {duration_seconds}s across {} tables",
-                selected_tables.len()
-            ),
-        );
-        args.extend([
-            "--table-ids".to_owned(),
-            table_ids,
-            "--duration-seconds".to_owned(),
-            duration_seconds.to_string(),
-        ]);
-
-        run_benchmark_binary(
-            "table_streaming",
-            self.destination,
-            &args,
-            &report_path,
-            self.checkout_dir(checkout),
-        )
+        result
     }
 
     fn total_sample_count(&self) -> usize {
@@ -831,14 +765,47 @@ impl BenchmarkArgs {
         Ok(aggregate)
     }
 
-    fn push_common_benchmark_args(&self, args: &mut Vec<String>) {
+    fn push_workload_args(
+        &self,
+        args: &mut Vec<String>,
+        workload: Workload,
+        index: usize,
+        checkout: Checkout,
+    ) {
+        match workload {
+            Workload::Copy { expected_rows } => {
+                args.extend(["--expected-row-count".to_owned(), expected_rows.to_string()]);
+                if matches!(self.destination, Destination::BigQuery)
+                    && self.bigquery_cleanup_stale
+                    && index == 0
+                    && checkout == Checkout::Candidate
+                {
+                    args.push("--bigquery-cleanup-stale".to_owned());
+                }
+            }
+            Workload::Streaming { threads } => args.extend([
+                "--tpcc-warehouses".to_owned(),
+                self.warehouses.to_string(),
+                "--tpcc-threads".to_owned(),
+                threads.to_string(),
+                "--drain-quiet-ms".to_owned(),
+                self.streaming_drain_quiet_ms.to_string(),
+                "--duration-seconds".to_owned(),
+                self.streaming_duration_seconds
+                    .unwrap_or(DEFAULT_STREAMING_DURATION_SECONDS)
+                    .to_string(),
+            ]),
+        }
+    }
+
+    fn push_common_benchmark_args(&self, database: &str, args: &mut Vec<String>) {
         args.extend([
             "--host".to_owned(),
             self.host.clone(),
             "--port".to_owned(),
             self.port.to_string(),
             "--database".to_owned(),
-            self.database.clone(),
+            database.to_owned(),
             "--username".to_owned(),
             self.username.clone(),
             "--password".to_owned(),
@@ -863,22 +830,71 @@ impl BenchmarkArgs {
         }
     }
 
+    fn run_sample(
+        &self,
+        binary: &str,
+        checkout: Checkout,
+        pipeline_id: &str,
+        mut args: Vec<String>,
+        report_path: &Path,
+    ) -> Result<Value> {
+        self.push_destination_args(&mut args);
+        let run = |args: &[String]| {
+            run_benchmark_binary(
+                binary,
+                self.destination,
+                args,
+                report_path,
+                self.checkout_dir(checkout),
+            )
+        };
+        if !matches!(self.destination, Destination::DuckLake) {
+            return run(&args);
+        }
+
+        // A catalog remembers its data path and replay state. Isolate warmups,
+        // measured samples and baselines, even when they share the source
+        // server.
+        let catalog = format!("bench_ducklake_{pipeline_id}");
+        let data = tempfile::tempdir().context("failed to create DuckLake data directory")?;
+        let data_url = Url::from_directory_path(data.path())
+            .map_err(|()| anyhow::anyhow!("invalid DuckLake data directory"))?;
+        args.extend([
+            "--ducklake-catalog-url".to_owned(),
+            self.ducklake_catalog_url(&catalog)?.into(),
+            "--ducklake-data-path".to_owned(),
+            data_url.into(),
+        ]);
+
+        self.with_sample_database(&catalog, None, |_| run(&args))
+    }
+
+    fn ducklake_catalog_url(&self, catalog: &str) -> Result<Url> {
+        let mut url = Url::parse("postgres://localhost")?;
+        url.set_host(Some(&self.host)).context("invalid catalog host")?;
+        url.set_port(Some(self.port)).map_err(|()| anyhow::anyhow!("invalid catalog port"))?;
+        url.set_username(&self.username).map_err(|()| anyhow::anyhow!("invalid catalog user"))?;
+        url.set_password(Some(&self.password))
+            .map_err(|()| anyhow::anyhow!("invalid catalog password"))?;
+        url.set_path(catalog);
+        Ok(url)
+    }
+
     /// Appends command-line arguments for the selected benchmark destination.
     fn push_destination_args(&self, args: &mut Vec<String>) {
         args.extend(["--destination".to_owned(), self.destination.as_arg().to_owned()]);
 
         match self.destination {
             Destination::BigQuery => {
-                if let Some(project_id) = &self.bq_project_id {
-                    args.extend(["--bq-project-id".to_owned(), project_id.clone()]);
+                if let Some(project_id) = &self.bigquery_project_id {
+                    args.extend(["--bigquery-project-id".to_owned(), project_id.clone()]);
                 }
 
-                if let Some(dataset_id) = &self.bq_dataset_id {
-                    args.extend(["--bq-dataset-id".to_owned(), dataset_id.clone()]);
-                }
-
-                if let Some(sa_key_file) = &self.bq_sa_key_file {
-                    args.extend(["--bq-sa-key-file".to_owned(), sa_key_file.display().to_string()]);
+                if let Some(sa_key_file) = &self.bigquery_sa_key_file {
+                    args.extend([
+                        "--bigquery-sa-key-file".to_owned(),
+                        sa_key_file.display().to_string(),
+                    ]);
                 }
             }
             Destination::ClickHouse => {
@@ -898,8 +914,7 @@ impl BenchmarkArgs {
                     args.extend(["--clickhouse-database".to_owned(), database.clone()]);
                 }
             }
-            Destination::Snowflake => {}
-            Destination::Null => {}
+            Destination::DuckLake | Destination::Snowflake | Destination::Null => {}
         }
     }
 
@@ -924,6 +939,7 @@ impl BenchmarkArgs {
     fn psql_output(&self, database: &str, sql: &str) -> Result<Output> {
         let mut command = Command::new("psql");
         command
+            .arg("-X")
             .args(["-v", "ON_ERROR_STOP=1"])
             .args(["-h", &self.host])
             .args(["-U", &self.username])
@@ -950,6 +966,7 @@ impl Destination {
             Self::Null => "null",
             Self::BigQuery => "bigquery",
             Self::ClickHouse => "clickhouse",
+            Self::DuckLake => "ducklake",
             Self::Snowflake => "snowflake",
         }
     }
@@ -1042,11 +1059,23 @@ fn aggregate_reports(
     warmup_sample_count: usize,
     reports: &[Value],
 ) -> Result<Value> {
-    if reports.is_empty() {
-        bail!("cannot aggregate benchmark reports without measured samples");
+    if reports.is_empty() || reports.len() != sample_count {
+        bail!("expected {sample_count} measured samples for {benchmark}, got {}", reports.len());
+    }
+    for key in super::benchmark_compare::CONFIG_KEYS {
+        if reports.iter().any(|report| report.get(*key) != reports[0].get(*key)) {
+            bail!("inconsistent {key} across {benchmark} samples");
+        }
     }
 
     let primary_metric = primary_metric_key(benchmark);
+    if let Some(key) = primary_metric
+        && reports
+            .iter()
+            .any(|report| !report[key].as_f64().is_some_and(|rate| rate.is_finite() && rate > 0.0))
+    {
+        bail!("missing or invalid {key} in a measured {benchmark} sample");
+    }
     let base_report = primary_metric
         .and_then(|key| median_report_by_metric(reports, key))
         .unwrap_or(&reports[reports.len() / 2]);
@@ -1076,8 +1105,6 @@ fn aggregate_value(base: &Value, reports: &[Value]) -> Value {
                     .collect::<Vec<_>>();
                 if values.len() == reports.len() {
                     object.insert(key.clone(), aggregate_field(value, &values));
-                } else {
-                    object.insert(key.clone(), value.clone());
                 }
             }
             Value::Object(object)
@@ -1091,6 +1118,10 @@ fn aggregate_field(base: &Value, values: &[&Value]) -> Value {
         return json_number(median(numbers));
     }
 
+    // Never present a single sample's optional measurement as the median.
+    if values.iter().any(|value| value.is_null()) {
+        return Value::Null;
+    }
     if matches!(base, Value::Object(_)) && values.iter().all(|value| value.is_object()) {
         let owned_values = values.iter().map(|value| (*value).clone()).collect::<Vec<_>>();
         return aggregate_value(base, &owned_values);
@@ -1108,6 +1139,9 @@ fn sample_summary(reports: &[Value]) -> Value {
     for key in base_object.keys() {
         let values =
             reports.iter().filter_map(|report| report.as_object()?.get(key)).collect::<Vec<_>>();
+        if values.len() != reports.len() {
+            continue;
+        }
         let Some(numbers) = numeric_values(&values) else {
             continue;
         };
@@ -1341,6 +1375,11 @@ fn run_benchmark_binary(
         bail!("benchmark {binary_name} failed");
     }
 
+    // Successful samples suppress replicator logs. Surface only the fixed
+    // cleanup warning, never raw provider diagnostics.
+    if stderr.lines().any(|line| line == "warning: benchmark cleanup failed") {
+        eprintln!("warning: benchmark cleanup failed for {binary_name}");
+    }
     let report = read_report(report_path)
         .with_context(|| format!("benchmark {binary_name} did not write a valid report"))?;
     Ok(report)
@@ -1563,13 +1602,94 @@ mod tests {
     use clap::Parser;
     use serde_json::json;
 
-    use crate::commands::benchmark::{BenchmarkArgs, Checkout, aggregate_reports};
+    use crate::commands::benchmark::{BenchmarkArgs, Checkout, Workload, aggregate_reports};
 
     /// Parses benchmark arguments as the task runner would.
     #[derive(Parser)]
     struct TestCli {
         #[command(flatten)]
         args: BenchmarkArgs,
+    }
+
+    #[test]
+    fn bigquery_forwards_the_full_destination_name_to_both_benchmarks() {
+        let args = TestCli::parse_from([
+            "benchmark",
+            "--destination",
+            "bigquery",
+            "--bigquery-project-id",
+            "test-project",
+            "--bigquery-sa-key-file",
+            "test-key.json",
+        ])
+        .args;
+
+        let mut forwarded = Vec::new();
+        args.push_destination_args(&mut forwarded);
+
+        assert_eq!(
+            forwarded,
+            [
+                "--destination",
+                "bigquery",
+                "--bigquery-project-id",
+                "test-project",
+                "--bigquery-sa-key-file",
+                "test-key.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn recovery_runs_only_on_the_first_candidate_copy() {
+        let args = TestCli::parse_from([
+            "benchmark",
+            "--destination",
+            "bigquery",
+            "--bigquery-cleanup-stale",
+        ])
+        .args;
+        for checkout in [Checkout::Candidate, Checkout::Baseline] {
+            for index in 0..3 {
+                for workload in
+                    [Workload::Copy { expected_rows: 10 }, Workload::Streaming { threads: 2 }]
+                {
+                    let mut flags = Vec::new();
+                    args.push_workload_args(&mut flags, workload, index, checkout);
+                    assert_eq!(
+                        flags.iter().any(|flag| flag == "--bigquery-cleanup-stale"),
+                        checkout == Checkout::Candidate
+                            && index == 0
+                            && matches!(workload, Workload::Copy { .. })
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ducklake_uses_the_source_server_with_an_isolated_catalog() {
+        let args = TestCli::parse_from([
+            "benchmark",
+            "--destination",
+            "ducklake",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "5544",
+            "--username",
+            "test@user",
+            "--password",
+            "test:/?#",
+        ])
+        .args;
+        assert_eq!(args.destination.as_arg(), "ducklake");
+        let url = args.ducklake_catalog_url("bench_ducklake_42").unwrap();
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        assert_eq!(url.port(), Some(5544));
+        assert_eq!(url.path(), "/bench_ducklake_42");
+        assert_eq!(url.username(), "test%40user");
+        assert_eq!(url.password(), Some("test%3A%2F%3F%23"));
     }
 
     #[test]
@@ -1615,6 +1735,30 @@ mod tests {
 
         validate("4").unwrap();
         validate("3").unwrap_err();
+    }
+
+    #[test]
+    fn aggregation_rejects_mixed_workloads_and_missing_samples() {
+        let reports = [
+            json!({"tpcc_threads": 2, "end_to_end_with_shutdown_events_per_second": 10}),
+            json!({"tpcc_threads": 4, "end_to_end_with_shutdown_events_per_second": 10}),
+        ];
+        assert!(aggregate_reports("table_streaming", 2, 1, &reports).is_err());
+        assert!(aggregate_reports("table_streaming", 2, 1, &reports[..1]).is_err());
+    }
+
+    #[test]
+    fn incomplete_metrics_are_never_reported_as_medians() {
+        let mut reports = [
+            json!({"rows_per_second": 5, "copy_cpu_ms": 8}),
+            json!({"rows_per_second": 10, "copy_cpu_ms": null}),
+            json!({"rows_per_second": 15, "copy_cpu_ms": 9}),
+        ];
+        let result = aggregate_reports("table_copy", 3, 1, &reports).unwrap();
+        assert!(result["copy_cpu_ms"].is_null());
+        assert!(result["sample_summary"].get("copy_cpu_ms").is_none());
+        reports[1]["rows_per_second"] = json!(null);
+        assert!(aggregate_reports("table_copy", 3, 1, &reports).is_err());
     }
 
     #[test]

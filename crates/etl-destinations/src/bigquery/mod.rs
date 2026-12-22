@@ -9,6 +9,8 @@ mod metrics;
 mod query;
 mod schema;
 mod sql;
+#[cfg(any(feature = "benchmarking", feature = "test-utils"))]
+mod temporary;
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
 
