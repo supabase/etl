@@ -168,7 +168,7 @@ mod clickhouse {
     use secrecy::ExposeSecret;
     use tracing::warn;
 
-    use crate::{core::ReplicatorStore, deployment::DEPLOYMENT, error::ReplicatorResult};
+    use crate::{core::ReplicatorStore, error::ReplicatorResult};
 
     /// Product name this replicator reports to ClickHouse.
     const CLICKHOUSE_PRODUCT_NAME: &str = "supabase-etl";
@@ -206,7 +206,7 @@ mod clickhouse {
         let password = password.as_ref().map(|password| password.expose_secret().to_owned());
         let inserter_config = ClickHouseInserterConfig { engine: *engine, ..Default::default() };
         let client_config = ClickHouseClientConfig {
-            product_info: Some(product_info(DEPLOYMENT.version())?),
+            product_info: Some(product_info(replicator_config.deployment.version.as_deref())?),
             ..Default::default()
         };
 

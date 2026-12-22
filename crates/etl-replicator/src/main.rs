@@ -128,11 +128,13 @@ fn try_main() -> ReplicatorResult<()> {
         return migration::run();
     }
 
-    let replicator_config = init::init_config()?;
+    let mut replicator_config = init::init_config()?;
+    let legacy_image = std::env::var("APP_VERSION").ok();
+    deployment::resolve_version(&mut replicator_config.deployment, legacy_image.as_deref());
 
     // Keep the tracing and sentry guards alive until process shutdown.
     let _log_flusher = init::init_tracing(&replicator_config)?;
-    let _sentry_guard = init::init_sentry(&replicator_config)?;
+    let _sentry_guard = init::init_sentry(&replicator_config, legacy_image.as_deref())?;
 
     debug!("replicator bootstrap initialized");
 

@@ -147,6 +147,23 @@ fn redact_config_error(error: config::ConfigError) -> config::ConfigError {
     }
 }
 
+/// Builds the environment overrides applied after both configuration files.
+fn environment_overrides<T: Config>() -> config::Environment {
+    let mut environment_source = config::Environment::with_prefix(ENV_PREFIX)
+        .prefix_separator(ENV_PREFIX_SEPARATOR)
+        .separator(ENV_SEPARATOR);
+
+    if !T::LIST_PARSE_KEYS.is_empty() {
+        environment_source = environment_source.try_parsing(true).list_separator(LIST_SEPARATOR);
+
+        for key in <T as Config>::LIST_PARSE_KEYS {
+            environment_source = environment_source.with_list_parse_key(key);
+        }
+    }
+
+    environment_source
+}
+
 /// Loads hierarchical configuration from base, environment, and
 /// environment-variable sources.
 ///
@@ -184,25 +201,13 @@ where
         ConfigFileKind::Environment(environment),
     )?;
 
-    let mut environment_source = config::Environment::with_prefix(ENV_PREFIX)
-        .prefix_separator(ENV_PREFIX_SEPARATOR)
-        .separator(ENV_SEPARATOR);
-
-    if !T::LIST_PARSE_KEYS.is_empty() {
-        environment_source = environment_source.try_parsing(true).list_separator(LIST_SEPARATOR);
-
-        for key in <T as Config>::LIST_PARSE_KEYS {
-            environment_source = environment_source.with_list_parse_key(key);
-        }
-    }
-
     let base_file_source = config::File::from(base_file);
     let environment_file_source = config::File::from(environment_file);
 
     let builder = config::Config::builder()
         .add_source(base_file_source)
         .add_source(environment_file_source)
-        .add_source(environment_source);
+        .add_source(environment_overrides::<T>());
 
     let settings =
         builder.build().map_err(redact_config_error).map_err(LoadConfigError::Builder)?;
@@ -469,6 +474,29 @@ mod tests {
             // Clear the candidate so the next extension is tested in isolation.
             fs::remove_file(&test_file).unwrap();
         }
+    }
+
+    #[test]
+    fn deployment_overrides_merge_with_file_settings() {
+        use crate::shared::{DeploymentConfig, ReplicatorConfig};
+
+        let overrides = std::collections::HashMap::from([
+            ("APP_DEPLOYMENT__CLUSTER".to_owned(), "region-a-1".to_owned()),
+            ("APP_DEPLOYMENT__VERSION".to_owned(), "rc.2".to_owned()),
+        ]);
+        let settings = config::Config::builder()
+            .add_source(config::File::from_str(
+                r#"{"deployment":{"region":"region-a","version":"old"}}"#,
+                config::FileFormat::Json,
+            ))
+            .add_source(environment_overrides::<ReplicatorConfig>().source(Some(overrides)))
+            .build()
+            .unwrap();
+        let deployment = settings.get::<DeploymentConfig>("deployment").unwrap();
+
+        assert_eq!(deployment.region.as_deref(), Some("region-a"));
+        assert_eq!(deployment.cluster.as_deref(), Some("region-a-1"));
+        assert_eq!(deployment.version.as_deref(), Some("rc.2"));
     }
 
     #[test]

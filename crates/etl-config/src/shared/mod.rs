@@ -35,7 +35,7 @@ pub use pipeline::{
     TableSyncCopyConfig, validate_copy_concurrency, validate_source_tls_config,
     validate_table_error_retry_delay_ms,
 };
-pub use replicator::{ReplicatorConfig, ReplicatorConfigWithoutSecrets};
+pub use replicator::{DeploymentConfig, ReplicatorConfig, ReplicatorConfigWithoutSecrets};
 pub use sentry::SentryConfig;
 pub use supabase::{SupabaseConfig, SupabaseConfigWithoutSecrets};
 pub use validators::{validate_snowflake_account_id, validate_supabase_project_ref};

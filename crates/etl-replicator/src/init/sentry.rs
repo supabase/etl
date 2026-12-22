@@ -6,13 +6,16 @@ use secrecy::ExposeSecret;
 use tracing::debug;
 
 use crate::{
-    deployment::DEPLOYMENT,
+    deployment,
     error::{ReplicatorError, ReplicatorResult},
     sentry::set_destination_tag,
 };
 
 /// Initializes Sentry error tracking for the replicator service.
-pub(crate) fn init(config: &ReplicatorConfig) -> ReplicatorResult<Option<ClientInitGuard>> {
+pub(crate) fn init(
+    config: &ReplicatorConfig,
+    legacy_image: Option<&str>,
+) -> ReplicatorResult<Option<ClientInitGuard>> {
     let Some(sentry_config) = &config.sentry else {
         debug!("sentry not configured for replicator, skipping initialization");
 
@@ -24,8 +27,9 @@ pub(crate) fn init(config: &ReplicatorConfig) -> ReplicatorResult<Option<ClientI
     let environment = Environment::load().map_err(ReplicatorError::config)?;
     let dsn = sentry_config.dsn.expose_secret().parse().map_err(ReplicatorError::config)?;
 
-    let mut options = ClientOptions::new().before_send(|mut event| {
-        event.tags.extend(DEPLOYMENT.tags());
+    let deployment = config.deployment.clone();
+    let mut options = ClientOptions::new().before_send(move |mut event| {
+        event.tags.extend(deployment::tags(&deployment));
         Some(event)
     });
     options.dsn = Some(dsn);
@@ -43,7 +47,7 @@ pub(crate) fn init(config: &ReplicatorConfig) -> ReplicatorResult<Option<ClientI
             scope.set_tag("project_ref", project_ref);
         }
 
-        if let Some(version) = DEPLOYMENT.legacy_image() {
+        if let Some(version) = legacy_image {
             scope.set_tag("version", version);
         }
     });
