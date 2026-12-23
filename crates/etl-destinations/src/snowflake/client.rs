@@ -1170,7 +1170,9 @@ mod tests {
             WriteEventsDurability,
         },
         error::ErrorKind,
-        event::{DeleteEvent, Event, InsertEvent, RelationEvent, TruncateEvent, UpdateEvent},
+        event::{
+            CommitEvent, DeleteEvent, Event, InsertEvent, RelationEvent, TruncateEvent, UpdateEvent,
+        },
         schema::{
             IdentityMask, ReplicatedTableSchema, ReplicationMask, TableName, TableSchema, Type,
         },
@@ -2489,6 +2491,58 @@ mod tests {
         // One poll for the full window and one for the remaining six writes.
         assert_eq!(stream.status_reads.load(Ordering::SeqCst) - before, 2);
         destination.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rejected_apply_rows_do_not_fail_empty_or_commit_only_catchup_barriers() {
+        let commit = Event::Commit(CommitEvent {
+            commit_lsn: 10.into(),
+            tx_ordinal: 3,
+            flags: 0,
+            end_lsn: 16.into(),
+            timestamp: 0,
+        });
+        for events in [vec![], vec![commit]] {
+            let (destination, stream, schemas, client) = recording_destination(2, false).await;
+            let catchup = WorkerType::TableSync { table_id: schemas[1].id() };
+            *stream.uncommitted_table.lock().unwrap() = Some("table_1".to_owned());
+
+            for (worker, event) in [
+                (WorkerType::Apply, insert_event(&schemas[0], 1)),
+                (catchup, insert_event(&schemas[1], 2)),
+            ] {
+                let status = write_events_for_worker(
+                    &destination,
+                    worker,
+                    WriteEventsDurability::MayDefer,
+                    vec![event],
+                )
+                .await
+                .unwrap();
+                assert_eq!(status, DestinationWriteStatus::Accepted);
+            }
+            stream.statuses.lock().unwrap().get_mut("table_1").unwrap().rows_error_count = 1;
+
+            // Neither barrier carries a table ID. Only the caller distinguishes
+            // them.
+            let status = write_events_for_worker(
+                &destination,
+                catchup,
+                WriteEventsDurability::RequireDurable,
+                events.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, DestinationWriteStatus::Durable);
+            assert!(!client.pending_durability.lock().has_target(schemas[1].id()));
+
+            let error = write_events(&destination, WriteEventsDurability::RequireDurable, events)
+                .await
+                .unwrap_err();
+            assert!(format!("{error:?}").contains("rejected rows"), "{error:?}");
+            assert!(client.pending_durability.lock().has_target(schemas[0].id()));
+            destination.shutdown().await.unwrap();
+        }
     }
 
     #[tokio::test(start_paused = true)]
