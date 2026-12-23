@@ -17,7 +17,9 @@ use etl::{
     etl_error,
 };
 use etl_maintenance::ducklake::RedactedDuckDbError;
+use etl_postgres::tls;
 use metrics::histogram;
+use sqlx::{PgPool, Postgres, pool::PoolConnection};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, oneshot},
     time::Instant,
@@ -50,6 +52,20 @@ const DUCKDB_BLOCKING_OPERATION_KIND: &str = "foreground";
 const BLOCKING_ABORT_GRACE: Duration = Duration::from_secs(30);
 /// Description used when DuckLake rejects new blocking work during shutdown.
 const DUCKLAKE_SHUTDOWN_REQUESTED: &str = "DuckLake shutdown requested";
+
+/// Observe failures at checkout so query I/O errors cannot be counted as TLS
+/// failures.
+pub(super) async fn acquire_catalog_connection(
+    pool: &PgPool,
+) -> EtlResult<PoolConnection<Postgres>> {
+    tls::acquire(pool, "catalog_direct").await.map_err(|error| {
+        classified_error(
+            ErrorKind::DestinationQueryFailed,
+            "Failed to acquire DuckLake catalog connection",
+            error,
+        )
+    })
+}
 
 /// Reason recorded for the first interrupt sent to a DuckLake connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

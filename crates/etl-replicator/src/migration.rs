@@ -19,6 +19,8 @@ struct MigrationConfig {
 
 /// Applies the image's embedded migrations once and exits.
 pub(crate) fn run() -> ReplicatorResult<()> {
+    // This one-shot job has no metrics server or worker tracing subscriber.
+    let _ = tracing_subscriber::fmt().with_env_filter("etl_postgres::tls=info").try_init();
     let config = load_config::<MigrationConfig>().map_err(ReplicatorError::config)?;
 
     Builder::new_current_thread()

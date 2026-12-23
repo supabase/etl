@@ -18,7 +18,7 @@ use etl_postgres::{
     below_version, source::connect_to_source_database, tokio::tls::MakeRustlsConnect,
     version::POSTGRES_17,
 };
-use etl_telemetry::tracing::init_test_tracing;
+use etl_telemetry::{metrics::init_metrics_handle, tracing::init_test_tracing};
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, pem::PemObject},
@@ -33,6 +33,37 @@ use tokio_postgres::{
 use crate::{
     replication::messages::count_replication_messages, support::wait::wait_for_pg_condition,
 };
+
+/// A failed plaintext startup must not count as an accepted connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn plaintext_replication_counts_only_successful_startup() {
+    let database = spawn_source_database().await;
+    let mut config = database.config.clone();
+    config.tls.enabled = false;
+    let metrics = init_metrics_handle().unwrap();
+    let accepted = || {
+        metrics
+            .render()
+            .lines()
+            .find(|line| {
+                line.starts_with("etl_postgres_tls_connections_total{")
+                    && line.contains("path=\"replication\"")
+                    && line.contains("outcome=\"accepted\"")
+                    && line.contains("version=\"unknown\"")
+            })
+            .map_or(0, |line| line.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap())
+    };
+
+    let mut missing = config.clone();
+    missing.name.push_str("_missing");
+    PgReplicationClient::connect(missing).await.unwrap_err();
+
+    assert_eq!(accepted(), 0);
+
+    let _client = PgReplicationClient::connect(config).await.unwrap();
+
+    assert_eq!(accepted(), 1);
+}
 
 /// Requires SCRAM channel binding when TLS is configured and rejects it without
 /// TLS.

@@ -1506,6 +1506,7 @@ dependencies = [
  "duckdb",
  "etl",
  "etl-config",
+ "etl-postgres",
  "etl-telemetry",
  "k8s-openapi",
  "kube",
@@ -1538,6 +1539,7 @@ dependencies = [
  "const-oid 0.9.6",
  "etl-config",
  "futures",
+ "metrics",
  "pg_escape",
  "rustls",
  "serde_json",
@@ -1562,6 +1564,7 @@ dependencies = [
  "etl-destinations",
  "etl-loader",
  "etl-maintenance",
+ "etl-postgres",
  "etl-telemetry",
  "k8s-openapi",
  "metrics",
@@ -4930,7 +4933,7 @@ dependencies = [
 [[package]]
 name = "sqlx-core"
 version = "0.9.1"
-source = "git+https://github.com/supabase/sqlx?rev=ed1c63355ad7430f9bfba0f3ea5064d5f03ce2c9#ed1c63355ad7430f9bfba0f3ea5064d5f03ce2c9"
+source = "git+https://github.com/supabase/sqlx?rev=1689d98fcabb63e58cb654788a44e5d93e0210e3#1689d98fcabb63e58cb654788a44e5d93e0210e3"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -5032,7 +5035,7 @@ dependencies = [
 [[package]]
 name = "sqlx-postgres"
 version = "0.9.1"
-source = "git+https://github.com/supabase/sqlx?rev=ed1c63355ad7430f9bfba0f3ea5064d5f03ce2c9#ed1c63355ad7430f9bfba0f3ea5064d5f03ce2c9"
+source = "git+https://github.com/supabase/sqlx?rev=1689d98fcabb63e58cb654788a44e5d93e0210e3#1689d98fcabb63e58cb654788a44e5d93e0210e3"
 dependencies = [
  "atoi 2.0.0",
  "base64 0.22.1",

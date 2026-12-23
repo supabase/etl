@@ -8,7 +8,7 @@ use std::{
     io,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use aws_lc_rs::digest;
@@ -19,10 +19,13 @@ use const_oid::db::rfc5912::{
 };
 use futures::FutureExt;
 use rustls::{ClientConfig, pki_types::ServerName};
+use sqlx::postgres::{TlsNamedGroup, TlsNegotiation, TlsProtocolVersion};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use x509_cert::{Certificate, der::Decode};
+
+use crate::tls;
 
 /// A `MakeTlsConnect` implementation using `rustls`.
 ///
@@ -30,6 +33,7 @@ use x509_cert::{Certificate, der::Decode};
 #[derive(Clone)]
 pub struct MakeRustlsConnect {
     config: Arc<ClientConfig>,
+    path: Option<&'static str>,
 }
 
 impl MakeRustlsConnect {
@@ -40,7 +44,14 @@ impl MakeRustlsConnect {
 
     /// Creates a new `MakeRustlsConnect` from a shared `ClientConfig`.
     pub fn from_shared_config(config: Arc<ClientConfig>) -> Self {
-        Self { config }
+        Self { config, path: None }
+    }
+
+    /// Track a worker that requires TLS, including failures before rustls
+    /// starts. Only use with a PostgreSQL mode that forbids plaintext.
+    pub fn with_path(mut self, path: &'static str) -> Self {
+        self.path = Some(path);
+        self
     }
 }
 
@@ -53,10 +64,12 @@ where
     type Error = rustls::pki_types::InvalidDnsNameError;
 
     fn make_tls_connect(&mut self, hostname: &str) -> Result<Self::TlsConnect, Self::Error> {
+        let pending = PendingTls(self.path);
         ServerName::try_from(hostname).map(|dns_name| {
             RustlsConnect(RustlsConnectData {
                 hostname: dns_name.to_owned(),
                 connector: Arc::clone(&self.config).into(),
+                pending,
             })
         })
     }
@@ -65,6 +78,7 @@ where
 /// Future returned while establishing a rustls-backed Postgres TLS stream.
 pub struct TlsConnectFuture<S> {
     inner: tokio_rustls::Connect<S>,
+    pending: PendingTls,
 }
 
 impl<S> Future for TlsConnectFuture<S>
@@ -74,7 +88,21 @@ where
     type Output = io::Result<RustlsStream<S>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.get_mut().inner.poll_unpin(cx).map_ok(RustlsStream)
+        let this = self.get_mut();
+        let result = ready!(this.inner.poll_unpin(cx));
+        let path = this.pending.0.take().unwrap_or("replication");
+        let stream = result.inspect_err(|_| tls::record(path, None, "failed"))?;
+        let (_, session) = stream.get_ref();
+        let negotiated = session.protocol_version().map(|version| TlsNegotiation {
+            protocol_version: TlsProtocolVersion(version.into()),
+            named_group: session
+                .negotiated_key_exchange_group()
+                .map(|group| TlsNamedGroup(group.name().into())),
+        });
+        tls::check_replication(path, negotiated)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+
+        Poll::Ready(Ok(RustlsStream(stream)))
     }
 }
 
@@ -84,6 +112,20 @@ pub struct RustlsConnect(RustlsConnectData);
 struct RustlsConnectData {
     hostname: ServerName<'static>,
     connector: TlsConnector,
+    pending: PendingTls,
+}
+
+// tokio-postgres drops the connector on SSLRequest refusal. Keep the guard
+// through the handshake to also count timeouts, then disarm it on completion.
+// Only workers require TLS here. Generic connectors may allow plaintext.
+struct PendingTls(Option<&'static str>);
+
+impl Drop for PendingTls {
+    fn drop(&mut self) {
+        if let Some(path) = self.0 {
+            tls::record(path, None, "failed");
+        }
+    }
 }
 
 impl<S> TlsConnect<S> for RustlsConnect
@@ -95,7 +137,10 @@ where
     type Future = TlsConnectFuture<S>;
 
     fn connect(self, stream: S) -> Self::Future {
-        TlsConnectFuture { inner: self.0.connector.connect(self.0.hostname, stream) }
+        TlsConnectFuture {
+            inner: self.0.connector.connect(self.0.hostname, stream),
+            pending: self.0.pending,
+        }
     }
 }
 

@@ -4,7 +4,11 @@ use etl::{
     etl_error,
     pipeline::PipelineId,
 };
-use sqlx::{Executor, PgPool, Row, migrate::Migrator, types::Json};
+use etl_postgres::tls;
+use sqlx::{
+    Connection, Executor, PgPool, Postgres, Row, migrate::Migrator, pool::PoolConnection,
+    types::Json,
+};
 
 use super::{
     ExternalMaintenanceOperationHistory, ExternalMaintenanceOperationPolicy,
@@ -87,9 +91,7 @@ impl PostgresExternalMaintenanceStore {
 
     /// Runs the Postgres maintenance migrations.
     pub async fn ensure_schema(&self) -> EtlResult<()> {
-        let mut connection = self.pool.acquire().await.map_err(|error| {
-            sqlx_error(error, "Failed to acquire external maintenance migration connection")
-        })?;
+        let mut connection = self.acquire().await?;
         connection.execute(CREATE_MIGRATION_SCHEMA_SQL).await.map_err(|error| {
             sqlx_error(error, "Failed to create external maintenance migration schema")
         })?;
@@ -123,7 +125,7 @@ impl PostgresExternalMaintenanceStore {
         )
         .bind(self.pipeline_id.as_str())
         .bind(policy)
-        .execute(&self.pool)
+        .execute(&mut *self.acquire().await?)
         .await
         .map_err(|error| sqlx_error(error, "Failed to upsert external maintenance state"))?;
 
@@ -147,7 +149,7 @@ impl PostgresExternalMaintenanceStore {
         )
         .bind(self.pipeline_id.as_str())
         .bind(policy)
-        .execute(&self.pool)
+        .execute(&mut *self.acquire().await?)
         .await
         .map_err(|error| sqlx_error(error, "Failed to insert external maintenance state"))?;
 
@@ -158,11 +160,17 @@ impl PostgresExternalMaintenanceStore {
     pub async fn delete_pipeline_state(&self) -> EtlResult<()> {
         sqlx::query("delete from etl.external_maintenance_state where pipeline_id = $1")
             .bind(self.pipeline_id.as_str())
-            .execute(&self.pool)
+            .execute(&mut *self.acquire().await?)
             .await
             .map_err(|error| sqlx_error(error, "Failed to delete external maintenance state"))?;
 
         Ok(())
+    }
+
+    async fn acquire(&self) -> EtlResult<PoolConnection<Postgres>> {
+        tls::acquire(&self.pool, "catalog_direct")
+            .await
+            .map_err(|error| sqlx_error(error, "Failed to acquire external maintenance connection"))
     }
 }
 
@@ -184,7 +192,7 @@ impl ExternalMaintenanceStore for PostgresExternalMaintenanceStore {
             "#,
         )
         .bind(self.pipeline_id.as_str())
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.acquire().await?)
         .await
         .map_err(|error| sqlx_error(error, "Failed to load external maintenance state"))?
         else {
@@ -240,10 +248,11 @@ impl ExternalMaintenanceStore for PostgresExternalMaintenanceStore {
         &self,
         request: ExternalMaintenanceOperationRequest,
     ) -> EtlResult<ExternalMaintenanceRequestOutcome> {
-        let mut tx =
-            self.pool.begin().await.map_err(|error| {
-                sqlx_error(error, "Failed to begin external maintenance request")
-            })?;
+        let mut connection = self.acquire().await?;
+        let mut tx = connection
+            .begin()
+            .await
+            .map_err(|error| sqlx_error(error, "Failed to begin external maintenance request"))?;
 
         let Some(row) = sqlx::query(
             r#"
@@ -335,7 +344,7 @@ impl ExternalMaintenanceStore for PostgresExternalMaintenanceStore {
         )
         .bind(self.pipeline_id.as_str())
         .bind(Json(status))
-        .execute(&self.pool)
+        .execute(&mut *self.acquire().await?)
         .await
         .map_err(|error| sqlx_error(error, "Failed to report external maintenance status"))?;
 
@@ -351,7 +360,7 @@ impl ExternalMaintenanceStore for PostgresExternalMaintenanceStore {
             "#,
         )
         .bind(self.pipeline_id.as_str())
-        .execute(&self.pool)
+        .execute(&mut *self.acquire().await?)
         .await
         .map_err(|error| sqlx_error(error, "Failed to clear external maintenance status"))?;
 

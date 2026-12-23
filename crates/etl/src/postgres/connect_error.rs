@@ -113,7 +113,10 @@ pub(super) fn migration_connect_error(
 
 #[cfg(test)]
 mod tests {
+    use etl_postgres::tokio::tls::MakeRustlsConnect;
+    use etl_telemetry::metrics::init_metrics_handle;
     use futures::FutureExt;
+    use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs::default_provider};
     use sqlx::{
         Connection, PgConnection,
         postgres::{PgConnectOptions, PgSslMode},
@@ -180,10 +183,23 @@ mod tests {
         };
         let mut config = Config::new();
         config.host("127.0.0.1").port(port).user("test").ssl_mode(SslMode::Require);
-        let (connection, ()) = tokio::join!(connect_replication(&config, NoTls), reject_tls());
+        let metrics = init_metrics_handle().unwrap();
+        let tls = ClientConfig::builder_with_provider(default_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
+        let connector = MakeRustlsConnect::new(tls).with_path("wal");
+        let (connection, ()) = tokio::join!(connect_replication(&config, connector), reject_tls());
         let error = connection.err().unwrap();
         assert!(!error.is_postgres_dial_failure());
         assert_eq!(error.kind(), ErrorKind::SourceConnectionFailed);
+        assert!(metrics.render().lines().any(|line| {
+            line.starts_with("etl_postgres_tls_connections_total{")
+                && line.contains("path=\"wal\"")
+                && line.contains("outcome=\"failed\"")
+                && line.ends_with(" 1")
+        }));
 
         let options = PgConnectOptions::new()
             .host("127.0.0.1")

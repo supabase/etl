@@ -9,10 +9,13 @@ use std::{env::args_os, process::ExitCode};
 use ::tracing::{debug, error, info};
 use etl::task::abort_and_join;
 use etl_config::shared::ReplicatorConfig;
+use etl_postgres::tls;
 
 use crate::{
-    core::start_replicator_with_config, error::ReplicatorResult,
-    management_api::ManagementApiClient, source_repair::SourceRepair,
+    core::start_replicator_with_config,
+    error::{ReplicatorError, ReplicatorResult},
+    management_api::ManagementApiClient,
+    source_repair::SourceRepair,
 };
 
 /// Jemalloc allocator for better memory management in high-throughput async
@@ -119,6 +122,7 @@ fn run_async_runtime(
 fn try_main() -> ReplicatorResult<()> {
     // Install rustls crypto provider before any TLS operations.
     init::init_crypto();
+    tls::init_from_env().map_err(ReplicatorError::config)?;
 
     let mut arguments = args_os().skip(1);
     if let (Some(command), None) = (arguments.next(), arguments.next())
