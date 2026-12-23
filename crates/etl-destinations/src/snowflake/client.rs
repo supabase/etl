@@ -1,13 +1,11 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use etl::{
+    destination::DestinationTableMetadata,
     pipeline::PipelineId,
     schema::{
-        ColumnAlterationKind, ColumnPresenceChangeReason, ColumnSchema, ReplicatedTableSchema,
-        SchemaOperation, SchemaPlan, TableId,
+        ColumnAlterationKind, ColumnPresenceChangeReason, ColumnSchema, IdentityType,
+        ReplicatedTableSchema, SchemaOperation, SchemaPlan, TableId,
     },
 };
 use metrics::{counter, gauge, histogram};
@@ -291,8 +289,9 @@ pub struct Client<T, C = RestStreamClient<T>> {
     /// Pipeline owning Snowflake channels, views, and truncate attempts.
     pipeline_id: PipelineId,
     channels: ChannelMap<C>,
-    /// Tables whose companion view has been reconciled in this process.
-    prepared_views: Arc<RwLock<HashSet<TableId>>>,
+    /// Startup infers a primary-key identity. A different identity on the
+    /// stream must reconcile again even if the snapshot did not change.
+    prepared_views: Arc<RwLock<HashMap<TableId, IdentityType>>>,
     /// Stable lifecycle gates retained across channel removal and recreation.
     table_gates: Arc<Mutex<HashMap<TableId, Arc<Mutex<()>>>>>,
     pending_durability: Arc<Mutex<PendingDurabilityState>>,
@@ -427,7 +426,7 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
             schema,
             pipeline_id,
             channels: Arc::new(RwLock::new(HashMap::new())),
-            prepared_views: Arc::new(RwLock::new(HashSet::new())),
+            prepared_views: Arc::new(RwLock::new(HashMap::new())),
             table_gates: Arc::new(Mutex::new(HashMap::new())),
             pending_durability: Arc::new(Mutex::new(PendingDurabilityState::default())),
         }
@@ -439,24 +438,32 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
     }
 
     /// Returns whether channel and view setup both completed in this process.
-    pub(super) async fn is_table_ready(&self, table_id: TableId) -> bool {
-        self.has_channel(table_id).await && self.prepared_views.read().await.contains(&table_id)
+    pub(super) async fn is_table_ready(&self, schema: &ReplicatedTableSchema) -> bool {
+        self.has_channel(schema.id()).await
+            && self.prepared_views.read().await.get(&schema.id()) == Some(&schema.identity_type())
     }
 
     /// Reconciles the companion view while the caller owns the table lifecycle.
     pub(super) async fn prepare_view(
         &self,
         table: &TableLifecycleGuard,
-        name: &str,
+        metadata: &DestinationTableMetadata,
         schema: &ReplicatedTableSchema,
     ) -> Result<()> {
-        if self.prepared_views.read().await.contains(&table.table_id) {
-            return Ok(());
+        let identity = schema.identity_type();
+        {
+            let mut prepared = self.prepared_views.write().await;
+            if prepared.get(&table.table_id) == Some(&identity) {
+                return Ok(());
+            }
+            // A failed or cancelled reconciliation may have parked the old
+            // view.
+            prepared.remove(&table.table_id);
         }
-        CompanionView::new(&self.pipeline_id, table.table_id, name)
-            .prepare(&self.sql_client, schema)
+        CompanionView::new(&self.pipeline_id, table.table_id, metadata.table_id())
+            .prepare(&self.sql_client, schema, metadata.is_creating())
             .await?;
-        self.prepared_views.write().await.insert(table.table_id);
+        self.prepared_views.write().await.insert(table.table_id, identity);
         Ok(())
     }
 
@@ -1024,6 +1031,7 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashSet,
         future::{Future, pending},
         num::NonZeroU64,
         pin::Pin,
@@ -1350,7 +1358,7 @@ mod tests {
         );
         channel.open().await.unwrap();
         client.channels.write().await.insert(schema.id(), Arc::new(Mutex::new(channel)));
-        client.prepared_views.write().await.insert(schema.id());
+        client.prepared_views.write().await.insert(schema.id(), schema.identity_type());
     }
 
     /// Builds applied table metadata and warmed channels without SQL or
@@ -2407,7 +2415,7 @@ mod tests {
             table_name.to_owned(),
         )));
         client.channels.write().await.insert(table_id, channel);
-        client.prepared_views.write().await.insert(table_id);
+        client.prepared_views.write().await.insert(table_id, IdentityType::PrimaryKey);
         client
             .pending_durability
             .lock()
@@ -2421,7 +2429,7 @@ mod tests {
         assert!(detached.channel.is_some());
         assert_eq!(detached.table_name, table_name);
         assert!(!client.channels.read().await.contains_key(&table_id));
-        assert!(!client.prepared_views.read().await.contains(&table_id));
+        assert!(!client.prepared_views.read().await.contains_key(&table_id));
         let pending = client.pending_durability.lock().await;
         assert!(pending.is_empty());
         assert_eq!(pending.row_batches, 0);
