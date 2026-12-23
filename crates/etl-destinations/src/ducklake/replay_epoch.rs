@@ -11,7 +11,7 @@ use rand::Rng;
 use sqlx::{AssertSqlSafe, PgPool};
 
 use crate::{
-    ducklake::DuckLakeTableName,
+    ducklake::{DuckLakeTableName, client::acquire_catalog_connection},
     retry::{classified_error, classified_error_with_detail},
 };
 
@@ -47,26 +47,32 @@ pub(super) async fn ensure_replay_epoch_table_exists(
            );"#
     );
 
-    sqlx::query(AssertSqlSafe(sql)).execute(pool).await.map_err(|source| {
-        classified_error(
-            ErrorKind::DestinationQueryFailed,
-            "DuckLake replay epoch table creation failed",
-            source,
-        )
-    })?;
+    sqlx::query(AssertSqlSafe(sql))
+        .execute(&mut *acquire_catalog_connection(pool).await?)
+        .await
+        .map_err(|source| {
+            classified_error(
+                ErrorKind::DestinationQueryFailed,
+                "DuckLake replay epoch table creation failed",
+                source,
+            )
+        })?;
 
     // Older catalogs only have the committed replay epoch. Adding the pending
     // column here upgrades them before any reset can start a recoverable epoch
     // transition.
     let sql =
         format!("alter table {table_name} add column if not exists pending_replay_epoch text;");
-    sqlx::query(AssertSqlSafe(sql)).execute(pool).await.map_err(|source| {
-        classified_error(
-            ErrorKind::DestinationQueryFailed,
-            "DuckLake pending replay epoch column creation failed",
-            source,
-        )
-    })?;
+    sqlx::query(AssertSqlSafe(sql))
+        .execute(&mut *acquire_catalog_connection(pool).await?)
+        .await
+        .map_err(|source| {
+            classified_error(
+                ErrorKind::DestinationQueryFailed,
+                "DuckLake pending replay epoch column creation failed",
+                source,
+            )
+        })?;
 
     Ok(())
 }
@@ -83,7 +89,7 @@ pub(super) async fn read_table_replay_epoch(
 
     let replay_epoch = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql))
         .bind(&table_id)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *acquire_catalog_connection(pool).await?)
         .await
         .map_err(|source| {
             classified_error_with_detail(
@@ -125,7 +131,7 @@ pub(super) async fn begin_table_replay_epoch_transition(
         .bind(&table_id)
         .bind(LEGACY_REPLAY_EPOCH)
         .bind(&new_pending_replay_epoch)
-        .fetch_one(pool)
+        .fetch_one(&mut *acquire_catalog_connection(pool).await?)
         .await
         .map_err(|source| {
             classified_error_with_detail(
@@ -162,7 +168,7 @@ pub(super) async fn complete_table_replay_epoch_transition(
     let completed_replay_epoch = sqlx::query_scalar::<_, String>(AssertSqlSafe(sql))
         .bind(&table_id)
         .bind(pending_replay_epoch)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *acquire_catalog_connection(pool).await?)
         .await
         .map_err(|source| {
             classified_error_with_detail(
