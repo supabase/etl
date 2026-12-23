@@ -695,6 +695,7 @@ impl<C: StreamClient> ChannelHandle<C> {
         &mut self,
         deadline: Instant,
     ) -> std::result::Result<ChannelStatusResponse, ChannelWaitError> {
+        self.check_rejection()?;
         if Instant::now() >= deadline {
             return Err(ChannelWaitError::Timeout(Error::Channel(format!(
                 "Timed out waiting for Snowflake channel {} status.",
@@ -724,14 +725,20 @@ impl<C: StreamClient> ChannelHandle<C> {
         Ok(status)
     }
 
-    /// Whether a provider status definitively reported rejected rows on this
-    /// channel.
-    pub(in crate::snowflake) fn has_rejected_rows(&self) -> bool {
-        self.progress.rows_error_count.is_some_and(|rows| rows > 0)
+    /// A rejected channel cannot prove durability or accept more rows until
+    /// reset, even if a later status would report zero errors.
+    fn check_rejection(&self) -> Result<()> {
+        if self.progress.rows_error_count.is_some_and(|rows| rows > 0) {
+            return Err(Error::Channel(format!(
+                "Snowflake channel {} has rejected rows; reset or resync is required.",
+                self.channel
+            )));
+        }
+        Ok(())
     }
 
-    /// Waits for one in-flight request without releasing the physical channel
-    /// to another sender.
+    /// Confirms the previous owner's cumulative target while the caller
+    /// holds the channel lock across the handoff.
     pub(in crate::snowflake) async fn wait_for_streaming_target(
         &mut self,
         target: &PendingDurabilityTarget,
@@ -935,12 +942,7 @@ impl<C: StreamClient> ChannelHandle<C> {
     /// A stale continuation token reopens the channel before deciding whether
     /// to retry the append.
     async fn accept_batch(&mut self, batch: &RowBatch) -> Result<BatchAcceptance> {
-        if self.has_rejected_rows() {
-            return Err(Error::Channel(format!(
-                "Snowflake channel {} has rejected rows; reset or resync is required.",
-                self.channel
-            )));
-        }
+        self.check_rejection()?;
         if self.copy_barrier_pending
             && let Some(committed) = self.progress.committed_offset.as_ref()
         {

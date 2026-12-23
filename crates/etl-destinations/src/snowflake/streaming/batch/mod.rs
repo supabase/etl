@@ -12,7 +12,6 @@
 mod buffer;
 mod frame;
 mod limits;
-pub(in crate::snowflake) use limits::REQUEST_LIMIT_BYTES;
 mod request;
 
 use std::mem;

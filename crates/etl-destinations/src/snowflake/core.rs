@@ -455,17 +455,14 @@ where
                 };
                 for batch in completed {
                     self.client
-                        .submit_streaming_batch(table_id, batch)
+                        .send_streaming_batch(table_id, batch)
                         .await
                         .map_err(EtlError::from)?;
                 }
             }
 
             for batch in builder.finish().map_err(EtlError::from)? {
-                self.client
-                    .submit_streaming_batch(table_id, batch)
-                    .await
-                    .map_err(EtlError::from)?;
+                self.client.send_streaming_batch(table_id, batch).await.map_err(EtlError::from)?;
             }
         }
         Ok(())

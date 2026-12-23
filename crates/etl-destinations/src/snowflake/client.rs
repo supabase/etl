@@ -4,7 +4,6 @@ use std::{
 };
 
 use etl::{
-    error::{ErrorKind, EtlError},
     pipeline::PipelineId,
     schema::{
         ColumnAlterationKind, ColumnPresenceChangeReason, ColumnSchema, ReplicatedTableSchema,
@@ -15,35 +14,31 @@ use etl::{
 use metrics::{counter, gauge, histogram};
 use parking_lot::Mutex as SyncMutex;
 use tokio::{
-    sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, RwLock, Semaphore},
+    sync::{Mutex, OwnedMutexGuard, RwLock},
     time::{Instant, sleep},
 };
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::{
-    retry::classified_error,
-    snowflake::{
-        Config, Error, Result, SNOWFLAKE_COLUMN_NAME_MAPPING, SnowpipeError,
-        auth::{AuthManager, HttpExchanger, TokenProvider},
-        config::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT},
-        identity::{LegacyCompatiblePipelineId, legacy_compatible_pipeline_id},
-        metrics::{
-            ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_FAILURES_TOTAL,
-            ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_SECONDS, ETL_SNOWFLAKE_STREAMING_PENDING_BYTES,
-            ETL_SNOWFLAKE_STREAMING_PENDING_CHANNELS, ETL_SNOWFLAKE_STREAMING_PENDING_ROW_BATCHES,
-        },
-        private_key::KeyUse,
-        schema,
-        sql::{quote_identifier, quote_string_literal},
-        sql_client::SqlClient,
-        streaming::{
-            AcceptedRowBatch, ChannelHandle, DEFAULT_COMMIT_POLL_INTERVAL,
-            DEFAULT_COMMIT_WAIT_TIMEOUT, OffsetToken, PendingDurabilityTarget, RestStreamClient,
-            RowBatch, StreamClient,
-        },
-        view::CompanionView,
+use crate::snowflake::{
+    Config, Error, Result, SNOWFLAKE_COLUMN_NAME_MAPPING, SnowpipeError,
+    auth::{AuthManager, HttpExchanger, TokenProvider},
+    config::{HTTP_CONNECT_TIMEOUT, HTTP_REQUEST_TIMEOUT},
+    identity::{LegacyCompatiblePipelineId, legacy_compatible_pipeline_id},
+    metrics::{
+        ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_FAILURES_TOTAL,
+        ETL_SNOWFLAKE_STREAMING_DURABILITY_WAIT_SECONDS, ETL_SNOWFLAKE_STREAMING_PENDING_BYTES,
+        ETL_SNOWFLAKE_STREAMING_PENDING_CHANNELS, ETL_SNOWFLAKE_STREAMING_PENDING_ROW_BATCHES,
     },
+    private_key::KeyUse,
+    schema,
+    sql::{quote_identifier, quote_string_literal},
+    sql_client::SqlClient,
+    streaming::{
+        AcceptedRowBatch, ChannelHandle, DEFAULT_COMMIT_POLL_INTERVAL, DEFAULT_COMMIT_WAIT_TIMEOUT,
+        OffsetToken, PendingDurabilityTarget, RestStreamClient, RowBatch, StreamClient,
+    },
+    view::CompanionView,
 };
 
 /// Cached, successfully opened channels shared by client clones.
@@ -101,15 +96,11 @@ pub(super) struct TableChannel<C> {
     channel: Arc<Mutex<ChannelHandle<C>>>,
 }
 
-/// Maximum accepted Snowflake row batches before forcing a durability wait.
+/// Maximum accepted Snowflake row batches per worker before a durability wait.
 const STREAMING_PENDING_MAX_ROW_BATCHES: usize = 64;
 
-/// Maximum accepted compressed bytes before forcing a durability wait.
+/// Maximum accepted compressed bytes per worker before a durability wait.
 const STREAMING_PENDING_MAX_BYTES: usize = 256 * 1024 * 1024;
-const _: () = assert!(
-    STREAMING_PENDING_MAX_ROW_BATCHES * crate::snowflake::streaming::REQUEST_LIMIT_BYTES
-        <= STREAMING_PENDING_MAX_BYTES
-);
 
 /// Namespace for deterministic Snowflake truncate-attempt request IDs.
 ///
@@ -179,104 +170,46 @@ impl TruncateAttemptIdentity<'_> {
     }
 }
 
-const CAPACITY_TIMEOUT: &str = "Timed out waiting for Snowflake streaming capacity";
-
-/// Distinguishes local admission backpressure from the existing public client
-/// error contract.
-pub(super) enum StreamingWriteError {
-    Snowflake(Error),
-    Capacity(tokio::time::error::Elapsed),
+/// Tracks accepted writes without retaining their payloads. Each worker
+/// serializes its flushes and confirms its own writes at these thresholds.
+#[derive(Clone, Copy, Debug, Default)]
+struct PendingWindow {
+    row_batches: usize,
+    bytes: usize,
 }
 
-impl From<Error> for StreamingWriteError {
-    fn from(error: Error) -> Self {
-        Self::Snowflake(error)
-    }
-}
-
-impl From<StreamingWriteError> for EtlError {
-    fn from(error: StreamingWriteError) -> Self {
-        match error {
-            StreamingWriteError::Snowflake(error) => error.into(),
-            StreamingWriteError::Capacity(error) => classified_error(
-                ErrorKind::DestinationTimeout,
-                CAPACITY_TIMEOUT,
-                std::io::Error::new(std::io::ErrorKind::TimedOut, error),
-            ),
-        }
-    }
-}
-
-/// One credit from the aggregate window and the submitting worker class.
-/// Either class can use all but one slot, leaving room for the other to
-/// progress.
-#[derive(Debug)]
-struct StreamingReservation {
-    total: OwnedSemaphorePermit,
-    class: OwnedSemaphorePermit,
-}
-
-impl StreamingReservation {
-    fn merge(&mut self, other: Self) {
-        self.total.merge(other.total);
-        self.class.merge(other.class);
-    }
-}
-
-struct StreamingCapacity {
-    total: Arc<Semaphore>,
-    apply: Arc<Semaphore>,
-    catchup: Arc<Semaphore>,
-}
-
-impl Default for StreamingCapacity {
-    fn default() -> Self {
-        Self {
-            total: Arc::new(Semaphore::new(STREAMING_PENDING_MAX_ROW_BATCHES)),
-            apply: Arc::new(Semaphore::new(STREAMING_PENDING_MAX_ROW_BATCHES - 1)),
-            catchup: Arc::new(Semaphore::new(STREAMING_PENDING_MAX_ROW_BATCHES - 1)),
-        }
-    }
-}
-
-impl StreamingCapacity {
-    fn class(&self, worker: WorkerType) -> Arc<Semaphore> {
-        Arc::clone(match worker {
-            WorkerType::Apply => &self.apply,
-            WorkerType::TableSync { .. } => &self.catchup,
+impl PendingWindow {
+    fn with_batch(self, bytes: usize) -> Result<Self> {
+        Ok(Self {
+            row_batches: self.row_batches.checked_add(1).ok_or_else(|| {
+                Error::Channel("Snowflake pending streaming batch count overflowed.".into())
+            })?,
+            bytes: self.bytes.checked_add(bytes).ok_or_else(|| {
+                Error::Channel("Snowflake pending streaming byte count overflowed.".into())
+            })?,
         })
     }
 
-    /// Keep a slot for a writer with no outstanding work of its own to drain.
-    fn try_deferred(&self, worker: WorkerType) -> Option<StreamingReservation> {
-        let mut class = self.class(worker).try_acquire_many_owned(2).ok()?;
-        let mut total = Arc::clone(&self.total).try_acquire_many_owned(2).ok()?;
-        Some(StreamingReservation {
-            total: total.split(1).expect("reserved two slots"),
-            class: class.split(1).expect("reserved two slots"),
+    fn without_target(self, target: &PendingDurabilityTarget) -> Result<Self> {
+        Ok(Self {
+            row_batches: self.row_batches.checked_sub(target.row_batches).ok_or_else(|| {
+                Error::Channel("Snowflake pending streaming batch accounting underflowed.".into())
+            })?,
+            bytes: self.bytes.checked_sub(target.bytes).ok_or_else(|| {
+                Error::Channel("Snowflake pending streaming byte accounting underflowed.".into())
+            })?,
         })
     }
 
-    async fn reserve(
-        &self,
-        worker: WorkerType,
-    ) -> std::result::Result<StreamingReservation, StreamingWriteError> {
-        tokio::time::timeout(DEFAULT_COMMIT_WAIT_TIMEOUT, async {
-            // Acquire in class-then-total order. No pending state or channel
-            // lock is held.
-            let class = self
-                .class(worker)
-                .acquire_owned()
-                .await
-                .expect("capacity semaphore is never closed");
-            let total = Arc::clone(&self.total)
-                .acquire_owned()
-                .await
-                .expect("capacity semaphore is never closed");
-            StreamingReservation { total, class }
-        })
-        .await
-        .map_err(StreamingWriteError::Capacity)
+    fn limits_reached(self) -> bool {
+        self.row_batches >= STREAMING_PENDING_MAX_ROW_BATCHES
+            || self.bytes >= STREAMING_PENDING_MAX_BYTES
+    }
+
+    fn would_exceed_limits(self, batch_bytes: usize) -> bool {
+        self.row_batches > 0
+            && (self.limits_reached()
+                || self.bytes.saturating_add(batch_bytes) > STREAMING_PENDING_MAX_BYTES)
     }
 }
 
@@ -286,36 +219,48 @@ impl StreamingCapacity {
 struct PendingChannel {
     worker: WorkerType,
     target: PendingDurabilityTarget,
-    // A definitive row rejection fails the checkpoint until reset, but no longer needs capacity.
-    permits: Option<StreamingReservation>,
 }
 
-/// Global accepted-but-not-durable Snowflake streaming state.
 #[derive(Debug, Default)]
 struct PendingDurabilityState {
-    /// Pending durability targets keyed by table/channel id.
     targets: HashMap<TableId, PendingChannel>,
-    /// Total accepted row batches across pending targets.
-    row_batches: usize,
-    /// Total accepted compressed bytes across pending targets.
-    bytes: usize,
+    /// Aggregate gauges and barriers for unscoped client calls.
+    total: PendingWindow,
+    /// Apply spans many tables. Each catchup already has its counts on its
+    /// single channel, so only apply needs a separate running sum.
+    apply: PendingWindow,
 }
 
 impl PendingDurabilityState {
+    fn window(&self, worker: Option<WorkerType>) -> PendingWindow {
+        match worker {
+            None => self.total,
+            Some(WorkerType::Apply) => self.apply,
+            Some(owner @ WorkerType::TableSync { table_id }) => self
+                .targets
+                .get(&table_id)
+                .filter(|entry| entry.worker == owner)
+                .map(|entry| PendingWindow {
+                    row_batches: entry.target.row_batches,
+                    bytes: entry.target.bytes,
+                })
+                .unwrap_or_default(),
+        }
+    }
+
     /// Records a row batch accepted by Snowflake.
     fn record(
         &mut self,
         worker: WorkerType,
         table_id: TableId,
         batch: AcceptedRowBatch,
-        permit: StreamingReservation,
     ) -> Result<()> {
-        let row_batches = self.row_batches.checked_add(1).ok_or_else(|| {
-            Error::Channel("Snowflake pending streaming batch count overflowed.".into())
-        })?;
-        let bytes = self.bytes.checked_add(batch.bytes).ok_or_else(|| {
-            Error::Channel("Snowflake pending streaming byte count overflowed.".into())
-        })?;
+        let total = self.total.with_batch(batch.bytes)?;
+        let apply = if worker == WorkerType::Apply {
+            self.apply.with_batch(batch.bytes)?
+        } else {
+            self.apply
+        };
 
         match self.targets.get_mut(&table_id) {
             Some(entry) => {
@@ -325,29 +270,18 @@ impl PendingDurabilityState {
                     ));
                 }
                 entry.target.record(batch)?;
-                entry.permits.as_mut().ok_or_else(|| Self::rejected(table_id))?.merge(permit);
             }
             None => {
                 self.targets.insert(
                     table_id,
-                    PendingChannel {
-                        worker,
-                        target: PendingDurabilityTarget::new(batch),
-                        permits: Some(permit),
-                    },
+                    PendingChannel { worker, target: PendingDurabilityTarget::new(batch) },
                 );
             }
         }
 
-        self.row_batches = row_batches;
-        self.bytes = bytes;
+        self.total = total;
+        self.apply = apply;
         Ok(())
-    }
-
-    /// Returns whether the pending window has reached its configured limit.
-    fn limits_reached(&self) -> bool {
-        self.row_batches >= STREAMING_PENDING_MAX_ROW_BATCHES
-            || self.bytes >= STREAMING_PENDING_MAX_BYTES
     }
 
     /// Returns whether one table still has accepted-but-not-durable work.
@@ -371,46 +305,18 @@ impl PendingDurabilityState {
             .collect()
     }
 
-    fn rejected(table_id: TableId) -> Error {
-        Error::Channel(format!(
-            "Snowflake rejected rows for table {table_id}; its pending write cannot be confirmed."
-        ))
-    }
-
-    fn check_rejection(&self, table_id: TableId) -> Result<()> {
-        if self.targets.get(&table_id).is_some_and(|entry| entry.permits.is_none()) {
-            return Err(Self::rejected(table_id));
-        }
-        Ok(())
-    }
-
-    /// Retains the owning checkpoint's failure until reset, releasing only
-    /// active work credits. A timeout or transport failure is ambiguous and
-    /// must keep those credits.
-    fn release_capacity(&mut self, table_id: TableId) -> Result<()> {
-        let Some(entry) = self.targets.get_mut(&table_id) else {
+    /// Only confirmation or a copy reset retires a target. A failed
+    /// status request leaves it charged to its original owner.
+    fn discard(&mut self, table_id: TableId) -> Result<()> {
+        let Some(entry) = self.targets.get(&table_id) else {
             return Ok(());
         };
-        if entry.permits.is_none() {
-            return Ok(());
+
+        let total = self.total.without_target(&entry.target)?;
+        if entry.worker == WorkerType::Apply {
+            self.apply = self.apply.without_target(&entry.target)?;
         }
-
-        let row_batches =
-            self.row_batches.checked_sub(entry.target.row_batches).ok_or_else(|| {
-                Error::Channel("Snowflake pending streaming batch accounting underflowed.".into())
-            })?;
-        let bytes = self.bytes.checked_sub(entry.target.bytes).ok_or_else(|| {
-            Error::Channel("Snowflake pending streaming byte accounting underflowed.".into())
-        })?;
-
-        self.row_batches = row_batches;
-        self.bytes = bytes;
-        entry.permits = None;
-        Ok(())
-    }
-
-    fn discard(&mut self, table_id: TableId) -> Result<()> {
-        self.release_capacity(table_id)?;
+        self.total = total;
         self.targets.remove(&table_id);
         Ok(())
     }
@@ -422,11 +328,7 @@ impl PendingDurabilityState {
         table_id: TableId,
         confirmed: &PendingDurabilityTarget,
     ) -> Result<()> {
-        if self
-            .targets
-            .get(&table_id)
-            .is_some_and(|entry| entry.permits.is_some() && entry.target == *confirmed)
-        {
+        if self.targets.get(&table_id).is_some_and(|entry| entry.target == *confirmed) {
             self.discard(table_id)?;
         }
         Ok(())
@@ -434,8 +336,8 @@ impl PendingDurabilityState {
 
     /// Records pending-window gauges.
     fn observe_metrics(&self) {
-        gauge!(ETL_SNOWFLAKE_STREAMING_PENDING_BYTES).set(self.bytes as f64);
-        gauge!(ETL_SNOWFLAKE_STREAMING_PENDING_ROW_BATCHES).set(self.row_batches as f64);
+        gauge!(ETL_SNOWFLAKE_STREAMING_PENDING_BYTES).set(self.total.bytes as f64);
+        gauge!(ETL_SNOWFLAKE_STREAMING_PENDING_ROW_BATCHES).set(self.total.row_batches as f64);
         gauge!(ETL_SNOWFLAKE_STREAMING_PENDING_CHANNELS).set(self.targets.len() as f64);
     }
 }
@@ -456,12 +358,10 @@ pub struct Client<T, C = RestStreamClient<T>> {
     prepared_views: Arc<RwLock<HashSet<TableId>>>,
     /// Stable lifecycle gates retained across channel removal and recreation.
     table_gates: Arc<Mutex<HashMap<TableId, Arc<Mutex<()>>>>>,
-    /// Bookkeeping must complete in the same poll that observes a remote append
-    /// or rejection. No critical section holds this mutex across an await.
+    /// Record the target in the same poll that observes a remote append.
+    /// Never hold this mutex across an await.
     pending_durability: Arc<SyncMutex<PendingDurabilityState>>,
     worker: Option<WorkerType>,
-    /// Credits shared by in-flight requests and accepted work awaiting proof.
-    capacity: Arc<StreamingCapacity>,
 }
 
 impl<T: TokenProvider, C: StreamClient> Clone for Client<T, C> {
@@ -477,7 +377,6 @@ impl<T: TokenProvider, C: StreamClient> Clone for Client<T, C> {
             table_gates: Arc::clone(&self.table_gates),
             pending_durability: Arc::clone(&self.pending_durability),
             worker: self.worker,
-            capacity: Arc::clone(&self.capacity),
         }
     }
 }
@@ -599,7 +498,6 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
             table_gates: Arc::new(Mutex::new(HashMap::new())),
             pending_durability: Arc::new(SyncMutex::new(PendingDurabilityState::default())),
             worker: None,
-            capacity: Arc::new(StreamingCapacity::default()),
         }
     }
 
@@ -1085,101 +983,44 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
         self.worker = Some(worker);
     }
 
-    /// Reserves aggregate capacity before sending. If other streams fill the
-    /// deferred window, one request can still make progress by confirming
-    /// its own append inline.
+    /// Sends one streaming request and records its accepted-but-not-durable
+    /// target. Only the issuing worker's window can force an early wait.
     pub async fn send_streaming_batch(&self, table_id: TableId, batch: RowBatch) -> Result<()> {
-        self.submit_streaming_batch(table_id, batch).await.map_err(|error| match error {
-            StreamingWriteError::Snowflake(error) => error,
-            StreamingWriteError::Capacity(_) => Error::Channel(CAPACITY_TIMEOUT.into()),
-        })
-    }
-
-    /// Sends one request, preserving the retryable admission timeout for the
-    /// ETL worker.
-    pub(super) async fn submit_streaming_batch(
-        &self,
-        table_id: TableId,
-        batch: RowBatch,
-    ) -> std::result::Result<(), StreamingWriteError> {
-        let channel = self.get_channel(table_id).await?;
-        // A deferred append can reserve a slot only if one more is still free.
-        // On contention, first settle our own earlier work. A failed catchup
-        // therefore cannot fill the last slot with another request
-        // while holding rejected rows.
         let worker = self.worker.unwrap_or(WorkerType::Apply);
-        let (permit, settle) = match self.capacity.try_deferred(worker) {
-            Some(permit) => (permit, false),
-            None => {
-                self.wait_for_pending_durability().await?;
-                (self.capacity.reserve(worker).await?, true)
-            }
-        };
-
-        let mut channel = channel.lock().await;
-        let previous = {
-            let pending = self.pending_durability.lock();
-            pending.check_rejection(table_id)?;
-            pending
-                .targets
-                .get(&table_id)
-                .filter(|entry| entry.worker != worker)
-                .map(|entry| entry.target.clone())
-        };
-        if let Some(previous) = previous {
-            self.confirm_locked(&mut channel, table_id, &previous).await?;
-        }
-
-        let accepted = match channel.accept_streaming_batch(&batch).await {
-            Ok(Some(accepted)) => accepted,
-            Ok(None) => return Ok(()),
-            Err(error) => {
-                self.observe_rejection(table_id, &channel)?;
-                return Err(error.into());
-            }
-        };
-
+        if let WorkerType::TableSync { table_id: owner } = worker
+            && owner != table_id
         {
-            let mut pending = self.pending_durability.lock();
-            pending.record(worker, table_id, accepted, permit)?;
-            pending.observe_metrics();
+            return Err(Error::Channel(format!(
+                "Snowflake catchup for table {owner} cannot write to table {table_id}."
+            )));
         }
-        drop(channel);
 
-        // The last slot cannot remain deferred across successful calls.
-        if settle {
+        let channel = self.get_channel(table_id).await?;
+        if self.pending_durability.lock().window(self.worker).would_exceed_limits(batch.size()) {
             self.wait_for_pending_durability().await?;
         }
-        Ok(())
-    }
 
-    /// Confirms a previous channel owner's target before permitting the next
-    /// append.
-    async fn confirm_locked(
-        &self,
-        channel: &mut ChannelHandle<C>,
-        table_id: TableId,
-        target: &PendingDurabilityTarget,
-    ) -> Result<()> {
-        if let Err(error) = channel.wait_for_streaming_target(target).await {
-            self.observe_rejection(table_id, channel)?;
-            return Err(error);
-        }
-        let mut pending = self.pending_durability.lock();
-        pending.clear_committed(table_id, target)?;
-        pending.observe_metrics();
-        Ok(())
-    }
-
-    /// Called under the physical channel lock. Only Snowflake's rejected-row
-    /// observation is terminal; all other failed durability checks preserve
-    /// the original target and credits.
-    fn observe_rejection(&self, table_id: TableId, channel: &ChannelHandle<C>) -> Result<()> {
-        if channel.has_rejected_rows() {
+        let mut channel = channel.lock().await;
+        let previous = self
+            .pending_durability
+            .lock()
+            .targets
+            .get(&table_id)
+            .filter(|entry| entry.worker != worker)
+            .map(|entry| entry.target.clone());
+        if let Some(previous) = previous {
+            channel.wait_for_streaming_target(&previous).await?;
             let mut pending = self.pending_durability.lock();
-            pending.release_capacity(table_id)?;
+            pending.clear_committed(table_id, &previous)?;
             pending.observe_metrics();
         }
+
+        if let Some(accepted) = channel.accept_streaming_batch(&batch).await? {
+            let mut pending = self.pending_durability.lock();
+            pending.record(worker, table_id, accepted)?;
+            pending.observe_metrics();
+        }
+
         Ok(())
     }
 
@@ -1216,11 +1057,7 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
                 .targets
                 .get(table_id)
                 .map(|entry| entry.target.clone());
-            self.pending_durability.lock().check_rejection(*table_id)?;
-            if let Err(error) = channel.recover_streaming_replay(target.as_ref()).await {
-                self.observe_rejection(*table_id, &channel)?;
-                return Err(error);
-            }
+            channel.recover_streaming_replay(target.as_ref()).await?;
             let mut pending = self.pending_durability.lock();
             pending.discard(*table_id)?;
             pending.observe_metrics();
@@ -1232,17 +1069,13 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
     /// threshold.
     #[expect(clippy::unused_async, reason = "preserve the public client API")]
     pub async fn pending_durability_limits_reached(&self) -> bool {
-        self.pending_durability.lock().limits_reached()
+        self.pending_durability.lock().window(self.worker).limits_reached()
     }
 
     /// Returns whether there is no accepted-but-not-durable streaming work.
     #[expect(clippy::unused_async, reason = "preserve the public client API")]
     pub async fn pending_durability_is_empty(&self) -> bool {
-        self.pending_durability
-            .lock()
-            .targets
-            .values()
-            .all(|entry| self.worker.is_some_and(|worker| worker != entry.worker))
+        self.pending_durability.lock().window(self.worker).row_batches == 0
     }
 
     /// Waits for the accepted work owned by this checkpoint stream.
@@ -1272,15 +1105,7 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
                 for (id, target) in targets {
                     let channel = self.get_channel(id).await?;
                     let mut channel = channel.lock().await;
-                    self.pending_durability.lock().check_rejection(id)?;
-                    let confirmed = match channel.check_durability(&target, deadline).await {
-                        Ok(confirmed) => confirmed,
-                        Err(err) => {
-                            self.observe_rejection(id, &channel)?;
-                            return Err(err);
-                        }
-                    };
-                    if confirmed {
+                    if channel.check_durability(&target, deadline).await? {
                         let mut pending = self.pending_durability.lock();
                         pending.clear_committed(id, &target)?;
                         pending.observe_metrics();
@@ -1311,16 +1136,7 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
 
     /// Fetches the latest committed offset for this table's channel.
     pub async fn fetch_committed_offset(&self, table_id: TableId) -> Result<Option<OffsetToken>> {
-        let channel = self.get_channel(table_id).await?;
-        let mut channel = channel.lock().await;
-        self.pending_durability.lock().check_rejection(table_id)?;
-        match channel.fetch_committed_offset().await {
-            Err(error) => {
-                self.observe_rejection(table_id, &channel)?;
-                Err(error)
-            }
-            ok => ok,
-        }
+        self.get_channel(table_id).await?.lock().await.fetch_committed_offset().await
     }
 
     /// Get table-level guard.
@@ -1400,12 +1216,6 @@ mod tests {
         }
 
         async fn invalidate_token(&self) {}
-    }
-
-    fn test_permit() -> StreamingReservation {
-        static CAPACITY: std::sync::LazyLock<StreamingCapacity> =
-            std::sync::LazyLock::new(StreamingCapacity::default);
-        CAPACITY.try_deferred(WorkerType::Apply).unwrap()
     }
 
     fn accepted_batch(lsn: u64, ordinal: u64, rows: u64, bytes: usize) -> AcceptedRowBatch {
@@ -1825,7 +1635,7 @@ mod tests {
             .await
             .unwrap();
         }
-        assert_eq!(client.pending_durability.lock().row_batches, 2);
+        assert_eq!(client.pending_durability.lock().total.row_batches, 2);
         assert!(
             client
                 .reconcile_replay_offset(
@@ -1835,7 +1645,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert_eq!(client.pending_durability.lock().row_batches, 1);
+        assert_eq!(client.pending_durability.lock().total.row_batches, 1);
 
         *stream.blocked_status_table.lock().unwrap() = Some("table_2".to_owned());
         let entered = stream.status_entered.notified();
@@ -1856,14 +1666,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(status, DestinationWriteStatus::Accepted);
-        assert_eq!(client.pending_durability.lock().row_batches, 2);
+        assert_eq!(client.pending_durability.lock().total.row_batches, 2);
         stream.fail_next_status.store(true, Ordering::SeqCst);
         let retry_entered = stream.status_entered.notified();
 
         stream.release_status.notify_one();
 
         retry_entered.await;
-        assert_eq!(client.pending_durability.lock().row_batches, 2);
+        assert_eq!(client.pending_durability.lock().total.row_batches, 2);
         assert!(poll_once(replay.as_mut()).is_pending());
         *stream.blocked_status_table.lock().unwrap() = None;
 
@@ -1872,7 +1682,7 @@ mod tests {
         assert_eq!(replay.await.unwrap(), DestinationWriteStatus::Accepted);
         {
             let pending = client.pending_durability.lock();
-            assert_eq!(pending.row_batches, 1);
+            assert_eq!(pending.total.row_batches, 1);
             assert!(pending.has_target(schemas[0].id()));
             assert!(!pending.has_target(schemas[1].id()));
         }
@@ -1935,7 +1745,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             replay.await.unwrap_err();
-            assert_eq!(client.pending_durability.lock().row_batches, 1);
+            assert_eq!(client.pending_durability.lock().total.row_batches, 1);
             assert!(client.get_channel(schema.id()).await.unwrap().try_lock().is_ok());
             assert_eq!(stream.requests.lock().unwrap().len(), if opening { 2 } else { 1 });
 
@@ -2026,7 +1836,7 @@ mod tests {
 
             replay.await.unwrap_err();
             assert_eq!(failures.load(Ordering::SeqCst), 9);
-            assert_eq!(client.pending_durability.lock().row_batches, 1);
+            assert_eq!(client.pending_durability.lock().total.row_batches, 1);
             assert!(client.get_channel(schema.id()).await.unwrap().try_lock().is_ok());
             assert_eq!(stream.requests.lock().unwrap().len(), if opening { 2 } else { 1 });
         }
@@ -2172,7 +1982,7 @@ mod tests {
         .unwrap();
     }
 
-    /// Runs real apply-worker replay or shutdown after 62 accepted requests.
+    /// Runs real apply-worker replay or shutdown after 63 accepted requests.
     async fn assert_postgres_replay(
         source_failure: bool,
         shutdown_drain: Option<bool>,
@@ -2245,14 +2055,14 @@ mod tests {
         let outcome = tokio::time::timeout(Duration::from_secs(45), async {
             database
                 .run_sql(&format!(
-                    "insert into {} (value) select generate_series(1, 62)",
+                    "insert into {} (value) select generate_series(1, 63)",
                     table_name.as_quoted_identifier()
                 ))
                 .await
                 .unwrap();
             loop {
                 let appended = stream.appended.notified();
-                if stream.requests.lock().unwrap().len() == 62 {
+                if stream.requests.lock().unwrap().len() == 63 {
                     break;
                 }
                 appended.await;
@@ -2299,7 +2109,7 @@ mod tests {
                 return first_lsn;
             }
             // Recovery must skip the accepted prefix before the existing
-            // 63-request window could admit a duplicate and poll it.
+            // 64-request window could admit a duplicate and poll it.
             loop {
                 if store
                     .get_replication_checkpoint(WorkerType::Apply)
@@ -2344,10 +2154,10 @@ mod tests {
             assert!(client.pending_durability_is_empty().await);
         }
         let requests = stream.requests.lock().unwrap();
-        assert_eq!(requests.len(), 62);
-        assert_eq!(requests.iter().map(|request| request.rows.len()).sum::<usize>(), 62);
+        assert_eq!(requests.len(), 63);
+        assert_eq!(requests.iter().map(|request| request.rows.len()).sum::<usize>(), 63);
         let offsets: HashSet<_> = requests.iter().map(|request| request.end.to_string()).collect();
-        assert_eq!(offsets.len(), 62);
+        assert_eq!(offsets.len(), 63);
         assert_eq!(stream.open_reads.load(Ordering::SeqCst), 1);
     }
 
@@ -2624,112 +2434,114 @@ mod tests {
         timeout(Duration::from_secs(5), pipeline.shutdown_and_wait()).await.unwrap().unwrap();
     }
 
-    #[tokio::test]
-    async fn full_catchup_window_leaves_room_for_healthy_streams_and_reset_releases_it() {
-        let (destination, stream, schemas, client) = recording_destination(3, false).await;
-        let table_id = schemas[0].id();
-        let owner = WorkerType::TableSync { table_id };
-        for ordinal in 1..STREAMING_PENDING_MAX_ROW_BATCHES - 1 {
+    /// Reproduce the old shared window with 62 of 64 slots held by one
+    /// catchup. A failed status request leaves every append unconfirmed.
+    async fn leave_catchup_unconfirmed(
+        destination: &Destination<TestStore, UnusedTokenProvider, RecordingStreamClient>,
+        stream: &RecordingStreamClient,
+        schema: &ReplicatedTableSchema,
+    ) {
+        let owner = WorkerType::TableSync { table_id: schema.id() };
+        for ordinal in 1..=62 {
             let status = write_events_for_worker(
-                &destination,
+                destination,
                 owner,
                 WriteEventsDurability::MayDefer,
-                vec![insert_event(&schemas[0], ordinal as u64)],
+                vec![insert_event(schema, ordinal)],
             )
             .await
             .unwrap();
             assert_eq!(status, DestinationWriteStatus::Accepted);
         }
-        let second = schemas[1].id();
-        let other = WorkerType::TableSync { table_id: second };
 
-        // B is accepted in the catchup class's last slot. Its failed status
-        // request is ambiguous, so all 63 catchup reservations remain
-        // charged. Apply can still write.
         stream.fail_next_status.store(true, Ordering::SeqCst);
-        let b_write = write_events_for_worker(
-            &destination,
-            other,
-            WriteEventsDurability::MayDefer,
-            vec![insert_event(&schemas[1], 100)],
-        )
-        .await;
-        assert!(b_write.is_err());
-        assert_eq!(client.capacity.total.available_permits(), 1);
-        assert_eq!(client.capacity.catchup.available_permits(), 0);
+        write_events_for_worker(destination, owner, WriteEventsDurability::RequireDurable, vec![])
+            .await
+            .unwrap_err();
+    }
 
-        let healthy = write_events(
+    #[tokio::test]
+    async fn unconfirmed_catchup_preserves_the_full_apply_window() {
+        let (destination, stream, schemas, _) = recording_destination(2, false).await;
+        leave_catchup_unconfirmed(&destination, &stream, &schemas[0]).await;
+
+        let before = stream.status_reads.load(Ordering::SeqCst);
+        for ordinal in 1..=70 {
+            let status = write_events(
+                &destination,
+                WriteEventsDurability::MayDefer,
+                vec![insert_event(&schemas[1], ordinal)],
+            )
+            .await
+            .unwrap();
+            let expected = if ordinal == 64 {
+                DestinationWriteStatus::Durable
+            } else {
+                DestinationWriteStatus::Accepted
+            };
+            assert_eq!(status, expected, "apply write {ordinal}");
+        }
+
+        let status = write_events(&destination, WriteEventsDurability::RequireDurable, vec![])
+            .await
+            .unwrap();
+        assert_eq!(status, DestinationWriteStatus::Durable);
+        // One poll for the full window and one for the remaining six writes.
+        assert_eq!(stream.status_reads.load(Ordering::SeqCst) - before, 2);
+        destination.shutdown().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_unconfirmed_catchups_do_not_block_a_third() {
+        let (destination, stream, schemas, client) = recording_destination(3, false).await;
+        leave_catchup_unconfirmed(&destination, &stream, &schemas[0]).await;
+
+        let second = WorkerType::TableSync { table_id: schemas[1].id() };
+        stream.fail_next_status.store(true, Ordering::SeqCst);
+        write_events_for_worker(
             &destination,
+            second,
             WriteEventsDurability::RequireDurable,
-            vec![insert_event(&schemas[2], 101)],
+            vec![insert_event(&schemas[1], 1)],
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(client.pending_durability.lock().targets.len(), 2);
+
+        let status = write_events_for_worker(
+            &destination,
+            WorkerType::TableSync { table_id: schemas[2].id() },
+            WriteEventsDurability::RequireDurable,
+            vec![insert_event(&schemas[2], 1)],
         )
         .await
         .unwrap();
-        assert_eq!(healthy, DestinationWriteStatus::Durable);
-        assert_eq!(client.capacity.total.available_permits(), 1);
+        assert_eq!(status, DestinationWriteStatus::Durable);
+        assert_eq!(stream.requests.lock().unwrap().last().unwrap().table, "table_3");
 
-        // A definitive rejection releases B's credits. Even if a later status
-        // looks healthy, its checkpoint still fails until a fresh copy
-        // resets that channel.
+        // A later rejection survives a clean status and a reset of another
+        // table.
         stream.statuses.lock().unwrap().get_mut("table_2").unwrap().rows_error_count = 1;
-        assert!(
-            write_events_for_worker(
-                &destination,
-                other,
-                WriteEventsDurability::RequireDurable,
-                vec![]
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(client.capacity.total.available_permits(), 2);
-        stream.statuses.lock().unwrap().get_mut("table_2").unwrap().rows_error_count = 0;
-        assert!(
-            write_events_for_worker(
-                &destination,
-                other,
-                WriteEventsDurability::RequireDurable,
-                vec![]
-            )
-            .await
-            .is_err()
-        );
-
-        stream.statuses.lock().unwrap().get_mut("table_1").unwrap().rows_error_count = 1;
-        assert!(
-            write_events_for_worker(
-                &destination,
-                owner,
-                WriteEventsDurability::RequireDurable,
-                vec![]
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(client.capacity.total.available_permits(), STREAMING_PENDING_MAX_ROW_BATCHES);
-        assert!(
-            write_events_for_worker(
-                &destination,
-                owner,
-                WriteEventsDurability::RequireDurable,
-                vec![]
-            )
-            .await
-            .is_err()
-        );
-
-        let healthy = write_events(
+        write_events_for_worker(
             &destination,
+            second,
             WriteEventsDurability::RequireDurable,
-            vec![insert_event(&schemas[2], 102)],
+            vec![],
         )
         .await
-        .unwrap();
-        assert_eq!(healthy, DestinationWriteStatus::Durable);
-
-        client.detach_table_for_copy(table_id, "table_1", false, false).await.unwrap();
-        assert!(!client.pending_durability.lock().has_target(table_id));
-        assert!(client.pending_durability.lock().has_target(second));
+        .unwrap_err();
+        client.detach_table_for_copy(schemas[0].id(), "table_1", false, false).await.unwrap();
+        stream.statuses.lock().unwrap().get_mut("table_2").unwrap().rows_error_count = 0;
+        write_events_for_worker(
+            &destination,
+            second,
+            WriteEventsDurability::RequireDurable,
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        assert!(!client.pending_durability.lock().has_target(schemas[0].id()));
+        assert!(client.pending_durability.lock().has_target(schemas[1].id()));
         destination.shutdown().await.unwrap();
     }
 
@@ -2838,9 +2650,9 @@ mod tests {
     /// a later cumulative confirmation to checkpoint these calls.
     #[tokio::test]
     async fn cdc_window_drains_can_keep_returning_accepted() {
-        let (destination, stream, schemas, _) = recording_destination(64, false).await;
+        let (destination, stream, schemas, _) = recording_destination(65, false).await;
         let mut ordinal = 0;
-        for (iteration, count) in [64, 63, 63].into_iter().enumerate() {
+        for (iteration, count) in [65, 64, 64].into_iter().enumerate() {
             let events = schemas[..count]
                 .iter()
                 .map(|schema| {
@@ -2854,10 +2666,10 @@ mod tests {
             assert_eq!(status, DestinationWriteStatus::Accepted);
             // Each call confirmed a full window internally, then accepted a
             // new tail without returning a cumulative Durable result to ETL.
-            assert_eq!(stream.status_reads.load(Ordering::SeqCst), (iteration + 1) * 63);
+            assert_eq!(stream.status_reads.load(Ordering::SeqCst), (iteration + 1) * 64);
             let requests = stream.requests.lock().unwrap();
             let statuses = stream.statuses.lock().unwrap();
-            assert_eq!(requests.len(), 64 + iteration * 63);
+            assert_eq!(requests.len(), 65 + iteration * 64);
             for request in requests.iter() {
                 assert!(statuses[&request.table].offset_token.as_ref().unwrap() >= &request.end);
             }
@@ -2866,7 +2678,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, DestinationWriteStatus::Durable);
-        assert_eq!(stream.status_reads.load(Ordering::SeqCst), 190);
+        assert_eq!(stream.status_reads.load(Ordering::SeqCst), 193);
         destination.shutdown().await.unwrap();
     }
 
@@ -3025,17 +2837,13 @@ mod tests {
         let table_id = TableId::new(1);
         let mut state = PendingDurabilityState::default();
 
-        state
-            .record(WorkerType::Apply, table_id, accepted_batch(10, 1, 2, 20), test_permit())
-            .unwrap();
-        state
-            .record(WorkerType::Apply, table_id, accepted_batch(10, 2, 3, 30), test_permit())
-            .unwrap();
+        state.record(WorkerType::Apply, table_id, accepted_batch(10, 1, 2, 20)).unwrap();
+        state.record(WorkerType::Apply, table_id, accepted_batch(10, 2, 3, 30)).unwrap();
 
         let target = &state.targets.get(&table_id).unwrap().target;
         assert_eq!(state.targets.len(), 1);
-        assert_eq!(state.row_batches, 2);
-        assert_eq!(state.bytes, 50);
+        assert_eq!(state.total.row_batches, 2);
+        assert_eq!(state.total.bytes, 50);
         assert_eq!(target.target_offset, OffsetToken::new(10_u64.into(), 2));
         assert_eq!(target.rows, 5);
         assert_eq!(target.bytes, 50);
@@ -3048,19 +2856,15 @@ mod tests {
         let second_table_id = TableId::new(2);
         let mut state = PendingDurabilityState::default();
 
-        state
-            .record(WorkerType::Apply, first_table_id, accepted_batch(10, 1, 2, 20), test_permit())
-            .unwrap();
-        state
-            .record(WorkerType::Apply, second_table_id, accepted_batch(11, 1, 3, 30), test_permit())
-            .unwrap();
+        state.record(WorkerType::Apply, first_table_id, accepted_batch(10, 1, 2, 20)).unwrap();
+        state.record(WorkerType::Apply, second_table_id, accepted_batch(11, 1, 3, 30)).unwrap();
         let target = state.targets[&first_table_id].target.clone();
         state.clear_committed(first_table_id, &target).unwrap();
 
         assert_eq!(state.targets.len(), 1);
         assert!(state.targets.contains_key(&second_table_id));
-        assert_eq!(state.row_batches, 1);
-        assert_eq!(state.bytes, 30);
+        assert_eq!(state.total.row_batches, 1);
+        assert_eq!(state.total.bytes, 30);
     }
 
     #[test]
@@ -3068,21 +2872,34 @@ mod tests {
         let table_id = TableId::new(1);
         let mut state = PendingDurabilityState::default();
 
-        state
-            .record(WorkerType::Apply, table_id, accepted_batch(10, 1, 2, 20), test_permit())
-            .unwrap();
+        state.record(WorkerType::Apply, table_id, accepted_batch(10, 1, 2, 20)).unwrap();
         let stale_committed_target = state.targets[&table_id].target.clone();
-        state
-            .record(WorkerType::Apply, table_id, accepted_batch(10, 2, 3, 30), test_permit())
-            .unwrap();
+        state.record(WorkerType::Apply, table_id, accepted_batch(10, 2, 3, 30)).unwrap();
         state.clear_committed(table_id, &stale_committed_target).unwrap();
 
         let target = &state.targets.get(&table_id).unwrap().target;
         assert_eq!(target.target_offset, OffsetToken::new(10_u64.into(), 2));
         assert_eq!(target.rows, 5);
         assert_eq!(target.bytes, 50);
-        assert_eq!(state.row_batches, 2);
-        assert_eq!(state.bytes, 50);
+        assert_eq!(state.total.row_batches, 2);
+        assert_eq!(state.total.bytes, 50);
+    }
+
+    #[test]
+    fn pending_window_allows_single_oversized_batch_when_empty() {
+        let table_id = TableId::new(1);
+        let mut state = PendingDurabilityState::default();
+        let owner = WorkerType::TableSync { table_id };
+
+        assert!(!state.window(Some(owner)).would_exceed_limits(STREAMING_PENDING_MAX_BYTES + 1));
+        state
+            .record(owner, table_id, accepted_batch(10, 1, 1, STREAMING_PENDING_MAX_BYTES + 1))
+            .unwrap();
+
+        assert!(state.window(Some(owner)).limits_reached());
+        assert!(state.window(Some(owner)).would_exceed_limits(1));
+        assert!(state.window(None).limits_reached());
+        assert!(!state.window(Some(WorkerType::Apply)).would_exceed_limits(1));
     }
 
     #[test]
@@ -3279,12 +3096,7 @@ mod tests {
         client
             .pending_durability
             .lock()
-            .record(
-                WorkerType::TableSync { table_id },
-                table_id,
-                accepted_batch(10, 1, 2, 20),
-                test_permit(),
-            )
+            .record(WorkerType::TableSync { table_id }, table_id, accepted_batch(10, 1, 2, 20))
             .unwrap();
 
         let detached =
@@ -3297,8 +3109,8 @@ mod tests {
         {
             let pending = client.pending_durability.lock();
             assert!(pending.targets.is_empty());
-            assert_eq!(pending.row_batches, 0);
-            assert_eq!(pending.bytes, 0);
+            assert_eq!(pending.total.row_batches, 0);
+            assert_eq!(pending.total.bytes, 0);
         }
 
         let error = client.drop_detached_table_for_copy(detached).await.unwrap_err();
