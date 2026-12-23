@@ -338,7 +338,7 @@ impl PgReplicationClient {
         if connection_config.pg_connection_config().tls.enabled {
             Self::connect_tls(connection_config, kind).await
         } else {
-            tls::check_replication(connection_config.tls_path, None).map_err(|error| {
+            tls::check_plaintext(connection_config.tls_path).map_err(|error| {
                 etl_error!(ErrorKind::ConfigError, "Strict PostgreSQL policy requires TLS", source: error)
             })?;
             Self::connect_no_tls(connection_config, kind).await
@@ -355,6 +355,7 @@ impl PgReplicationClient {
         kind.configure(&mut config);
 
         let (client, connection) = connect_replication(&config, NoTls).await?;
+        tls::observe_plaintext(connection_config.tls_path);
 
         let server_version =
             connection.parameter("server_version").and_then(extract_server_version);

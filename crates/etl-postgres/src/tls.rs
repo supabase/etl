@@ -100,9 +100,21 @@ pub fn requires_hybrid() -> bool {
 #[error("PostgreSQL requires hostname-verified TLS 1.3 with X25519MLKEM768")]
 pub struct HybridTlsRequired;
 
+/// Reject plaintext before dialing. Only [`observe_plaintext`] records success.
+#[cfg(feature = "tokio")]
+pub fn check_plaintext(path: &'static str) -> Result<(), HybridTlsRequired> {
+    policy().check(None).inspect_err(|_| record(path, None, "rejected"))
+}
+
+/// Record a plaintext connection after PostgreSQL startup succeeds.
+#[cfg(feature = "tokio")]
+pub fn observe_plaintext(path: &'static str) {
+    record(path, None, "accepted");
+}
+
 /// Check the result before tokio-postgres can send a startup packet.
 #[cfg(feature = "tokio")]
-pub fn check_replication(
+pub(crate) fn check_replication(
     path: &'static str,
     negotiated: Option<TlsNegotiation>,
 ) -> Result<(), HybridTlsRequired> {
