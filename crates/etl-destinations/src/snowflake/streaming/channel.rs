@@ -839,17 +839,22 @@ impl<C: StreamClient> ChannelHandle<C> {
         if self.continuation_from_open
             && let Some(target) = pending
         {
-            self.wait_for_reopened_target(target).await?;
+            self.wait_for_reopen_decision(target, None).await?;
         }
 
         Ok(self.accept_batch(batch, pending).await?.into_pending_batch())
     }
 
-    /// A protected Open can still return before an acknowledged CDC batch.
-    /// Its bytes are no longer available, so advancing past it would make
-    /// replay skip missing rows. Only counter lag can be resolved by polling
-    /// here. The caller retains the original target on failure.
-    async fn wait_for_reopened_target(&mut self, target: &PendingDurabilityTarget) -> Result<()> {
+    /// Waits until the prior target is durable or the committed offset reaches
+    /// the attempted batch. In the latter case the caller must recover the
+    /// batch or reject a partial overlap before polling again.
+    async fn wait_for_reopen_decision(
+        &mut self,
+        target: &PendingDurabilityTarget,
+        attempted_start: Option<&OffsetToken>,
+    ) -> Result<()> {
+        // A protected Open can still fall behind an acknowledged CDC batch.
+        // We no longer have its bytes, so advancing would leave a hole.
         if !self.progress.is_committed(&target.target_offset) {
             return Err(Error::Channel(format!(
                 "Snowflake channel {} reopened at offset {:?} behind accepted offset {}; refusing \
@@ -860,6 +865,12 @@ impl<C: StreamClient> ChannelHandle<C> {
 
         let deadline = Instant::now() + self.wait_timeout;
         while !self.check_durability(target, deadline).await? {
+            // A failed poll after caching this offset would let replay skip
+            // the attempted rows before they enter the cumulative target.
+            if attempted_start.is_some_and(|start| self.progress.is_committed(start)) {
+                break;
+            }
+
             sleep(self.poll_interval).await;
         }
 
@@ -1035,7 +1046,7 @@ impl<C: StreamClient> ChannelHandle<C> {
                         && let Some(target) = pending
                         && !status_proves_durability(&status, target)?
                     {
-                        self.wait_for_reopened_target(target).await?;
+                        self.wait_for_reopen_decision(target, Some(batch.start_offset())).await?;
                     }
 
                     // Counters can converge alongside a newer offset.
@@ -1345,17 +1356,24 @@ mod tests {
 
     /// Creates one encoded row batch at `offset`.
     fn one_row_batch(offset: &OffsetToken) -> RowBatch {
+        row_batch(&[offset])
+    }
+
+    /// Encodes the supplied offsets in a single batch.
+    fn row_batch(offsets: &[&OffsetToken]) -> RowBatch {
         let columns = [ColumnSchema::new("id".to_owned(), Type::INT4, -1, 1, false)];
         let mut builder = RowBatchBuilder::new(TableId::new(1));
-        let completed = builder
-            .push_row(
-                &columns,
-                &TableRow::new(vec![Cell::I32(1)]),
-                CdcMeta::new(CdcOperation::Insert, offset.as_ref()),
-                offset,
-            )
-            .unwrap();
-        assert!(completed.is_empty());
+        for &offset in offsets {
+            let completed = builder
+                .push_row(
+                    &columns,
+                    &TableRow::new(vec![Cell::I32(1)]),
+                    CdcMeta::new(CdcOperation::Insert, offset.as_ref()),
+                    offset,
+                )
+                .unwrap();
+            assert!(completed.is_empty());
+        }
         builder.finish().unwrap().into_iter().next().unwrap()
     }
 
@@ -1907,6 +1925,80 @@ mod tests {
             assert_eq!(accepted.baseline_rows_inserted, u64::from(!recovered));
             channel.client.assert_finished();
         }
+    }
+
+    /// Once the offset covers the attempt, another poll could fail and leave
+    /// replay filtering out a batch missing from the pending row count.
+    #[tokio::test(start_paused = true)]
+    async fn reopened_append_records_recovery_before_another_fallible_poll() {
+        let first = OffsetToken::new(10.into(), 1);
+        let second = OffsetToken::new(10.into(), 2);
+        let (mut channel, target) = replay_channel(
+            Some(&first),
+            None,
+            [
+                insert_call(
+                    "accepted",
+                    second.clone(),
+                    Err(SnowpipeError::StaleContinuation.into()),
+                ),
+                normal_open_call("reopened", Some(first.clone()), 0),
+                ExpectedCall::Status { result: Ok(channel_status(Some(second.clone()), 0)) },
+                ExpectedCall::Status {
+                    result: Err(http_error(reqwest::StatusCode::SERVICE_UNAVAILABLE)),
+                },
+                ExpectedCall::Status { result: Ok(channel_status(Some(second.clone()), 1)) },
+                ExpectedCall::Status { result: Ok(channel_status(Some(second.clone()), 2)) },
+            ],
+        )
+        .await;
+        let mut target = target.unwrap();
+
+        let recovered = channel
+            .accept_streaming_batch(&one_row_batch(&second), Some(&target))
+            .await
+            .unwrap()
+            .unwrap();
+        target.record(recovered).unwrap();
+        assert_eq!(target.target_offset, second);
+        assert_eq!(target.rows, 2);
+
+        let deadline = Instant::now() + channel.wait_timeout;
+        let error = channel.check_durability(&target, deadline).await.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::HttpStatus { status: reqwest::StatusCode::SERVICE_UNAVAILABLE, .. }
+        ));
+        assert!(!channel.check_durability(&target, deadline).await.unwrap());
+        assert!(channel.check_durability(&target, deadline).await.unwrap());
+        channel.client.assert_finished();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reopened_append_rejects_partial_overlap_while_counters_lag() {
+        let first = OffsetToken::new(10.into(), 1);
+        let second = OffsetToken::new(10.into(), 2);
+        let third = OffsetToken::new(10.into(), 3);
+        let (mut channel, target) = replay_channel(
+            Some(&first),
+            None,
+            [
+                insert_call(
+                    "accepted",
+                    third.clone(),
+                    Err(SnowpipeError::StaleContinuation.into()),
+                ),
+                normal_open_call("reopened", Some(first.clone()), 0),
+                ExpectedCall::Status { result: Ok(channel_status(Some(second.clone()), 0)) },
+            ],
+        )
+        .await;
+
+        let batch = row_batch(&[&second, &third]);
+        let error = channel.accept_streaming_batch(&batch, target.as_ref()).await.unwrap_err();
+
+        assert!(matches!(error, Error::Channel(message) if message.contains("inside batch")));
+        channel.client.assert_finished();
     }
 
     /// A status-triggered reopen can outlive its original wait. Even with
