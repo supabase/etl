@@ -182,6 +182,7 @@ async fn set_tls_groups(admin: &Client, groups: &'static str) -> TestResult {
 async fn ipv6_pipeline_reconnects_after_dns_change() -> TestResult {
     tls::init_from_env()?;
     let wal_tls = var("NETWORK_WAL_TLS").as_deref() == Ok("1");
+    let strict = var("ETL_POSTGRES_TLS_POLICY").as_deref() == Ok("strict");
     let metrics = init_metrics_handle()?;
     println!("NETWORK_PIPELINE initial_rules={}", control("a").await?);
     assert!(!resolve(ADDRESS_A, false).await?.is_empty());
@@ -255,7 +256,7 @@ async fn ipv6_pipeline_reconnects_after_dns_change() -> TestResult {
     })
     .await??;
 
-    if wal_tls && !tls::requires_hybrid() {
+    if wal_tls && !strict {
         set_tls_groups(database.client.as_ref().unwrap(), "X25519").await?;
     }
 
@@ -313,7 +314,7 @@ async fn ipv6_pipeline_reconnects_after_dns_change() -> TestResult {
 
     assert_eq!(reopened.get_replication_checkpoint(WorkerType::Apply).await?, checkpoint);
 
-    if wal_tls && tls::requires_hybrid() {
+    if wal_tls && strict {
         // Force a new physical session on the existing pool after a downgrade.
         let admin = database.client.as_ref().unwrap();
         set_tls_groups(admin, "X25519").await?;
@@ -347,16 +348,18 @@ async fn ipv6_pipeline_reconnects_after_dns_change() -> TestResult {
                 "missing {outcome} {group} handshake for {path}"
             );
         };
-        for path in
-            ["source_migration", "store_migration", "postgres_store", "source", "wal", "table_copy"]
-        {
+        for path in [
+            "source_migration",
+            "store_migration",
+            "postgres_store",
+            "source",
+            "out_of_band",
+            "wal",
+            "table_copy",
+        ] {
             assert_observed(path, "X25519MLKEM768", "accepted");
         }
-        assert_observed(
-            "wal",
-            "X25519",
-            if tls::requires_hybrid() { "rejected" } else { "accepted" },
-        );
+        assert_observed("wal", "X25519", if strict { "rejected" } else { "accepted" });
     }
 
     // The stale pin must fail while the unchanged hostname-only configuration

@@ -8,7 +8,8 @@ use std::{
 
 use metrics::{counter, describe_counter};
 use sqlx::{
-    PgConnection, PgPool,
+    PgConnection, PgPool, Postgres,
+    pool::PoolConnection,
     postgres::{
         PgConnectOptions, PgPoolOptions, PgTlsKeyExchangeMismatch, TlsNamedGroup, TlsNegotiation,
         TlsProtocolVersion,
@@ -87,11 +88,6 @@ pub fn init_from_env() -> Result<(), PolicyError> {
 
 fn policy() -> Policy {
     *POLICY.get_or_init(|| Policy::Compatibility)
-}
-
-/// Returns whether plaintext and classical connections must be rejected.
-pub fn requires_hybrid() -> bool {
-    policy() == Policy::Strict
 }
 
 /// A replication connection failed the pre-login TLS requirement.
@@ -178,6 +174,15 @@ pub(crate) fn observe_pool(pool: PgPoolOptions, path: &'static str) -> PgPoolOpt
 /// pool.
 pub fn connect_lazy(pool: PgPoolOptions, options: PgConnectOptions, path: &'static str) -> PgPool {
     observe_pool(pool, path).connect_lazy_with(sqlx_options(options))
+}
+
+/// Observe errors only during checkout, before any query I/O. The pool's
+/// after-connect callback already records each successful handshake.
+pub async fn acquire(
+    pool: &PgPool,
+    path: &'static str,
+) -> Result<PoolConnection<Postgres>, sqlx::Error> {
+    pool.acquire().await.inspect_err(|error| sqlx_connect_error(path, error))
 }
 
 /// Record connection errors without exposing database or certificate details.

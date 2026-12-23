@@ -58,8 +58,7 @@ const DUCKLAKE_SHUTDOWN_REQUESTED: &str = "DuckLake shutdown requested";
 pub(super) async fn acquire_catalog_connection(
     pool: &PgPool,
 ) -> EtlResult<PoolConnection<Postgres>> {
-    pool.acquire().await.map_err(|error| {
-        tls::sqlx_connect_error("catalog_direct", &error);
+    tls::acquire(pool, "catalog_direct").await.map_err(|error| {
         classified_error(
             ErrorKind::DestinationQueryFailed,
             "Failed to acquire DuckLake catalog connection",

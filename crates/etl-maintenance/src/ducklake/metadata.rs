@@ -52,8 +52,7 @@ async fn read_metadata<T, Args>(
     args: &Args,
     query: impl for<'a> FnOnce(&'a mut PgConnection, &'a Args) -> MetadataQueryFuture<'a, T>,
 ) -> Result<T, Error> {
-    let connection =
-        pool.acquire().await.inspect_err(|error| tls::sqlx_connect_error(path, error))?;
+    let connection = tls::acquire(pool, path).await?;
     let mut checked_out = MetadataConnection(Some(connection));
     timeout(read_timeout, async {
         let connection = checked_out.0.as_mut().expect("Metadata connection was just acquired");

@@ -79,10 +79,9 @@ async fn checkpoint_round_trip() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     tls::init_from_env()?;
     let policy = env::var("ETL_POSTGRES_TLS_POLICY")?;
-    assert_eq!(tls::requires_hybrid(), policy == "strict");
 
     let classical = group == "X25519";
-    if classical && tls::requires_hybrid() {
+    if classical && policy == "strict" {
         // Even creating a disposable database would require a classical login.
         let mut config = local_pg_connection_config();
         config.host = "admin.test".to_owned();

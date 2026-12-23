@@ -6564,7 +6564,7 @@ mod tests {
 
         /// Force a mismatch even when the test server supports hybrid TLS.
         #[tokio::test]
-        async fn replay_epoch_checkout_reports_tls_rejection() {
+        async fn catalog_checkouts_report_tls_rejections() {
             if !test_tls_enabled_from_env() {
                 return;
             }
@@ -6576,15 +6576,27 @@ mod tests {
                 .require_tls_key_exchange(TlsProtocolVersion(0x0304), TlsNamedGroup(u16::MAX));
             let pool = tls::connect_lazy(PgPoolOptions::new(), options, "catalog_direct");
 
+            let assert_rejections = |count: u64| {
+                assert!(
+                    metrics.render().lines().any(|line| {
+                        line.starts_with("etl_postgres_tls_connections_total{")
+                            && line.contains("path=\"catalog_direct\"")
+                            && line.contains("outcome=\"rejected\"")
+                            && line.ends_with(&format!(" {count}"))
+                    }),
+                    "expected {count} rejected catalog checkouts"
+                );
+            };
+
             let table = DuckLakeTableName::new("public", "users");
             read_table_replay_epoch(&pool, "public", &table).await.unwrap_err();
+            assert_rejections(1);
 
-            assert!(metrics.render().lines().any(|line| {
-                line.starts_with("etl_postgres_tls_connections_total{")
-                    && line.contains("path=\"catalog_direct\"")
-                    && line.contains("outcome=\"rejected\"")
-                    && line.ends_with(" 1")
-            }));
+            let store = PostgresExternalMaintenanceStore::new("1", pool);
+            store.ensure_schema().await.unwrap_err();
+            assert_rejections(2);
+            store.load_state().await.unwrap_err();
+            assert_rejections(3);
         }
 
         /// Verifies the configured DNS identity even when libpq dials a pinned

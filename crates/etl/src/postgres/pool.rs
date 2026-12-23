@@ -162,7 +162,7 @@ impl InstrumentedPgPool {
     /// Waiting for the connection is not recorded as a request, so callers can
     /// bound acquisition and queries separately.
     pub(crate) async fn acquire(&self) -> Result<InstrumentedPgConnection, sqlx::Error> {
-        let connection = self.checkout().await?;
+        let connection = tls::acquire(&self.inner, self.name).await?;
 
         Ok(InstrumentedPgConnection {
             connection,
@@ -174,7 +174,7 @@ impl InstrumentedPgPool {
     /// Begins a transaction whose statements retain this pool's metric name.
     pub(crate) async fn begin(&self) -> Result<InstrumentedPgTransaction, sqlx::Error> {
         let _timer = QueryTimer::new(self.duration.clone());
-        let connection = self.checkout().await?;
+        let connection = tls::acquire(&self.inner, self.name).await?;
         // Own the connection before BEGIN, so a cancelled BEGIN also closes it.
         let mut transaction = InstrumentedPgTransaction {
             connection,
@@ -185,10 +185,6 @@ impl InstrumentedPgPool {
         sqlx::raw_sql("BEGIN").execute(&mut *transaction.connection).await?;
 
         Ok(transaction)
-    }
-
-    async fn checkout(&self) -> Result<PoolConnection<Postgres>, sqlx::Error> {
-        self.inner.acquire().await.inspect_err(|error| tls::sqlx_connect_error(self.name, error))
     }
 }
 

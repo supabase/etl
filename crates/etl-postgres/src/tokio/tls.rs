@@ -33,7 +33,7 @@ use crate::tls;
 #[derive(Clone)]
 pub struct MakeRustlsConnect {
     config: Arc<ClientConfig>,
-    path: &'static str,
+    path: Option<&'static str>,
 }
 
 impl MakeRustlsConnect {
@@ -44,13 +44,13 @@ impl MakeRustlsConnect {
 
     /// Creates a new `MakeRustlsConnect` from a shared `ClientConfig`.
     pub fn from_shared_config(config: Arc<ClientConfig>) -> Self {
-        Self { config, path: "replication" }
+        Self { config, path: None }
     }
 
-    /// Identify the worker role in handshake metrics without using pipeline
-    /// identifiers.
+    /// Track a worker that requires TLS, including failures before rustls
+    /// starts. Only use with a PostgreSQL mode that forbids plaintext.
     pub fn with_path(mut self, path: &'static str) -> Self {
-        self.path = path;
+        self.path = Some(path);
         self
     }
 }
@@ -64,11 +64,12 @@ where
     type Error = rustls::pki_types::InvalidDnsNameError;
 
     fn make_tls_connect(&mut self, hostname: &str) -> Result<Self::TlsConnect, Self::Error> {
+        let pending = PendingTls(self.path);
         ServerName::try_from(hostname).map(|dns_name| {
             RustlsConnect(RustlsConnectData {
                 hostname: dns_name.to_owned(),
                 connector: Arc::clone(&self.config).into(),
-                path: self.path,
+                pending,
             })
         })
     }
@@ -77,7 +78,7 @@ where
 /// Future returned while establishing a rustls-backed Postgres TLS stream.
 pub struct TlsConnectFuture<S> {
     inner: tokio_rustls::Connect<S>,
-    path: &'static str,
+    pending: PendingTls,
 }
 
 impl<S> Future for TlsConnectFuture<S>
@@ -88,8 +89,9 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let stream = ready!(this.inner.poll_unpin(cx))
-            .inspect_err(|_| tls::record(this.path, None, "failed"))?;
+        let result = ready!(this.inner.poll_unpin(cx));
+        let path = this.pending.0.take().unwrap_or("replication");
+        let stream = result.inspect_err(|_| tls::record(path, None, "failed"))?;
         let (_, session) = stream.get_ref();
         let negotiated = session.protocol_version().map(|version| TlsNegotiation {
             protocol_version: TlsProtocolVersion(version.into()),
@@ -97,7 +99,7 @@ where
                 .negotiated_key_exchange_group()
                 .map(|group| TlsNamedGroup(group.name().into())),
         });
-        tls::check_replication(this.path, negotiated)
+        tls::check_replication(path, negotiated)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
 
         Poll::Ready(Ok(RustlsStream(stream)))
@@ -110,7 +112,20 @@ pub struct RustlsConnect(RustlsConnectData);
 struct RustlsConnectData {
     hostname: ServerName<'static>,
     connector: TlsConnector,
-    path: &'static str,
+    pending: PendingTls,
+}
+
+// tokio-postgres drops the connector on SSLRequest refusal. Keep the guard
+// through the handshake to also count timeouts, then disarm it on completion.
+// Only workers require TLS here. Generic connectors may allow plaintext.
+struct PendingTls(Option<&'static str>);
+
+impl Drop for PendingTls {
+    fn drop(&mut self) {
+        if let Some(path) = self.0 {
+            tls::record(path, None, "failed");
+        }
+    }
 }
 
 impl<S> TlsConnect<S> for RustlsConnect
@@ -124,7 +139,7 @@ where
     fn connect(self, stream: S) -> Self::Future {
         TlsConnectFuture {
             inner: self.0.connector.connect(self.0.hostname, stream),
-            path: self.0.path,
+            pending: self.0.pending,
         }
     }
 }
