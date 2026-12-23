@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use etl_config::shared::PipelineConfig;
+use etl_config::shared::{PipelineConfig, UnsupportedSourceValueBehavior};
 use futures::StreamExt;
 use metrics::{Counter, counter, histogram};
 use postgres_replication::{
@@ -1185,6 +1185,17 @@ pub(crate) struct ApplyLoop<S, D> {
     ingestion_metrics: CdcIngestionMetrics,
     /// Mutable loop state.
     state: ApplyLoopState,
+}
+
+/// Returns whether a row failed to decode because Postgres accepted a value
+/// that ETL can't represent, an error that retrying can't fix and that affects
+/// only the row's table.
+///
+/// Other decode failures, such as a `ConversionError` from a replica identity
+/// mismatch, can come from configuration or from ETL itself, so they still
+/// stop the pipeline.
+fn is_row_data_error(err: &EtlError) -> bool {
+    err.kind() == ErrorKind::UnsupportedSourceValue
 }
 
 impl<S, D> ApplyLoop<S, D>
@@ -3181,7 +3192,14 @@ where
 
         let resolved = self.get_replicated_table_schema(table_id, remote_final_lsn).await?;
         let event =
-            row_change.decode(resolved.replicated_table_schema, remote_final_lsn, tx_ordinal)?;
+            match row_change.decode(resolved.replicated_table_schema, remote_final_lsn, tx_ordinal)
+            {
+                Ok(event) => event,
+                Err(err) if is_row_data_error(&err) => {
+                    return self.handle_row_data_error(table_id, err).await;
+                }
+                Err(err) => return Err(err),
+            };
 
         Ok(HandleMessageResult::return_row_event(
             resolved.relation,
@@ -3224,6 +3242,27 @@ where
         );
 
         Ok(HandleMessageResult::return_event(Event::Truncate(event)))
+    }
+
+    /// Handles a row that failed to decode because of its data.
+    ///
+    /// With [`UnsupportedSourceValueBehavior::StopTable`], the apply worker
+    /// errors only the row's table and keeps streaming the others. Otherwise,
+    /// and in a table sync worker, which owns a single table, the error is
+    /// propagated.
+    async fn handle_row_data_error(
+        &self,
+        table_id: TableId,
+        err: EtlError,
+    ) -> EtlResult<HandleMessageResult> {
+        match (&self.worker_context, &self.config.unsupported_source_value_behavior) {
+            (WorkerContext::Apply(ctx), UnsupportedSourceValueBehavior::StopTable) => {
+                apply_worker::store_table_errored(ctx, table_id, err).await?;
+
+                Ok(HandleMessageResult::no_event())
+            }
+            _ => Err(err),
+        }
     }
 
     /// Determines whether this worker currently owns protocol interpretation
@@ -3496,14 +3535,66 @@ where
 
 /// Functions specific to the apply worker.
 mod apply_worker {
+    use metrics::counter;
     use tokio_postgres::types::PgLsn;
+    use tracing::error;
 
     use crate::{
-        error::EtlResult,
-        replication::{apply::ApplyWorkerContext, state::TableState},
+        error::{EtlError, EtlResult},
+        observability::{ERROR_TYPE_LABEL, ETL_WORKER_ERRORS_TOTAL, WORKER_TYPE_LABEL},
+        replication::{
+            apply::ApplyWorkerContext,
+            state::{TableRetryPolicy, TableState},
+        },
+        runtime::build_error_handling_policy,
         schema::TableId,
         store::SharedStateStore,
     };
+
+    /// Stores a table as errored after one of its rows failed to decode during
+    /// streaming.
+    ///
+    /// The apply slot keeps advancing for the other tables, so the skipped
+    /// changes can't be replayed: the table must recover through a new initial
+    /// copy. An active table sync worker owns the
+    /// in-memory state that [`should_apply_changes`] reads first, so it is
+    /// updated through it.
+    pub(super) async fn store_table_errored<S, D>(
+        ctx: &ApplyWorkerContext<S, D>,
+        table_id: TableId,
+        err: EtlError,
+    ) -> EtlResult<()>
+    where
+        S: SharedStateStore,
+    {
+        error!(
+            table_id = table_id.0,
+            error = %err,
+            "table errored while streaming, other tables keep replicating"
+        );
+
+        counter!(
+            ETL_WORKER_ERRORS_TOTAL,
+            WORKER_TYPE_LABEL => "apply",
+            ERROR_TYPE_LABEL => "manual",
+        )
+        .increment(1);
+
+        let policy = build_error_handling_policy(&err);
+        let errored = TableState::Errored {
+            reason: err.to_string(),
+            solution: policy.solution().map(str::to_owned),
+            retry_policy: TableRetryPolicy::ManualRetry,
+            source_err: err,
+        };
+
+        match ctx.pool.get_active_worker_state(table_id).await {
+            Some(active_worker_state) => {
+                active_worker_state.lock().await.set_and_store(errored, &ctx.store).await
+            }
+            None => ctx.store.update_table_state(table_id, errored).await,
+        }
+    }
 
     /// Determines whether changes should be applied for a given table.
     ///

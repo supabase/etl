@@ -15,6 +15,7 @@ use etl::{
     config::{
         BatchConfig, IntoConnectOptions, InvalidatedSlotBehavior, MemoryBackpressureConfig,
         PgConnectionConfig, PgConnectionOptions, PipelineConfig, TableSyncCopyConfig,
+        UnsupportedSourceValueBehavior,
     },
     error::ErrorKind,
     migrations::run_migrations,
@@ -212,6 +213,7 @@ fn pipeline_config(pg_connection: PgConnectionConfig) -> PipelineConfig {
         memory_backpressure: Some(MemoryBackpressureConfig::default()),
         table_sync_copy: TableSyncCopyConfig::default(),
         invalidated_slot_behavior: InvalidatedSlotBehavior::default(),
+        unsupported_source_value_behavior: UnsupportedSourceValueBehavior::default(),
         run_source_migrations: true,
         drain_on_shutdown: true,
         shutdown_drain_timeout_ms: PipelineConfig::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS,

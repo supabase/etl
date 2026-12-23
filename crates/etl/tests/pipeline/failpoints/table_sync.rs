@@ -6,19 +6,21 @@
 use std::time::Duration;
 
 use etl::{
+    config::UnsupportedSourceValueBehavior,
     error::ErrorKind,
     event::{Event, EventType},
     failpoints::{
         APPLY_LOOP_SKIP_CHECKPOINT_FP, TABLE_SYNC_AFTER_COPY_BATCH_FP,
         TABLE_SYNC_AFTER_FINISHED_COPY_FP, TABLE_SYNC_AFTER_SYNC_DONE_WRITE_FP,
-        TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP, TABLE_SYNC_BEFORE_SLOT_CREATION_FP,
+        TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP, TABLE_SYNC_BEFORE_CLEANUP_FP,
+        TABLE_SYNC_BEFORE_SLOT_CREATION_FP,
     },
     postgres::client::PgReplicationClient,
     schema::TableId,
     store::{PostgresStore, StateStore, TableRetryPolicy, TableState, TableStateType, WorkerType},
     test_utils::{
         cdc_workload::notify_on_commit,
-        database::{current_xid, replication_slot_state, spawn_source_database},
+        database::{current_xid, replication_slot_state, spawn_source_database, test_table_name},
         event::{EventCondition, group_events_by_type_and_table_id},
         faults::FaultyOp,
         memory_destination::MemoryDestination,
@@ -1188,4 +1190,81 @@ async fn worker_connections_are_tagged_with_per_worker_application_names() {
     sync_complete_notify.notified().await;
 
     pipeline.shutdown_and_wait().await.unwrap();
+}
+
+/// An unsupported value streamed while the table sync worker is between its
+/// handoff and its cleanup must error only that table, and the worker must
+/// still drop its slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_table_after_handoff_still_drops_table_sync_slot() {
+    let _scenario = FailScenario::setup();
+    init_test_tracing();
+
+    // Hold the worker after its handoff, and report when it gets there.
+    let reached = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let reached_hit = std::sync::Arc::clone(&reached);
+    fail::cfg_callback(TABLE_SYNC_BEFORE_CLEANUP_FP, move || {
+        reached_hit.notify_one();
+        tokio::task::block_in_place(|| {
+            let _ = release_rx.lock().unwrap().recv();
+        });
+    })
+    .unwrap();
+
+    let database = spawn_source_database().await;
+    let audit_log = test_table_name("audit_log");
+    let table_id = database
+        .create_table(audit_log.clone(), true, &[("payload", "jsonb not null")])
+        .await
+        .unwrap();
+    let publication_name = format!("pub_{}", rand::random::<u32>());
+    database.create_publication(&publication_name, std::slice::from_ref(&audit_log)).await.unwrap();
+    let pipeline_id = random_pipeline_id();
+    let slot_name: String =
+        EtlReplicationSlot::for_table_sync_worker(&pipeline_id, table_id).try_into().unwrap();
+
+    let store = TestStore::new();
+    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
+    let mut pipeline = PipelineBuilder::new(
+        database.config.clone(),
+        pipeline_id.as_str(),
+        publication_name,
+        store.clone(),
+        destination.clone(),
+    )
+    .with_unsupported_source_value_behavior(UnsupportedSourceValueBehavior::StopTable)
+    .build();
+
+    let errored = store.notify_on_table_state_type(table_id, TableStateType::Errored).await;
+
+    pipeline.start().await.unwrap();
+
+    // The worker has published `SyncDone` and is still active.
+    reached.notified().await;
+
+    // Nested one level past what the JSON decoder accepts.
+    database
+        .run_sql(&format!(
+            "insert into {} (payload) values ('{}{}'::jsonb)",
+            audit_log.as_quoted_identifier(),
+            "[".repeat(128),
+            "]".repeat(128)
+        ))
+        .await
+        .unwrap();
+
+    errored.notified().await;
+    drop(release_tx);
+
+    // The pipeline must still be running, and the worker must have dropped
+    // its slot on its way out.
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    assert!(matches!(
+        store.get_table_state(table_id).await.unwrap(),
+        Some(TableState::Errored { retry_policy: TableRetryPolicy::ManualRetry, .. })
+    ));
+    assert_eq!(database.get_replication_slot_state(&slot_name).await.unwrap(), None);
 }

@@ -33,6 +33,7 @@ use etl_config::{
     shared::{
         BatchConfig, DuckLakeCopyBufferConfig, InvalidatedSlotBehavior, MemoryBackpressureConfig,
         PgConnectionConfig, PipelineConfig, TableSyncCopyConfig, TcpKeepaliveConfig, TlsConfig,
+        UnsupportedSourceValueBehavior,
     },
 };
 #[cfg(feature = "bigquery")]
@@ -1058,6 +1059,7 @@ pub fn pipeline_config(
         },
         table_sync_copy,
         invalidated_slot_behavior: InvalidatedSlotBehavior::Error,
+        unsupported_source_value_behavior: UnsupportedSourceValueBehavior::StopPipeline,
         max_copy_connections_per_table: tuning.max_copy_connections_per_table,
         run_source_migrations: true,
         drain_on_shutdown: true,

@@ -13,6 +13,6 @@ pub use etl_config::{
         PipelineConfig, PipelineConfigWithoutSecrets, ReplicationSlotConfig,
         ReplicationSlotPersistence, ReplicatorConfig, ReplicatorConfigWithoutSecrets, SentryConfig,
         SupabaseConfig, SupabaseConfigWithoutSecrets, TableSyncCopyConfig, TcpKeepaliveConfig,
-        TlsConfig, ValidationError,
+        TlsConfig, UnsupportedSourceValueBehavior, ValidationError,
     },
 };
