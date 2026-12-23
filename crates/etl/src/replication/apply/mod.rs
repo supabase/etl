@@ -2277,7 +2277,8 @@ where
             ctx.durability_monitor.dispatched(replay_frontier);
         }
 
-        let (flush_result, pending_flush_result) = WriteEventsResult::new(metadata);
+        let (flush_result, pending_flush_result) =
+            WriteEventsResult::new(self.worker_context.worker_type(), metadata);
         // Await dispatch without racing shutdown so an inline write is not
         // interrupted. Destinations should offload long-running writes and
         // return promptly; only then can this loop poll the result separately.
@@ -3747,7 +3748,7 @@ mod tests {
             TableId, TableName, TableSchema,
         },
         source_payload_metadata::StreamingPayloadMetadata,
-        store::MemoryStore,
+        store::{MemoryStore, WorkerType},
         test_utils::memory_destination::MemoryDestination,
     };
 
@@ -3779,7 +3780,8 @@ mod tests {
         for durability in [WriteEventsDurability::MayDefer, WriteEventsDurability::RequireDurable] {
             for status in [DestinationWriteStatus::Durable, DestinationWriteStatus::Accepted] {
                 let token = CancellationToken::new();
-                let (result, pending) = WriteEventsResult::new(flush_metadata(durability));
+                let (result, pending) =
+                    WriteEventsResult::new(WorkerType::Apply, flush_metadata(durability));
 
                 let settled = TestApplyLoop::settle_pending_flush_on_error(
                     etl_error!(ErrorKind::SourceConnectionFailed, "Source disconnected"),
@@ -3803,8 +3805,10 @@ mod tests {
     #[test]
     fn retry_preserves_destination_error_policy() {
         let token = CancellationToken::new();
-        let (result, pending) =
-            WriteEventsResult::new(flush_metadata(WriteEventsDurability::MayDefer));
+        let (result, pending) = WriteEventsResult::new(
+            WorkerType::Apply,
+            flush_metadata(WriteEventsDurability::MayDefer),
+        );
 
         result.send(Err(etl_error!(
             ErrorKind::DestinationAuthenticationError,
@@ -3830,8 +3834,10 @@ mod tests {
     #[test]
     fn shutdown_interrupts_retry_completion_wait() {
         let token = CancellationToken::new();
-        let (_result, pending) =
-            WriteEventsResult::new(flush_metadata(WriteEventsDurability::MayDefer));
+        let (_result, pending) = WriteEventsResult::new(
+            WorkerType::Apply,
+            flush_metadata(WriteEventsDurability::MayDefer),
+        );
 
         let settled = TestApplyLoop::settle_pending_flush_on_error(
             etl_error!(ErrorKind::SourceConnectionFailed, "Source disconnected"),
@@ -3850,8 +3856,10 @@ mod tests {
     #[test]
     fn terminal_error_does_not_wait_for_dispatched_completion() {
         let token = CancellationToken::new();
-        let (_result, pending) =
-            WriteEventsResult::new(flush_metadata(WriteEventsDurability::MayDefer));
+        let (_result, pending) = WriteEventsResult::new(
+            WorkerType::Apply,
+            flush_metadata(WriteEventsDurability::MayDefer),
+        );
 
         let error = TestApplyLoop::settle_pending_flush_on_error(
             etl_error!(ErrorKind::SourceSchemaError, "Invalid source schema"),
@@ -4030,14 +4038,17 @@ mod tests {
     }
 
     fn pending_write_result() -> (WriteEventsResult, PendingWriteEventsResult) {
-        WriteEventsResult::new(ApplyLoopAsyncResultMetadata {
-            commit_end_lsn: Some(200.into()),
-            durability: WriteEventsDurability::MayDefer,
-            event_count: 1,
-            relation_table_ids: HashSet::new(),
-            streaming_payload_metadata: StreamingPayloadMetadata::default(),
-            dispatched_at: Instant::now(),
-        })
+        WriteEventsResult::new(
+            WorkerType::Apply,
+            ApplyLoopAsyncResultMetadata {
+                commit_end_lsn: Some(200.into()),
+                durability: WriteEventsDurability::MayDefer,
+                event_count: 1,
+                relation_table_ids: HashSet::new(),
+                streaming_payload_metadata: StreamingPayloadMetadata::default(),
+                dispatched_at: Instant::now(),
+            },
+        )
     }
 
     /// Repeated accepted results retain the earliest deadline, even when a
@@ -4085,14 +4096,17 @@ mod tests {
         assert!(!state.can_settle_idle_durability());
         state.event_batch.take();
 
-        let (_result, pending) = WriteEventsResult::new(ApplyLoopAsyncResultMetadata {
-            commit_end_lsn: Some(200.into()),
-            durability: WriteEventsDurability::RequireDurable,
-            event_count: 0,
-            relation_table_ids: HashSet::new(),
-            streaming_payload_metadata: StreamingPayloadMetadata::default(),
-            dispatched_at: Instant::now(),
-        });
+        let (_result, pending) = WriteEventsResult::new(
+            WorkerType::Apply,
+            ApplyLoopAsyncResultMetadata {
+                commit_end_lsn: Some(200.into()),
+                durability: WriteEventsDurability::RequireDurable,
+                event_count: 0,
+                relation_table_ids: HashSet::new(),
+                streaming_payload_metadata: StreamingPayloadMetadata::default(),
+                dispatched_at: Instant::now(),
+            },
+        );
         state.record_dispatched_flush(pending);
         assert!(!state.can_settle_idle_durability());
 
