@@ -1926,6 +1926,51 @@ async fn column_default_with_quotes_and_backslashes_keeps_source_value() {
     );
 }
 
+/// ClickHouse has no infinite or BC dates and rejects DDL that parses one, so
+/// such a default must not stop ETL from creating the table.
+#[tokio::test(flavor = "multi_thread")]
+async fn infinite_and_bc_column_defaults_are_omitted() {
+    init_test_tracing();
+    install_crypto_provider();
+
+    let clickhouse_db = setup_clickhouse_database().await;
+    let store = MemoryStore::new();
+    let default = |name: &str, typ, position, expression: &str| {
+        ColumnSchema::new(name.to_owned(), typ, -1, position, true)
+            .with_default_expression(expression.to_owned())
+    };
+    let schema = store
+        .store_table_schema(TableSchema::new(
+            TableId::new(4247),
+            TableName::new("public".to_owned(), "prices".to_owned()),
+            vec![
+                ColumnSchema::new("id".to_owned(), Type::INT8, -1, 1, false).with_primary_key(1),
+                default("day", Type::DATE, 2, "'-infinity'::date"),
+                default("local", Type::TIMESTAMP, 3, "'infinity'::timestamp without time zone"),
+                default("valid_to", Type::TIMESTAMPTZ, 4, "'infinity'::timestamp with time zone"),
+                default("founded", Type::DATE, 5, "'0044-03-15 BC'::date"),
+            ],
+        ))
+        .await
+        .unwrap();
+    let schema = ReplicatedTableSchema::all(schema);
+    let destination = clickhouse_db
+        .build_destination_with_engine(store.clone(), ClickHouseEngine::MergeTree)
+        .await;
+
+    destination.write_table_rows(&schema, vec![]).await.unwrap();
+
+    assert_eq!(
+        clickhouse_db
+            .query::<String>(
+                "select name from system.columns where database = currentDatabase() and table = \
+                 'public_prices' and default_expression != ''"
+            )
+            .await,
+        Vec::<String>::new()
+    );
+}
+
 /// Stores one version of `public.<table>` whose `amount` column has `typ`.
 async fn store_amount_schema(
     store: &MemoryStore,
