@@ -1000,22 +1000,29 @@ impl<T: TokenProvider, C: StreamClient> Client<T, C> {
             self.wait_for_pending_durability().await?;
         }
 
+        // Hold the channel lock from the pending snapshot through recording
+        // the acknowledgement. Replay and durability checks must see both
+        // the new continuation and its target together.
         let mut channel = channel.lock().await;
         let previous = self
             .pending_durability
             .lock()
             .targets
             .get(&table_id)
-            .filter(|entry| entry.worker != worker)
-            .map(|entry| entry.target.clone());
-        if let Some(previous) = previous {
-            channel.wait_for_streaming_target(&previous).await?;
-            let mut pending = self.pending_durability.lock();
-            pending.clear_committed(table_id, &previous)?;
-            pending.observe_metrics();
-        }
+            .map(|entry| (entry.worker, entry.target.clone()));
+        let target = match previous {
+            Some((owner, target)) if owner != worker => {
+                channel.wait_for_streaming_target(&target).await?;
+                let mut pending = self.pending_durability.lock();
+                pending.clear_committed(table_id, &target)?;
+                pending.observe_metrics();
+                None
+            }
+            Some((_, target)) => Some(target),
+            None => None,
+        };
 
-        if let Some(accepted) = channel.accept_streaming_batch(&batch).await? {
+        if let Some(accepted) = channel.accept_streaming_batch(&batch, target.as_ref()).await? {
             let mut pending = self.pending_durability.lock();
             pending.record(worker, table_id, accepted)?;
             pending.observe_metrics();
@@ -1282,6 +1289,8 @@ mod tests {
         fail_append: bool,
         /// Counts attempted appends, including failures.
         append_attempts: AtomicUsize,
+        /// Requires a reopen on the next append or status request.
+        invalidate_next_request: AtomicBool,
         /// Counts durability polls independently of accepted appends.
         status_reads: AtomicUsize,
         /// Fails one status request after the rows have committed remotely.
@@ -1397,6 +1406,9 @@ mod tests {
             continuation_token: &str,
         ) -> Result<InsertRowsResponse> {
             let append_id = self.append_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.invalidate_next_request.swap(false, Ordering::SeqCst) {
+                return Err(SnowpipeError::StaleContinuation.into());
+            }
             if self.fail_append {
                 return Err(Error::Channel("Synthetic append failure.".to_owned()));
             }
@@ -1441,6 +1453,9 @@ mod tests {
             _channel: &str,
         ) -> Result<ChannelStatusResponse> {
             self.status_reads.fetch_add(1, Ordering::SeqCst);
+            if self.invalidate_next_request.swap(false, Ordering::SeqCst) {
+                return Err(SnowpipeError::ChannelInvalidated.into());
+            }
             let blocked = self.blocked_status_table.lock().unwrap().as_deref() == Some(table);
             if self.hold_next_status.swap(false, Ordering::SeqCst) || blocked {
                 self.status_entered.notify_one();
@@ -1548,6 +1563,143 @@ mod tests {
             replicated_table_schema: schema.clone(),
             table_row: TableRow::new(vec![Cell::I32(1), Cell::String("initial".to_owned())]),
         })
+    }
+
+    /// Reopening behind an acknowledged batch must not let this or a later
+    /// call advance the offset past the gap, even after a failed barrier.
+    /// A fresh destination must replay every row after the durable prefix.
+    #[tokio::test(start_paused = true)]
+    async fn reopened_channel_cannot_skip_pending_cdc_rows() {
+        for during_status in [false, true] {
+            let (destination, stream, schemas, client) = recording_destination(1, false).await;
+            let schema = &schemas[0];
+            let write = |ordinal| {
+                write_events(
+                    &destination,
+                    WriteEventsDurability::MayDefer,
+                    vec![insert_event(schema, ordinal)],
+                )
+            };
+            assert_eq!(write(1).await.unwrap(), DestinationWriteStatus::Accepted);
+            client.wait_for_pending_durability().await.unwrap();
+
+            // Snowflake acknowledges the second request but still reports
+            // only the first request committed when the channel reopens.
+            let baseline = stream.statuses.lock().unwrap().clone();
+            assert_eq!(write(2).await.unwrap(), DestinationWriteStatus::Accepted);
+            *stream.statuses.lock().unwrap() = baseline;
+            stream.invalidate_next_request.store(true, Ordering::SeqCst);
+
+            if !during_status {
+                write(3).await.unwrap_err();
+            }
+            write_events(&destination, WriteEventsDurability::RequireDurable, vec![])
+                .await
+                .unwrap_err();
+            assert_eq!(stream.open_reads.load(Ordering::SeqCst), 2);
+
+            write(4).await.unwrap_err();
+            assert_eq!(
+                stream.append_attempts.load(Ordering::SeqCst),
+                if during_status { 2 } else { 3 }
+            );
+            {
+                let pending = client.pending_durability.lock();
+                assert_eq!(pending.total.row_batches, 1);
+                let entry = &pending.targets[&schema.id()];
+                assert_eq!(entry.worker, WorkerType::Apply);
+                assert_eq!(entry.target.target_offset, OffsetToken::new(10.into(), 2));
+            }
+
+            destination.shutdown().await.unwrap();
+
+            // The request log includes the acknowledged but lost second row.
+            // Keep only remote state and inspect the new requests separately.
+            let before_restart = stream.requests.lock().unwrap().len();
+            let restarted_client = recording_client(Arc::clone(&stream));
+            let store = TestStore::new();
+            prepare_recording_table(&restarted_client, &store, schema, "table_1".to_owned()).await;
+            let restarted = Destination::new(restarted_client.clone(), store);
+            assert_eq!(
+                write_events(
+                    &restarted,
+                    WriteEventsDurability::RequireDurable,
+                    (1..=4).map(|ordinal| insert_event(schema, ordinal)).collect(),
+                )
+                .await
+                .unwrap(),
+                DestinationWriteStatus::Durable,
+            );
+            restarted.shutdown().await.unwrap();
+
+            assert!(restarted_client.pending_durability_is_empty().await);
+            assert_eq!(stream.statuses.lock().unwrap()["table_1"].rows_inserted, 4);
+            let requests = stream.requests.lock().unwrap();
+            let offsets: Vec<_> = requests[before_restart..]
+                .iter()
+                .flat_map(|request| &request.rows)
+                .map(|row| row["_cdc_sequence_number"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                offsets,
+                (2..=4)
+                    .map(|ordinal| OffsetToken::new(10.into(), ordinal).to_string())
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// If the first poll fails before the attempted offset becomes visible,
+    /// replay must still prove its rows before filtering it out. A protected
+    /// reopen that only covers the prefix must let replay send the suffix.
+    #[tokio::test(start_paused = true)]
+    async fn reopened_append_replay_preserves_proof_after_first_poll_failure() {
+        for covered in [true, false] {
+            let (destination, stream, schemas, client) = recording_destination(1, false).await;
+            let schema = &schemas[0];
+            let write = |ordinal, durability| {
+                write_events(&destination, durability, vec![insert_event(schema, ordinal)])
+            };
+            let observe = |ordinal, rows| {
+                let mut statuses = stream.statuses.lock().unwrap();
+                let status = statuses.get_mut("table_1").unwrap();
+                status.offset_token = Some(OffsetToken::new(10.into(), ordinal));
+                status.rows_inserted = rows;
+                status.rows_parsed = rows;
+            };
+
+            write(1, WriteEventsDurability::RequireDurable).await.unwrap();
+            write(2, WriteEventsDurability::MayDefer).await.unwrap();
+            observe(2, 1);
+            stream.invalidate_next_request.store(true, Ordering::SeqCst);
+            stream.fail_next_status.store(true, Ordering::SeqCst);
+            let error = write(3, WriteEventsDurability::MayDefer).await.unwrap_err();
+            assert_eq!(error.retryability(), etl::error::Retryability::Retryable);
+
+            let replay = || {
+                write_events(
+                    &destination,
+                    WriteEventsDurability::RequireDurable,
+                    (1..=3).map(|ordinal| insert_event(schema, ordinal)).collect(),
+                )
+            };
+            if covered {
+                observe(3, 2);
+                let error = replay().await.unwrap_err();
+                assert_eq!(error.retryability(), etl::error::Retryability::Retryable);
+                assert!(!client.pending_durability_is_empty().await);
+                assert_eq!(stream.append_attempts.load(Ordering::SeqCst), 3);
+                observe(3, 3);
+            } else {
+                observe(2, 2);
+            }
+
+            assert_eq!(replay().await.unwrap(), DestinationWriteStatus::Durable);
+            assert!(client.pending_durability_is_empty().await);
+            assert_eq!(stream.append_attempts.load(Ordering::SeqCst), if covered { 3 } else { 4 });
+            assert_eq!(stream.statuses.lock().unwrap()["table_1"].rows_inserted, 3);
+            destination.shutdown().await.unwrap();
+        }
     }
 
     /// Replaying accepted rows must refresh remote progress before building a
