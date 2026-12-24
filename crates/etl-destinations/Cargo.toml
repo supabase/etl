@@ -77,6 +77,7 @@ clickhouse = [
 snowflake-key-validation = ["dep:aws-lc-rs", "dep:pkcs8", "dep:secrecy"]
 snowflake = [
     "snowflake-key-validation",
+    "dep:parking_lot",
     "dep:futures",
     "dep:base64",
     "dep:bytes",

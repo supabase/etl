@@ -125,7 +125,7 @@ impl AcceptedRowBatch {
 /// Snowflake committed offsets are cumulative, so multiple accepted row batches
 /// can be represented by the latest target offset plus aggregate row and byte
 /// counts.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingDurabilityTarget {
     /// Latest accepted offset for this channel.
     pub target_offset: OffsetToken,
@@ -239,13 +239,18 @@ impl ChannelProgress {
         status: &ChannelStatusResponse,
         observation: ProgressObservation<'_>,
     ) -> Result<()> {
-        if status.rows_error_count > 0 {
-            if let Some(previous) = self.rows_error_count.replace(status.rows_error_count)
-                && let Some(rejected_rows) = status.rows_error_count.checked_sub(previous)
-                && rejected_rows > 0
-            {
-                counter!(ETL_SNOWFLAKE_REJECTED_ROWS_TOTAL).increment(rejected_rows);
-            }
+        if status.rows_error_count > 0
+            && let Some(previous) = self.rows_error_count.replace(status.rows_error_count)
+            && let Some(rejected_rows) = status.rows_error_count.checked_sub(previous)
+            && rejected_rows > 0
+        {
+            counter!(ETL_SNOWFLAKE_REJECTED_ROWS_TOTAL).increment(rejected_rows);
+        }
+
+        // A later poll or reopen cannot erase a rejection already witnessed on
+        // this handle. This also covers a lost append response with no
+        // accepted target to record yet.
+        if let Some(rejected) = self.rows_error_count.filter(|rows| *rows > 0) {
             let boundary = status
                 .last_error_offset_upper_bound
                 .as_ref()
@@ -254,7 +259,7 @@ impl ChannelProgress {
             return Err(Error::Channel(format!(
                 "Snowflake channel {} reports {} rejected rows{boundary}; reset or resync is \
                  required.",
-                status.channel, status.rows_error_count
+                status.channel, rejected
             )));
         }
 
@@ -690,6 +695,7 @@ impl<C: StreamClient> ChannelHandle<C> {
         &mut self,
         deadline: Instant,
     ) -> std::result::Result<ChannelStatusResponse, ChannelWaitError> {
+        self.check_rejection()?;
         if Instant::now() >= deadline {
             return Err(ChannelWaitError::Timeout(Error::Channel(format!(
                 "Timed out waiting for Snowflake channel {} status.",
@@ -717,6 +723,38 @@ impl<C: StreamClient> ChannelHandle<C> {
         };
         self.progress.observe(&status, ProgressObservation::Monotonic)?;
         Ok(status)
+    }
+
+    /// A rejected channel cannot prove durability or accept more rows until
+    /// reset, even if a later status would report zero errors.
+    fn check_rejection(&self) -> Result<()> {
+        if self.progress.rows_error_count.is_some_and(|rows| rows > 0) {
+            return Err(Error::Channel(format!(
+                "Snowflake channel {} has rejected rows; reset or resync is required.",
+                self.channel
+            )));
+        }
+        Ok(())
+    }
+
+    /// Confirms the previous owner's cumulative target while the caller
+    /// holds the channel lock across the handoff.
+    pub(in crate::snowflake) async fn wait_for_streaming_target(
+        &mut self,
+        target: &PendingDurabilityTarget,
+    ) -> Result<()> {
+        let deadline = Instant::now() + self.wait_timeout;
+        loop {
+            if self.check_durability(target, deadline).await? {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::Channel(
+                    "Timed out waiting for Snowflake streaming rows to commit.".into(),
+                ));
+            }
+            sleep(self.poll_interval).await;
+        }
     }
 
     /// Checks whether the latest channel status proves that `target` is
@@ -904,6 +942,7 @@ impl<C: StreamClient> ChannelHandle<C> {
     /// A stale continuation token reopens the channel before deciding whether
     /// to retry the append.
     async fn accept_batch(&mut self, batch: &RowBatch) -> Result<BatchAcceptance> {
+        self.check_rejection()?;
         if self.copy_barrier_pending
             && let Some(committed) = self.progress.committed_offset.as_ref()
         {
@@ -2026,6 +2065,11 @@ mod tests {
             );
             assert_eq!(rejected_progress.rows_error_count, Some(error_count), "case: {case}");
         }
+
+        let clean = channel_status(Some(target.target_offset), 10);
+        let error = rejected_progress.observe(&clean, ProgressObservation::Monotonic).unwrap_err();
+        assert!(error.to_string().contains("rejected rows"));
+        assert_eq!(rejected_progress.rows_error_count, Some(3));
     }
 
     #[test]
