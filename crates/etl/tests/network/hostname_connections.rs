@@ -35,11 +35,14 @@ use etl_config::{
     ducklake_catalog_metadata_connect_options,
     shared::{IntoConnectOptions, PgConnectionConfig, TcpKeepaliveConfig, TlsConfig},
 };
-use etl_postgres::{source::connect_to_source_database, tls, tokio::tls::MakeRustlsConnect};
+use etl_postgres::{
+    source::connect_to_source_database,
+    tls,
+    tokio::tls::{MakeRustlsConnect, tls_client_config},
+};
 use etl_telemetry::metrics::init_metrics_handle;
 use rustls::{
-    ClientConfig, RootCertStore,
-    crypto::aws_lc_rs::default_provider,
+    RootCertStore,
     pki_types::{CertificateDer, pem::PemObject},
 };
 use serde_json::{Value, from_slice, json};
@@ -114,9 +117,7 @@ fn tls_connector(config: &PgConnectionConfig) -> TestResult<MakeRustlsConnect> {
         roots.add(certificate?)?;
     }
 
-    let tls = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
-
-    Ok(MakeRustlsConnect::new(tls))
+    Ok(MakeRustlsConnect::new(tls_client_config(roots)?))
 }
 
 /// Queries the server through the same shared options and TLS adapter as
@@ -603,7 +604,6 @@ async fn unreachable_and_missing_dns_are_bounded() -> TestResult {
 #[ignore = "requires the isolated scripts/network-tests fixture"]
 async fn stalled_handshakes_time_out_and_close_sockets() -> TestResult {
     control("a").await?;
-    let _ = default_provider().install_default();
 
     for driver in ["replication_tls", "sqlx_tls", "sqlx_authentication"] {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
