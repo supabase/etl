@@ -170,8 +170,6 @@ where
 {
     table_schema.validate_destination_column_names(SNOWFLAKE_COLUMN_NAME_MAPPING)?;
     let table_id = table_schema.id();
-    let columns: Vec<_> =
-        table_schema.destination_column_schemas(SNOWFLAKE_COLUMN_NAME_MAPPING).collect();
 
     // Applied metadata needs no transition coordination, but this process may
     // still need to reopen its local channel state.
@@ -183,6 +181,9 @@ where
             return Ok(());
         }
     }
+
+    let columns: Vec<_> =
+        table_schema.destination_column_schemas(SNOWFLAKE_COLUMN_NAME_MAPPING).collect();
 
     // Own the complete Creating -> remote setup -> Applied transition with the
     // same gate used by channel reopening and table-copy reset.
