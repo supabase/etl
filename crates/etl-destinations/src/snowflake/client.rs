@@ -1301,8 +1301,8 @@ mod tests {
         open_failures_remaining: AtomicUsize,
         /// Signals a returned transient error before recovery enters backoff.
         recovery_failed: tokio::sync::Notify,
-        /// Loses one append response after committing its rows.
-        lose_next_append_response: AtomicBool,
+        /// One-based append attempt whose response is lost after committing.
+        lose_append_response_at: AtomicUsize,
         /// Counts opens, including recovery before replay encoding.
         open_reads: AtomicUsize,
         /// Table whose status is held at an observable recovery boundary.
@@ -1436,7 +1436,7 @@ mod tests {
                 status.offset_token = Some(batch.end_offset().clone());
             }
             self.appended.notify_one();
-            if self.lose_next_append_response.swap(false, Ordering::SeqCst) {
+            if self.lose_append_response_at.load(Ordering::SeqCst) == append_id + 1 {
                 return Err(Error::HttpStatus {
                     status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
                     body: String::new(),
@@ -1651,12 +1651,23 @@ mod tests {
         }
     }
 
-    /// Failure during Open or its first poll must preserve the attempted
-    /// row count if replay discovers the offset. If only the prefix is
-    /// committed, replay must still be able to send the missing suffix.
+    /// Every uncertain append must keep its count through replay, including
+    /// a lost response on the retry itself. An uncovered attempt can be resent.
     #[tokio::test(start_paused = true)]
     async fn reopened_append_replay_preserves_proof_across_recovery_errors() {
-        for (fail_open, covered) in [(true, true), (true, false), (false, true), (false, false)] {
+        #[derive(Clone, Copy)]
+        enum Failure {
+            Append,
+            Open,
+            Poll,
+            RetriedAppend,
+        }
+
+        for (failure, covered) in
+            [Failure::Append, Failure::Open, Failure::Poll, Failure::RetriedAppend]
+                .into_iter()
+                .flat_map(|failure| [(failure, true), (failure, false)])
+        {
             let (destination, stream, schemas, client) = recording_destination(1, false).await;
             let schema = &schemas[0];
             let write = |ordinal, durability| {
@@ -1672,13 +1683,21 @@ mod tests {
 
             write(1, WriteEventsDurability::RequireDurable).await.unwrap();
             write(2, WriteEventsDurability::MayDefer).await.unwrap();
-            observe(2, 1);
-            stream.invalidate_next_request.store(true, Ordering::SeqCst);
-            if fail_open {
-                stream.open_failures_remaining.store(1, Ordering::SeqCst);
-            } else {
-                stream.fail_next_status.store(true, Ordering::SeqCst);
+
+            if !matches!(failure, Failure::Append) {
+                stream.invalidate_next_request.store(true, Ordering::SeqCst);
             }
+            match failure {
+                Failure::Append => stream.lose_append_response_at.store(3, Ordering::SeqCst),
+                Failure::RetriedAppend => stream.lose_append_response_at.store(4, Ordering::SeqCst),
+                Failure::Open => stream.open_failures_remaining.store(1, Ordering::SeqCst),
+                Failure::Poll => {
+                    observe(2, 1);
+                    stream.fail_next_status.store(true, Ordering::SeqCst);
+                }
+            }
+
+            let attempts = if matches!(failure, Failure::RetriedAppend) { 4 } else { 3 };
             let error = write(3, WriteEventsDurability::MayDefer).await.unwrap_err();
             assert_eq!(error.retryability(), etl::error::Retryability::Retryable);
 
@@ -1694,7 +1713,7 @@ mod tests {
                 let error = replay().await.unwrap_err();
                 assert_eq!(error.retryability(), etl::error::Retryability::Retryable);
                 assert!(!client.pending_durability_is_empty().await);
-                assert_eq!(stream.append_attempts.load(Ordering::SeqCst), 3);
+                assert_eq!(stream.append_attempts.load(Ordering::SeqCst), attempts);
                 observe(3, 3);
             } else {
                 observe(2, 2);
@@ -1702,7 +1721,10 @@ mod tests {
 
             assert_eq!(replay().await.unwrap(), DestinationWriteStatus::Durable);
             assert!(client.pending_durability_is_empty().await);
-            assert_eq!(stream.append_attempts.load(Ordering::SeqCst), if covered { 3 } else { 4 });
+            assert_eq!(
+                stream.append_attempts.load(Ordering::SeqCst),
+                attempts + usize::from(!covered)
+            );
             assert_eq!(stream.statuses.lock().unwrap()["table_1"].rows_inserted, 3);
             destination.shutdown().await.unwrap();
         }
@@ -1872,7 +1894,7 @@ mod tests {
             .await
             .unwrap();
             if opening {
-                stream.lose_next_append_response.store(true, Ordering::SeqCst);
+                stream.lose_append_response_at.store(2, Ordering::SeqCst);
                 write_events(
                     &destination,
                     WriteEventsDurability::MayDefer,
@@ -1959,7 +1981,7 @@ mod tests {
             .await
             .unwrap();
             if opening {
-                stream.lose_next_append_response.store(true, Ordering::SeqCst);
+                stream.lose_append_response_at.store(2, Ordering::SeqCst);
                 write_events(
                     &destination,
                     WriteEventsDurability::MayDefer,
@@ -2142,9 +2164,16 @@ mod tests {
         .unwrap();
     }
 
-    /// Runs real apply-worker replay or shutdown after 63 accepted requests.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ReplayFailure {
+        Source,
+        Status,
+        LostAppend,
+    }
+
+    /// Runs real apply-worker replay or shutdown just below the pending limit.
     async fn assert_postgres_replay(
-        source_failure: bool,
+        failure: ReplayFailure,
         shutdown_drain: Option<bool>,
         recovery_failures: usize,
     ) {
@@ -2164,6 +2193,7 @@ mod tests {
         use etl_postgres::slots::EtlReplicationSlot;
 
         let database = spawn_source_database().await;
+        let source_failure = failure == ReplayFailure::Source;
         let table_name = test_table_name("replay_recovery");
         let table_id = database
             .create_table(table_name.clone(), true, &[("value", "int4 not null")])
@@ -2208,9 +2238,14 @@ mod tests {
         database.run_sql("analyze").await.unwrap();
         let (_, old_pid) = replication_slot_state(database.client.as_ref().unwrap(), &slot).await;
         let old_pid = old_pid.unwrap();
+
         if !source_failure {
             stream.hold_next_status.store(true, Ordering::SeqCst);
-            stream.fail_next_status.store(true, Ordering::SeqCst);
+            if failure == ReplayFailure::LostAppend {
+                stream.lose_append_response_at.store(63, Ordering::SeqCst);
+            } else {
+                stream.fail_next_status.store(true, Ordering::SeqCst);
+            }
         }
         let outcome = tokio::time::timeout(Duration::from_secs(45), async {
             database
@@ -2246,6 +2281,40 @@ mod tests {
                 );
             } else {
                 stream.status_entered.notified().await;
+                if failure == ReplayFailure::LostAppend {
+                    // Replay sees the final offset, but only the first 62 rows
+                    // are accounted for. Stop it at the next durability poll.
+                    let report_count = |rows| {
+                        let mut statuses = stream.statuses.lock().unwrap();
+                        let status = statuses.values_mut().next().unwrap();
+                        status.rows_inserted = rows;
+                        status.rows_parsed = rows;
+                    };
+                    report_count(62);
+                    stream.hold_next_status.store(true, Ordering::SeqCst);
+                    stream.release_status.notify_one();
+
+                    tokio::select! {
+                        _ = stream.status_entered.notified() => {}
+                        _ = wait_for_replication_slot_flush_lsn(database.client.as_ref().unwrap(), &slot, first_lsn) => {
+                            panic!("slot advanced before the lost append was confirmed")
+                        }
+                    }
+
+                    assert!(
+                        store
+                            .get_replication_checkpoint(WorkerType::Apply)
+                            .await
+                            .unwrap()
+                            .is_none_or(|lsn| lsn < first_lsn)
+                    );
+                    assert!(
+                        replication_slot_state(database.client.as_ref().unwrap(), &slot).await.0
+                            < first_lsn
+                    );
+
+                    report_count(63);
+                }
                 stream.release_status.notify_one();
             }
             let retry_pid = wait_for_new_walsender(
@@ -2318,21 +2387,31 @@ mod tests {
         assert_eq!(requests.iter().map(|request| request.rows.len()).sum::<usize>(), 63);
         let offsets: HashSet<_> = requests.iter().map(|request| request.end.to_string()).collect();
         assert_eq!(offsets.len(), 63);
-        assert_eq!(stream.open_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            stream.open_reads.load(Ordering::SeqCst),
+            if failure == ReplayFailure::LostAppend { 2 } else { 1 }
+        );
+    }
+
+    /// A lost append response must hold both durable positions until its
+    /// count catches up, even if replay already sees its offset.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn exclusive_postgres_lost_append_waits_for_row_count() {
+        assert_postgres_replay(ReplayFailure::LostAppend, None, 0).await;
     }
 
     /// A status failure must recover without resending committed rows.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires local PostgreSQL"]
     async fn postgres_status_retry_reconciles_snowflake_replay() {
-        assert_postgres_replay(false, None, 0).await;
+        assert_postgres_replay(ReplayFailure::Status, None, 0).await;
     }
 
     /// A source disconnect after Accepted must take the same recovery path.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires local PostgreSQL"]
     async fn postgres_source_retry_reconciles_snowflake_replay() {
-        assert_postgres_replay(true, None, 0).await;
+        assert_postgres_replay(ReplayFailure::Source, None, 0).await;
     }
 
     /// Several exhausted status retry bursts recover in the same apply
@@ -2340,21 +2419,21 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires local PostgreSQL"]
     async fn postgres_transient_recovery_keeps_apply_worker() {
-        assert_postgres_replay(true, None, 3).await;
+        assert_postgres_replay(ReplayFailure::Source, None, 3).await;
     }
 
     /// Expiring apply drain cancels recovery without acknowledging its rows.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires local PostgreSQL"]
     async fn postgres_shutdown_during_replay_drain_deadline() {
-        assert_postgres_replay(true, Some(true), 0).await;
+        assert_postgres_replay(ReplayFailure::Source, Some(true), 0).await;
     }
 
     /// Disabling apply drain still joins the destination's recovery task.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "requires local PostgreSQL"]
     async fn postgres_shutdown_during_replay_without_drain() {
-        assert_postgres_replay(true, Some(false), 0).await;
+        assert_postgres_replay(ReplayFailure::Source, Some(false), 0).await;
     }
 
     /// Rows Snowflake rejects during one table's catchup error that table
