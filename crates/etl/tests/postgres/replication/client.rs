@@ -15,12 +15,14 @@ use etl::{
 };
 use etl_config::shared::{IntoConnectOptions, ReplicationSlotConfig, ReplicationSlotPersistence};
 use etl_postgres::{
-    below_version, source::connect_to_source_database, tokio::tls::MakeRustlsConnect,
+    below_version,
+    source::connect_to_source_database,
+    tokio::tls::{MakeRustlsConnect, tls_client_config},
     version::POSTGRES_17,
 };
 use etl_telemetry::{metrics::init_metrics_handle, tracing::init_test_tracing};
 use rustls::{
-    ClientConfig, RootCertStore,
+    RootCertStore,
     pki_types::{CertificateDer, pem::PemObject},
 };
 use tokio::time::timeout;
@@ -86,7 +88,7 @@ async fn replication_channel_binding_requires_tls() {
     {
         roots.add(certificate.unwrap()).unwrap();
     }
-    let tls_config = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let tls_config = tls_client_config(roots).unwrap();
     let (client, connection) = config.connect(MakeRustlsConnect::new(tls_config)).await.unwrap();
 
     let (query, connection) = tokio::join!(

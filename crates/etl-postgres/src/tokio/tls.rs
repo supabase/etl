@@ -18,7 +18,11 @@ use const_oid::db::rfc5912::{
     SHA_512_WITH_RSA_ENCRYPTION,
 };
 use futures::FutureExt;
-use rustls::{ClientConfig, pki_types::ServerName};
+use rustls::{
+    ClientConfig, RootCertStore,
+    crypto::{CryptoProvider, aws_lc_rs::default_provider},
+    pki_types::ServerName,
+};
 use sqlx::postgres::{TlsNamedGroup, TlsNegotiation, TlsProtocolVersion};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect};
@@ -26,6 +30,20 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 use x509_cert::{Certificate, der::Decode};
 
 use crate::tls;
+
+/// Builds a PostgreSQL TLS client with the application's rustls provider.
+///
+/// If the application has not installed a provider, use AWS-LC for this
+/// configuration only, leaving the process default for the application to set.
+pub fn tls_client_config(roots: RootCertStore) -> Result<ClientConfig, rustls::Error> {
+    let provider =
+        CryptoProvider::get_default().map_or_else(|| Arc::new(default_provider()), Arc::clone);
+
+    Ok(ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth())
+}
 
 /// A `MakeTlsConnect` implementation using `rustls`.
 ///

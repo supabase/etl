@@ -6,7 +6,7 @@ use etl_postgres::{
     publications::publication_table_ids_query,
     source::extract_server_version,
     tls,
-    tokio::tls::MakeRustlsConnect,
+    tokio::tls::{MakeRustlsConnect, tls_client_config},
     version::POSTGRES_17,
 };
 use pg_escape::{quote_identifier, quote_literal};
@@ -110,7 +110,7 @@ fn tls_client_config_from_root_certs(trusted_root_certs: &str) -> EtlResult<Clie
         bail!(ErrorKind::ConfigError, "Source TLS trust bundle contains no certificates");
     }
 
-    Ok(ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth())
+    Ok(tls_client_config(root_store)?)
 }
 
 /// Shared connection settings used to create parent and child replication

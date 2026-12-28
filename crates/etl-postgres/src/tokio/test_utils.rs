@@ -10,7 +10,7 @@ use std::{num::NonZeroI32, time::Duration};
 use etl_config::shared::{IntoConnectOptions, PgConnectionConfig};
 use pg_escape::quote_identifier;
 use rustls::{
-    ClientConfig, RootCertStore,
+    RootCertStore,
     pki_types::{CertificateDer, pem::PemObject},
 };
 use tokio::runtime::Handle;
@@ -23,7 +23,7 @@ use tracing::info;
 use crate::{
     schema::{ColumnSchema, TableId, TableName},
     source::extract_server_version,
-    tokio::tls::MakeRustlsConnect,
+    tokio::tls::{MakeRustlsConnect, tls_client_config},
 };
 
 /// Maximum time to wait for a replication slot to become inactive in tests.
@@ -791,8 +791,6 @@ async fn try_connect_with_config(
     pg_connection_config: &PgConnectionConfig,
 ) -> Result<(Client, Option<NonZeroI32>), String> {
     if pg_connection_config.tls.enabled {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
         let mut root_store = RootCertStore::empty();
         for cert in
             CertificateDer::pem_slice_iter(pg_connection_config.tls.trusted_root_certs.as_bytes())
@@ -801,8 +799,7 @@ async fn try_connect_with_config(
             root_store.add(cert).map_err(|error| error.to_string())?;
         }
 
-        let tls_config =
-            ClientConfig::builder().with_root_certificates(root_store).with_no_client_auth();
+        let tls_config = tls_client_config(root_store).map_err(|error| error.to_string())?;
         let (client, connection) = config
             .connect(MakeRustlsConnect::new(tls_config))
             .await
