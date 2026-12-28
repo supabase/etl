@@ -45,6 +45,15 @@ const PROXY_SERVER_ERRORS: [(u16, &str, &str); 4] = [
     (504, "Gateway Timeout", "504 Gateway Timeout"),
 ];
 
+/// Makes ClickHouse compress query responses with LZ4, the only codec our
+/// `clickhouse` client version can read.
+///
+/// ClickHouse 26.9 and later use ZSTD by default, which fails every query with
+/// `incorrect magic number`.
+pub(super) fn with_lz4_responses(client: Client) -> Client {
+    client.with_option("network_compression_method", "LZ4")
+}
+
 /// Returns the `outcome` label for an error returned by [`timeout_call`]:
 /// `"timeout"` when the client-side deadline fired, `"failed"` otherwise.
 fn outcome_label(err: &EtlError) -> &'static str {
@@ -324,8 +333,15 @@ impl From<EtlError> for InsertRowsError {
 ///
 /// Chunks are sent while later rows are still being encoded, so a statement
 /// holds about this much encoded data in memory, not `max_bytes_per_insert`.
-/// With LZ4 enabled, each chunk is compressed on its own.
+/// With LZ4 enabled, each chunk is compressed on its own, in frames of at most
+/// [`INSERT_FRAME_CAPACITY`].
 const INSERT_CHUNK_CAPACITY: usize = 256 * 1024;
+
+/// Most bytes of an INSERT body compressed as one LZ4 frame.
+///
+/// A row is never split between chunks, so a large row makes a large chunk.
+/// ClickHouse 26.12 and later reject a frame above 256 MiB.
+const INSERT_FRAME_CAPACITY: usize = 1024 * 1024;
 
 /// Rows and row bytes written by one INSERT statement.
 struct InsertStatementSummary {
@@ -343,10 +359,15 @@ async fn send_insert_chunk(
     mut insert: InsertFormatted,
     chunk: Vec<u8>,
 ) -> Result<InsertFormatted, clickhouse::error::Error> {
-    match insert.send(Bytes::from(chunk)).await {
-        Ok(()) => Ok(insert),
-        Err(send_error) => Err(insert.end().await.err().unwrap_or(send_error)),
+    let mut chunk = Bytes::from(chunk);
+    while !chunk.is_empty() {
+        let frame = chunk.split_to(chunk.len().min(INSERT_FRAME_CAPACITY));
+        if let Err(send_error) = insert.send(frame).await {
+            return Err(insert.end().await.err().unwrap_or(send_error));
+        }
     }
+
+    Ok(insert)
 }
 
 /// Sends the last chunk of an INSERT body, if any, and waits for ClickHouse
@@ -620,7 +641,7 @@ impl ClickHouseClient {
     ) -> Self {
         Self {
             inner: Arc::new({
-                let client = client.with_url(url.to_string()).with_user(user);
+                let client = with_lz4_responses(client).with_url(url.to_string()).with_user(user);
                 let client = match &config.product_info {
                     Some(product_info) => {
                         client.with_product_info(product_info.name(), product_info.version())
@@ -1242,7 +1263,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::clickhouse::encoding::CdcColumns;
+    use crate::{
+        clickhouse::{encoding::CdcColumns, temporary::TemporaryDatabase},
+        test_server::serve_requests,
+    };
 
     /// Bytes a slow fake server reads per read call.
     const SLOW_SERVER_READ_BYTES: usize = 64 * 1024;
@@ -1325,6 +1349,29 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::DestinationTimeout);
         assert!(started.elapsed() < Duration::from_secs(3));
         server.abort();
+    }
+
+    /// ClickHouse 26.9 and later compress responses with ZSTD unless the
+    /// request asks for LZ4.
+    #[tokio::test]
+    async fn queries_ask_for_lz4_responses() {
+        let (url, server) = serve_requests(
+            vec![(200, String::new()), (200, String::new())],
+            |request, head_end| Some(String::from_utf8(request[..head_end].to_vec()).unwrap()),
+        )
+        .await;
+        let url = Url::parse(&url).unwrap();
+        let database = TemporaryDatabase::new(&url, "test", None, "fresh".to_owned());
+        let client =
+            ClickHouseClient::new(url, "test", None, "default", ClickHouseClientConfig::default());
+
+        client.drop_table("orders").await.unwrap();
+        database.create().await.unwrap();
+
+        for request in server.await.unwrap() {
+            assert!(request.contains("compress=1"), "{request}");
+            assert!(request.contains("network_compression_method=LZ4"), "{request}");
+        }
     }
 
     /// Redaction preserves retry and layout classification without retaining
