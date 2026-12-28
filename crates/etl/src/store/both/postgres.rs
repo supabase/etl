@@ -86,10 +86,9 @@ fn create_database_pool(connection_config: &PgConnectionConfig) -> InstrumentedP
         .min_connections(0)
         .max_connections(MAX_POOL_CONNECTIONS)
         .acquire_timeout(ACQUIRE_TIMEOUT)
-        .idle_timeout(Some(IDLE_TIMEOUT))
-        .connect_lazy_with(options);
+        .idle_timeout(Some(IDLE_TIMEOUT));
 
-    InstrumentedPgPool::new(pool, POSTGRES_STORE_POOL)
+    InstrumentedPgPool::connect_lazy(pool, options, POSTGRES_STORE_POOL)
 }
 
 /// Emits table-related metrics which quantify the total number of tables in

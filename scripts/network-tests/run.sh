@@ -67,6 +67,7 @@ case "${1:-test}" in
     exit "$status"
     ;;
   sqlx-tls)
+    python3 -B -m unittest discover -s "$script_dir" -p test_sqlx_tls.py
     # An interrupted hostname test can leave the pinned address blocked.
     "${compose[@]}" exec -T database python3 - <<'PYTHON'
 import json

@@ -9,12 +9,13 @@
 
 use std::{task::Poll, time::Instant};
 
+use etl_postgres::tls;
 use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
 use metrics::{Histogram, histogram};
 use sqlx::{
     Describe, Either, Execute, Executor, PgConnection, PgPool, Postgres, SqlStr,
     pool::PoolConnection,
-    postgres::{PgQueryResult, PgRow, PgStatement, PgTypeInfo},
+    postgres::{PgConnectOptions, PgPoolOptions, PgQueryResult, PgRow, PgStatement, PgTypeInfo},
 };
 
 use crate::observability::{ETL_POSTGRES_QUERY_DURATION_SECONDS, POOL_LABEL, register_metrics};
@@ -126,6 +127,7 @@ impl<'c, E: Executor<'c, Database = Postgres> + 'c> Executor<'c> for Instrumente
 /// A SQLx pool with request durations labeled by pool name.
 #[derive(Debug, Clone)]
 pub(crate) struct InstrumentedPgPool {
+    name: &'static str,
     /// Pool kept private to prevent accidentally bypassing instrumentation.
     inner: PgPool,
     /// Registered histogram reused by this pool and its transactions.
@@ -133,13 +135,23 @@ pub(crate) struct InstrumentedPgPool {
 }
 
 impl InstrumentedPgPool {
+    /// Apply TLS policy before SQLx opens the first physical connection.
+    pub(crate) fn connect_lazy(
+        pool: PgPoolOptions,
+        options: PgConnectOptions,
+        name: &'static str,
+    ) -> Self {
+        Self::new(tls::connect_lazy(pool, options, name), name)
+    }
+
     /// Wraps an existing pool without changing its connection settings.
     ///
     /// Initialize the metrics recorder first; the histogram handle is cached.
-    pub(crate) fn new(inner: PgPool, name: &'static str) -> Self {
+    fn new(inner: PgPool, name: &'static str) -> Self {
         register_metrics();
 
         Self {
+            name,
             inner,
             duration: histogram!(ETL_POSTGRES_QUERY_DURATION_SECONDS, POOL_LABEL => name),
         }
@@ -150,7 +162,7 @@ impl InstrumentedPgPool {
     /// Waiting for the connection is not recorded as a request, so callers can
     /// bound acquisition and queries separately.
     pub(crate) async fn acquire(&self) -> Result<InstrumentedPgConnection, sqlx::Error> {
-        let connection = self.inner.acquire().await?;
+        let connection = tls::acquire(&self.inner, self.name).await?;
 
         Ok(InstrumentedPgConnection {
             connection,
@@ -162,7 +174,7 @@ impl InstrumentedPgPool {
     /// Begins a transaction whose statements retain this pool's metric name.
     pub(crate) async fn begin(&self) -> Result<InstrumentedPgTransaction, sqlx::Error> {
         let _timer = QueryTimer::new(self.duration.clone());
-        let connection = self.inner.acquire().await?;
+        let connection = tls::acquire(&self.inner, self.name).await?;
         // Own the connection before BEGIN, so a cancelled BEGIN also closes it.
         let mut transaction = InstrumentedPgTransaction {
             connection,

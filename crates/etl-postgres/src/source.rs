@@ -9,7 +9,10 @@ use sqlx::{
 };
 use thiserror::Error;
 
-use crate::schema::{TableId, TableName};
+use crate::{
+    schema::{TableId, TableName},
+    tls,
+};
 
 /// Errors that can occur during table lookups.
 #[derive(Debug, Error)]
@@ -37,15 +40,14 @@ pub async fn connect_to_source_database(
     max_connections: u32,
     options: Option<&PgConnectionOptions>,
 ) -> Result<PgPool, sqlx::Error> {
-    let connect_options = config.with_db(options);
+    let connect_options = tls::sqlx_options(config.with_db(options));
 
-    let pool = PgPoolOptions::new()
+    tls::observe_pool(PgPoolOptions::new(), "source")
         .min_connections(min_connections)
         .max_connections(max_connections)
         .connect_with(connect_options)
-        .await?;
-
-    Ok(pool)
+        .await
+        .inspect_err(|error| tls::sqlx_connect_error("source", error))
 }
 
 /// Retrieves table names for multiple table ids in a single query.

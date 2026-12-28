@@ -26,6 +26,7 @@ use etl_config::{
     },
     validate_libpq_ssl_key_permissions,
 };
+use etl_postgres::tls;
 use metrics::{gauge, histogram};
 use pg_escape::{quote_identifier, quote_literal};
 use sqlx::{AssertSqlSafe, postgres::PgPoolOptions};
@@ -1669,10 +1670,9 @@ pub async fn run_maintenance_once(
                 source: source
             )
         })?;
-    let direct_pg_pool = PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(DUCKLAKE_CATALOG_ACQUIRE_TIMEOUT)
-        .connect_lazy_with(metadata_options);
+    let pool =
+        PgPoolOptions::new().max_connections(1).acquire_timeout(DUCKLAKE_CATALOG_ACQUIRE_TIMEOUT);
+    let direct_pg_pool = tls::connect_lazy(pool, metadata_options, "catalog_direct");
     let metadata_pg_pool =
         DuckLakeMetadataPool::new(direct_pg_pool, config.catalog_pooler_url.as_ref()).map_err(
             |source| {

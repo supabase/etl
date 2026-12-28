@@ -2,6 +2,7 @@
 
 use std::sync::LazyLock;
 
+use etl_postgres::tls;
 use sqlx::{
     Connection, Executor, PgConnection, migrate::Migrator, postgres::PgConnectOptions, query_scalar,
 };
@@ -39,12 +40,16 @@ pub const ETL_SCHEMA_LOCK_ID: i64 = 0x6574_6c5f_7363_6865;
 /// Connects before running any SQL so network failures have a precise origin.
 async fn connect(
     connection_config: &PgConnectionConfig,
+    path: &'static str,
     fallback: ErrorKind,
     description: &'static str,
 ) -> EtlResult<PgConnection> {
-    let options: PgConnectOptions = connection_config.with_db(Some(&MIGRATION_OPTIONS));
+    let options: PgConnectOptions =
+        tls::sqlx_options(connection_config.with_db(Some(&MIGRATION_OPTIONS)));
     PgConnection::connect_with(&options)
         .await
+        .inspect(|connection| tls::observe_sqlx(path, connection))
+        .inspect_err(|error| tls::sqlx_connect_error(path, error))
         .map_err(|err| migration_connect_error(&options, err, fallback, description))
 }
 
@@ -75,7 +80,9 @@ async fn prepare_connection(conn: &mut PgConnection) -> Result<(), sqlx::Error> 
 /// Returns whether the source database is currently a physical standby.
 async fn source_database_in_recovery(connection_config: &PgConnectionConfig) -> EtlResult<bool> {
     const FAILURE: &str = "Failed to inspect source database recovery state";
-    let mut conn = connect(connection_config, ErrorKind::SourceConnectionFailed, FAILURE).await?;
+    let mut conn =
+        connect(connection_config, "source_migration", ErrorKind::SourceConnectionFailed, FAILURE)
+            .await?;
     sqlx::query_scalar("select pg_is_in_recovery()")
         .fetch_one(&mut conn)
         .await
@@ -144,9 +151,10 @@ async fn run_migration_set(
     connection_config: &PgConnectionConfig,
     migrator: Migrator,
     label: &'static str,
+    path: &'static str,
     failure: &'static str,
 ) -> EtlResult<()> {
-    let mut conn = connect(connection_config, ErrorKind::SourceError, failure).await?;
+    let mut conn = connect(connection_config, path, ErrorKind::SourceError, failure).await?;
     let migration_error = |err| etl_error!(ErrorKind::SourceError, failure, source: err);
     prepare_connection(&mut conn).await.map_err(migration_error)?;
 
@@ -189,6 +197,7 @@ pub async fn run_source_migrations(source_config: &PgConnectionConfig) -> EtlRes
         source_config,
         source_migrator(),
         "source",
+        "source_migration",
         "Failed to run ETL source migrations",
     )
     .await
@@ -202,6 +211,7 @@ pub(crate) async fn run_postgres_store_migrations(
         source_config,
         postgres_store_migrator(),
         "postgres_store",
+        "store_migration",
         "Failed to run Postgres store migrations",
     )
     .await

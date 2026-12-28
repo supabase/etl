@@ -34,7 +34,7 @@ def worker_groups(hellos, logs):
     return observed
 
 
-def main(compose):
+def main(compose, policy):
     tester = [*compose, "exec", "-T", "tester"]
     admin = [*compose, "exec", "-T", "-u", "postgres", "database",
              "psql", "-XAt", "-v", "ON_ERROR_STOP=1", "-d", "postgres"]
@@ -88,7 +88,8 @@ def main(compose):
 
             subprocess.run(
                 [*compose, "exec", "-T", "-w", "/work/etl", "-e", "CARGO_TARGET_DIR=/targets/etl",
-                 "-e", "NETWORK_WAL_TLS=1", "tester", "cargo", "nextest", "run", "--locked",
+                 "-e", "NETWORK_WAL_TLS=1", "-e", f"ETL_POSTGRES_TLS_POLICY={policy}",
+                 "tester", "cargo", "nextest", "run", "--locked",
                  "-p", "etl", "-p", "etl-replicator", "--no-default-features", "--test", "network",
                  "--features", "etl/test-utils,etl/failpoints", "--tool-config-file",
                  "network:/work/etl/scripts/network-tests/nextest.toml", "--run-ignored", "only",
@@ -110,13 +111,15 @@ def main(compose):
         observed = worker_groups(hellos, logs)
 
     # TLS Supported Groups registry values for X25519MLKEM768 and X25519.
+    reconnect_group = 4588 if policy == "strict" else 29
     expected = {("fd42:6574:6c::11", "table_sync", 4588), ("fd42:6574:6c::11", "apply", 4588),
-                ("fd42:6574:6c::12", "apply", 29)}
+                ("fd42:6574:6c::12", "apply", reconnect_group)}
     if observed != expected:
         raise RuntimeError(f"Expected {sorted(expected)}, observed {sorted(observed)}")
     for address, role, group in sorted(observed):
-        print(f"WAL {role} on {address} negotiated {'X25519' if group == 29 else 'X25519MLKEM768'}")
+        print(f"WAL {policy} {role} on {address} negotiated {'X25519' if group == 29 else 'X25519MLKEM768'}")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1:])
+    for policy in ("compatibility", "strict"):
+        main(sys.argv[1:], policy)

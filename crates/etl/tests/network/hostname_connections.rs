@@ -35,7 +35,8 @@ use etl_config::{
     ducklake_catalog_metadata_connect_options,
     shared::{IntoConnectOptions, PgConnectionConfig, TcpKeepaliveConfig, TlsConfig},
 };
-use etl_postgres::{source::connect_to_source_database, tokio::tls::MakeRustlsConnect};
+use etl_postgres::{source::connect_to_source_database, tls, tokio::tls::MakeRustlsConnect};
+use etl_telemetry::metrics::init_metrics_handle;
 use rustls::{
     ClientConfig, RootCertStore,
     crypto::aws_lc_rs::default_provider,
@@ -44,7 +45,7 @@ use rustls::{
 use serde_json::{Value, from_slice, json};
 use sqlx::{
     ConnectOptions, Connection, Error as SqlxError, PgConnection,
-    postgres::{PgConnectOptions, PgPoolOptions},
+    postgres::{PgConnectOptions, PgPoolOptions, PgTlsKeyExchangeMismatch, TlsNamedGroup},
     query_as, query_scalar,
 };
 use tokio::{
@@ -53,7 +54,7 @@ use tokio::{
     spawn,
     time::{Instant as TokioInstant, pause, resume, sleep, timeout, timeout_at},
 };
-use tokio_postgres::{Config as TokioPgConfig, Error as PgError, error::SqlState};
+use tokio_postgres::{Client, Config as TokioPgConfig, Error as PgError, error::SqlState};
 use tokio_util::task::AbortOnDropHandle;
 
 /// Test endpoint addresses, isolated from the host network by Docker.
@@ -156,11 +157,33 @@ async fn sqlx_probe(config: &PgConnectionConfig) -> TestResult<(String, i32, boo
     Ok(result?)
 }
 
+/// Only new connections pick up the lab server's reloaded group list.
+async fn set_tls_groups(admin: &Client, groups: &'static str) -> TestResult {
+    admin.batch_execute(&format!("alter system set ssl_groups = '{groups}'")).await?;
+    admin.query_one("select pg_reload_conf()", &[]).await?;
+    timeout(DEADLINE, async {
+        loop {
+            let row = admin.query_one("show ssl_groups", &[]).await?;
+            if row.get::<_, String>(0) == groups {
+                return Ok::<_, PgError>(());
+            }
+
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
 /// Verifies copied rows, streaming, pooled replacement, and reopened persistent
 /// state after DNS changes.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the isolated scripts/network-tests fixture"]
 async fn ipv6_pipeline_reconnects_after_dns_change() -> TestResult {
+    tls::init_from_env()?;
+    let wal_tls = var("NETWORK_WAL_TLS").as_deref() == Ok("1");
+    let strict = var("ETL_POSTGRES_TLS_POLICY").as_deref() == Ok("strict");
+    let metrics = init_metrics_handle()?;
     println!("NETWORK_PIPELINE initial_rules={}", control("a").await?);
     assert!(!resolve(ADDRESS_A, false).await?.is_empty());
 
@@ -233,23 +256,8 @@ async fn ipv6_pipeline_reconnects_after_dns_change() -> TestResult {
     })
     .await??;
 
-    if var("NETWORK_WAL_TLS").as_deref() == Ok("1") {
-        // Only new connections pick up the reloaded group list. The lab records
-        // the apply worker's next handshake after the endpoint is retired.
-        let admin = database.client.as_ref().unwrap();
-        admin.batch_execute("alter system set ssl_groups = 'X25519'").await?;
-        admin.query_one("select pg_reload_conf()", &[]).await?;
-        timeout(DEADLINE, async {
-            loop {
-                let row = admin.query_one("show ssl_groups", &[]).await?;
-                if row.get::<_, String>(0) == "X25519" {
-                    return Ok::<_, PgError>(());
-                }
-
-                sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await??;
+    if wal_tls && !strict {
+        set_tls_groups(database.client.as_ref().unwrap(), "X25519").await?;
     }
 
     // The control socket and admin connection are independent of the retired
@@ -272,8 +280,6 @@ async fn ipv6_pipeline_reconnects_after_dns_change() -> TestResult {
     .await??;
     assert_eq!(new_sqlx.0, ADDRESS_B);
     assert_ne!(new_sqlx.1, initial_sqlx.1);
-
-    pool.close().await;
 
     let after_change = destination
         .wait_for_events(vec![EventCondition::TableCount(EventType::Insert, table.id, 2)])
@@ -308,6 +314,54 @@ async fn ipv6_pipeline_reconnects_after_dns_change() -> TestResult {
 
     assert_eq!(reopened.get_replication_checkpoint(WorkerType::Apply).await?, checkpoint);
 
+    if wal_tls && strict {
+        // Force a new physical session on the existing pool after a downgrade.
+        let admin = database.client.as_ref().unwrap();
+        set_tls_groups(admin, "X25519").await?;
+        pool.acquire().await?.close().await?;
+        let replacement = pool.acquire().await;
+        let wal =
+            PgReplicationClient::connect_for_apply_worker(config.clone(), pipeline_id.into()).await;
+        set_tls_groups(admin, "X25519MLKEM768:X25519").await?;
+
+        let Err(SqlxError::Tls(error)) = replacement else {
+            panic!("expected TLS rejection on pool replacement");
+        };
+        let mismatch = error.downcast_ref::<PgTlsKeyExchangeMismatch>().unwrap();
+        assert_eq!(mismatch.negotiated.unwrap().named_group, Some(TlsNamedGroup(29)));
+        assert!(wal.is_err());
+        println!("NETWORK_RESULT strict downgrade rejected by SQLx pool and WAL");
+    }
+    pool.close().await;
+
+    if wal_tls {
+        let rendered = metrics.render();
+        let assert_observed = |path: &str, group: &str, outcome: &str| {
+            assert!(
+                rendered.lines().any(|line| {
+                    line.starts_with("etl_postgres_tls_connections_total{")
+                        && line.contains(&format!("path=\"{path}\""))
+                        && line.contains("version=\"TLS1.3\"")
+                        && line.contains(&format!("group=\"{group}\""))
+                        && line.contains(&format!("outcome=\"{outcome}\""))
+                }),
+                "missing {outcome} {group} handshake for {path}"
+            );
+        };
+        for path in [
+            "source_migration",
+            "store_migration",
+            "postgres_store",
+            "source",
+            "out_of_band",
+            "wal",
+            "table_copy",
+        ] {
+            assert_observed(path, "X25519MLKEM768", "accepted");
+        }
+        assert_observed("wal", "X25519", if strict { "rejected" } else { "accepted" });
+    }
+
     // The stale pin must fail while the unchanged hostname-only configuration
     // works.
     config.hostaddr = Some(ADDRESS_A.parse()?);
@@ -328,6 +382,7 @@ async fn ipv6_pipeline_reconnects_after_dns_change() -> TestResult {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the isolated scripts/network-tests fixture"]
 async fn tls_verifies_hostnames_and_accepts_address_pins() -> TestResult {
+    tls::init_from_env()?;
     control("a").await?;
     resolve(ADDRESS_A, false).await?;
 
@@ -391,6 +446,7 @@ async fn tls_verifies_hostnames_and_accepts_address_pins() -> TestResult {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the isolated scripts/network-tests fixture"]
 async fn pinned_connections_verify_hostname() -> TestResult {
+    tls::init_from_env()?;
     control("a").await?;
     resolve(ADDRESS_A, false).await?;
 
@@ -425,8 +481,9 @@ async fn pinned_connections_verify_hostname() -> TestResult {
                 .append_pair("sslrootcert", root);
             let catalog = ducklake_catalog_metadata_connect_options(&catalog_url)?;
 
-            for options in [source, catalog] {
+            for (path, options) in [("source", source), ("catalog_direct", catalog)] {
                 if !accepted {
+                    let options = tls::sqlx_options(options);
                     let error =
                         timeout(DEADLINE, PgConnection::connect_with(&options)).await?.unwrap_err();
 
@@ -436,11 +493,8 @@ async fn pinned_connections_verify_hostname() -> TestResult {
                     continue;
                 }
 
-                let pool = PgPoolOptions::new()
-                    .max_connections(1)
-                    .acquire_timeout(DEADLINE)
-                    .connect_with(options)
-                    .await?;
+                let pool = PgPoolOptions::new().max_connections(1).acquire_timeout(DEADLINE);
+                let pool = tls::connect_lazy(pool, options, path);
                 let (server, first): (String, i32) =
                     query_as("select host(inet_server_addr()), pg_backend_pid()")
                         .fetch_one(&pool)

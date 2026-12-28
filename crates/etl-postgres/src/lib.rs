@@ -31,6 +31,7 @@ pub mod store;
 #[cfg(feature = "test-utils")]
 pub mod test_utils;
 pub mod time;
+pub mod tls;
 #[cfg(feature = "tokio")]
 pub mod tokio;
 pub mod type_utils;

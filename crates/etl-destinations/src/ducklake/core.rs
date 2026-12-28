@@ -46,6 +46,7 @@ use etl_maintenance::{
         namespace_version_check_sql, namespaced_tables_query, table_namespace_filter,
     },
 };
+use etl_postgres::tls;
 use jiff::{SignedDuration, Span, Timestamp, civil::DateTime, tz::TimeZone};
 use metrics::{counter, gauge};
 use parking_lot::{Mutex, RwLock as ParkingLotRwLock};
@@ -80,9 +81,9 @@ use crate::{
         },
         client::{
             DuckLakeBlockingGuard, DuckLakeConnectionManager, DuckLakeDedicatedConnection,
-            DuckLakeInterruptRegistry, build_warm_ducklake_pool, drain_duckdb_blocking_operations,
-            ducklake_shutdown_requested_error, format_query_error_detail,
-            is_ducklake_shutdown_requested_error, run_duckdb_blocking,
+            DuckLakeInterruptRegistry, acquire_catalog_connection, build_warm_ducklake_pool,
+            drain_duckdb_blocking_operations, ducklake_shutdown_requested_error,
+            format_query_error_detail, is_ducklake_shutdown_requested_error, run_duckdb_blocking,
             run_duckdb_dedicated_blocking_with_context,
         },
         config::{
@@ -216,12 +217,12 @@ fn build_ducklake_catalog_pg_pool(catalog_url: &Url) -> EtlResult<PgPool> {
         )
     })?;
 
-    Ok(PgPoolOptions::new()
+    let pool = PgPoolOptions::new()
         .max_connections(DUCKLAKE_CATALOG_PG_POOL_SIZE)
         .min_connections(0)
         .acquire_timeout(DUCKLAKE_CATALOG_ACQUIRE_TIMEOUT)
-        .idle_timeout(Some(std::time::Duration::from_secs(30)))
-        .connect_lazy_with(options))
+        .idle_timeout(Some(std::time::Duration::from_secs(30)));
+    Ok(tls::connect_lazy(pool, options, "catalog_direct"))
 }
 
 /// Routes metadata reads through the pooler with a shared direct fallback.
@@ -3239,7 +3240,7 @@ where
             .bind(table_name.schema())
             .bind(table_name.table())
             .bind(table_name.namespace())
-            .fetch_all(&self.direct_pg_pool)
+            .fetch_all(&mut *acquire_catalog_connection(&self.direct_pg_pool).await?)
             .await
             .map_err(|source| {
                 classified_error_with_detail(
@@ -3278,7 +3279,7 @@ where
                 .bind(table_name.schema())
                 .bind(table_name.table())
                 .bind(table_name.namespace())
-                .fetch_one(&self.direct_pg_pool)
+                .fetch_one(&mut *acquire_catalog_connection(&self.direct_pg_pool).await?)
                 .await
                 .map_err(|source| {
                     classified_error(
@@ -3391,7 +3392,7 @@ where
             .bind(table_name.schema())
             .bind(table_name.table())
             .bind(table_name.namespace())
-            .fetch_all(&self.direct_pg_pool)
+            .fetch_all(&mut *acquire_catalog_connection(&self.direct_pg_pool).await?)
             .await
             .map_err(|source| {
                 classified_error(
@@ -6543,19 +6544,60 @@ mod tests {
     }
 
     mod postgres_backed {
+        use etl_config::shared::IntoConnectOptions;
         use etl_maintenance::{
             ExternalMaintenancePausePolicy, ExternalMaintenanceStore,
             ExternalMaintenanceWatcherConfig, PostgresExternalMaintenanceStore,
         };
         use etl_postgres::test_utils::{test_tls_enabled_from_env, test_tls_root_cert_path};
         use etl_telemetry::metrics::init_metrics_handle;
-        use sqlx::error::DatabaseError;
+        use sqlx::{
+            error::DatabaseError,
+            postgres::{PgConnectOptions, TlsNamedGroup, TlsProtocolVersion},
+        };
         use tokio::{net::TcpListener, time::timeout};
 
         use super::*;
         use crate::ducklake::{
             config::build_setup_sql, external_maintenance::run_external_maintenance_watcher,
         };
+
+        /// Force a mismatch even when the test server supports hybrid TLS.
+        #[tokio::test]
+        async fn catalog_checkouts_report_tls_rejections() {
+            if !test_tls_enabled_from_env() {
+                return;
+            }
+
+            let metrics = init_metrics_handle().unwrap();
+            let options: PgConnectOptions =
+                local_pg_connection_config("postgres".into()).with_db(None);
+            let options = options
+                .require_tls_key_exchange(TlsProtocolVersion(0x0304), TlsNamedGroup(u16::MAX));
+            let pool = tls::connect_lazy(PgPoolOptions::new(), options, "catalog_direct");
+
+            let assert_rejections = |count: u64| {
+                assert!(
+                    metrics.render().lines().any(|line| {
+                        line.starts_with("etl_postgres_tls_connections_total{")
+                            && line.contains("path=\"catalog_direct\"")
+                            && line.contains("outcome=\"rejected\"")
+                            && line.ends_with(&format!(" {count}"))
+                    }),
+                    "expected {count} rejected catalog checkouts"
+                );
+            };
+
+            let table = DuckLakeTableName::new("public", "users");
+            read_table_replay_epoch(&pool, "public", &table).await.unwrap_err();
+            assert_rejections(1);
+
+            let store = PostgresExternalMaintenanceStore::new("1", pool);
+            store.ensure_schema().await.unwrap_err();
+            assert_rejections(2);
+            store.load_state().await.unwrap_err();
+            assert_rejections(3);
+        }
 
         /// Verifies the configured DNS identity even when libpq dials a pinned
         /// IP.

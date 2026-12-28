@@ -15,8 +15,8 @@ libfuzzer-sys = "0.4.0"
 
 # This independent workspace uses the same PostgreSQL driver as the replicator.
 [patch.crates-io]
-sqlx-core = { git = "https://github.com/supabase/sqlx", rev = "ed1c63355ad7430f9bfba0f3ea5064d5f03ce2c9" }
-sqlx-postgres = { git = "https://github.com/supabase/sqlx", rev = "ed1c63355ad7430f9bfba0f3ea5064d5f03ce2c9" }
+sqlx-core = { git = "https://github.com/supabase/sqlx", rev = "1689d98fcabb63e58cb654788a44e5d93e0210e3" }
+sqlx-postgres = { git = "https://github.com/supabase/sqlx", rev = "1689d98fcabb63e58cb654788a44e5d93e0210e3" }
 
 [[bin]]
 name = "parse_bytea_hex_string"

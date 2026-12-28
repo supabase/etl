@@ -24,6 +24,27 @@ docker pull "public.ecr.aws/supabase/etl-replicator:$IMAGE_TAG"
 
 ## Configuration
 
+### PostgreSQL TLS
+
+Set `ETL_POSTGRES_TLS_POLICY=strict` on each process that requires verified
+hybrid TLS. The replicator, its `migrate` command and the DuckLake maintenance
+job read this setting at startup. Restart the process to change it.
+Omit it or use `compatibility` to keep the configured TLS behavior. Other
+values fail startup.
+
+Strict mode requires hostname and certificate verification, TLS 1.3 and
+`X25519MLKEM768` before PostgreSQL login. Enable TLS on the source and store
+and use `sslmode=verify-full` on SQLx catalog URLs. The policy covers ETL's
+SQLx and tokio-postgres connections. DuckDB's own connections and connections
+from a pooler to PostgreSQL require separate verification.
+
+Use `etl_postgres_tls_connections_total` and the `etl_postgres::tls` logs
+to check negotiated groups by path before enabling strict mode. `accepted`
+means the TLS policy allowed the connection. Confirm login and progress
+separately. Check `rejected`, `failed` and `unknown` results before rollout.
+
+### Configuration files
+
 The replicator reads `base`, then `dev`, `staging`, or `prod` (default), then
 `APP_` overrides. Both files are required. The default directory is
 `configuration/` under the working directory. To use the gitignored files

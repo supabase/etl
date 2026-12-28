@@ -51,10 +51,14 @@ fi
 
 # Destination SDKs do not participate in these database operations. The release
 # graph check above covers feature unification with all of them enabled.
-cargo nextest run --locked -p "$package" --no-default-features --test "$test_target" \
-  --tool-config-file network:/work/etl/scripts/network-tests/nextest.toml \
-  --run-ignored only --no-tests fail --success-output immediate --failure-output immediate \
-  -E "test(=$test_name)"
+policies=(compatibility)
+if [[ $package == etl-replicator ]]; then policies+=(strict); fi
+for policy in "${policies[@]}"; do
+  ETL_POSTGRES_TLS_POLICY=$policy cargo nextest run --locked -p "$package" --no-default-features --test "$test_target" \
+    --tool-config-file network:/work/etl/scripts/network-tests/nextest.toml \
+    --run-ignored only --no-tests fail --success-output immediate --failure-output immediate \
+    -E "test(=$test_name)"
+done
 
 # HelloRetryRequest contains a requested group but no key exchange bytes.
 server_groups() {
@@ -63,27 +67,25 @@ server_groups() {
     -T fields -e tls.handshake.extensions_key_share_group
 }
 
-# Both operations finish with a pinned wrong-host probe. Wait for its final
-# ServerHello so a buffered tail cannot hide a different group or a retry.
-saw_final_probe() {
+# Each policy ends with its own wrong-host probe. Wait for every reply so
+# a buffered tail cannot hide a different group or a retry.
+saw_final_probes() {
   tshark -n -r "$capture" \
     -Y 'tls.handshake.type == 1 || (tls.handshake.type == 2 && tls.handshake.extensions_key_share_key_exchange_length)' \
     -T fields -e tcp.stream -e tls.handshake.type -e tls.handshake.extensions_server_name |
-    awk -F '\t' '$2 == 1 && $3 == "wrong.test" { probe[$1] = 1 }
-                 $2 == 2 && probe[$1] { found = 1 }
-                 END { exit !found }'
+    awk -v expected="${#policies[@]}" -f "$(dirname "$0")/sqlx-probes.awk"
 }
 
 for ((i = 0; i < 30; i++)); do
-  saw_final_probe 2>/dev/null && break
+  saw_final_probes 2>/dev/null && break
   kill -0 "$observer" || break
   sleep 0.1
 done
 kill -INT "$observer"
 wait "$observer"
 observer=
-if ! saw_final_probe; then
-  echo "Incomplete TLS capture: missing final ServerHello for wrong.test" >&2
+if ! saw_final_probes; then
+  echo "Incomplete TLS capture: expected ${#policies[@]} completed wrong.test probes" >&2
   exit 1
 fi
 groups=$(server_groups)

@@ -20,6 +20,7 @@ use etl_maintenance::{
     },
     report::{MaintenanceResults, MaintenanceRunnerReport},
 };
+use etl_postgres::tls;
 use rustls::crypto::aws_lc_rs;
 use secrecy::ExposeSecret;
 use tracing::info;
@@ -42,6 +43,7 @@ fn main() -> ExitCode {
 fn try_main() -> MaintenanceResult<()> {
     init_crypto_provider();
     init_stdout_tracing();
+    tls::init_from_env()?;
     let config = load_config::<ReplicatorConfig>()?;
     config.validate()?;
 
@@ -231,8 +233,9 @@ fn init_crypto_provider() {
 
 /// Initializes direct stdout logging for short-lived Kubernetes Jobs.
 fn init_stdout_tracing() {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("etl_ducklake_maintenance=info,etl_maintenance=info"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        EnvFilter::new("etl_ducklake_maintenance=info,etl_maintenance=info,etl_postgres::tls=info")
+    });
     let _ = tracing_subscriber::registry()
         .with(filter)
         .with(tracing_subscriber::fmt::layer().with_target(true))

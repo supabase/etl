@@ -79,10 +79,9 @@ impl OutOfBandSourcePool {
             // ACQUIRE_TIMEOUT, so a source that stopped responding would stall
             // each query for that long. Queries carry their own deadline and
             // close an abandoned connection instead.
-            .test_before_acquire(false)
-            .connect_lazy_with(connect_options);
+            .test_before_acquire(false);
 
-        Self { pool: InstrumentedPgPool::new(pool, OUT_OF_BAND_POOL) }
+        Self { pool: InstrumentedPgPool::connect_lazy(pool, connect_options, OUT_OF_BAND_POOL) }
     }
 
     /// Samples the source WAL heads and all slots of one pipeline.
