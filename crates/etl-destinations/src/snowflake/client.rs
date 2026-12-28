@@ -1591,11 +1591,13 @@ mod tests {
             stream.invalidate_next_request.store(true, Ordering::SeqCst);
 
             if !during_status {
-                write(3).await.unwrap_err();
+                let error = write(3).await.unwrap_err();
+                assert!(error.to_string().contains("restart the same pipeline"));
             }
-            write_events(&destination, WriteEventsDurability::RequireDurable, vec![])
+            let error = write_events(&destination, WriteEventsDurability::RequireDurable, vec![])
                 .await
                 .unwrap_err();
+            assert!(error.to_string().contains("restart the same pipeline"));
             assert_eq!(stream.open_reads.load(Ordering::SeqCst), 2);
 
             write(4).await.unwrap_err();
@@ -1649,12 +1651,12 @@ mod tests {
         }
     }
 
-    /// If the first poll fails before the attempted offset becomes visible,
-    /// replay must still prove its rows before filtering it out. A protected
-    /// reopen that only covers the prefix must let replay send the suffix.
+    /// Failure during Open or its first poll must preserve the attempted
+    /// row count if replay discovers the offset. If only the prefix is
+    /// committed, replay must still be able to send the missing suffix.
     #[tokio::test(start_paused = true)]
-    async fn reopened_append_replay_preserves_proof_after_first_poll_failure() {
-        for covered in [true, false] {
+    async fn reopened_append_replay_preserves_proof_across_recovery_errors() {
+        for (fail_open, covered) in [(true, true), (true, false), (false, true), (false, false)] {
             let (destination, stream, schemas, client) = recording_destination(1, false).await;
             let schema = &schemas[0];
             let write = |ordinal, durability| {
@@ -1672,7 +1674,11 @@ mod tests {
             write(2, WriteEventsDurability::MayDefer).await.unwrap();
             observe(2, 1);
             stream.invalidate_next_request.store(true, Ordering::SeqCst);
-            stream.fail_next_status.store(true, Ordering::SeqCst);
+            if fail_open {
+                stream.open_failures_remaining.store(1, Ordering::SeqCst);
+            } else {
+                stream.fail_next_status.store(true, Ordering::SeqCst);
+            }
             let error = write(3, WriteEventsDurability::MayDefer).await.unwrap_err();
             assert_eq!(error.retryability(), etl::error::Retryability::Retryable);
 

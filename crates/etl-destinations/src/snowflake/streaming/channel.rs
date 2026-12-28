@@ -386,12 +386,30 @@ impl BatchAcceptance {
     }
 }
 
-/// A stale append whose outcome is still unknown while earlier counters lag.
+/// A stale CDC append whose outcome is unknown during channel recovery.
 /// The cumulative target applies only if Snowflake commits the whole attempt.
 #[derive(Debug)]
 struct InterruptedAppend {
     start_offset: OffsetToken,
     target: PendingDurabilityTarget,
+}
+
+impl InterruptedAppend {
+    /// Preserve the original baseline even if Open first reveals the attempt.
+    fn new(
+        start_offset: OffsetToken,
+        batch: AcceptedRowBatch,
+        pending: Option<&PendingDurabilityTarget>,
+    ) -> Result<Self> {
+        let target = match pending.cloned() {
+            Some(mut target) => {
+                target.record(batch)?;
+                target
+            }
+            None => PendingDurabilityTarget::new(batch),
+        };
+        Ok(Self { start_offset, target })
+    }
 }
 
 /// Manages the state and lifecycle of a single Snowpipe Streaming channel.
@@ -422,8 +440,8 @@ pub(crate) struct ChannelHandle<C> {
     /// proof.
     max_submitted_cdc_offset: Option<OffsetToken>,
 
-    /// Retained across cancellation or a failed counter poll so replay can
-    /// prove the attempted rows even if it first sees their offset later.
+    /// Survives an interrupted Open or status poll so replay can prove the
+    /// attempted rows even if it first sees their offset later.
     interrupted_append: Option<InterruptedAppend>,
 
     /// Whether this handle has entered copy writes without completing the
@@ -833,7 +851,17 @@ impl<C: StreamClient> ChannelHandle<C> {
         target: &PendingDurabilityTarget,
         deadline: Instant,
     ) -> Result<bool> {
-        self.check_durability_inner(target, deadline).await.map_err(Error::from)
+        let result = self.check_durability_inner(target, deadline).await;
+        // Allow a status-triggered reopen the full wait. If it is still
+        // behind at timeout, report how to recover the missing prefix.
+        if self.continuation_from_open
+            && !self.copy_barrier_pending
+            && Instant::now() >= deadline
+            && matches!(result, Ok(false) | Err(ChannelWaitError::Timeout(_)))
+        {
+            self.check_reopened_offset(target)?;
+        }
+        result.map_err(Error::from)
     }
 
     /// Preserves deadline exhaustion for replay recovery's local retry policy.
@@ -945,53 +973,44 @@ impl<C: StreamClient> ChannelHandle<C> {
         if self.continuation_from_open
             && let Some(target) = pending
         {
-            self.wait_for_reopen_decision(target, None).await?;
+            self.wait_for_reopen_decision(target).await?;
         }
 
         Ok(self.accept_batch(batch, pending).await?.into_pending_batch())
     }
 
-    /// Fails immediately if the reopened offset is behind the accepted prefix.
-    /// Otherwise waits for its row counters, stopping early if the offset
-    /// covers the attempted batch so the caller can record it before another
-    /// poll. Partial overlap is an error. With no attempt in flight,
-    /// only proof of the whole prefix permits reuse of the continuation.
-    async fn wait_for_reopen_decision(
-        &mut self,
-        target: &PendingDurabilityTarget,
-        attempted: Option<(&OffsetToken, &AcceptedRowBatch)>,
-    ) -> Result<()> {
-        // A protected Open can still fall behind an acknowledged CDC batch.
-        // We no longer have its bytes, so advancing would leave a hole.
+    /// The acknowledged rows are no longer buffered. Only source replay
+    /// can fill a gap before the next append.
+    fn check_reopened_offset(&self, target: &PendingDurabilityTarget) -> Result<()> {
         if !self.progress.is_committed(&target.target_offset) {
             return Err(Error::Channel(format!(
-                "Snowflake channel {} reopened at offset {:?} behind accepted offset {}; refusing \
-                 to skip pending rows.",
-                self.channel, self.progress.committed_offset, target.target_offset
+                "Snowflake channel {} reopened at offset {} behind accepted offset {}. \
+                 Replication stopped to avoid skipping pending rows. If replication does not \
+                 resume automatically, restart the same pipeline to replay from its last \
+                 checkpoint.",
+                self.channel,
+                self.progress.committed_offset.as_ref().map_or("none", AsRef::as_ref),
+                target.target_offset
             )));
         }
+        Ok(())
+    }
 
-        // Publish the conditional proof before the first cancellable poll.
-        // Until we know the outcome, the worker still owns only the prefix.
-        if let Some((start, batch)) = attempted {
-            let mut cumulative = target.clone();
-            cumulative.record(batch.clone())?;
-            self.interrupted_append =
-                Some(InterruptedAppend { start_offset: start.clone(), target: cumulative });
-        }
+    /// Wait for the accepted prefix unless the attempted batch is already
+    /// covered. Hand a covered attempt back for immediate accounting before
+    /// another fallible poll. Partial overlap fails in the durability check.
+    async fn wait_for_reopen_decision(&mut self, target: &PendingDurabilityTarget) -> Result<()> {
+        self.check_reopened_offset(target)?;
 
         let deadline = Instant::now() + self.wait_timeout;
         while !self.check_durability(target, deadline).await? {
-            // Hand the covered attempt back to the caller for immediate
-            // recording in the worker's target, even if counters still lag.
-            if attempted.is_some_and(|(start, _)| self.progress.is_committed(start)) {
+            if self.recovered_target()?.is_some() {
                 break;
             }
 
             sleep(self.poll_interval).await;
         }
 
-        self.interrupted_append = None;
         Ok(())
     }
 
@@ -1135,6 +1154,16 @@ impl<C: StreamClient> ChannelHandle<C> {
             match self.append_batch(batch).await {
                 Ok(()) => return Ok(BatchAcceptance::Accepted(accepted)),
                 Err(Error::Snowpipe(error)) if error.is_reopenable_channel_error() => {
+                    // Open can fail or be cancelled before we see the
+                    // offset, even on the first CDC batch.
+                    if !self.copy_barrier_pending {
+                        self.interrupted_append = Some(InterruptedAppend::new(
+                            batch.start_offset().clone(),
+                            original_accepted.clone(),
+                            pending,
+                        )?);
+                    }
+
                     if recovery_attempts >= MAX_CHANNEL_RECOVERY_ATTEMPTS {
                         return Err(Error::Channel(format!(
                             "Snowflake channel {} remained invalid after {} recovery attempts; \
@@ -1165,16 +1194,15 @@ impl<C: StreamClient> ChannelHandle<C> {
                         && let Some(target) = pending
                         && !status_proves_durability(&status, target)?
                     {
-                        self.wait_for_reopen_decision(
-                            target,
-                            Some((batch.start_offset(), &original_accepted)),
-                        )
-                        .await?;
+                        self.wait_for_reopen_decision(target).await?;
                     }
 
                     // A poll may have advanced the offset past the Open
                     // response. Recheck it before resending any rows.
-                    if self.progress.covers_batch(batch.start_offset(), batch.end_offset())? {
+                    let covered =
+                        self.progress.covers_batch(batch.start_offset(), batch.end_offset())?;
+                    self.interrupted_append = None;
+                    if covered {
                         return Ok(BatchAcceptance::Recovered(original_accepted));
                     }
                 }
@@ -2134,6 +2162,41 @@ mod tests {
         ));
         assert!(!channel.check_durability(&target, deadline).await.unwrap());
         assert!(channel.check_durability(&target, deadline).await.unwrap());
+        channel.client.assert_finished();
+    }
+
+    /// Even the first CDC batch needs its own row-count proof if the
+    /// worker is cancelled while waiting for the protected Open.
+    #[tokio::test(start_paused = true)]
+    async fn reopened_append_cancelled_during_open_without_pending_prefix() {
+        let first = OffsetToken::new(10.into(), 1);
+        let second = OffsetToken::new(10.into(), 2);
+        let (mut channel, target) = replay_channel(
+            None,
+            None,
+            [
+                insert_call(
+                    "initial",
+                    second.clone(),
+                    Err(SnowpipeError::StaleContinuation.into()),
+                ),
+                normal_open_call("replay", Some(second.clone()), 1),
+                ExpectedCall::Status { result: Ok(channel_status(Some(second.clone()), 2)) },
+            ],
+        )
+        .await;
+        *channel.client.open_delay.lock().unwrap() = Some(Duration::from_secs(1));
+        let batch = row_batch(&[&first, &second]);
+        {
+            let mut wait = std::pin::pin!(channel.accept_streaming_batch(&batch, target.as_ref()));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+        }
+
+        assert!(channel.client.open_delay.lock().unwrap().is_none());
+        channel.recover_streaming_replay(None).await.unwrap();
+
+        assert!(channel.is_offset_committed(&second));
         channel.client.assert_finished();
     }
 
