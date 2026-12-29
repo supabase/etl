@@ -1762,6 +1762,7 @@ mod tests {
 
         use etl::{
             config::BatchConfig,
+            schema::PgLsn,
             store::WorkerType,
             test_utils::{
                 database::{
@@ -1814,12 +1815,34 @@ mod tests {
 
         synced.notified().await;
         database.run_sql("analyze").await.unwrap();
-        let (_, old_pid) = replication_slot_state(database.client.as_ref().unwrap(), &slot).await;
+        let pg = database.client.as_ref().unwrap();
+        let (_, old_pid) = replication_slot_state(pg, &slot).await;
         let old_pid = old_pid.unwrap();
+
+        // The Snowflake offset points to the start of the COMMIT record. Idle
+        // feedback can reach that position while PostgreSQL still buffers the
+        // transaction. PostgreSQL replays it at equality.
+        let assert_replayable = async |commit_lsn: PgLsn, phase: &str| {
+            let checkpoint = store.get_replication_checkpoint(WorkerType::Apply).await.unwrap();
+            if let Some(checkpoint) = checkpoint {
+                assert!(
+                    checkpoint <= commit_lsn,
+                    "apply checkpoint {checkpoint} passed commit LSN {commit_lsn} {phase}"
+                );
+            }
+
+            let (confirmed_flush_lsn, _) = replication_slot_state(pg, &slot).await;
+            assert!(
+                confirmed_flush_lsn <= commit_lsn,
+                "confirmed_flush_lsn {confirmed_flush_lsn} passed commit LSN {commit_lsn} {phase}"
+            );
+        };
+
         if !source_failure {
             stream.hold_next_status.store(true, Ordering::SeqCst);
             stream.fail_next_status.store(true, Ordering::SeqCst);
         }
+
         let outcome = tokio::time::timeout(Duration::from_secs(45), async {
             database
                 .run_sql(&format!(
@@ -1828,6 +1851,7 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+
             loop {
                 let appended = stream.appended.notified();
                 if stream.requests.lock().unwrap().len() == 63 {
@@ -1835,13 +1859,10 @@ mod tests {
                 }
                 appended.await;
             }
-            let first_lsn = stream.requests.lock().unwrap()[0].start.decode().unwrap().0;
-            let checkpoint = store.get_replication_checkpoint(WorkerType::Apply).await.unwrap();
-            assert!(checkpoint.is_none_or(|lsn| lsn < first_lsn));
-            assert!(
-                replication_slot_state(database.client.as_ref().unwrap(), &slot).await.0
-                    < first_lsn
-            );
+
+            let commit_lsn = stream.requests.lock().unwrap()[0].start.decode().unwrap().0;
+            assert_replayable(commit_lsn, "before retry").await;
+
             stream.status_failures_remaining.store(
                 if shutdown_drain.is_some() { usize::MAX } else { recovery_failures },
                 Ordering::SeqCst,
@@ -1849,78 +1870,68 @@ mod tests {
             let recovery_failed = stream.recovery_failed.notified();
 
             if source_failure {
-                assert!(
-                    terminate_walsender(database.client.as_ref().unwrap(), old_pid).await.unwrap()
-                );
+                assert!(terminate_walsender(pg, old_pid).await.unwrap());
             } else {
                 stream.status_entered.notified().await;
                 stream.release_status.notify_one();
             }
-            let retry_pid = wait_for_new_walsender(
-                database.client.as_ref().unwrap(),
-                &slot,
-                old_pid,
-                Duration::from_secs(15),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+
+            let retry_pid = wait_for_new_walsender(pg, &slot, old_pid, Duration::from_secs(15))
+                .await
+                .unwrap()
+                .unwrap();
+
             if shutdown_drain.is_some() {
                 recovery_failed.await;
-                assert!(
-                    store
-                        .get_replication_checkpoint(WorkerType::Apply)
-                        .await
-                        .unwrap()
-                        .is_none_or(|lsn| lsn < first_lsn)
-                );
-                return first_lsn;
+                assert_replayable(commit_lsn, "during recovery").await;
+                return commit_lsn;
             }
-            // Recovery must skip the accepted prefix before the existing
-            // 64-request window could admit a duplicate and poll it.
-            loop {
-                if store
-                    .get_replication_checkpoint(WorkerType::Apply)
-                    .await
-                    .unwrap()
-                    .is_some_and(|lsn| lsn >= first_lsn)
+
+            // Only a checkpoint past the COMMIT start proves recovery. Wait
+            // for the slot to confirm that persisted boundary as well.
+            let checkpoint = loop {
+                if let Some(lsn) =
+                    store.get_replication_checkpoint(WorkerType::Apply).await.unwrap()
+                    && lsn > commit_lsn
                 {
-                    break;
+                    break lsn;
                 }
+
                 tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            wait_for_replication_slot_flush_lsn(
-                database.client.as_ref().unwrap(),
-                &slot,
-                first_lsn,
-            )
-            .await;
+            };
+            wait_for_replication_slot_flush_lsn(pg, &slot, checkpoint).await;
+
             assert_eq!(stream.status_failures_remaining.load(Ordering::SeqCst), 0);
-            assert_eq!(
-                replication_slot_state(database.client.as_ref().unwrap(), &slot).await.1,
-                Some(retry_pid),
-            );
-            first_lsn
+            assert_eq!(replication_slot_state(pg, &slot).await.1, Some(retry_pid));
+            commit_lsn
         })
         .await;
+
         // Allow scheduler and PostgreSQL teardown overhead, but fail well
         // before recovery's 180-second budget if shutdown stops cancelling it.
         let shutdown =
             tokio::time::timeout(Duration::from_secs(5), pipeline.shutdown_and_wait()).await;
-        let first_lsn = outcome.unwrap();
+        let commit_lsn = outcome.unwrap();
         shutdown.unwrap().unwrap();
-        let checkpoint = store.get_replication_checkpoint(WorkerType::Apply).await.unwrap();
+
         if shutdown_drain.is_some() {
-            assert!(checkpoint.is_none_or(|lsn| lsn < first_lsn));
+            assert_replayable(commit_lsn, "after shutdown").await;
             assert!(!client.pending_durability_is_empty().await);
-            assert!(
-                replication_slot_state(database.client.as_ref().unwrap(), &slot).await.0
-                    < first_lsn
-            );
         } else {
-            assert!(checkpoint.unwrap() >= first_lsn);
+            let Some(checkpoint) =
+                store.get_replication_checkpoint(WorkerType::Apply).await.unwrap()
+            else {
+                panic!("missing apply checkpoint after recovery of commit {commit_lsn}");
+            };
+            assert!(
+                checkpoint > commit_lsn,
+                "apply checkpoint {checkpoint} did not pass commit LSN {commit_lsn} after recovery"
+            );
             assert!(client.pending_durability_is_empty().await);
         }
+
+        // Recovery must skip the accepted prefix before the 64-request
+        // window could admit a duplicate and poll it.
         let requests = stream.requests.lock().unwrap();
         assert_eq!(requests.len(), 63);
         assert_eq!(requests.iter().map(|request| request.rows.len()).sum::<usize>(), 63);
