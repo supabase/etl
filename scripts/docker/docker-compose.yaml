@@ -70,7 +70,7 @@ services:
       retries: 10
 
   clickhouse:
-    image: clickhouse/clickhouse-server:26.4
+    image: clickhouse/clickhouse-server:26.12
     environment:
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-etl}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-etl}

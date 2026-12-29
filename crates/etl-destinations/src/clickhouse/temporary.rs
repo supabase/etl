@@ -9,7 +9,10 @@ use clickhouse::{Client, error::Error};
 use url::Url;
 
 use crate::{
-    clickhouse::{client::redact_clickhouse_error, sql::quote_identifier},
+    clickhouse::{
+        client::{redact_clickhouse_error, with_lz4_responses},
+        sql::quote_identifier,
+    },
     retry::{RetryPolicy, retry_with_backoff},
 };
 
@@ -30,7 +33,7 @@ pub struct TemporaryDatabase {
 impl TemporaryDatabase {
     /// Configures the client without issuing any requests.
     pub fn new(url: &Url, user: &str, password: Option<&str>, name: String) -> Self {
-        let mut root = Client::default().with_url(url.as_str()).with_user(user);
+        let mut root = with_lz4_responses(Client::default()).with_url(url.as_str()).with_user(user);
         if let Some(password) = password {
             root = root.with_password(password);
         }
