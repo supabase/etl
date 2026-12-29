@@ -94,10 +94,15 @@ pub(crate) fn validate_no_cdc_collisions(columns: &[ColumnSchema]) -> Result<()>
     Ok(())
 }
 
+/// Whether the replica identity supplies the primary key on deletes.
+pub(super) fn supports_primary_key_identity(schema: &ReplicatedTableSchema) -> bool {
+    matches!(schema.identity_type(), IdentityType::PrimaryKey | IdentityType::Full)
+}
+
 /// Checks replica identity and primary-key requirements shared by
 /// partial-update writes and materialization queries.
 pub(super) fn validate_primary_key_identity(schema: &ReplicatedTableSchema) -> Result<()> {
-    if !matches!(schema.identity_type(), IdentityType::PrimaryKey | IdentityType::Full)
+    if !supports_primary_key_identity(schema)
         || !schema.column_schemas().any(ColumnSchema::primary_key)
         || !schema.all_primary_key_columns_replicated()
         || schema.inner().primary_key_deferrable

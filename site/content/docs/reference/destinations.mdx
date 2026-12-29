@@ -521,8 +521,8 @@ The second name is an internal recovery object, not a supported query interface.
 Before a drop or rename, the public view becomes temporarily unavailable; it is
 restored after the raw schema and new definition are ready. Add-only changes
 replace the definition without taking the public name offline. Startup
-reconciles views for tables that completed initial synchronization, including
-idle tables. Tables awaiting a fresh copy and errored tables are skipped.
+reconciles existing views for tables that completed initial synchronization,
+including idle tables. Tables awaiting a fresh copy and errored tables are skipped.
 Interrupted raw DDL follows the existing schema recovery/resync requirements.
 
 Explicit view grants survive definition replacement and same-name resync.
@@ -532,9 +532,15 @@ Replacing an ETL view makes streams on it stale. During initial copy
 or resync, the view may expose a snapshot that is still being copied.
 
 Complete-row ingestion for keyless tables, unsupported identities/key types, or
-source names beginning with `_cdc_` remains raw-only and emits a warning. Losing
-eligibility after a view has been created makes it unavailable and fails
-reconciliation. Fresh pipeline state requires an unused destination namespace
+source names beginning with `_cdc_` remains raw-only and emits a warning.
+ETL creates a view only during initial copy or resync. A later change to a
+supported replica identity cannot recover primary keys missing from earlier
+deletes. If neither view exists, the table stays raw-only across restarts.
+
+Losing eligibility after a view has been created makes it unavailable and
+blocks reconciliation across restarts. Restore a supported schema and replica
+identity, then resync the table to rebuild the view from a fresh snapshot.
+Fresh pipeline state requires an unused destination namespace
 or deliberate cleanup of old tables and both reserved companion names.
 
 ### Resynchronizing after a source table rename

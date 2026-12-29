@@ -76,9 +76,9 @@ pub enum Error {
 
     /// An existing managed view cannot represent the newly applied schema.
     #[error(
-        "Snowflake companion view '{name}' is unavailable under '{pending}'; restore a supported \
-         primary-key identity and source column names, or deliberately remove both reserved views \
-         to continue with raw CDC only"
+        "Snowflake companion view '{name}' is unavailable under '{pending}'. Resynchronize with a \
+         supported primary-key identity and source column names, or deliberately remove both \
+         reserved views to continue with raw CDC only"
     )]
     CompanionViewUnsupported {
         /// Public view that is no longer available.
