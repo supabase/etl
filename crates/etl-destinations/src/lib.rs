@@ -34,7 +34,12 @@ mod retry;
 #[cfg(feature = "snowflake-key-validation")]
 #[cfg_attr(not(feature = "snowflake"), path = "snowflake/private_key.rs")]
 pub mod snowflake;
-#[cfg(any(feature = "ducklake", feature = "snowflake"))]
+#[cfg(any(
+    feature = "bigquery",
+    feature = "clickhouse",
+    feature = "ducklake",
+    feature = "snowflake"
+))]
 mod sql;
 #[cfg(any(feature = "bigquery", feature = "clickhouse", feature = "snowflake"))]
 mod table_name;

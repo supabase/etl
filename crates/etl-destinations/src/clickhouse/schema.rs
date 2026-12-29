@@ -11,6 +11,7 @@ use tracing::warn;
 
 use crate::{
     clickhouse::sql::{quote_identifier, quote_string_literal},
+    sql::is_finite_common_era_default,
     type_change::{ensure_supported_type_changes, is_compatible_source_type_change},
 };
 
@@ -150,6 +151,7 @@ pub(super) fn clickhouse_default_expression(
     modifier: i32,
 ) -> Option<String> {
     parse_default_expression(default_expression, typ, modifier)
+        .filter(is_finite_common_era_default)
         .and_then(|expression| render_clickhouse_default_expression(&expression, typ))
 }
 
@@ -589,6 +591,11 @@ mod tests {
             (Type::TEXT, "upper('user'::text)"),
             (Type::TEXT, "current_date"),
             (Type::DATE, "current_time"),
+            (Type::DATE, "'infinity'::date"),
+            (Type::TIMESTAMP, "'-infinity'::timestamp without time zone"),
+            (Type::TIMESTAMPTZ, "'infinity'::timestamp with time zone"),
+            (Type::DATE, "'0044-03-15 BC'::date"),
+            (Type::TIMESTAMPTZ, "'0044-03-15 00:00:00+00 BC'::timestamp with time zone"),
         ];
         for (typ, expression) in unsupported_cases {
             let column = ColumnSchema::new("value".to_owned(), typ, -1, 1, true)
