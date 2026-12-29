@@ -26,20 +26,26 @@ use crate::{
 /// # Errors
 ///
 /// Returns [`ErrorKind::UnsupportedSourceValue`] for nesting beyond
-/// [`MAX_JSON_NESTING_DEPTH`] and [`ErrorKind::DeserializationError`] for
-/// other parse failures. Both retain the parser error and its byte offset.
+/// [`MAX_JSON_NESTING_DEPTH`] and for `\u` escapes of an unpaired surrogate,
+/// which Postgres accepts in `json` but a Rust string can't hold, and
+/// [`ErrorKind::DeserializationError`] for other parse failures. All retain the
+/// parser error and its byte offset.
 fn parse_json(str: &str) -> EtlResult<Json> {
     str.parse::<Json>().map_err(|error| {
-        let etl_error = if error.error_type
-            == JiterErrorType::JsonError(JsonErrorType::RecursionLimitExceeded)
-        {
-            etl_error!(
+        let etl_error = match error.error_type {
+            JiterErrorType::JsonError(JsonErrorType::RecursionLimitExceeded) => etl_error!(
                 ErrorKind::UnsupportedSourceValue,
                 "JSON value is nested too deeply",
                 format!("ETL decodes JSON nested at most {MAX_JSON_NESTING_DEPTH} levels deep")
-            )
-        } else {
-            etl_error!(ErrorKind::DeserializationError, "JSON deserialization failed")
+            ),
+            JiterErrorType::JsonError(
+                JsonErrorType::LoneLeadingSurrogateInHexEscape
+                | JsonErrorType::UnexpectedEndOfHexEscape,
+            ) => etl_error!(
+                ErrorKind::UnsupportedSourceValue,
+                "JSON string has an unpaired surrogate escape"
+            ),
+            _ => etl_error!(ErrorKind::DeserializationError, "JSON deserialization failed"),
         };
 
         etl_error.with_source(error)
@@ -221,7 +227,7 @@ fn strip_array_dimensions_prefix(input: &str) -> EtlResult<&str> {
     }
 
     if groups > 1 {
-        bail!(ErrorKind::ConversionError, "Multidimensional array input is not supported");
+        bail!(ErrorKind::UnsupportedSourceValue, "Multidimensional array input is not supported");
     }
 
     // The prefix is all ASCII, so `index + 1` is a character boundary.
@@ -334,7 +340,7 @@ where
                 // body can only come from a nested array, which `ArrayCell` cannot represent.
                 b'{' | b'}' if !in_quotes => {
                     bail!(
-                        ErrorKind::ConversionError,
+                        ErrorKind::UnsupportedSourceValue,
                         "Multidimensional array input is not supported"
                     );
                 }
@@ -468,13 +474,13 @@ mod tests {
         // parser used to return the inner braces as element content, turning
         // `{{NULL},{NULL}}` into two non-null `"{NULL}"` strings.
         for input in ["{{1,2},{3,4}}", "[1:2][1:2]={{1,2},{3,4}}", "{{1}}"] {
-            let result = parse_cell_from_postgres_text(&Type::INT8_ARRAY, input);
-            assert!(result.is_err(), "input {input:?} was accepted");
+            let error = parse_cell_from_postgres_text(&Type::INT8_ARRAY, input).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnsupportedSourceValue, "{input}");
         }
 
         for input in ["{{NULL},{NULL}}", "{{a,b},{c,d}}", "{a,{b}}", "{a}}"] {
-            let result = parse_cell_from_postgres_text(&Type::TEXT_ARRAY, input);
-            assert!(result.is_err(), "input {input:?} was accepted");
+            let error = parse_cell_from_postgres_text(&Type::TEXT_ARRAY, input).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnsupportedSourceValue, "{input}");
         }
     }
 
@@ -921,6 +927,16 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::UnsupportedSourceValue, "{typ}");
             assert_eq!(error.retryability(), Retryability::Permanent, "{typ}");
         }
+    }
+
+    /// Postgres checks the escapes of `jsonb`, but stores `json` as written.
+    #[test]
+    fn json_with_an_unpaired_surrogate_is_an_unsupported_source_value() {
+        for input in [r#""\ud800""#, r#"{"a":"\ud800b"}"#, r#""\ud800\n""#, r#""\udc00""#] {
+            let error = parse_cell_from_postgres_text(&Type::JSON, input).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::UnsupportedSourceValue, "{input}");
+        }
+        parse_cell_from_postgres_text(&Type::JSON, r#""\ud83d\ude00""#).unwrap();
     }
 
     /// Chrono's last year decodes and the next one is an unsupported source
