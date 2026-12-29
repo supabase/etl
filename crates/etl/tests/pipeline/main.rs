@@ -22,6 +22,7 @@ mod synced_pipeline;
 mod table_copy;
 mod table_sync;
 mod temporary_slots;
+mod unsupported_values;
 
 #[path = "../support/mod.rs"]
 mod support;

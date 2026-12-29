@@ -32,6 +32,10 @@ pub const TABLE_SYNC_BEFORE_CATCHUP_STREAM_FP: &str = "table_sync.before_catchup
 /// Runs after storing `SyncDone` and before publishing it to Apply.
 pub const TABLE_SYNC_AFTER_SYNC_DONE_WRITE_FP: &str = "table_sync.after_sync_done_write";
 
+/// Runs after the catchup apply loop completes and before the worker checks
+/// the handoff and drops its slot.
+pub const TABLE_SYNC_BEFORE_CLEANUP_FP: &str = "table_sync.before_cleanup";
+
 // Apply loop.
 
 /// Fails the selected worker with a timed retry after dispatching a destination

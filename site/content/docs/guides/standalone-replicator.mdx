@@ -218,6 +218,15 @@ set `pipeline.store_pg_connection` to a writable endpoint. An invalidated
 apply slot stops startup by default. Choose `invalidated_slot_behavior:
 recreate` only if resetting every table and repeating initial copies is safe.
 
+A streamed value that Postgres accepts but ETL can't decode, such as JSON
+nested too deeply, stops the pipeline by default. Retrying hits the same row.
+Set `unsupported_source_value_behavior: stop_table` to mark only that table
+`Errored` and keep streaming the others. The table loses its changes from the
+failing row on, including earlier changes not yet written to the destination.
+Recovery is a reset to `Init` and a new initial copy, which restores the
+table's current rows but not the changes in between. Avoid `stop_table` if
+the destination must keep every change.
+
 ### Restarting table sync
 
 When a restart reuses the permanent apply slot, the last persisted
