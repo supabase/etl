@@ -502,6 +502,120 @@ async fn ducklake_copy_failure_releases_ducklake_session() {
     .await;
 }
 
+/// DuckLake cannot read `JSON[]` values back from inlined data, so tables with
+/// JSON array columns must write their changes to Parquet. Covers a column
+/// present at copy time and one added by a schema change.
+#[tokio::test(flavor = "multi_thread")]
+async fn json_array_columns_stay_readable_after_streaming_writes() {
+    init_test_tracing();
+
+    let database = spawn_source_database().await;
+    let copied = test_table_name("copied_json_array");
+    let altered = test_table_name("altered_json_array");
+    let copied_id =
+        database.create_table(copied.clone(), true, &[("tags", "jsonb[]")]).await.unwrap();
+    let altered_id =
+        database.create_table(altered.clone(), true, &[("note", "text")]).await.unwrap();
+    let publication = "json_array_pub";
+    database.create_publication(publication, &[copied.clone(), altered.clone()]).await.unwrap();
+    database
+        .run_sql(&format!(
+            r#"insert into {} (tags) values (array['{{"a":1}}'::jsonb])"#,
+            copied.as_quoted_identifier()
+        ))
+        .await
+        .unwrap();
+    database
+        .run_sql(&format!("insert into {} (note) values ('copy')", altered.as_quoted_identifier()))
+        .await
+        .unwrap();
+
+    let lake = create_test_lake("json_array_columns").await;
+    let store = TestStore::new();
+    let destination = TestDestinationWrapper::wrap(
+        build_destination(&lake.catalog_url, &lake.data_url, store.clone()).await,
+    );
+    let pipeline = start_synced_pipeline(
+        &database.config,
+        random_pipeline_id(),
+        publication,
+        store.clone(),
+        destination.clone(),
+        &[copied_id, altered_id],
+    )
+    .await;
+
+    let inserted = destination
+        .wait_for_events(vec![
+            EventCondition::TableCount(EventType::Insert, copied_id, 1),
+            EventCondition::TableCount(EventType::Insert, altered_id, 2),
+        ])
+        .await;
+    // Inlined while the table has no array column yet.
+    database
+        .run_sql(&format!("insert into {} (note) values ('cdc')", altered.as_quoted_identifier()))
+        .await
+        .unwrap();
+    database
+        .run_sql(&format!("alter table {} add column tags jsonb[]", altered.as_quoted_identifier()))
+        .await
+        .unwrap();
+    for table in [&copied, &altered] {
+        database
+            .run_sql(&format!(
+                r#"insert into {} (tags) values (array['{{"a":2}}'::jsonb, null])"#,
+                table.as_quoted_identifier()
+            ))
+            .await
+            .unwrap();
+    }
+    inserted.notified().await;
+
+    // A later schema change and row changes on tables that already hold arrays.
+    let changed = destination
+        .wait_for_events(vec![
+            EventCondition::TableCount(EventType::Update, copied_id, 1),
+            EventCondition::TableCount(EventType::Delete, altered_id, 1),
+        ])
+        .await;
+    database
+        .run_sql(&format!("alter table {} add column score integer", copied.as_quoted_identifier()))
+        .await
+        .unwrap();
+    database
+        .run_sql(&format!(
+            r#"update {} set tags = array['{{"a":3}}'::jsonb] where id = 1"#,
+            copied.as_quoted_identifier()
+        ))
+        .await
+        .unwrap();
+    database
+        .run_sql(&format!("delete from {} where id = 1", altered.as_quoted_identifier()))
+        .await
+        .unwrap();
+    changed.notified().await;
+    pipeline.shutdown_and_wait().await.unwrap();
+
+    checkpoint_lake(&lake.catalog_url, &lake.data_url);
+    let conn = open_lake_conn(&lake.catalog_url, &lake.data_url);
+    for (table, expected) in [
+        (&copied, vec![Some(r#"[{"a":3}]"#), Some(r#"[{"a":2}, NULL]"#)]),
+        (&altered, vec![None, Some(r#"[{"a":2}, NULL]"#)]),
+    ] {
+        let table_name =
+            qualified_lake_table_name(&table_name_to_ducklake_table_name(table).unwrap());
+        let tags: Vec<Option<String>> = conn
+            .prepare(&format!("select tags::varchar from {table_name} order by id"))
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        assert_eq!(tags.iter().map(Option::as_deref).collect::<Vec<_>>(), expected);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn table_copy_and_streaming_with_restart() {
     init_test_tracing();
