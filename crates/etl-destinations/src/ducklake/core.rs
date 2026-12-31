@@ -25,7 +25,7 @@ use etl::{
     pipeline::PipelineId,
     schema::{
         ColumnAlterationKind, ColumnPresenceChangeReason, ColumnSchema, ReplicatedTableSchema,
-        SchemaDiff, SchemaOperation, SchemaPlan, SnapshotId, TableId, TableName, TableSchema,
+        SchemaDiff, SchemaOperation, SchemaPlan, SnapshotId, TableId, TableName, TableSchema, Type,
     },
     store::{DestinationStore, TableStateType},
     task::{TaskGroup, TaskRegistry, abort_and_join},
@@ -682,7 +682,8 @@ pub struct DuckLakeDestination<S> {
     copy_buffers: Arc<Mutex<HashMap<TableId, Arc<DuckLakeCopyBufferHandle>>>>,
     /// Abandoned attempts and staging failures fenced until table reset.
     failed_copy_buffers: Arc<Mutex<HashSet<TableId>>>,
-    /// Shared-instance tables currently forced to write COPY rows to Parquet.
+    /// Shared-instance tables currently forced to write rows to Parquet: tables
+    /// being copied, and tables with a `JSON` array column.
     copy_direct_to_parquet_tables: Arc<Mutex<HashSet<DuckLakeTableName>>>,
     store: S,
     /// Applied ETL-owned tables used by the background metrics sampler.
@@ -1741,6 +1742,12 @@ fn missing_replicated_columns_ducklake(
         .collect()
 }
 
+/// Returns whether any replicated column is a `JSON` array, which DuckLake
+/// cannot read back from inlined data.
+fn has_json_array_column(schema: &ReplicatedTableSchema) -> bool {
+    schema.column_schemas().any(|column| matches!(column.typ, Type::JSON_ARRAY | Type::JSONB_ARRAY))
+}
+
 /// Wraps a COPY inlining transition failure with its table context.
 ///
 /// The failure keeps the classification of its cause. A shutdown request is
@@ -2527,8 +2534,8 @@ where
         Ok(())
     }
 
-    /// Forces one shared-instance table to materialize initial-copy rows as
-    /// Parquet instead of inheriting the streaming attachment's inline limit.
+    /// Forces one shared-instance table to materialize rows as Parquet instead
+    /// of inheriting the streaming attachment's inline limit.
     async fn ensure_copy_writes_direct_to_parquet(
         &self,
         table_name: &DuckLakeTableName,
@@ -2668,7 +2675,7 @@ where
             write_guard.clone(),
         )
         .await?;
-        if copy_complete {
+        if copy_complete && !has_json_array_column(replicated_table_schema) {
             self.restore_streaming_data_inlining(&table_name, write_guard).await?;
         }
 
@@ -2719,11 +2726,13 @@ where
                     DuckLakeWriteGuard::new(&table_write_permit, &checkpoint_guard),
                 )
                 .await?;
-                self.restore_streaming_data_inlining(
-                    &table_name,
-                    DuckLakeWriteGuard::new(&table_write_permit, &checkpoint_guard),
-                )
-                .await?;
+                if !has_json_array_column(replicated_table_schema) {
+                    self.restore_streaming_data_inlining(
+                        &table_name,
+                        DuckLakeWriteGuard::new(&table_write_permit, &checkpoint_guard),
+                    )
+                    .await?;
+                }
                 return Ok(());
             };
 
@@ -2734,11 +2743,13 @@ where
                 self.invalidate_copy_buffer(table_id);
                 return Err(error);
             }
-            self.restore_streaming_data_inlining(
-                &table_name,
-                (Arc::clone(&table_write_permit), Arc::clone(&handle)),
-            )
-            .await?;
+            if !has_json_array_column(replicated_table_schema) {
+                self.restore_streaming_data_inlining(
+                    &table_name,
+                    (Arc::clone(&table_write_permit), Arc::clone(&handle)),
+                )
+                .await?;
+            }
             handle.reservations.lock().clear();
             self.copy_buffers.lock().remove(&table_id);
             return Ok(());
@@ -4323,12 +4334,34 @@ where
         Ok(table)
     }
 
+    /// Prepares the destination table for copy or streaming writes.
+    ///
+    /// DuckLake writes `JSON[]` values into inlined data that it then fails to
+    /// read or flush, so tables with a JSON array column are never inlined.
+    async fn prepare_table_for_writes(
+        &self,
+        replicated_table_schema: &ReplicatedTableSchema,
+    ) -> EtlResult<DuckLakeTableName> {
+        let table_name = self.ensure_table_is_set_up(replicated_table_schema).await?;
+
+        if has_json_array_column(replicated_table_schema)
+            && !self.copy_direct_to_parquet_tables.lock().contains(&table_name)
+        {
+            let table_write_permit = self.acquire_table_write_slot(&table_name).await?;
+            let checkpoint_guard = self.acquire_mutation_guard().await;
+            let write_guard = DuckLakeWriteGuard::new(&table_write_permit, &checkpoint_guard);
+            self.ensure_copy_writes_direct_to_parquet(&table_name, write_guard).await?;
+        }
+
+        Ok(table_name)
+    }
+
     /// Resolves the ETL-owned destination table and completes pending setup.
     ///
     /// Applied metadata is authoritative for the physical schema. Deferred
     /// layout updates are retried best-effort before use, without repairing
     /// that schema or failing otherwise valid writes.
-    async fn prepare_table_for_writes(
+    async fn ensure_table_is_set_up(
         &self,
         replicated_table_schema: &ReplicatedTableSchema,
     ) -> EtlResult<DuckLakeTableName> {
