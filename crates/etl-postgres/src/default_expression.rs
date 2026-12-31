@@ -701,6 +701,18 @@ fn is_numeric_literal(expression: &str) -> bool {
     has_digit
 }
 
+/// Returns whether a value is a numeric literal in exponent form, as Postgres
+/// prints large and small `real` and `double precision` values, such as
+/// `1e+06`.
+fn is_exponent_literal(value: &str) -> bool {
+    value.split_once('e').is_some_and(|(mantissa, exponent)| {
+        is_numeric_literal(mantissa)
+            && exponent.strip_prefix(['+', '-']).is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+            })
+    })
+}
+
 /// Returns whether an expression is a SQL boolean literal.
 fn is_bool_literal(expression: &str) -> bool {
     expression.eq_ignore_ascii_case("true") || expression.eq_ignore_ascii_case("false")
@@ -724,7 +736,9 @@ fn parse_string_literal(expression: &str, typ: &Type) -> Option<DefaultExpressio
         }
         typ if is_numeric_type(typ) => {
             let expression = unquote_postgres_string_literal(expression)?;
-            is_numeric_literal(&expression).then_some(DefaultExpression::NumericLiteral(expression))
+            let is_float = matches!(typ, &Type::FLOAT4 | &Type::FLOAT8);
+            (is_numeric_literal(&expression) || is_float && is_exponent_literal(&expression))
+                .then_some(DefaultExpression::NumericLiteral(expression))
         }
         &Type::DATE => Some(DefaultExpression::DateLiteral(expression.to_owned())),
         &Type::TIME => Some(DefaultExpression::TimeLiteral(expression.to_owned())),
@@ -798,6 +812,24 @@ mod tests {
             Some(DefaultExpression::NumericLiteral("1".to_owned()))
         );
         assert_eq!(parse_default_expression("'abc'::text", &Type::INT4, -1), None);
+    }
+
+    #[test]
+    fn parses_float_literals_in_exponent_form() {
+        for typ in [Type::FLOAT4, Type::FLOAT8] {
+            for value in ["1e+06", "1.6777216e+07", "-2.5e-09"] {
+                assert_eq!(
+                    parse_default_expression(&format!("'{value}'"), &typ, -1),
+                    Some(DefaultExpression::NumericLiteral(value.to_owned())),
+                    "{value} {typ}"
+                );
+            }
+        }
+
+        for value in ["1e", "e+06", "1e+", "1e+1.5", "1e+06e+06", "NaN", "Infinity"] {
+            assert_eq!(parse_default_expression(&format!("'{value}'"), &Type::FLOAT8, -1), None);
+        }
+        assert_eq!(parse_default_expression("'1e+06'", &Type::INT8, -1), None);
     }
 
     #[test]
