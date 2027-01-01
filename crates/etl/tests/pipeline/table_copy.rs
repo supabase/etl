@@ -707,3 +707,92 @@ async fn table_sync_drops_destination_table_after_state_reset() {
     assert_eq!(user_schemas.len(), 1);
     assert_eq!(user_schemas[0].snapshot_id, etl::schema::SnapshotId::initial());
 }
+
+/// Copies a three-row table that has row-level security enabled, connecting as
+/// a role with the documented grants and the given extra attributes.
+///
+/// Returns the table state after the copy and the number of copied rows.
+async fn copy_with_row_level_security(role_attributes: &str) -> (TableState, usize) {
+    init_test_tracing();
+
+    let mut database = spawn_source_database().await;
+    let database_schema = setup_test_database_schema(&database, TableSelection::UsersOnly).await;
+    let table_id = database_schema.users_schema().id;
+    let table_name = database_schema.users_schema().name.clone();
+    insert_users_data(&mut database, &table_name, 1..=3).await;
+
+    // Roles are cluster-wide, so give this one a unique name.
+    let role = format!("rls_copy_{}", random::<u32>());
+    let client = database.client.as_ref().unwrap();
+    client
+        .batch_execute(&format!(
+            "alter table {} enable row level security;
+             create role {role} login replication {role_attributes} password 'postgres';
+             grant usage on schema test, etl to {role};
+             grant select on all tables in schema test to {role};
+             grant execute on all functions in schema etl to {role};",
+            table_name.as_quoted_identifier()
+        ))
+        .await
+        .unwrap();
+
+    let mut replication_config = database.config.clone();
+    replication_config.username = role.clone();
+    replication_config.password = Some("postgres".to_owned().into());
+
+    let store = TestStore::new();
+    let destination = TestDestinationWrapper::wrap(MemoryDestination::new(store.clone()));
+    let mut pipeline = PipelineBuilder::new(
+        replication_config,
+        random_pipeline_id(),
+        database_schema.publication_name(),
+        store.clone(),
+        destination.clone(),
+    )
+    .with_run_source_migrations(false)
+    .build();
+
+    let settled = store
+        .notify_on_table_state(table_id, |state| {
+            state.is_errored() || state.as_type().has_completed_table_sync()
+        })
+        .await;
+
+    pipeline.start().await.unwrap();
+
+    settled.notified().await;
+
+    let state = store.get_table_state(table_id).await.unwrap().unwrap();
+    let copied_rows = destination.get_table_rows().await.get(&table_id).map_or(0, Vec::len);
+
+    pipeline.shutdown_and_wait().await.unwrap();
+    client.batch_execute(&format!("drop owned by {role}; drop role {role}")).await.unwrap();
+
+    (state, copied_rows)
+}
+
+/// A copy that row-level security would filter fails the table instead of
+/// completing without the hidden rows.
+///
+/// PostgreSQL applies row policies to `COPY (select ...)` but not to logical
+/// decoding. Without the error, the table would finish its copy empty and only
+/// later changes would reach the destination.
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_fails_when_row_level_security_hides_rows() {
+    let (state, copied_rows) = copy_with_row_level_security("").await;
+
+    let TableState::Errored { reason, .. } = state else {
+        panic!("the table is {state} with {copied_rows} of 3 rows copied");
+    };
+    assert!(reason.contains("row-level security"), "{reason}");
+}
+
+/// A role with `BYPASSRLS` copies every row of a table that has row-level
+/// security enabled.
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_reads_all_rows_when_role_bypasses_row_level_security() {
+    let (state, copied_rows) = copy_with_row_level_security("bypassrls").await;
+
+    assert!(state.as_type().has_completed_table_sync(), "{state:?}");
+    assert_eq!(copied_rows, 3);
+}

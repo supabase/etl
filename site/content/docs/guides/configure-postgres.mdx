@@ -32,7 +32,7 @@ grants in the source database as the owner of the published tables or an
 administrator. Replace the database and table names with your own.
 
 ```sql
-create role etl_user with login replication;
+create role etl_user with login replication bypassrls;
 grant connect on database example_database to etl_user;
 grant usage on schema public to etl_user;
 grant select on table public.users, public.orders to etl_user;
@@ -42,6 +42,10 @@ If the role uses password authentication, run `\password etl_user` in
 `psql` to set it interactively. Create the publication as the table owner
 or a superuser. Grant the replication role schema access and `SELECT` on
 each table you add so ETL can copy its rows.
+
+`BYPASSRLS` lets the initial copy read tables that have row-level security
+enabled. Without it, the copy of such a table fails with a permission error,
+even if a policy allows every row. Streaming ignores row-level security.
 
 By default, `Pipeline::start()` also installs ETL source helpers and a
 `ddl_command_end` event trigger. Creating that event trigger requires

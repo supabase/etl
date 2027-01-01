@@ -36,8 +36,14 @@ impl ChildPgReplicationClient {
         let connection_updates_rx = self.client.connection_updates_rx();
         let transaction = self.client.begin_tx().await?;
 
+        // Row-level security would silently filter the copied rows, while
+        // logical decoding ignores it. Turning it off makes PostgreSQL reject
+        // the copy when a policy applies to this role.
         transaction
-            .simple_query(&format!("set transaction snapshot {};", quote_literal(snapshot_id)))
+            .simple_query(&format!(
+                "set transaction snapshot {}; set local row_security = off;",
+                quote_literal(snapshot_id)
+            ))
             .await?;
 
         Ok(PgChildReplicationTransaction::new(transaction, connection_updates_rx))

@@ -162,6 +162,12 @@ where
         Self { config, store, destination }
     }
 
+    /// Sets whether startup installs the source schema helpers and DDL trigger.
+    pub fn with_run_source_migrations(mut self, run_source_migrations: bool) -> Self {
+        self.config.run_source_migrations = run_source_migrations;
+        self
+    }
+
     /// Sets whether shutdown drains buffered apply work before the apply loop
     /// exits, or abandons it for replay on the next start.
     pub fn with_drain_on_shutdown(mut self, drain_on_shutdown: bool) -> Self {
